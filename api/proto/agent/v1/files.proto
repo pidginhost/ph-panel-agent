@@ -1,0 +1,57 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+import "google/protobuf/timestamp.proto";
+
+service FileService {
+  rpc Browse(BrowseRequest) returns (BrowseResponse);
+  rpc Stat(StatRequest) returns (StatResponse);
+  rpc Read(FileReadRequest) returns (stream FileChunk);
+  rpc Write(stream FileChunk) returns (FileWriteResponse);
+  rpc Mkdir(MkdirRequest) returns (MkdirResponse);
+  rpc Delete(DeleteRequest) returns (DeleteResponse);
+  rpc Move(MoveRequest) returns (MoveResponse);
+  rpc Copy(CopyRequest) returns (CopyResponse);
+  rpc Chmod(ChmodRequest) returns (ChmodResponse);
+  rpc DiskUsage(DiskUsageRequest) returns (DiskUsageResponse);
+  rpc DirectoryUsage(DirectoryUsageRequest) returns (DirectoryUsageResponse);
+  rpc Search(SearchRequest) returns (SearchResponse);
+  rpc CreateArchive(CreateArchiveRequest) returns (CreateArchiveResponse);
+  rpc ExtractArchive(ExtractArchiveRequest) returns (ExtractArchiveResponse);
+}
+
+message BrowseRequest { string tenant_id = 1; string path = 2; uint32 offset = 3; uint32 limit = 4; bool hide_hidden = 5; }
+message BrowseResponse { repeated FileEntry entries = 1; uint32 total_entries = 2; }
+message FileEntry { string name = 1; bool is_dir = 2; int64 size = 3; uint32 mode = 4; google.protobuf.Timestamp modified = 5; string path = 6; }
+message FileReadRequest { string tenant_id = 1; string path = 2; }
+message FileChunk { string tenant_id = 1; string path = 2; bytes data = 3; bool eof = 4; }
+message FileWriteResponse { bool success = 1; string message = 2; }
+message DeleteRequest { string tenant_id = 1; string path = 2; }
+message DeleteResponse { bool success = 1; }
+message MoveRequest { string tenant_id = 1; string source = 2; string destination = 3; }
+message MoveResponse { bool success = 1; }
+message CopyRequest { string tenant_id = 1; string source = 2; string destination = 3; }
+message CopyResponse { bool success = 1; }
+message ChmodRequest { string tenant_id = 1; string path = 2; uint32 mode = 3; }
+message ChmodResponse { bool success = 1; }
+message DiskUsageRequest { string tenant_id = 1; }
+message DiskUsageResponse { uint64 used_bytes = 1; uint64 quota_bytes = 2; }
+
+// DirectoryUsage returns a one-level, du-style breakdown of a
+// directory: one entry per immediate child, sorted largest-first, with
+// a directory's size being its whole recursive subtree total. Lets a
+// tenant drill into what is consuming their disk.
+message DirectoryUsageRequest { string tenant_id = 1; string path = 2; }
+message DirectoryUsageResponse { repeated DirUsageEntry entries = 1; }
+message DirUsageEntry { string name = 1; string path = 2; bool is_dir = 3; int64 size = 4; }
+
+message StatRequest { string tenant_id = 1; string path = 2; }
+message StatResponse { FileEntry entry = 1; }
+message MkdirRequest { string tenant_id = 1; string path = 2; uint32 mode = 3; }
+message MkdirResponse { bool success = 1; }
+message SearchRequest { string tenant_id = 1; string path = 2; string pattern = 3; uint32 max_results = 4; }
+message SearchResponse { repeated FileEntry entries = 1; }
+message CreateArchiveRequest { string tenant_id = 1; repeated string paths = 2; string destination = 3; string format = 4; }
+message CreateArchiveResponse { bool success = 1; }
+message ExtractArchiveRequest { string tenant_id = 1; string archive_path = 2; string destination = 3; }
+message ExtractArchiveResponse { bool success = 1; }

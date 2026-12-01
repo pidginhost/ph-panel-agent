@@ -1,0 +1,19 @@
+[Unit]
+Description=PHPanel Agent Rollback (triggered on failure)
+After=phpanel-agent.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c '\
+  if [ -f /var/lib/phpanel/bin/phpanel-agent.prev ]; then \
+    if ! /var/lib/phpanel/bin/phpanel-agent-tool check-rollback --binary /var/lib/phpanel/bin/phpanel-agent.prev; then \
+      echo "Rollback refused: the previous agent cannot read the DNS cluster state of this node"; \
+      exit 1; \
+    fi; \
+    mv -f /var/lib/phpanel/bin/phpanel-agent.prev /var/lib/phpanel/bin/phpanel-agent && \
+    echo "Rolled back to previous agent version" && \
+    systemctl reset-failed phpanel-agent.service && \
+    systemctl --no-block start phpanel-agent.service; \
+  else \
+    echo "No previous binary available for rollback"; \
+  fi'

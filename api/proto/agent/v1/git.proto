@@ -1,0 +1,80 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+// GitService manages tenant-owned Git repositories under the tenant's
+// home directory. All git commands run as the tenant Linux user (via
+// sudo) so working-tree ownership is correct and no operation escapes
+// the tenant sandbox. The panel is the source of truth for repository
+// metadata; this service performs the on-demand actions (clone/init,
+// pull, deploy/checkout, delete) and reports status.
+service GitService {
+  // CreateRepository clones clone_url, or initialises an empty repo
+  // when clone_url is empty, at repo_path (relative to the tenant home).
+  rpc CreateRepository(CreateRepositoryRequest) returns (GitRepositoryResponse);
+  // ListRepositories returns current status for the given repo paths.
+  rpc ListRepositories(ListRepositoriesRequest) returns (ListRepositoriesResponse);
+  // PullRepository fast-forwards the repo to its tracked remote branch.
+  rpc PullRepository(PullRepositoryRequest) returns (GitRepositoryResponse);
+  // DeployRepository checks the working tree out into deploy_path.
+  rpc DeployRepository(DeployRepositoryRequest) returns (GitRepositoryResponse);
+  // DeleteRepository removes the repository directory.
+  rpc DeleteRepository(DeleteRepositoryRequest) returns (DeleteRepositoryResponse);
+}
+
+// GitRepositoryInfo is the agent-observed state of one repository.
+message GitRepositoryInfo {
+  string repo_path = 1;             // relative to the tenant home
+  string clone_url = 2;             // origin remote URL, empty if local-only
+  string current_branch = 3;
+  string last_commit = 4;           // short SHA
+  string last_commit_message = 5;   // first line
+  string last_commit_at = 6;        // RFC 3339
+  bool exists = 7;                  // false if the path is not a git repo
+}
+
+message CreateRepositoryRequest {
+  string tenant_id = 1;
+  string repo_path = 2;   // relative to the tenant home, e.g. "repositories/site"
+  string clone_url = 3;   // https:// URL; empty -> git init
+  string branch = 4;      // optional branch to check out / clone
+}
+
+message GitRepositoryResponse {
+  bool success = 1;
+  string message = 2;             // human-readable, may carry git stderr
+  GitRepositoryInfo repository = 3;
+}
+
+message ListRepositoriesRequest {
+  string tenant_id = 1;
+  repeated string repo_paths = 2;
+}
+
+message ListRepositoriesResponse {
+  repeated GitRepositoryInfo repositories = 1;
+}
+
+message PullRepositoryRequest {
+  string tenant_id = 1;
+  string repo_path = 2;
+}
+
+message DeployRepositoryRequest {
+  string tenant_id = 1;
+  string repo_path = 2;
+  string deploy_path = 3;   // relative to the tenant home
+  string branch = 4;        // optional; defaults to current branch
+}
+
+message DeleteRepositoryRequest {
+  string tenant_id = 1;
+  string repo_path = 2;
+}
+
+message DeleteRepositoryResponse {
+  bool success = 1;
+  string message = 2;
+}

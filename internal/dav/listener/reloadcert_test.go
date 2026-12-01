@@ -1,0 +1,212 @@
+package listener
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func selfSignedPEM(t *testing.T, cn string) ([]byte, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{cn},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+}
+
+func selfSignedCert(t *testing.T, cn string) tls.Certificate {
+	t.Helper()
+	certPEM, keyPEM := selfSignedPEM(t, cn)
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err)
+	return cert
+}
+
+func writeSelfSigned(t *testing.T, certPath, keyPath, cn string) {
+	t.Helper()
+	certPEM, keyPEM := selfSignedPEM(t, cn)
+	require.NoError(t, os.WriteFile(certPath, certPEM, 0o600))
+	require.NoError(t, os.WriteFile(keyPath, keyPEM, 0o600))
+}
+
+func leafCN(t *testing.T, cert *tls.Certificate) string {
+	t.Helper()
+	require.NotNil(t, cert)
+	require.NotEmpty(t, cert.Certificate)
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	require.NoError(t, err)
+	return leaf.Subject.CommonName
+}
+
+func TestReloadingCertHotReloadsOnChange(t *testing.T) {
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "host.crt")
+	keyPath := filepath.Join(dir, "host.key")
+	writeSelfSigned(t, certPath, keyPath, "first.example.com")
+
+	rc, err := NewReloadingCert(certPath, keyPath)
+	require.NoError(t, err)
+	got, err := rc.GetCertificate(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "first.example.com", leafCN(t, got))
+
+	// A renewal rewrites the files in place. Bump the modtime explicitly so
+	// the staleness check fires regardless of filesystem mtime resolution.
+	writeSelfSigned(t, certPath, keyPath, "second.example.com")
+	future := time.Now().Add(time.Second)
+	require.NoError(t, os.Chtimes(certPath, future, future))
+	require.NoError(t, os.Chtimes(keyPath, future, future))
+
+	got, err = rc.GetCertificate(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "second.example.com", leafCN(t, got))
+}
+
+func TestReloadingCertDoesNotCacheUnstableFileSnapshot(t *testing.T) {
+	first := selfSignedCert(t, "first.example.com")
+	second := selfSignedCert(t, "second.example.com")
+	base := time.Unix(100, 0)
+
+	tests := []struct {
+		name  string
+		stats []time.Time
+		want  string
+	}{
+		{
+			name: "reloads when retry sees stable files",
+			stats: []time.Time{
+				base.Add(time.Second),     // stale check
+				base.Add(time.Second),     // first load, before
+				base.Add(2 * time.Second), // first load, after: files changed
+				base.Add(2 * time.Second), // retry, before
+				base.Add(2 * time.Second), // retry, after: stable
+			},
+			want: "second.example.com",
+		},
+		{
+			name: "keeps cached cert when files keep changing",
+			stats: []time.Time{
+				base.Add(time.Second),     // stale check
+				base.Add(time.Second),     // first load, before
+				base.Add(2 * time.Second), // first load, after: files changed
+				base.Add(2 * time.Second), // retry, before
+				base.Add(3 * time.Second), // retry, after: files changed again
+			},
+			want: "first.example.com",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			statCalls := 0
+			rc := &ReloadingCert{
+				certFile: "host.crt",
+				keyFile:  "host.key",
+				cached:   &first,
+				certMod:  base,
+				keyMod:   base,
+				loadKeyPair: func(_, _ string) (tls.Certificate, error) {
+					return second, nil
+				},
+				statModTimes: func(_, _ string) (time.Time, time.Time, error) {
+					require.Less(t, statCalls, len(tc.stats), "unexpected modtime read")
+					mt := tc.stats[statCalls]
+					statCalls++
+					return mt, mt, nil
+				},
+			}
+
+			got, err := rc.GetCertificate(nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, leafCN(t, got))
+			assert.Equal(t, len(tc.stats), statCalls)
+		})
+	}
+}
+
+func TestReloadingCertMissingFilesFailsConstruction(t *testing.T) {
+	dir := t.TempDir()
+	_, err := NewReloadingCert(filepath.Join(dir, "nope.crt"), filepath.Join(dir, "nope.key"))
+	require.Error(t, err)
+}
+
+func TestPendingReloadingCertServesOnceFilesExist(t *testing.T) {
+	// First boot: the DAV listener starts before the host certificate is
+	// issued. Handshakes fail until it exists, then the cert is served.
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "host.crt")
+	keyPath := filepath.Join(dir, "host.key")
+	_, err := NewReloadingCert(certPath, keyPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	rc := NewPendingReloadingCert(certPath, keyPath)
+	cert, err := rc.GetCertificate(nil)
+	require.Error(t, err)
+	assert.Nil(t, cert)
+
+	writeSelfSigned(t, certPath, keyPath, "host.example.com")
+	cert, err = rc.GetCertificate(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "host.example.com", leafCN(t, cert))
+}
+
+func TestPendingReloadingCertRejectsIncompletePairs(t *testing.T) {
+	certPEM, keyPEM := selfSignedPEM(t, "host.example.com")
+	_, otherKeyPEM := selfSignedPEM(t, "other.example.com")
+	for _, tc := range []struct {
+		name string
+		cert []byte
+		key  []byte
+	}{
+		{name: "both missing"},
+		{name: "certificate missing", key: keyPEM},
+		{name: "key missing", cert: certPEM},
+		{name: "malformed certificate", cert: []byte("invalid PEM"), key: keyPEM},
+		{name: "malformed key", cert: certPEM, key: []byte("invalid PEM")},
+		{name: "mismatched pair", cert: certPEM, key: otherKeyPEM},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			certPath, keyPath := filepath.Join(dir, "host.crt"), filepath.Join(dir, "host.key")
+			if tc.cert != nil {
+				require.NoError(t, os.WriteFile(certPath, tc.cert, 0o600))
+			}
+			if tc.key != nil {
+				require.NoError(t, os.WriteFile(keyPath, tc.key, 0o600))
+			}
+			rc := NewPendingReloadingCert(certPath, keyPath)
+			cert, err := rc.GetCertificate(nil)
+			require.Error(t, err)
+			assert.Nil(t, cert, "an empty holder must never return (nil, nil)")
+
+			require.NoError(t, os.WriteFile(certPath, certPEM, 0o600))
+			require.NoError(t, os.WriteFile(keyPath, keyPEM, 0o600))
+			cert, err = rc.GetCertificate(nil)
+			require.NoError(t, err)
+			assert.Equal(t, "host.example.com", leafCN(t, cert))
+		})
+	}
+}

@@ -1,0 +1,736 @@
+package db_test
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/db"
+)
+
+func TestDBProvisionerName(t *testing.T) {
+	p := db.NewProvisioner(map[string]platform.Executor{})
+	assert.Equal(t, "db", p.Name())
+}
+
+func TestProvisionCreatesMariaDBDatabases(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("mariadb", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{
+		"mariadb": mock,
+	})
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "shop_db", Engine: "mariadb", Username: "shop_user", Password: "s3cr3t"},
+			{Name: "blog_db", Engine: "mariadb", Username: "blog_user", Password: "bl0g"},
+		},
+	}
+
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 2, result.Changed)
+
+	history := ddlHistory(mock.History())
+	assert.Len(t, history, 2)
+	assert.Equal(t, "mariadb", history[0].Command)
+	assert.Equal(t, "mariadb", history[1].Command)
+}
+
+func TestMariaDBExistenceProbeInputsAreValidated(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(context.Context, *db.MariaDBEngine) error
+	}{
+		{
+			name: "database name",
+			run: func(ctx context.Context, engine *db.MariaDBEngine) error {
+				_, err := engine.SyncDatabase(ctx, provisioner.DatabaseInfo{
+					Name: "safe_name' OR 1=1 --", Engine: "mariadb", Username: "safe_user",
+				}, nil)
+				return err
+			},
+		},
+		{
+			name: "database owner",
+			run: func(ctx context.Context, engine *db.MariaDBEngine) error {
+				_, err := engine.SyncDatabase(ctx, provisioner.DatabaseInfo{
+					Name: "safe_name", Engine: "mariadb", Username: "safe_user' OR 1=1 --",
+				}, nil)
+				return err
+			},
+		},
+		{
+			name: "standalone username",
+			run: func(ctx context.Context, engine *db.MariaDBEngine) error {
+				_, err := engine.SyncDatabaseUser(ctx, provisioner.DatabaseUserInfo{
+					Username: "safe_user' OR 1=1 --", Engine: "mariadb",
+				}, nil)
+				return err
+			},
+		},
+		{
+			name: "grant database",
+			run: func(ctx context.Context, engine *db.MariaDBEngine) error {
+				_, err := engine.SyncDatabaseUser(ctx, provisioner.DatabaseUserInfo{
+					Username: "safe_user", Engine: "mariadb",
+					Grants: []provisioner.DatabaseGrantInfo{{
+						DatabaseName: "safe_name' OR 1=1 --", Privileges: []string{"SELECT"},
+					}},
+				}, nil)
+				return err
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			exec := platform.NewMockExecutor()
+			exec.Register("mariadb", platform.CmdResult{ExitCode: 0, Stdout: "1\n"}, nil)
+			engine := db.NewMariaDBEngine(exec)
+
+			err := tt.run(context.Background(), engine)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid SQL identifier")
+			assert.Empty(t, exec.History(), "unsafe identifiers must be rejected before building an existence probe")
+		})
+	}
+}
+
+func TestProvisionCreatesPostgreSQLDatabases(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("runuser", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{
+		"postgresql": mock,
+	})
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "analytics_db", Engine: "postgresql", Username: "analytics_user", Password: "pgpass"},
+		},
+	}
+
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Changed)
+
+	// PostgreSQL CreateDatabase syncs the role, checks database existence,
+	// creates the database when absent, then reconciles owner/grants.
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 4)
+	assert.Equal(t, "runuser", history[0].Command)
+	assert.Equal(t, "runuser", history[1].Command)
+	assert.Equal(t, "runuser", history[2].Command)
+	assert.Equal(t, "runuser", history[3].Command)
+	assert.Equal(t, []string{"-u", "postgres", "--", "psql"}, history[0].Args[:4])
+	assert.Contains(t, history[1].Args, "-t")
+	assert.Contains(t, history[1].Args, "-A")
+	assert.NotContains(t, history[1].Args[len(history[1].Args)-1], `\gexec`)
+	assert.Contains(t, history[2].Args[len(history[2].Args)-1], `CREATE DATABASE "analytics_db" OWNER "analytics_user"`)
+}
+
+func TestProvisionSkipsPostgreSQLCreateWhenDatabaseExists(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.RegisterFunc("runuser", func(args []string) (platform.CmdResult, error) {
+		for _, arg := range args {
+			if arg == "-t" {
+				return platform.CmdResult{Stdout: "1\n"}, nil
+			}
+		}
+		return platform.CmdResult{}, nil
+	})
+
+	p := db.NewProvisioner(map[string]platform.Executor{
+		"postgresql": mock,
+	})
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "analytics_db", Engine: "postgresql", Username: "analytics_user", Password: "pgpass"},
+		},
+	}
+
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Changed)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 3)
+	commands := strings.Join([]string{
+		strings.Join(history[0].Args, " "),
+		strings.Join(history[1].Args, " "),
+		strings.Join(history[2].Args, " "),
+	}, "\n")
+	assert.NotContains(t, commands, "CREATE DATABASE")
+}
+
+func TestProvisionMixedEngines(t *testing.T) {
+	mysqlMock := platform.NewMockExecutor()
+	mysqlMock.Register("mariadb", platform.CmdResult{ExitCode: 0}, nil)
+
+	psqlMock := platform.NewMockExecutor()
+	psqlMock.Register("runuser", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{
+		"mariadb":    mysqlMock,
+		"postgresql": psqlMock,
+	})
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "maria_db", Engine: "mariadb", Username: "maria_user", Password: "pass1"},
+			{Name: "pg_db", Engine: "postgresql", Username: "app_pg_user", Password: "pass2"},
+		},
+	}
+
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 2, result.Changed)
+
+	assert.Len(t, ddlHistory(mysqlMock.History()), 1, "mariadb mock should have received 1 call")
+	// PostgreSQL sync issues 4 psql calls (role sync + exists check + create + owner/grants).
+	assert.Len(t, ddlHistory(psqlMock.History()), 4, "postgresql mock should have received 4 calls")
+}
+
+func TestProvisionUnsupportedEngine(t *testing.T) {
+	p := db.NewProvisioner(map[string]platform.Executor{})
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "local_db", Engine: "sqlite", Username: "user", Password: "pass"},
+		},
+	}
+
+	_, err := p.Provision(context.Background(), tenant)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unsupported database engine")
+	assert.Contains(t, err.Error(), "sqlite")
+}
+
+func TestDeprovisionDropsDatabases(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("mariadb", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{
+		"mariadb": mock,
+	})
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "old_db", Engine: "mariadb", Username: "old_user", Password: ""},
+		},
+	}
+
+	result, err := p.Deprovision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Changed)
+	assert.Contains(t, result.Messages, "database dropped: old_db")
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 1)
+	assert.Equal(t, "mariadb", history[0].Command)
+	assert.Contains(t, history[0].Args[1], "DROP USER IF EXISTS 'old_user'@'localhost'")
+}
+
+func TestDeprovisionDropsPostgreSQLDatabaseOutsideTransaction(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("runuser", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{
+		"postgresql": mock,
+	})
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "old_pg", Engine: "postgresql", Username: "old_owner"},
+		},
+	}
+
+	result, err := p.Deprovision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Changed)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 2)
+	assert.Contains(t, history[0].Args[len(history[0].Args)-1], `DROP DATABASE IF EXISTS "old_pg"`)
+	assert.Contains(t, history[1].Args[len(history[1].Args)-1], `DROP ROLE IF EXISTS "old_owner"`)
+}
+
+func TestProvisionUpdatesMariaDBPasswordAndRevokesOldUser(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("mariadb", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{
+		"mariadb": mock,
+	})
+
+	tenant := &provisioner.TenantInfo{
+		PreviousDatabases: []provisioner.DatabaseInfo{
+			{Name: "shop_db", Engine: "mariadb", Username: "old_user"},
+		},
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "shop_db", Engine: "mariadb", Username: "new_user", Password: "rotated"},
+		},
+	}
+
+	_, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 1)
+	sql := history[0].Args[1]
+	assert.Contains(t, sql, "ALTER USER 'new_user'@'localhost' IDENTIFIED BY 'rotated'")
+	assert.Contains(t, sql, "REVOKE ALL PRIVILEGES, GRANT OPTION ON `shop_db`.* FROM 'old_user'@'localhost'")
+}
+
+func TestProvisionRejectsDatabaseEngineChange(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("postgresql", platform.CmdResult{ExitCode: 0}, nil)
+	mock.Register("mariadb", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{
+		"mariadb": mock,
+	})
+
+	tenant := &provisioner.TenantInfo{
+		PreviousDatabases: []provisioner.DatabaseInfo{
+			{Name: "app_db", Engine: "postgresql", Username: "app_user"},
+		},
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "app_db", Engine: "mariadb", Username: "app_user", Password: "secret"},
+		},
+	}
+
+	_, err := p.Provision(context.Background(), tenant)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "engine change")
+}
+
+func TestProvisionUpdatesPostgreSQLPasswordAndRevokesOldUser(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("runuser", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{
+		"postgresql": mock,
+	})
+
+	tenant := &provisioner.TenantInfo{
+		PreviousDatabases: []provisioner.DatabaseInfo{
+			{Name: "analytics_db", Engine: "postgresql", Username: "old_role"},
+		},
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "analytics_db", Engine: "postgresql", Username: "new_role", Password: "pgpass"},
+		},
+	}
+
+	_, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 4)
+	assert.True(t, strings.Contains(history[0].Args[len(history[0].Args)-1], "ALTER ROLE \"new_role\" WITH LOGIN PASSWORD"))
+	assert.True(t, strings.Contains(history[3].Args[len(history[3].Args)-1], "ALTER DATABASE \"analytics_db\" OWNER TO \"new_role\""))
+	assert.True(t, strings.Contains(history[3].Args[len(history[3].Args)-1], "REVOKE ALL PRIVILEGES ON DATABASE \"analytics_db\" FROM \"old_role\""))
+}
+
+func TestPostgreSQLLiteralPasswordModePreservesDigestLikePassword(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("runuser", platform.CmdResult{ExitCode: 0}, nil)
+
+	engine := db.NewPostgreSQLEngine(mock).WithLiteralPasswords()
+	_, err := engine.SyncDatabase(context.Background(), provisioner.DatabaseInfo{
+		Name:     "analytics_db",
+		Engine:   "postgresql",
+		Username: "analytics_user",
+		Password: "sha256:literal-secret",
+	}, nil)
+	require.NoError(t, err)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 4)
+	roleSQL := history[0].Args[len(history[0].Args)-1]
+	assert.Contains(t, roleSQL, "LOGIN PASSWORD $$sha256:literal-secret$$")
+}
+
+func TestProvisionSyncsMariaDBDatabaseUsersAndGrants(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("mariadb", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{"mariadb": mock})
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "shop_db", Engine: "mariadb", Username: "owner", Password: "ownerpass"},
+		},
+		DatabaseUsers: []provisioner.DatabaseUserInfo{
+			{
+				Username: "report_user",
+				Engine:   "mariadb",
+				Password: "secret",
+				Grants: []provisioner.DatabaseGrantInfo{
+					{DatabaseName: "shop_db", Privileges: []string{"select", "update"}},
+				},
+			},
+		},
+	}
+
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 2, result.Changed)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 2)
+	sql := history[1].Args[1]
+	assert.Contains(t, sql, "CREATE USER IF NOT EXISTS 'report_user'@'localhost' IDENTIFIED BY 'secret'")
+	assert.Contains(t, sql, "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'report_user'@'localhost'")
+	assert.Contains(t, sql, "GRANT SELECT, UPDATE ON `shop_db`.* TO 'report_user'@'localhost'")
+}
+
+func TestProvisionDropsRemovedDatabaseUserBeforeDatabase(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("mariadb", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{"mariadb": mock})
+
+	tenant := &provisioner.TenantInfo{
+		RemovedDatabaseUsers: []provisioner.DatabaseUserInfo{{Username: "old_user", Engine: "mariadb"}},
+		RemovedDatabases:     []provisioner.DatabaseInfo{{Name: "old_db", Engine: "mariadb", Username: "owner"}},
+	}
+
+	_, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 2)
+	assert.Contains(t, history[0].Args[1], "DROP USER IF EXISTS 'old_user'@'localhost'")
+	assert.Contains(t, history[1].Args[1], "DROP DATABASE IF EXISTS `old_db`")
+}
+
+// A suspended tenant's database deletes reach db only as a suspend pass.
+// They must drop like Provision's, or a removed user keeps its password and
+// grants and a released name can never be created again. Live objects stay
+// as suspension left them.
+func TestSuspendDropsRemovedDatabaseObjectsOnly(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("mariadb", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{"mariadb": mock})
+
+	tenant := &provisioner.TenantInfo{
+		Databases:            []provisioner.DatabaseInfo{{Name: "kept_db", Engine: "mariadb", Username: "kept_user", Password: "fake-pw"}},
+		DatabaseUsers:        []provisioner.DatabaseUserInfo{{Username: "kept_ro", Engine: "mariadb", Password: "fake-pw"}},
+		RemovedDatabaseUsers: []provisioner.DatabaseUserInfo{{Username: "old_user", Engine: "mariadb"}},
+		RemovedDatabases:     []provisioner.DatabaseInfo{{Name: "old_db", Engine: "mariadb", Username: "owner"}},
+	}
+
+	result, err := p.Suspend(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 2, result.Changed)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 2)
+	assert.Contains(t, history[0].Args[1], "DROP USER IF EXISTS 'old_user'@'localhost'")
+	assert.Contains(t, history[1].Args[1], "DROP DATABASE IF EXISTS `old_db`")
+	assert.Len(t, mock.History(), 2, "suspend must not probe or change the tenant's live objects")
+}
+
+// pgRecoveryMock returns a mock executor whose pg_is_in_recovery() probe
+// answers `recoveryReply` (e.g. "t\n" for a replica, "f\n" for a primary)
+// and returns empty stdout for every other psql command so the
+// database-exists check reports "absent".
+func pgRecoveryMock(recoveryReply string) *platform.MockExecutor {
+	mock := platform.NewMockExecutor()
+	mock.RegisterFunc("runuser", func(args []string) (platform.CmdResult, error) {
+		for _, a := range args {
+			if strings.Contains(a, "pg_is_in_recovery") {
+				return platform.CmdResult{Stdout: recoveryReply}, nil
+			}
+		}
+		return platform.CmdResult{}, nil
+	})
+	return mock
+}
+
+func TestPostgreSQLLeaderGuardSkipsDDLOnReplica(t *testing.T) {
+	mock := pgRecoveryMock("t\n")
+	p := db.NewProvisioner(map[string]platform.Executor{"postgresql": mock}, db.WithPostgreSQLLeaderGuard())
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "analytics_db", Engine: "postgresql", Username: "analytics_user", Password: "pgpass"},
+		},
+	}
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 0, result.Changed, "replica must not count DDL as changed")
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 1, "replica should run only the leadership probe, no DDL")
+	assert.Contains(t, history[0].Args[len(history[0].Args)-1], "pg_is_in_recovery")
+	for _, h := range history {
+		last := h.Args[len(h.Args)-1]
+		assert.NotContains(t, last, "CREATE DATABASE")
+		assert.NotContains(t, last, "CREATE ROLE")
+		assert.NotContains(t, last, "ALTER")
+	}
+}
+
+func TestPostgreSQLLeaderGuardSkipsUserProbeOnReplica(t *testing.T) {
+	mock := pgRecoveryMock("t\n")
+	p := db.NewProvisioner(map[string]platform.Executor{"postgresql": mock}, db.WithPostgreSQLLeaderGuard())
+
+	result, err := p.Provision(context.Background(), &provisioner.TenantInfo{
+		DatabaseUsers: []provisioner.DatabaseUserInfo{{
+			Username: "analytics_reader", Engine: "postgresql",
+			Grants: []provisioner.DatabaseGrantInfo{{DatabaseName: "analytics_db", Privileges: []string{"SELECT"}}},
+		}},
+	})
+	require.NoError(t, err)
+	assert.Zero(t, result.Changed)
+
+	history := mock.History()
+	require.Len(t, history, 1, "replica must run only the leadership probe")
+	sql := history[0].Args[len(history[0].Args)-1]
+	assert.Contains(t, sql, "pg_is_in_recovery")
+	assert.NotContains(t, sql, "pg_roles")
+}
+
+func TestPostgreSQLLeaderGuardRunsDDLOnPrimary(t *testing.T) {
+	mock := pgRecoveryMock("f\n")
+	p := db.NewProvisioner(map[string]platform.Executor{"postgresql": mock}, db.WithPostgreSQLLeaderGuard())
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "analytics_db", Engine: "postgresql", Username: "analytics_user", Password: "pgpass"},
+		},
+	}
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Changed)
+
+	history := ddlHistory(mock.History())
+	// probe + role sync + exists check + create + owner/grants = 5
+	require.Len(t, history, 5)
+	assert.Contains(t, history[0].Args[len(history[0].Args)-1], "pg_is_in_recovery")
+	assert.Contains(t, history[3].Args[len(history[3].Args)-1], `CREATE DATABASE "analytics_db"`)
+}
+
+func TestPostgreSQLLeaderGuardSkipsDropOnReplica(t *testing.T) {
+	mock := pgRecoveryMock("t\n")
+	p := db.NewProvisioner(map[string]platform.Executor{"postgresql": mock}, db.WithPostgreSQLLeaderGuard())
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "old_pg", Engine: "postgresql", Username: "old_owner"},
+		},
+	}
+	result, err := p.Deprovision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 0, result.Changed)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 1, "replica should not issue DROP")
+	for _, h := range history {
+		last := h.Args[len(h.Args)-1]
+		assert.NotContains(t, last, "DROP DATABASE")
+		assert.NotContains(t, last, "DROP ROLE")
+	}
+}
+
+func TestPostgreSQLLeaderGuardProbeErrorFailsLoud(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.RegisterFunc("runuser", func(args []string) (platform.CmdResult, error) {
+		for _, a := range args {
+			if strings.Contains(a, "pg_is_in_recovery") {
+				return platform.CmdResult{ExitCode: 1, Stderr: "could not connect"}, nil
+			}
+		}
+		return platform.CmdResult{}, nil
+	})
+	p := db.NewProvisioner(map[string]platform.Executor{"postgresql": mock}, db.WithPostgreSQLLeaderGuard())
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "analytics_db", Engine: "postgresql", Username: "analytics_user", Password: "pgpass"},
+		},
+	}
+	_, err := p.Provision(context.Background(), tenant)
+	require.Error(t, err, "probe failure must surface so the sync is retried, not silently skipped")
+}
+
+func TestPostgreSQLLeaderGuardRejectsMalformedProbeOutput(t *testing.T) {
+	mock := pgRecoveryMock("\n")
+	p := db.NewProvisioner(map[string]platform.Executor{"postgresql": mock}, db.WithPostgreSQLLeaderGuard())
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "analytics_db", Engine: "postgresql", Username: "analytics_user", Password: "pgpass"},
+		},
+	}
+	_, err := p.Provision(context.Background(), tenant)
+	require.Error(t, err, "unexpected probe output must fail closed before DDL")
+	assert.Contains(t, err.Error(), "unexpected output")
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 1)
+	assert.Contains(t, history[0].Args[len(history[0].Args)-1], "pg_is_in_recovery")
+}
+
+func TestPostgreSQLLeaderGuardValidatesInputsBeforeReplicaSkip(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		tenant *provisioner.TenantInfo
+		run    func(context.Context, *db.Provisioner, *provisioner.TenantInfo) (*provisioner.Result, error)
+	}{
+		{
+			name: "sync database",
+			tenant: &provisioner.TenantInfo{
+				Databases: []provisioner.DatabaseInfo{
+					{Name: "bad-name", Engine: "postgresql", Username: "analytics_user", Password: "pgpass"},
+				},
+			},
+			run: func(ctx context.Context, p *db.Provisioner, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
+				return p.Provision(ctx, tenant)
+			},
+		},
+		{
+			name: "drop removed database",
+			tenant: &provisioner.TenantInfo{
+				RemovedDatabases: []provisioner.DatabaseInfo{
+					{Name: "bad-name", Engine: "postgresql", Username: "analytics_user"},
+				},
+			},
+			run: func(ctx context.Context, p *db.Provisioner, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
+				return p.Provision(ctx, tenant)
+			},
+		},
+		{
+			name: "sync database user",
+			tenant: &provisioner.TenantInfo{
+				DatabaseUsers: []provisioner.DatabaseUserInfo{
+					{
+						Username: "analytics_user",
+						Engine:   "postgresql",
+						Password: "pgpass",
+						Grants: []provisioner.DatabaseGrantInfo{
+							{DatabaseName: "bad-name", Privileges: []string{"SELECT"}},
+						},
+					},
+				},
+			},
+			run: func(ctx context.Context, p *db.Provisioner, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
+				return p.Provision(ctx, tenant)
+			},
+		},
+		{
+			name: "drop database user",
+			tenant: &provisioner.TenantInfo{
+				DatabaseUsers: []provisioner.DatabaseUserInfo{
+					{Username: "bad-name", Engine: "postgresql"},
+				},
+			},
+			run: func(ctx context.Context, p *db.Provisioner, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
+				return p.Deprovision(ctx, tenant)
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := pgRecoveryMock("t\n")
+			p := db.NewProvisioner(map[string]platform.Executor{"postgresql": mock}, db.WithPostgreSQLLeaderGuard())
+
+			_, err := tt.run(context.Background(), p, tt.tenant)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "invalid SQL identifier")
+			assert.Empty(t, mock.History(), "invalid input must be rejected before running the leader probe")
+		})
+	}
+}
+
+func TestPostgreSQLLeaderGuardOffByDefaultRunsDDL(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("runuser", platform.CmdResult{ExitCode: 0}, nil)
+	p := db.NewProvisioner(map[string]platform.Executor{"postgresql": mock})
+
+	tenant := &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{
+			{Name: "analytics_db", Engine: "postgresql", Username: "analytics_user", Password: "pgpass"},
+		},
+	}
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Changed)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 4, "guard off: no leadership probe, original 4-call sequence")
+	for _, h := range history {
+		assert.NotContains(t, h.Args[len(h.Args)-1], "pg_is_in_recovery")
+	}
+}
+
+func TestProvisionSyncsPostgreSQLDatabaseUsersAndGrants(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("runuser", platform.CmdResult{ExitCode: 0}, nil)
+
+	p := db.NewProvisioner(map[string]platform.Executor{"postgresql": mock})
+
+	tenant := &provisioner.TenantInfo{
+		DatabaseUsers: []provisioner.DatabaseUserInfo{
+			{
+				Username: "report_role",
+				Engine:   "postgresql",
+				Password: "secret",
+				Grants: []provisioner.DatabaseGrantInfo{
+					{DatabaseName: "analytics_db", Privileges: []string{"select", "insert"}},
+				},
+			},
+		},
+	}
+
+	_, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+
+	history := ddlHistory(mock.History())
+	require.GreaterOrEqual(t, len(history), 4)
+	assert.Contains(t, history[0].Args[len(history[0].Args)-1], "CREATE ROLE \"report_role\" LOGIN PASSWORD")
+	assert.Contains(t, history[1].Args[len(history[1].Args)-1], "REVOKE ALL PRIVILEGES ON DATABASE \"analytics_db\" FROM \"report_role\"")
+	assert.Equal(t, "-d", history[2].Args[4])
+	assert.Equal(t, "analytics_db", history[2].Args[5])
+	assert.Contains(t, history[len(history)-1].Args[len(history[len(history)-1].Args)-1], "GRANT INSERT, SELECT ON ALL TABLES IN SCHEMA public TO \"report_role\"")
+}
+
+// ddlHistory drops the engines' read-only existence probes. The engines
+// ask whether a schema, role or user is already there so the provisioner
+// can tell a real change from an idempotent re-apply; the assertions in
+// this file are about the DDL that follows, not those probes.
+func ddlHistory(history []platform.CmdRecord) []platform.CmdRecord {
+	out := make([]platform.CmdRecord, 0, len(history))
+	for _, rec := range history {
+		if isExistenceProbe(rec) {
+			continue
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func isExistenceProbe(rec platform.CmdRecord) bool {
+	if len(rec.Args) == 0 {
+		return false
+	}
+	last := rec.Args[len(rec.Args)-1]
+	switch rec.Command {
+	case "mariadb":
+		return slices.Contains(rec.Args, "-N") && slices.Contains(rec.Args, "-B")
+	case "runuser":
+		return strings.HasPrefix(last, "SELECT 1 FROM pg_roles WHERE rolname=")
+	}
+	return false
+}

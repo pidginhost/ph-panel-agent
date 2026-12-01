@@ -1,0 +1,9 @@
+bin/
+dist/
+*.exe
+*.test
+*.out
+.remember/
+/agent
+docs/book/book/
+.claude/

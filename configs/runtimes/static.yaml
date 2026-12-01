@@ -1,0 +1,6 @@
+name: static
+versions:
+  - id: "1"
+    socket_type: none
+    health_check:
+      type: none

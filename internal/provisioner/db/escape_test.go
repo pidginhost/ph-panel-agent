@@ -1,0 +1,38 @@
+package db_test
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/db"
+)
+
+func TestEscapeMySQL(t *testing.T) {
+	assert.Equal(t, "`simple`", db.QuoteIdentMySQL("simple"))
+	assert.Equal(t, "`back``tick`", db.QuoteIdentMySQL("back`tick"))
+	assert.Equal(t, "'hello'", db.QuoteValueMySQL("hello"))
+	assert.Equal(t, "'it\\'s'", db.QuoteValueMySQL("it's"))
+	assert.Equal(t, "'back\\\\slash'", db.QuoteValueMySQL("back\\slash"))
+}
+
+func TestEscapePostgreSQL(t *testing.T) {
+	assert.Equal(t, `"simple"`, db.QuoteIdentPG("simple"))
+	assert.Equal(t, `"dbl""quote"`, db.QuoteIdentPG(`dbl"quote`))
+	assert.Equal(t, "$$hello$$", db.QuoteValuePG("hello"))
+	assert.Equal(t, "$q0$has$$dollars$q0$", db.QuoteValuePG("has$$dollars"))
+	// Test double collision: value contains both $$ and $q0$
+	val := "has$$and$q0$both"
+	result := db.QuoteValuePG(val)
+	assert.True(t, strings.HasPrefix(result, "$q1$"))
+}
+
+func TestValidateDatabaseName(t *testing.T) {
+	assert.NoError(t, db.ValidateName("my_database_123"))
+	assert.NoError(t, db.ValidateName("A"))
+	assert.Error(t, db.ValidateName(""))
+	assert.Error(t, db.ValidateName("Robert'; DROP TABLE--"))
+	assert.Error(t, db.ValidateName("name with spaces"))
+	assert.Error(t, db.ValidateName("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")) // > 64 chars
+}

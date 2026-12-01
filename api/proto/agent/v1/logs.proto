@@ -1,0 +1,63 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+import "google/protobuf/timestamp.proto";
+
+service LogService {
+  rpc TailLogs(TailLogsRequest) returns (stream LogEntry);
+  rpc ReadLog(ReadLogRequest) returns (stream LogChunk);
+  // DomainAccessStats parses a domain's nginx access log (combined
+  // format) and returns aggregate visitor statistics. The agent reads
+  // a bounded tail of the log, so the figures cover the most recent
+  // activity rather than the full retained history.
+  rpc DomainAccessStats(DomainAccessStatsRequest) returns (DomainAccessStatsResponse);
+}
+
+message DomainAccessStatsRequest {
+  string tenant_id = 1;
+  string domain = 2;
+  // top_limit caps how many top paths / referrers are returned. Zero
+  // applies the agent default (10).
+  uint32 top_limit = 3;
+}
+
+message AccessStatCount {
+  string key = 1;
+  uint64 count = 2;
+}
+
+message AccessStatBandwidth {
+  string key = 1;
+  uint64 requests = 2;
+  uint64 bytes = 3;
+}
+
+message DomainAccessStatsResponse {
+  uint64 total_requests = 1;
+  uint64 unique_visitors = 2;  // distinct client IPs
+  uint64 total_bytes = 3;      // sum of body_bytes_sent
+  uint64 parsed_lines = 4;     // lines successfully parsed
+  uint64 skipped_lines = 5;    // malformed lines skipped
+  bool log_present = 6;        // false when no access log exists yet
+  bool truncated = 7;          // true if only a tail of the log was read
+  repeated AccessStatCount top_paths = 8;
+  repeated AccessStatCount top_referrers = 9;
+  repeated AccessStatCount status_classes = 10;  // "2xx","3xx","4xx","5xx"
+  repeated AccessStatBandwidth per_day = 11;     // key = YYYY-MM-DD, ascending
+}
+
+message TailLogsRequest {
+  string tenant_id = 1;
+  string log_type = 2;
+  uint32 lines = 3;
+  string domain = 4;
+}
+message LogEntry { string line = 1; google.protobuf.Timestamp timestamp = 2; }
+
+message ReadLogRequest {
+  string tenant_id = 1;
+  string log_type = 2;
+  string domain = 3;
+}
+
+message LogChunk { bytes data = 1; }

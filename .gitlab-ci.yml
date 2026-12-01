@@ -1,0 +1,694 @@
+stages:
+  - check
+  - build
+  - package
+  - publish
+  - cleanup
+  - release
+  - deploy
+  - github
+
+variables:
+  BINARY_NAME: phpanel-agent
+  PACKAGE_REGISTRY_URL: "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/${BINARY_NAME}"
+  GOMODCACHE: "${CI_PROJECT_DIR}/.gomodcache"
+
+# Check every main push, including docs-only pushes. A later push must
+# allow the preceding pipeline to finish its checks.
+workflow:
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      auto_cancel:
+        on_new_commit: none
+    - when: always
+
+# Cache Go modules across pipelines (keyed on go.sum hash)
+.go_cache: &go_cache
+  cache:
+    key:
+      files:
+        - go.sum
+    paths:
+      - .gomodcache/
+    policy: pull-push
+
+# Run when code or any packaged payload changes. internal/ holds the go:embed
+# payloads and test fixtures.
+.go_changes: &go_changes
+  - "**/*.go"
+  - "go.mod"
+  - "go.sum"
+  - "api/proto/**/*"
+  - "internal/**/*"
+  - "Makefile"
+  - ".golangci.yml"
+  - ".gitlab-ci.yml"
+  - "deployments/packaging/**/*"
+  - "deployments/systemd/**/*"
+  - "configs/agent.example.yaml"
+
+# The test job also runs the documentation drift tests (internal/docs),
+# which read docs/ and CLAUDE.md. YAML anchors cannot extend a list, so this
+# repeats .go_changes; TestDocChangesRunTheTestJob keeps it a superset.
+.test_changes: &test_changes
+  - "**/*.go"
+  - "go.mod"
+  - "go.sum"
+  - "api/proto/**/*"
+  - "internal/**/*"
+  - "Makefile"
+  - ".golangci.yml"
+  - ".gitlab-ci.yml"
+  - "deployments/packaging/**/*"
+  - "deployments/systemd/**/*"
+  - "configs/agent.example.yaml"
+  - "docs/**/*"
+  - "CLAUDE.md"
+
+# Run when the GitHub mirror tooling changes.
+.mirror_changes: &mirror_changes
+  - "ci/github-mirror/**/*"
+  - ".gitlab-ci.yml"
+
+# Tools the GitHub mirror needs: git-filter-repo and a pinned gitleaks.
+.mirror_tools: &mirror_tools
+  - apk add --no-cache curl git git-filter-repo
+  - GITLEAKS_VERSION="8.30.1"
+  - GITLEAKS_SHA256="551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+  - curl -fsSL -o /tmp/gitleaks.tar.gz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+  - echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
+  - tar xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+
+# Run when a shell script or its packaged payload changes.
+.script_changes: &script_changes
+  - "scripts/**/*"
+  - "deployments/packaging/**/*"
+  - ".gitlab-ci.yml"
+
+# --- Check (lint + vet + fmt + test in two parallel jobs) ---
+
+# Shell tests for the package maintainer hooks and the smoke scripts. The
+# hook test replaces a running binary, which only Linux refuses.
+scripts:
+  stage: check
+  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  interruptible: true
+  tags:
+    - kubernetes
+  before_script:
+    - apk add --no-cache bash coreutils diffutils
+  script:
+    - bash scripts/test-package-hooks.sh
+    - bash scripts/test-update-rollback-smoke.sh
+    - bash scripts/test-mail-smoke.sh
+    - bash scripts/test-release-notes.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *script_changes
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+lint:
+  stage: check
+  # Pinned to match Makefile GOLANGCI_LINT_VERSION; :latest drifts the
+  # lint gate under us on every upstream release.
+  image: golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481
+  interruptible: true
+  tags:
+    - kubernetes
+  <<: *go_cache
+  script:
+    # verify first: a key the v2 schema does not know is dropped in silence,
+    # so a typo turns a gate off without ever failing the job.
+    - golangci-lint config verify
+    - golangci-lint run
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *go_changes
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# Static security analysis.
+#
+# -exclude=G104 because golangci-lint's errcheck already covers unhandled
+# errors with a curated exclusion list; running both duplicates findings.
+# -exclude-dir=gen is because gen/proto/ is machine-generated and never
+# hand-edited — buf owns that output. -exclude-dir=.gomodcache because
+# the .go_cache anchor populates that directory with third-party source
+# we don't own and can't meaningfully fix.
+#
+# Blocking as of the gosec-cleanup pass: 69 inherited findings were
+# triaged (1 real fix — ReadHeaderTimeout on the metrics server; the
+# rest are intentional patterns — Dovecot / nginx / ACME perms that
+# must be >0600 for their daemons to read, internal subprocess dispatch
+# with agent-assembled args, bounded numeric conversions, agent-controlled
+# config paths). Each annotated with `#nosec <rule> -- <why>` in source.
+# New findings must now be fixed or annotated in the same commit they're
+# introduced in.
+sec:
+  stage: check
+  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  interruptible: true
+  tags:
+    - kubernetes
+  <<: *go_cache
+  before_script:
+    - apk add --no-cache git
+    - go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
+  script:
+    - $(go env GOPATH)/bin/gosec -exclude=G104 -exclude-dir=gen -exclude-dir=.gomodcache ./...
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *go_changes
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# Vulnerability scan against the Go module graph. Reports against the
+# installed Go toolchain too, so a stdlib CVE shows up here the day a
+# patch release lands even if our dependency graph hasn't shifted.
+# Blocking: the module requires Go 1.27.0 and the CI image runs 1.27.4. If a
+# new stdlib CVE lands, the job will fail the pipeline until we bump the
+# toolchain or mitigate the affected call path.
+vuln:
+  stage: check
+  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  interruptible: true
+  tags:
+    - kubernetes
+  <<: *go_cache
+  before_script:
+    - apk add --no-cache git
+    - go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+  script:
+    - $(go env GOPATH)/bin/govulncheck ./...
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *go_changes
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+test:
+  stage: check
+  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  interruptible: true
+  tags:
+    - kubernetes
+  <<: *go_cache
+  before_script:
+    # Race detector needs CGO; install gcc + musl-dev for Alpine. The
+    # packaging tests derive build versions from a scratch git repository
+    # and run registry cleanup against a local HTTP server.
+    - apk add --no-cache gcc musl-dev git jq curl
+  script:
+    # vet + fmt check (fast, no extra image pull)
+    - go vet ./...
+    - test -z "$(gofmt -l cmd/ internal/)" || (echo "Files not formatted:" && gofmt -l cmd/ internal/ && exit 1)
+    # tests with race detector (CGO_ENABLED=1 for -race)
+    - CGO_ENABLED=1 go test -v -race -count=1 ./...
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *test_changes
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# The PostgreSQL ownership, privilege and role-removal tests need a
+# disposable server and skip in the test job without one. Services share the
+# job pod's network on the kubernetes executor, so it answers on 127.0.0.1.
+# Some tests prepare transactions. A skipped test fails the job, so a broken
+# service cannot pass as green.
+test:pg:
+  stage: check
+  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  interruptible: true
+  tags:
+    - kubernetes
+  <<: *go_cache
+  services:
+    - name: postgres:18@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a
+      command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "max_prepared_transactions=10"]
+  variables:
+    # A throwaway service password, not a secret.
+    POSTGRES_PASSWORD: phpanel-ci
+    PHPANEL_TEST_POSTGRES_PORT: "5432"
+    PHPANEL_TEST_POSTGRES_PASSWORD: phpanel-ci
+  before_script:
+    - apk add --no-cache gcc musl-dev postgresql18-client jq
+    - |
+      for i in $(seq 1 60); do
+        if pg_isready -h 127.0.0.1 -p "$PHPANEL_TEST_POSTGRES_PORT" -U postgres -q; then break; fi
+        if [ "$i" -eq 60 ]; then echo "PostgreSQL did not become ready" >&2; exit 1; fi
+        sleep 1
+      done
+  script:
+    - set -o pipefail
+    - |
+      CGO_ENABLED=1 go test -json -race -count=1 ./internal/provisioner/db/ |
+        jq --unbuffered -j 'if .Action == "skip" then ("skipped " + (.Test // .Package) + "\n" | halt_error(1)) else .Output // empty end'
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *go_changes
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# --- Release notes (tags only) ---
+# A tag without its CHANGELOG section fails here, before anything is built or
+# published. The release job uses the extracted section as its description.
+
+release:notes:
+  stage: check
+  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  interruptible: true
+  tags:
+    - kubernetes
+  before_script:
+    - apk add --no-cache bash
+  script:
+    - bash scripts/release-notes.sh "$CI_COMMIT_TAG" CHANGELOG.md > release-notes.md
+    - cat release-notes.md
+  artifacts:
+    paths:
+      - release-notes.md
+    expire_in: 1 week
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# Checks what the GitHub mirror would publish from a throwaway repository.
+mirror:test:
+  stage: check
+  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  interruptible: true
+  tags:
+    - kubernetes
+  before_script: *mirror_tools
+  script:
+    - sh ci/github-mirror/mirror_test.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *mirror_changes
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# --- Signed apt repository tests ---
+# Builds a repository from fake releases and checks it with gpgv and a real
+# apt-get update, then runs the publish driver against stub registry and
+# mirror commands.
+
+repo:test:
+  stage: check
+  image: debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
+  interruptible: true
+  tags:
+    - kubernetes
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq apt-utils dpkg-dev gnupg jq rsync > /dev/null
+  script:
+    - bash scripts/test-apt-repo.sh
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes: *script_changes
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# --- Build (both architectures in one job) ---
+
+build:
+  stage: build
+  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  interruptible: true
+  tags:
+    - kubernetes
+  <<: *go_cache
+  variables:
+    CGO_ENABLED: "0"
+  before_script:
+    - apk add --no-cache git
+  script:
+    - VERSION=$(. deployments/packaging/binaries.sh && phpanel_build_version)
+    - BUILD_HASH=$(git rev-parse --short HEAD)
+    - BUILD_TIME=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+    # Never add -trimpath: check-rollback and the hot-patch read main.version
+    # from the -ldflags recorded in the binary's build information.
+    - LDFLAGS="-s -w -X main.version=${VERSION} -X main.buildHash=${BUILD_HASH} -X main.buildTime=${BUILD_TIME}"
+    - |
+      set -e
+      mkdir -p dist
+      # Single source of truth for the packaged binary set (agent + tool +
+      # cgexec); reading from a file keeps a build failure fatal instead of
+      # masked inside a pipe subshell.
+      . deployments/packaging/binaries.sh
+      phpanel_agent_binaries > /tmp/phpanel-binaries.txt
+      for arch in amd64 arm64; do
+        while read -r name pkg; do
+          echo "Building ${name}-linux-${arch}..."
+          GOARCH=${arch} go build -ldflags "${LDFLAGS}" -o "dist/${name}-linux-${arch}" "${pkg}"
+          sha256sum "dist/${name}-linux-${arch}" > "dist/${name}-linux-${arch}.sha256"
+        done < /tmp/phpanel-binaries.txt
+      done
+    - cat dist/*.sha256
+  artifacts:
+    paths:
+      - dist/
+    expire_in: 1 day
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      changes: *go_changes
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# --- Package (build .deb from binary artifacts) ---
+
+package:deb:
+  stage: package
+  image: ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+  tags:
+    - kubernetes
+  needs:
+    - build
+  script:
+    - apt-get update -qq && apt-get install -y -qq dpkg-dev > /dev/null
+    - |
+      set -e
+      . deployments/packaging/binaries.sh
+      phpanel_agent_binaries > /tmp/phpanel-binaries.txt
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        DEB_VERSION=$(phpanel_package_version "$CI_COMMIT_TAG")
+      else
+        DEB_VERSION=$(phpanel_dev_version "$CI_COMMIT_TIMESTAMP" "$CI_COMMIT_SHORT_SHA")
+      fi
+      for arch in amd64 arm64; do
+        PKGDIR="dist/deb-${arch}"
+        mkdir -p "${PKGDIR}/DEBIAN"
+        mkdir -p "${PKGDIR}/usr/share/phpanel-agent"
+        mkdir -p "${PKGDIR}/usr/lib/systemd/system"
+
+        sed -e "s/^Version:.*/Version: ${DEB_VERSION}/" \
+            -e "s/^Architecture:.*/Architecture: ${arch}/" \
+            deployments/packaging/deb/control > "${PKGDIR}/DEBIAN/control"
+
+        cp deployments/packaging/deb/postinst "${PKGDIR}/DEBIAN/postinst"
+        cp deployments/packaging/deb/prerm "${PKGDIR}/DEBIAN/prerm"
+        chmod 755 "${PKGDIR}/DEBIAN/postinst" "${PKGDIR}/DEBIAN/prerm"
+
+        while read -r name pkg; do
+          cp "dist/${name}-linux-${arch}" "${PKGDIR}/usr/share/phpanel-agent/${name}"
+          chmod 755 "${PKGDIR}/usr/share/phpanel-agent/${name}"
+        done < /tmp/phpanel-binaries.txt
+
+        cp configs/agent.example.yaml "${PKGDIR}/usr/share/phpanel-agent/agent.example.yaml"
+        cp deployments/packaging/install-agent-runtime.sh "${PKGDIR}/usr/share/phpanel-agent/install-agent-runtime.sh"
+        chmod 755 "${PKGDIR}/usr/share/phpanel-agent/install-agent-runtime.sh"
+        cp deployments/systemd/*.service "${PKGDIR}/usr/lib/systemd/system/"
+
+        DEB_FILE="${BINARY_NAME}_${DEB_VERSION}_${arch}.deb"
+        dpkg-deb --build "${PKGDIR}" "dist/${DEB_FILE}"
+        echo "Built dist/${DEB_FILE}"
+      done
+  artifacts:
+    paths:
+      - dist/*.deb
+    expire_in: 1 day
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      changes: *go_changes
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# --- Package (build .rpm from binary artifacts) ---
+# Builds an RPM for the AlmaLinux / RHEL target from the same shared binary
+# manifest, so the .rpm never ships an incomplete runtime either.
+
+package:rpm:
+  stage: package
+  image: almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375
+  tags:
+    - kubernetes
+  needs:
+    - build
+  script:
+    - dnf install -y -q rpm-build > /dev/null
+    - |
+      set -e
+      . deployments/packaging/binaries.sh
+      phpanel_agent_binaries > /tmp/phpanel-binaries.txt
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        RPM_VERSION=$(phpanel_package_version "$CI_COMMIT_TAG")
+      else
+        RPM_VERSION=$(phpanel_dev_version "$CI_COMMIT_TIMESTAMP" "$CI_COMMIT_SHORT_SHA")
+      fi
+      mkdir -p dist
+      for arch in amd64 arm64; do
+        case "$arch" in
+          amd64) rpmarch=x86_64 ;;
+          arm64) rpmarch=aarch64 ;;
+        esac
+        TOP="$(pwd)/rpmbuild-${arch}"
+        rm -rf "$TOP"
+        mkdir -p "$TOP/SOURCES" "$TOP/SPECS"
+        while read -r name pkg; do
+          cp "dist/${name}-linux-${arch}" "$TOP/SOURCES/${name}"
+        done < /tmp/phpanel-binaries.txt
+        cp configs/agent.example.yaml "$TOP/SOURCES/"
+        cp deployments/packaging/install-agent-runtime.sh "$TOP/SOURCES/"
+        cp deployments/systemd/phpanel-agent.service "$TOP/SOURCES/"
+        cp deployments/systemd/phpanel-agent-rollback.service "$TOP/SOURCES/"
+        sed "s/^Version:.*/Version:        ${RPM_VERSION}/" \
+          deployments/packaging/rpm/phpanel-agent.spec > "$TOP/SPECS/phpanel-agent.spec"
+        rpmbuild -bb --define "_topdir $TOP" --target "$rpmarch" "$TOP/SPECS/phpanel-agent.spec"
+        # The RPM's internal NEVRA stays untouched; the deterministic artifact
+        # name keeps publish/release URLs independent of the distro suffix.
+        cp "$TOP"/RPMS/*/"${BINARY_NAME}-${RPM_VERSION}-"*."${rpmarch}.rpm" \
+          "dist/${BINARY_NAME}_${RPM_VERSION}_${rpmarch}.rpm"
+      done
+      ls -1 dist/*.rpm
+  artifacts:
+    paths:
+      - dist/*.rpm
+    expire_in: 1 day
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      changes: *go_changes
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# --- Publish to GitLab Generic Package Registry ---
+
+publish:
+  stage: publish
+  resource_group: agent-package-registry
+  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  tags:
+    - kubernetes
+  needs:
+    - build
+    - package:deb
+    - package:rpm
+  before_script:
+    - apk add --no-cache bash curl gnupg
+  script:
+    - |
+      set -e
+      . deployments/packaging/binaries.sh
+      phpanel_agent_binaries > /tmp/phpanel-binaries.txt
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        DEB_VERSION=$(phpanel_package_version "$CI_COMMIT_TAG")
+        RPM_VERSION=$(phpanel_package_version "$CI_COMMIT_TAG")
+      else
+        DEB_VERSION=$(phpanel_dev_version "$CI_COMMIT_TIMESTAMP" "$CI_COMMIT_SHORT_SHA")
+        RPM_VERSION=$(phpanel_dev_version "$CI_COMMIT_TIMESTAMP" "$CI_COMMIT_SHORT_SHA")
+      fi
+      # A release uploads to a registry version named after its tag, which
+      # cleanup never prunes; main uploads to its commit and moves latest.
+      REGISTRY_VERSION="${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}"
+      : > dist/SHA256SUMS
+      upload() {
+        echo "Publishing $2 (version: ${REGISTRY_VERSION})..."
+        curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+          --upload-file "$1" "${PACKAGE_REGISTRY_URL}/${REGISTRY_VERSION}/$2"
+        if [ -z "$CI_COMMIT_TAG" ]; then
+          curl --fail --header "JOB-TOKEN: ${CI_JOB_TOKEN}" \
+            --upload-file "$1" "${PACKAGE_REGISTRY_URL}/latest/$2"
+        fi
+        case "$2" in
+          *.sha256 | SHA256SUMS | SHA256SUMS.sig) ;;
+          *) printf '%s  %s\n' "$(sha256sum "$1" | cut -d' ' -f1)" "$2" >> dist/SHA256SUMS ;;
+        esac
+      }
+      for arch in amd64 arm64; do
+        while read -r name pkg; do
+          upload "dist/${name}-linux-${arch}" "${name}-linux-${arch}"
+          upload "dist/${name}-linux-${arch}.sha256" "${name}-linux-${arch}.sha256"
+        done < /tmp/phpanel-binaries.txt
+
+        # Publish .deb
+        DEB_FILE="${BINARY_NAME}_${DEB_VERSION}_${arch}.deb"
+        if [ -n "$CI_COMMIT_TAG" ]; then
+          DEB_REGISTRY_FILE="${BINARY_NAME}_${CI_COMMIT_TAG}_${arch}.deb"
+        else
+          DEB_REGISTRY_FILE="$DEB_FILE"
+        fi
+        upload "dist/${DEB_FILE}" "$DEB_REGISTRY_FILE"
+
+        # Publish .rpm
+        case "$arch" in
+          amd64) rpmarch=x86_64 ;;
+          arm64) rpmarch=aarch64 ;;
+        esac
+        RPM_FILE="${BINARY_NAME}_${RPM_VERSION}_${rpmarch}.rpm"
+        if [ -n "$CI_COMMIT_TAG" ]; then
+          RPM_REGISTRY_FILE="${BINARY_NAME}_${CI_COMMIT_TAG}_${rpmarch}.rpm"
+        else
+          RPM_REGISTRY_FILE="$RPM_FILE"
+        fi
+        upload "dist/${RPM_FILE}" "$RPM_REGISTRY_FILE"
+      done
+      cat dist/SHA256SUMS
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        bash scripts/sign-release.sh dist/SHA256SUMS
+      fi
+      upload dist/SHA256SUMS SHA256SUMS
+      if [ -n "$CI_COMMIT_TAG" ]; then
+        upload dist/SHA256SUMS.sig SHA256SUMS.sig
+      fi
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      changes: *go_changes
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# --- Cleanup old main builds (keep last 2 + newest latest files; releases are never pruned) ---
+
+cleanup:packages:
+  stage: cleanup
+  resource_group: agent-package-registry
+  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  tags:
+    - kubernetes
+  needs:
+    - publish
+  before_script:
+    - apk add --no-cache curl jq
+  script:
+    - sh deployments/packaging/cleanup-registry.sh
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      changes: *go_changes
+  allow_failure: true
+
+# --- Signed apt repository (tags only) ---
+# Rebuilds the repository from every release in the registry and pushes it to
+# mirrors.pidginhost.com/phpanel. The signing key and mirror deploy key are
+# protected variables, so only protected tags can publish. resource_group keeps
+# two tag pipelines from interleaving their mirror pushes.
+
+repo:publish:
+  stage: release
+  image: debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
+  tags:
+    - kubernetes
+  needs:
+    - publish
+  resource_group: phpanel-mirror
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq apt-utils ca-certificates curl dpkg-dev gnupg jq openssh-client rsync > /dev/null
+  script:
+    - bash scripts/publish-apt-repo.sh
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+
+# --- Release (on version tags) ---
+
+release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:v0.24.0@sha256:3f52d526f48e8d10625c722fa6d6423ee82aadeae1b1aa91f07b62551d96dacf
+  tags:
+    - kubernetes
+  needs:
+    - publish
+    - release:notes
+    - repo:publish
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  script:
+    - echo "Creating release for ${CI_COMMIT_TAG}"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    name: "phpanel-agent $CI_COMMIT_TAG"
+    description: release-notes.md
+    assets:
+      links:
+        - name: phpanel-agent-linux-amd64
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/${BINARY_NAME}-linux-amd64"
+          link_type: package
+        - name: phpanel-agent-linux-arm64
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/${BINARY_NAME}-linux-arm64"
+          link_type: package
+        - name: phpanel-agent-tool-linux-amd64
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/phpanel-agent-tool-linux-amd64"
+          link_type: package
+        - name: phpanel-agent-tool-linux-arm64
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/phpanel-agent-tool-linux-arm64"
+          link_type: package
+        - name: phpanel-cgexec-linux-amd64
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/phpanel-cgexec-linux-amd64"
+          link_type: package
+        - name: phpanel-cgexec-linux-arm64
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/phpanel-cgexec-linux-arm64"
+          link_type: package
+        - name: phpanel-agent_amd64.deb
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/${BINARY_NAME}_${CI_COMMIT_TAG}_amd64.deb"
+          link_type: package
+        - name: phpanel-agent_arm64.deb
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/${BINARY_NAME}_${CI_COMMIT_TAG}_arm64.deb"
+          link_type: package
+        - name: phpanel-agent_x86_64.rpm
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/${BINARY_NAME}_${CI_COMMIT_TAG}_x86_64.rpm"
+          link_type: package
+        - name: phpanel-agent_aarch64.rpm
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/${BINARY_NAME}_${CI_COMMIT_TAG}_aarch64.rpm"
+          link_type: package
+        - name: SHA256SUMS
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/SHA256SUMS"
+          link_type: other
+        - name: SHA256SUMS.sig
+          url: "${PACKAGE_REGISTRY_URL}/${CI_COMMIT_TAG}/SHA256SUMS.sig"
+          link_type: other
+
+# --- Deploy documentation to GitLab Pages ---
+
+pages:
+  stage: deploy
+  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  tags:
+    - kubernetes
+  script:
+    - apk add --no-cache curl tar
+    - MDBOOK_VERSION="v0.5.4"
+    - MDBOOK_SHA256="5222beabd3e37dc5be0d18ff99b79058469354db5c220153a1b92db5ba12be89"
+    - curl -fsSL -o /tmp/mdbook.tar.gz "https://github.com/rust-lang/mdBook/releases/download/${MDBOOK_VERSION}/mdbook-${MDBOOK_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+    - echo "${MDBOOK_SHA256}  /tmp/mdbook.tar.gz" | sha256sum -c -
+    - tar xzf /tmp/mdbook.tar.gz -C /usr/local/bin
+    - mdbook build docs/book
+    - mv docs/book/book public
+  artifacts:
+    paths:
+      - public
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+      changes:
+        - docs/book/**/*
+
+# --- Public GitHub mirror ---
+# Publishes a filtered history to GitHub (see ci/github-mirror/mirror.sh).
+# Needs GITHUB_TOKEN, a protected variable with write access to the repo.
+
+deploy:github:
+  stage: github
+  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  tags:
+    - kubernetes
+  resource_group: github-mirror
+  before_script: *mirror_tools
+  script:
+    - sh ci/github-mirror/mirror.sh "${CI_REPOSITORY_URL}" "${CI_PROJECT_DIR}/mirror.git" https://github.com/pidginhost/phpanel-server-agent.git
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: $CI_COMMIT_BRANCH == "main"
+      when: manual
+      allow_failure: true

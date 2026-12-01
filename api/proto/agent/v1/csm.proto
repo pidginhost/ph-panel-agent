@@ -1,0 +1,64 @@
+syntax = "proto3";
+
+package agent.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+// CSMService exposes the node-local CSM firewall state to the panel. The
+// agent talks to CSM's web API on loopback with a token that never leaves
+// the node, so the panel can list and lift CSM blocks without reaching the
+// CSM web UI over the network. Every RPC returns FAILED_PRECONDITION when
+// CSM is not enabled on the node and UNAVAILABLE when the local CSM API
+// cannot be reached.
+service CSMService {
+  // ListCSMBlocks returns every active CSM block on the node: single
+  // addresses and subnets, temporary and permanent.
+  rpc ListCSMBlocks(ListCSMBlocksRequest) returns (ListCSMBlocksResponse);
+  // CheckCSMBlock returns the blocks that cover one address, including any
+  // subnet block containing it. The panel calls it before an unban so the
+  // operator sees when lifting the address also lifts a subnet.
+  rpc CheckCSMBlock(CheckCSMBlockRequest) returns (CheckCSMBlockResponse);
+  // UnbanCSMIP lifts every block covering the address, subnet blocks
+  // included, and returns what was removed.
+  rpc UnbanCSMIP(UnbanCSMIPRequest) returns (UnbanCSMIPResponse);
+}
+
+// CSMBlock is one CSM firewall block.
+message CSMBlock {
+  // address is an IP address, or a CIDR when subnet is true.
+  string address = 1;
+  bool subnet = 2;
+  string reason = 3;
+  // source names the CSM component that placed the block, when known.
+  string source = 4;
+  google.protobuf.Timestamp blocked_at = 5;
+  // expires_at is unset for a permanent block.
+  google.protobuf.Timestamp expires_at = 6;
+}
+
+message ListCSMBlocksRequest {}
+
+message ListCSMBlocksResponse {
+  repeated CSMBlock blocks = 1;
+  // firewall_enabled is false when CSM runs without its firewall, in which
+  // case no block is enforced.
+  bool firewall_enabled = 2;
+}
+
+message CheckCSMBlockRequest {
+  string ip = 1;
+}
+
+message CheckCSMBlockResponse {
+  repeated CSMBlock covering = 1;
+}
+
+message UnbanCSMIPRequest {
+  string ip = 1;
+}
+
+message UnbanCSMIPResponse {
+  repeated CSMBlock removed = 1;
+}

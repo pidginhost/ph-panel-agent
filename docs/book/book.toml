@@ -1,0 +1,16 @@
+[book]
+title = "PHPanel Server Agent"
+description = "Documentation for the PHPanel Server Agent — a Go binary that manages web, mail, DNS, and database services on hosting servers."
+authors = ["PidginHost"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "ayu"
+git-repository-url = "https://github.com/pidginhost/phpanel-server-agent"
+site-url = "/phpanel-server-agent/"
+edit-url-template = "https://github.com/pidginhost/phpanel-server-agent/edit/main/docs/book/src/{path}"

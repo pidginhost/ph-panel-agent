@@ -1,0 +1,242 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+import "agent/v1/provisioning.proto";
+
+service DNSService {
+  // ManageZone creates or deletes a DNS zone.
+  rpc ManageZone(ManageZoneRequest) returns (ManageZoneResponse);
+
+  // SyncZoneRecords declaratively syncs records for a zone.
+  rpc SyncZoneRecords(SyncZoneRecordsRequest) returns (SyncZoneRecordsResponse);
+
+  // ListZones returns all zones managed by this agent's Knot instance.
+  rpc ListZones(ListZonesRequest) returns (ListZonesResponse);
+
+  // ApplyDNSCluster applies the panel's full DNS cluster snapshot for this
+  // node. The removed ConfigureCluster and ConfigureZoneRole method names
+  // must never be reused.
+  rpc ApplyDNSCluster(ApplyDNSClusterRequest) returns (ApplyDNSClusterResponse);
+
+  // DNSClusterResult reads the durable result of an applied generation,
+  // including further conflict pages.
+  rpc DNSClusterResult(DNSClusterResultRequest) returns (ApplyDNSClusterResponse);
+
+  // ZoneHealth returns health status for all zones (serial, type, transfer
+  // freshness), optionally paged by zone name.
+  rpc ZoneHealth(ZoneHealthRequest) returns (ZoneHealthResponse);
+
+  // PromoteZone converts a secondary zone to primary.
+  // Used by Core for failover when the original primary is down.
+  rpc PromoteZone(PromoteZoneRequest) returns (PromoteZoneResponse);
+
+  // DNSSECStatus returns the zone's Knot DNSSEC signing state plus
+  // parent-zone DS records and key summary lines when signing is on.
+  rpc DNSSECStatus(DNSSECStatusRequest) returns (DNSSECStatusResponse);
+
+  // SetDNSSEC enables or disables automatic DNSSEC signing for one
+  // primary zone. The optional policy field maps directly to
+  // zone[<name>].dnssec-policy; empty uses Knot's default policy.
+  rpc SetDNSSEC(SetDNSSECRequest) returns (DNSSECStatusResponse);
+
+  // RotateDNSSECKey asks Knot to start an immediate KSK or ZSK
+  // rollover for a zone with automatic key management enabled.
+  rpc RotateDNSSECKey(RotateDNSSECKeyRequest) returns (DNSSECActionResponse);
+
+  // ConfirmDNSSECKSKSubmitted confirms that the parent zone has the
+  // new DS during a KSK rollover, letting Knot retire the old KSK.
+  rpc ConfirmDNSSECKSKSubmitted(ConfirmDNSSECKSKSubmittedRequest) returns (DNSSECActionResponse);
+}
+
+message ManageZoneRequest {
+  string zone = 1;          // "example.com"
+  ZoneAction action = 2;
+}
+
+enum ZoneAction {
+  ZONE_CREATE = 0;
+  ZONE_DELETE = 1;
+}
+
+message ManageZoneResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message SyncZoneRecordsRequest {
+  string zone = 1;                    // "example.com"
+  repeated DNSRecord records = 2;     // desired records (reuses existing DNSRecord)
+}
+
+message SyncZoneRecordsResponse {
+  bool success = 1;
+  string message = 2;
+  int32 records_added = 3;
+  int32 records_removed = 4;
+}
+
+message ListZonesRequest {}
+
+message ListZonesResponse {
+  repeated ZoneInfo zones = 1;
+}
+
+message ZoneInfo {
+  string name = 1;
+  string role = 2;       // "primary", "secondary" (Phase 2); empty in Phase 1
+  uint32 serial = 3;     // SOA serial
+}
+
+message ZoneHealthRequest {
+  // 0 returns every zone in one response (ResourceExhausted above 3 MiB);
+  // 1-500 returns one page ordered by zone name.
+  uint32 page_size = 1;
+  // Opaque next_cursor from the previous page; empty starts a read.
+  string cursor = 2;
+}
+
+message ZoneHealthResponse {
+  repeated ZoneHealthStatus zones = 1;
+  // Empty on the last page.
+  string next_cursor = 2;
+  // Changes when zone membership or roles change. A cursor from another
+  // generation fails with FailedPrecondition; restart the read.
+  uint64 inventory_generation = 3;
+}
+
+message ZoneHealthStatus {
+  string zone = 1;
+  string type = 2;
+  uint32 serial = 3;
+  string next_event = 4;
+  uint32 expires_in = 5;
+  // Additional knotc zone-status key/value fields not promoted to
+  // first-class fields. This preserves transfer diagnostics such as
+  // master/refresh metadata across Knot versions without changing the
+  // API every time Knot adds a status attribute.
+  map<string, string> details = 6;
+}
+
+message PromoteZoneRequest {
+  string zone = 1;
+  repeated string notify_remotes = 2;
+  string acl = 3;
+}
+
+message PromoteZoneResponse {
+  bool success = 1;
+  string message = 2;
+  uint32 serial = 3;
+}
+
+message DNSSECStatusRequest {
+  string zone = 1;
+}
+
+message SetDNSSECRequest {
+  string zone = 1;
+  bool enabled = 2;
+  string policy = 3;
+}
+
+message DNSSECZoneStatus {
+  string zone = 1;
+  bool enabled = 2;
+  string policy = 3;
+  repeated string ds_records = 4;
+  repeated string key_summary = 5;
+}
+
+message DNSSECStatusResponse {
+  bool success = 1;
+  string message = 2;
+  DNSSECZoneStatus status = 3;
+}
+
+message RotateDNSSECKeyRequest {
+  string zone = 1;
+  string key_type = 2; // "ksk" or "zsk"
+}
+
+message ConfirmDNSSECKSKSubmittedRequest {
+  string zone = 1;
+  uint32 parent_ds_ttl_seconds = 2;
+}
+
+message DNSSECActionResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message ApplyDNSClusterRequest {
+  uint64 generation = 1;                       // > 0, strictly increasing per node
+  bytes digest = 2;                            // 32 bytes, SHA-256 of the canonical request
+  string node_id = 3;                          // must equal the agent's own node id
+  repeated DNSClusterTSIGKey tsig_keys = 4;
+  repeated DNSClusterPeer peers = 5;
+  DNSClusterPrimaryRole primary = 6;           // includes pending primaries needing permissions
+  repeated DNSClusterUpstream upstreams = 7;   // primaries this node pulls from
+  repeated DNSClusterSecondaryZone secondaries = 8;
+  repeated string publisher_addresses = 9;     // active publishers, including self; never candidates
+  repeated string local_addresses = 10;        // this node's operator-entered addresses
+}
+
+// hmac-sha256; secret is exactly 32 raw bytes.
+message DNSClusterTSIGKey {
+  string name = 1;
+  bytes secret = 2;
+}
+
+message DNSClusterPeer {
+  string node_id = 1;
+  repeated string addresses = 2;
+  repeated bytes pins = 3;                     // 32-byte SHA-256 SPKI pins
+}
+
+message DNSClusterPrimaryRole {
+  string tsig_key = 1;
+  repeated string publisher_node_ids = 2;
+}
+
+message DNSClusterUpstream {
+  string primary_node_id = 1;
+  string tsig_key = 2;
+}
+
+message DNSClusterSecondaryZone {
+  string zone = 1;
+  string primary_node_id = 2;
+}
+
+message DNSClusterConflict {
+  string zone = 1;
+  string reason = 2;
+}
+
+enum DNSClusterApplyState {
+  DNS_CLUSTER_APPLY_STATE_UNSPECIFIED = 0;
+  DNS_CLUSTER_APPLY_STATE_APPLIED = 1;
+  DNS_CLUSTER_APPLY_STATE_APPLIED_WITH_CONFLICTS = 2;
+  DNS_CLUSTER_APPLY_STATE_IN_PROGRESS = 3;
+  DNS_CLUSTER_APPLY_STATE_FAILED = 4;
+  DNS_CLUSTER_APPLY_STATE_BLOCKED = 5;
+}
+
+message ApplyDNSClusterResponse {
+  uint64 generation = 1;
+  DNSClusterApplyState state = 2;
+  string reason = 3;
+  uint32 applied_zones = 4;
+  uint32 conflict_count = 5;
+  uint32 failed_zones = 6;
+  repeated DNSClusterConflict conflicts = 7;   // at most 500 per response
+  string next_cursor = 8;                      // pass to DNSClusterResult for more conflicts
+}
+
+message DNSClusterResultRequest {
+  uint64 generation = 1;
+  string cursor = 2;
+}

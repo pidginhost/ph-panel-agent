@@ -1,0 +1,70 @@
+version: "2"
+
+run:
+  # A safety valve against a hung linter, not a performance budget. CI runners
+  # have no shared cache, so a cold run spends minutes before the first package
+  # is analysed; at 5m a clean lint failed with "Timeout exceeded" after
+  # printing "0 issues".
+  timeout: 15m
+  modules-download-mode: readonly
+
+linters:
+  enable:
+    - errcheck
+    - govet
+    - staticcheck
+    - unused
+    - ineffassign
+    - gocritic
+    - misspell
+    - bodyclose
+    - nilerr
+
+  settings:
+    errcheck:
+      exclude-functions:
+        - fmt.Fprintln
+        - fmt.Fprintf
+        - fmt.Printf
+        - (io.Closer).Close
+        - (*os.File).Close
+        - (*google.golang.org/grpc.ClientConn).Close
+        - (*google.golang.org/grpc.Server).Serve
+        - (*go.etcd.io/bbolt.DB).Close
+        - (*github.com/pidginhost/phpanel-server-agent/internal/state.Store).Close
+        - (*github.com/pidginhost/phpanel-server-agent/internal/state.Store).Delete
+        - (*github.com/pidginhost/phpanel-server-agent/internal/connection.CoreConnection).Close
+        - os.Setenv
+        - os.Remove
+        - os.RemoveAll
+    staticcheck:
+      # golangci-lint defaults, minus S1005. errcheck reports a bare receive
+      # from a chan error; S1005 reports the explicit `_ = <-ch` it asks for.
+      checks:
+        - all
+        - -ST1000
+        - -ST1003
+        - -ST1016
+        - -ST1020
+        - -ST1021
+        - -ST1022
+        - -S1005
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/pidginhost/phpanel-server-agent
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

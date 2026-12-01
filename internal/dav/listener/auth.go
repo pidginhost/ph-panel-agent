@@ -1,0 +1,486 @@
+// Package listener wires the agent DAV daemon: TLS listener,
+// HTTP Basic authentication against Dovecot, HMAC-cached credentials,
+// and per-request tenant context stamping.
+package listener
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/crypto/hkdf"
+
+	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
+	"github.com/pidginhost/phpanel-server-agent/internal/orchestrator"
+	"github.com/pidginhost/phpanel-server-agent/internal/state"
+)
+
+// IMAPVerifier is the seam the auth middleware uses to confirm a
+// mailbox password. Production wires a Dovecot-backed verifier;
+// tests inject a stub. Verify returns nil on success and a
+// descriptive (but password-free) error otherwise.
+type IMAPVerifier interface {
+	Verify(ctx context.Context, username, password string) error
+}
+
+// IdentityResolver returns the owning tenant identity for a mailbox
+// address, and the mailbox's credential version, which changes whenever its
+// password does. Production wires StateMailboxResolver; tests inject a stub.
+type IdentityResolver interface {
+	ResolveMailboxIdentity(ctx context.Context, mailbox string) (id state.TenantIdentity, credentialVersion string, err error)
+}
+
+var (
+	ErrMailboxIdentityNotFound  = errors.New("dav/listener: mailbox identity not found")
+	ErrMailboxIdentityAmbiguous = errors.New("dav/listener: mailbox identity is ambiguous")
+	ErrMailboxIdentityInvalid   = errors.New("dav/listener: mailbox identity is invalid")
+)
+
+const maxAuthorizationHeaderBytes = 8192
+
+// StateMailboxResolver resolves a Basic-auth mailbox address through
+// the desired-state cache, then loads the tenant's persisted Unix
+// identity. The returned TenantIdentity uses Username as the
+// canonical mailbox address because the DAV URL namespace is per
+// mailbox; TenantID/HomeDir/UID/GID remain the owning tenant's
+// identity.
+type StateMailboxResolver struct {
+	store            *state.Store
+	passwdPath       string
+	passwdMu         sync.Mutex
+	passwdInfo       os.FileInfo
+	passwdGeneration uint64
+}
+
+func NewStateMailboxResolver(store *state.Store) *StateMailboxResolver {
+	return &StateMailboxResolver{store: store, passwdPath: "/etc/phpanel/mail/passwd"} // #nosec G101 -- fixed credential file pathname, not a credential
+}
+
+// Credential versions track both desired passwords and the published passwd
+// file. A failed apply can persist intent before publishing credentials.
+func (r *StateMailboxResolver) ResolveMailboxIdentity(ctx context.Context, mailbox string) (state.TenantIdentity, string, error) {
+	if err := ctx.Err(); err != nil {
+		return state.TenantIdentity{}, "", err
+	}
+	if r == nil || r.store == nil {
+		return state.TenantIdentity{}, "", fmt.Errorf("%w: state store is nil", ErrMailboxIdentityInvalid)
+	}
+	canonical, err := canonicalMailbox(mailbox)
+	if err != nil {
+		return state.TenantIdentity{}, "", err
+	}
+	desired, err := orchestrator.LoadDesiredState(r.store)
+	if err != nil {
+		return state.TenantIdentity{}, "", fmt.Errorf("dav/listener: load desired state: %w", err)
+	}
+	if desired == nil {
+		return state.TenantIdentity{}, "", ErrMailboxIdentityNotFound
+	}
+
+	var tenantID, tenantUsername, version string
+	for _, tenant := range desired.GetTenants() {
+		if !strings.EqualFold(strings.TrimSpace(tenant.GetStatus()), "active") {
+			continue
+		}
+		for _, email := range tenant.GetEmails() {
+			address, err := canonicalMailbox(email.GetAddress())
+			if err != nil || address != canonical {
+				continue
+			}
+			if tenantID != "" {
+				return state.TenantIdentity{}, "", ErrMailboxIdentityAmbiguous
+			}
+			tenantID = tenant.GetId()
+			tenantUsername = tenant.GetUsername()
+			version = email.GetPasswordHash()
+			break
+		}
+	}
+	if tenantID == "" {
+		return state.TenantIdentity{}, "", ErrMailboxIdentityNotFound
+	}
+
+	id, err := r.store.LoadTenantIdentity(tenantID, tenantUsername)
+	if err != nil {
+		return state.TenantIdentity{}, "", fmt.Errorf("dav/listener: load tenant identity for mailbox: %w", err)
+	}
+	id.Username = canonical
+	generation, err := r.appliedCredentialGeneration()
+	if err != nil {
+		return state.TenantIdentity{}, "", err
+	}
+	return id, strconv.FormatUint(generation, 10) + ":" + version, nil
+}
+
+// Only metadata is read. The provisioner publishes the aggregate by rename;
+// inode identity detects replacements even with equal timestamps and sizes.
+func (r *StateMailboxResolver) appliedCredentialGeneration() (uint64, error) {
+	r.passwdMu.Lock()
+	defer r.passwdMu.Unlock()
+	info, err := os.Stat(r.passwdPath) // #nosec G703 -- pathname is fixed by the constructor and cannot be set by requests
+	if err != nil {
+		return 0, fmt.Errorf("dav/listener: stat applied credentials: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, errors.New("dav/listener: applied credentials are not a regular file")
+	}
+	if r.passwdInfo == nil || !os.SameFile(r.passwdInfo, info) ||
+		!r.passwdInfo.ModTime().Equal(info.ModTime()) || r.passwdInfo.Size() != info.Size() {
+		r.passwdGeneration++
+		r.passwdInfo = info
+	}
+	return r.passwdGeneration, nil
+}
+
+// CredentialCache is the HMAC-keyed credential cache used to skip
+// repeated Dovecot probes when the same client hammers the listener.
+// Construct with NewCredentialCache.
+type CredentialCache struct {
+	mu          sync.Mutex
+	entries     map[string]cachedAuth
+	idleTTL     time.Duration
+	absoluteTTL time.Duration
+	key         []byte
+	now         func() time.Time
+}
+
+type cachedAuth struct {
+	id         state.TenantIdentity
+	userTag    string
+	verifiedAt time.Time
+	lastUsedAt time.Time
+}
+
+// NewCredentialCache returns a cache keyed by HMAC-SHA256 of the
+// password under a HKDF-derived secret. Pass the agent's encryption
+// key bytes; the cache derives a DAV-specific subkey so the cache
+// never holds raw passwords.
+func NewCredentialCache(agentSecret []byte, idleTTL, absoluteTTL time.Duration) (*CredentialCache, error) {
+	if len(agentSecret) < 32 {
+		return nil, errors.New("dav/listener: agent secret must be at least 32 bytes")
+	}
+	hk := hkdf.New(sha256.New, agentSecret, []byte("phpanel-agent-dav-cache-v1"), nil)
+	key := make([]byte, 32)
+	if _, err := io.ReadFull(hk, key); err != nil {
+		return nil, fmt.Errorf("dav/listener: derive cache key: %w", err)
+	}
+	return &CredentialCache{
+		entries:     map[string]cachedAuth{},
+		idleTTL:     idleTTL,
+		absoluteTTL: absoluteTTL,
+		key:         key,
+		now:         time.Now,
+	}, nil
+}
+
+// Lookup returns the cached identity if (username, password) was
+// verified under the same credential version and is still within the
+// idle/absolute TTL window. The lookup advances the lastUsedAt timestamp
+// on hit.
+func (c *CredentialCache) Lookup(username, password, version string) (state.TenantIdentity, bool) {
+	if c == nil {
+		return state.TenantIdentity{}, false
+	}
+	k, userTag := c.cacheKeyParts(username, password, version)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[k]
+	if !ok {
+		return state.TenantIdentity{}, false
+	}
+	if !hmac.Equal([]byte(entry.userTag), []byte(userTag)) {
+		delete(c.entries, k)
+		return state.TenantIdentity{}, false
+	}
+	now := c.now()
+	if now.Sub(entry.verifiedAt) > c.absoluteTTL || now.Sub(entry.lastUsedAt) > c.idleTTL {
+		delete(c.entries, k)
+		return state.TenantIdentity{}, false
+	}
+	entry.lastUsedAt = now
+	c.entries[k] = entry
+	return entry.id, true
+}
+
+// Store records a freshly verified credential under its credential
+// version. It drops the username's other entries: only one password can be
+// current, and entries for an old one would otherwise stay until restart.
+func (c *CredentialCache) Store(username, password, version string, id state.TenantIdentity) {
+	if c == nil {
+		return
+	}
+	k, userTag := c.cacheKeyParts(username, password, version)
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for other, entry := range c.entries {
+		if other != k && hmac.Equal([]byte(entry.userTag), []byte(userTag)) {
+			delete(c.entries, other)
+		}
+	}
+	c.entries[k] = cachedAuth{id: id, userTag: userTag, verifiedAt: now, lastUsedAt: now}
+}
+
+// Forget drops every entry for the given username.
+func (c *CredentialCache) Forget(username string) {
+	if c == nil {
+		return
+	}
+	userTag := c.userTag(username)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for k, entry := range c.entries {
+		if hmac.Equal([]byte(entry.userTag), []byte(userTag)) {
+			delete(c.entries, k)
+		}
+	}
+}
+
+func (c *CredentialCache) cacheKey(username, password, version string) string {
+	k, _ := c.cacheKeyParts(username, password, version)
+	return k
+}
+
+func (c *CredentialCache) cacheKeyParts(username, password, version string) (credentialTag, userTag string) {
+	mac := hmac.New(sha256.New, c.key)
+	mac.Write([]byte("credential"))
+	mac.Write([]byte{0})
+	mac.Write([]byte(strings.ToLower(strings.TrimSpace(username))))
+	mac.Write([]byte{0})
+	// Length-prefix the password so no password/version pair can collide
+	// with another split of the same bytes.
+	mac.Write([]byte(strconv.Itoa(len(password))))
+	mac.Write([]byte{0})
+	mac.Write([]byte(password))
+	mac.Write([]byte{0})
+	mac.Write([]byte(version))
+	credentialTag = hex.EncodeToString(mac.Sum(nil))
+	return credentialTag, c.userTag(username)
+}
+
+func (c *CredentialCache) userTag(username string) string {
+	mac := hmac.New(sha256.New, c.key)
+	mac.Write([]byte("user"))
+	mac.Write([]byte{0})
+	mac.Write([]byte(strings.ToLower(strings.TrimSpace(username))))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// AuthOptions customises the HTTP Basic bridge. Zero-value options
+// are production-safe.
+type AuthOptions struct {
+	RateLimiter *AuthRateLimiter
+}
+
+type AuthRateLimiter struct {
+	mu          sync.Mutex
+	attempts    map[string]authAttempt
+	maxFailures int
+	window      time.Duration
+	lockout     time.Duration
+	now         func() time.Time
+}
+
+type authAttempt struct {
+	failures      int
+	windowStarted time.Time
+	lockedUntil   time.Time
+}
+
+func NewAuthRateLimiter(maxFailures int, window, lockout time.Duration) *AuthRateLimiter {
+	if maxFailures <= 0 {
+		maxFailures = 5
+	}
+	if window <= 0 {
+		window = time.Minute
+	}
+	if lockout <= 0 {
+		lockout = time.Minute
+	}
+	return &AuthRateLimiter{
+		attempts:    map[string]authAttempt{},
+		maxFailures: maxFailures,
+		window:      window,
+		lockout:     lockout,
+		now:         time.Now,
+	}
+}
+
+func (l *AuthRateLimiter) Allow(remoteIP, username string) bool {
+	if l == nil {
+		return true
+	}
+	key := l.key(remoteIP, username)
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	attempt, ok := l.attempts[key]
+	if !ok {
+		return true
+	}
+	if attempt.lockedUntil.After(now) {
+		return false
+	}
+	if !attempt.windowStarted.IsZero() && now.Sub(attempt.windowStarted) > l.window {
+		delete(l.attempts, key)
+	}
+	return true
+}
+
+func (l *AuthRateLimiter) RecordFailure(remoteIP, username string) {
+	if l == nil {
+		return
+	}
+	key := l.key(remoteIP, username)
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	attempt := l.attempts[key]
+	if attempt.windowStarted.IsZero() || now.Sub(attempt.windowStarted) > l.window {
+		attempt = authAttempt{windowStarted: now}
+	}
+	attempt.failures++
+	if attempt.failures >= l.maxFailures {
+		attempt.lockedUntil = now.Add(l.lockout)
+	}
+	l.attempts[key] = attempt
+}
+
+func (l *AuthRateLimiter) RecordSuccess(remoteIP, username string) {
+	if l == nil {
+		return
+	}
+	key := l.key(remoteIP, username)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.attempts, key)
+}
+
+func (l *AuthRateLimiter) key(remoteIP, username string) string {
+	return strings.TrimSpace(remoteIP) + "\x00" + strings.ToLower(strings.TrimSpace(username))
+}
+
+// AuthMiddleware returns an http.Handler that parses HTTP Basic
+// credentials, verifies them through the supplied IMAPVerifier (or
+// the cache when warm), looks up the TenantIdentity, and stamps it
+// onto the request context before invoking next.
+//
+// On any failure the middleware emits a redacted 401 + WWW-Authenticate.
+// The handler never logs the password or the Authorization header.
+func AuthMiddleware(verifier IMAPVerifier, identity IdentityResolver, cache *CredentialCache, next http.Handler) http.Handler {
+	return AuthMiddlewareWithOptions(verifier, identity, cache, next, AuthOptions{
+		RateLimiter: NewAuthRateLimiter(5, time.Minute, time.Minute),
+	})
+}
+
+func AuthMiddlewareWithOptions(verifier IMAPVerifier, identity IdentityResolver, cache *CredentialCache, next http.Handler, opts AuthOptions) http.Handler {
+	if verifier == nil || identity == nil || next == nil {
+		panic("dav/listener: AuthMiddleware needs verifier + identity resolver + next handler")
+	}
+	if opts.RateLimiter == nil {
+		opts.RateLimiter = NewAuthRateLimiter(5, time.Minute, time.Minute)
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		username, password, ok := parseBasic(r.Header.Get("Authorization"))
+		if !ok {
+			writeUnauthorized(w)
+			return
+		}
+		mailbox, err := canonicalMailbox(username)
+		if err != nil || password == "" {
+			writeUnauthorized(w)
+			return
+		}
+		remoteIP := requestRemoteIP(r)
+		id, version, identityErr := identity.ResolveMailboxIdentity(r.Context(), mailbox)
+		if identityErr == nil {
+			if cached, ok := cache.Lookup(mailbox, password, version); ok && cachedIdentityMatches(cached, id) {
+				next.ServeHTTP(w, r.WithContext(backend.ContextWithAuth(r.Context(), id)))
+				return
+			}
+		}
+		if !opts.RateLimiter.Allow(remoteIP, mailbox) {
+			writeUnauthorized(w)
+			return
+		}
+		verifyErr := verifier.Verify(r.Context(), mailbox, password)
+		if verifyErr != nil || identityErr != nil {
+			opts.RateLimiter.RecordFailure(remoteIP, mailbox)
+			writeUnauthorized(w)
+			return
+		}
+		opts.RateLimiter.RecordSuccess(remoteIP, mailbox)
+		cache.Store(mailbox, password, version, id)
+		next.ServeHTTP(w, r.WithContext(backend.ContextWithAuth(r.Context(), id)))
+	})
+}
+
+func parseBasic(header string) (username, password string, ok bool) {
+	if len(header) > maxAuthorizationHeaderBytes {
+		return "", "", false
+	}
+	fields := strings.Fields(header)
+	if len(fields) != 2 || !strings.EqualFold(fields[0], "Basic") {
+		return "", "", false
+	}
+	decoded, err := base64.StdEncoding.DecodeString(fields[1])
+	if err != nil {
+		return "", "", false
+	}
+	parts := strings.SplitN(string(decoded), ":", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+func canonicalMailbox(mailbox string) (string, error) {
+	address := strings.ToLower(strings.TrimSpace(mailbox))
+	if address == "" {
+		return "", fmt.Errorf("%w: mailbox is empty", ErrMailboxIdentityInvalid)
+	}
+	if strings.Count(address, "@") != 1 {
+		return "", fmt.Errorf("%w: mailbox must be a full address", ErrMailboxIdentityInvalid)
+	}
+	local, domain, ok := strings.Cut(address, "@")
+	if !ok || local == "" || domain == "" {
+		return "", fmt.Errorf("%w: mailbox must be a full address", ErrMailboxIdentityInvalid)
+	}
+	if local != strings.TrimSpace(local) || domain != strings.TrimSpace(domain) {
+		return "", fmt.Errorf("%w: mailbox contains whitespace", ErrMailboxIdentityInvalid)
+	}
+	if strings.ContainsAny(address, "\x00\r\n\t /\\") {
+		return "", fmt.Errorf("%w: mailbox contains unsafe characters", ErrMailboxIdentityInvalid)
+	}
+	return address, nil
+}
+
+func cachedIdentityMatches(cached, current state.TenantIdentity) bool {
+	return cached.TenantID == current.TenantID &&
+		strings.EqualFold(strings.TrimSpace(cached.Username), strings.TrimSpace(current.Username))
+}
+
+func requestRemoteIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func writeUnauthorized(w http.ResponseWriter) {
+	w.Header().Set("WWW-Authenticate", `Basic realm="phpanel mail"`)
+	http.Error(w, "Unauthorized", http.StatusUnauthorized)
+}

@@ -1,0 +1,28 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+// BootstrapService is hosted by the agent — core calls it to register a new agent.
+service BootstrapService {
+  rpc Initiate(BootstrapInitiateRequest) returns (BootstrapInitiateResponse);
+  rpc Finalize(BootstrapFinalizeRequest) returns (BootstrapFinalizeResponse);
+}
+
+message BootstrapInitiateRequest {
+  string token = 1;
+}
+
+message BootstrapInitiateResponse {
+  bytes csr = 1; // DER-encoded certificate signing request
+  string hostname = 2;
+  string os = 3;
+  repeated string capabilities = 4;
+}
+
+message BootstrapFinalizeRequest {
+  string agent_id = 1;
+  bytes signed_cert = 2; // PEM-encoded signed agent certificate
+  bytes ca_cert = 3;     // PEM-encoded CA certificate
+}
+
+message BootstrapFinalizeResponse {}

@@ -1,0 +1,44 @@
+name: php
+versions:
+  - id: "8.5"
+    binary: /usr/sbin/php-fpm8.5
+    binaries:
+      rhel: /opt/remi/php85/root/usr/sbin/php-fpm
+    args: ["--nodaemonize", "--fpm-config", "{{.FpmConfigPath}}"]
+    socket_type: unix
+    packages:
+      debian: [php8.5-fpm, php8.5-cli, php8.5-common, php8.5-mysql, php8.5-pgsql, php8.5-curl, php8.5-mbstring, php8.5-xml, php8.5-zip, php8.5-gd, php8.5-intl, php8.5-bcmath]
+      rhel: [php85-php-fpm, php85-php-cli, php85-php-common, php85-php-mysqlnd, php85-php-pgsql, php85-php-gd, php85-php-intl, php85-php-bcmath, php85-php-pecl-zip]
+    config_template: "php-fpm-pool.conf.tmpl"
+    nsjail_profile: "php.cfg"
+    health_check:
+      type: socket_connect
+      timeout: 5s
+  - id: "8.4"
+    binary: /usr/sbin/php-fpm8.4
+    binaries:
+      rhel: /opt/remi/php84/root/usr/sbin/php-fpm
+    args: ["--nodaemonize", "--fpm-config", "{{.FpmConfigPath}}"]
+    socket_type: unix
+    packages:
+      debian: [php8.4-fpm, php8.4-cli, php8.4-common, php8.4-mysql, php8.4-pgsql, php8.4-curl, php8.4-mbstring, php8.4-xml, php8.4-zip, php8.4-gd, php8.4-intl, php8.4-bcmath]
+      rhel: [php84-php-fpm, php84-php-cli, php84-php-common, php84-php-mysqlnd, php84-php-pgsql, php84-php-gd, php84-php-intl, php84-php-bcmath, php84-php-pecl-zip]
+    config_template: "php-fpm-pool.conf.tmpl"
+    nsjail_profile: "php.cfg"
+    health_check:
+      type: socket_connect
+      timeout: 5s
+  - id: "8.3"
+    binary: /usr/sbin/php-fpm8.3
+    binaries:
+      rhel: /opt/remi/php83/root/usr/sbin/php-fpm
+    args: ["--nodaemonize", "--fpm-config", "{{.FpmConfigPath}}"]
+    socket_type: unix
+    packages:
+      debian: [php8.3-fpm, php8.3-cli, php8.3-common, php8.3-mysql, php8.3-pgsql, php8.3-curl, php8.3-mbstring, php8.3-xml, php8.3-zip, php8.3-gd, php8.3-intl, php8.3-bcmath]
+      rhel: [php83-php-fpm, php83-php-cli, php83-php-common, php83-php-mysqlnd, php83-php-pgsql, php83-php-gd, php83-php-intl, php83-php-bcmath, php83-php-pecl-zip]
+    config_template: "php-fpm-pool.conf.tmpl"
+    nsjail_profile: "php.cfg"
+    health_check:
+      type: socket_connect
+      timeout: 5s

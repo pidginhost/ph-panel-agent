@@ -1,0 +1,10 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+service UpdateService {
+  rpc TriggerUpdate(UpdateRequest) returns (UpdateResponse);
+}
+
+message UpdateRequest { string version = 1; string download_url = 2; string sha256_checksum = 3; bytes gpg_signature = 4; }
+message UpdateResponse { bool accepted = 1; string message = 2; }

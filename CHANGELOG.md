@@ -1,0 +1,101 @@
+# Changelog
+
+All notable changes to this project are documented here.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- The agent source code is published on GitHub under the AGPL-3.0 license.
+
+## [1.4.0] - 2026-11-26
+
+No change to how the agent behaves. Released to pair with PHPanel 1.4.0.
+
+## [1.3.1] - 2026-11-24
+
+Packages stay downloadable when a build upload is interrupted. Paired with PHPanel 1.3.1.
+
+### Fixed
+
+- Packages listed in the latest build's checksums remain downloadable after an interrupted upload.
+
+## [1.3.0] - 2026-11-21
+
+Mailboxes can be partly suspended, and nameservers recover on their own from lost firewall rules and interrupted writes. Paired with PHPanel 1.3.0.
+
+### Added
+
+- A mailbox's login, incoming mail and outgoing mail can each be suspended on its own.
+
+### Fixed
+
+- A zone with a CAA record now syncs: the record is published, and edits to the zone's other records no longer fail.
+- Zone transfer keys stay out of the process list and command history when a nameserver applies its configuration.
+- Interrupted mail certificate and MTA-STS updates now finish on retry.
+- A power cut while the agent updates host configuration no longer leaves an empty file that blocks later firewall changes.
+- A nameserver whose live firewall rules were flushed or overwritten now restores them on its own instead of staying degraded.
+
+## [1.2.0] - 2026-11-16
+
+Every nameserver node now serves every zone, copied over pinned, encrypted transfers that the panel configures. Paired with PHPanel 1.2.0.
+
+### Added
+
+- DNS servers now keep a persistent transfer identity that survives restarts.
+- DNS cluster diagnostics remain available for large zone inventories.
+- Resetting a lost state key keeps DNS cluster enrollment and pauses certificates validated through the node's own DNS until the panel resends its cluster snapshot.
+- Operators can inspect DNS readiness in the panel.
+- DNS cluster nodes now replicate zones over TLS between pinned peers and report zones they cannot take over as conflicts.
+- DNS transfer readiness reports broad firewall access and trusted-host exceptions.
+- Operators can point certificate issuance at a custom ACME directory, for example a test CA.
+
+### Changed
+
+- Certificates for panel-hosted domains are requested only after every nameserver serves the validation record.
+- The agent refuses to start while agent.yaml has a dns_cluster block; configure DNS clustering in the panel instead.
+- Manual promotion of a managed zone is refused.
+- Agents in the DNS cluster refuse updates and rollbacks to versions older than 1.2.0.
+
+### Removed
+
+- The old per-zone DNS cluster setup calls are gone; the panel now sends each node its whole cluster configuration.
+
+### Fixed
+
+- Restarting the agent no longer restarts the DNS server when its configuration is unchanged.
+- DNS changes no longer stall after many interrupted updates.
+- A new certificate order for a name validated minutes earlier no longer waits for resolvers to forget the previous validation record.
+- Stopping the agent during a DNS validation now removes the validation records, and records a killed agent left are removed at its next start.
+- DNS changes for an account no longer wait while one of its certificates waits for DNS validation.
+
+## [1.1.0] - 2026-11-14
+
+DNS zones name the panel's published nameserver as SOA primary and stay served for 14 days, and an agent can run as a DNS-only node. Paired with PHPanel 1.1.0.
+
+### Added
+
+- Agents installed for a DNS-only node run only the DNS service and refuse hosting accounts.
+
+### Changed
+
+- Zones now name the panel's published nameserver as SOA primary and stay served for 14 days if their primary is unreachable.
+
+## [1.0.0] - 2026-11-12
+
+First stable release of the server agent, published as signed Debian packages on the stable channel.
+
+## [1.0.0-rc.3] - 2026-11-12
+
+Third release candidate. DNS also answers on the host's IPv6 addresses, and first boot retries package installs when a mirror drops connections.
+
+## [1.0.0-rc.2] - 2026-11-12
+
+Second release candidate. An agent stopped while it is still starting no longer rolls back to its previous version.
+
+## [1.0.0-rc.1] - 2026-11-11
+
+First release candidate of the server agent, published as signed Debian packages that nodes update from.

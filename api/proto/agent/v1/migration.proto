@@ -1,0 +1,154 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+import "google/protobuf/timestamp.proto";
+
+// MigrationService receives a cPanel account backup on the destination node
+// and applies it locally. The panel never carries the payload: it receives
+// only the small metadata tar that ExtractMetadata returns.
+service MigrationService {
+  // StageArchive opens a staging slot and pulls the source's backup tarball
+  // into it over FTPS. The node always dials out: a cPanel API token cannot
+  // stream the archive, but it can mint a short-lived FTP account for the node
+  // to fetch with.
+  rpc StageArchive(StageArchiveRequest) returns (StageArchiveResponse);
+  // UploadArchive is the operator-upload path: the panel streams an archive it
+  // is proxying from a browser or from phpanelctl. Resumable by offset.
+  rpc UploadArchive(stream UploadArchiveRequest) returns (UploadArchiveResponse);
+  rpc GetStagingStatus(GetStagingStatusRequest) returns (GetStagingStatusResponse);
+  // ExtractMetadata streams a filtered tar of cPanel's configuration entries
+  // plus zero-length entries preserving each database dump's name.
+  rpc ExtractMetadata(ExtractMetadataRequest) returns (stream MetadataChunk);
+  rpc ApplyData(ApplyDataRequest) returns (stream ApplyProgress);
+  rpc DiscardStaging(DiscardStagingRequest) returns (DiscardStagingResponse);
+}
+
+message StageArchiveRequest {
+  string tenant_id = 1;
+  // source_host and source_port address the cPanel host's FTP service.
+  string source_host = 2;
+  uint32 source_port = 3;
+  // ftp_username and ftp_password are the short-lived credential the panel
+  // minted with Ftp::add_ftp and revokes with Ftp::delete_ftp once this call
+  // returns. The node holds them in memory for one fetch and never writes
+  // them to disk.
+  //
+  // The revoke MUST pass destroy=0. Ftp::add_ftp is called with homedir=/,
+  // which roots the credential at the source account's own home, and
+  // destroy=1 deletes the FTP account's home directory: a destroy=1 revoke
+  // erases the entire home of the live site being migrated. Nothing reports
+  // an error until the source account is gone.
+  string ftp_username = 4;
+  string ftp_password = 5;
+  // remote_name is the archive's exact filename, read from Fileman::list_files
+  // rather than guessed from the backup's timestamp.
+  string remote_name = 6;
+  // insecure_skip_verify turns off source certificate verification. Explicit
+  // TLS is always required; this is the per-job opt-out for a source whose
+  // certificate does not validate, and it defaults to off.
+  bool insecure_skip_verify = 7;
+  // max_bytes caps how much the node will pull. A source decides how long it
+  // keeps sending, so without a ceiling one job can fill the staging
+  // filesystem and take down every tenant on a shared node. Zero means the
+  // node picks its own ceiling from the free space it has; a non-zero value
+  // larger than the node can hold is refused before the transfer starts.
+  uint64 max_bytes = 8;
+}
+message StageArchiveResponse {
+  string staging_id = 1;
+  uint64 archive_bytes = 2;
+  google.protobuf.Timestamp expires_at = 3;
+}
+
+message UploadArchiveRequest {
+  // staging_id names an existing slot. Leave it empty on the first chunk to
+  // open one: an upload-source job never calls StageArchive, so this stream is
+  // the only place its slot can come from. The id is then returned in the
+  // response and named on every resume.
+  string staging_id = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  // tenant_id is always required. When staging_id is empty it names the tenant
+  // the new slot is opened for; when staging_id names an existing slot it is
+  // checked against that slot's own tenant, so holding a slot id is not enough
+  // to write one account's archive into another account's slot.
+  string tenant_id = 4;
+  // max_bytes caps the finished archive: on a resume it is the archive's total
+  // size, not the bytes still to send. Zero means the node picks its own
+  // ceiling from the free space it has, and either way the node credits back
+  // what this slot has already staged, since those bytes stopped being free
+  // space when they were written. A chunk that would carry the archive past
+  // the ceiling is refused rather than truncated, because a short tarball is
+  // silent corruption.
+  uint64 max_bytes = 5;
+}
+message UploadArchiveResponse {
+  uint64 bytes_written = 1;
+  // staging_id is the slot this upload wrote to, whether the caller named it
+  // or this call opened it.
+  string staging_id = 2;
+}
+
+// GetStagingStatusRequest addresses one slot, or the staging area itself when
+// staging_id is empty. The empty form is what a job asks before it commits to
+// a multi-gigabyte transfer: at that point no slot exists yet, and the only
+// question is how much room the node has.
+message GetStagingStatusRequest { string staging_id = 1; }
+message GetStagingStatusResponse {
+  // archive_present is always false for the staging-area form of the request,
+  // which names no slot and so has no archive to report on.
+  bool archive_present = 1;
+  uint64 archive_bytes = 2;
+  // free_bytes is what a transfer will actually be granted: the filesystem's
+  // free space less the headroom the node keeps in reserve. Sizing a job on
+  // raw free space instead would let an archive pass validation and then be
+  // refused a reserve's worth of bytes later, at StageArchive.
+  uint64 free_bytes = 3;
+  google.protobuf.Timestamp expires_at = 4;
+}
+
+message ExtractMetadataRequest { string staging_id = 1; }
+message MetadataChunk { bytes data = 1; }
+
+message ApplyDataRequest {
+  string staging_id = 1;
+  string tenant_id = 2;
+  repeated Docroot docroots = 3;
+  repeated DatabaseImport databases = 4;
+  repeated MailboxImport mailboxes = 5;
+}
+message Docroot {
+  // archive_prefix is the path inside the archive, e.g. "homedir/public_html".
+  string archive_prefix = 1;
+  // dest_rel is relative to the tenant home, e.g. "public_html".
+  string dest_rel = 2;
+}
+message DatabaseImport {
+  // archive_path is the dump entry, e.g. "mysql/user_wp.sql".
+  string archive_path = 1;
+  string engine = 2;
+  string database = 3;
+  string username = 4;
+  string password = 5;
+}
+message MailboxImport {
+  // archive_prefix is the Maildir tree, e.g. "homedir/mail/example.com/info".
+  string archive_prefix = 1;
+  string address = 2;
+}
+message ApplyProgress {
+  string kind = 1;
+  string name = 2;
+  string status = 3;
+  string detail = 4;
+  uint64 bytes_done = 5;
+  uint64 bytes_total = 6;
+}
+
+message DiscardStagingRequest {
+  string staging_id = 1;
+  // tenant_id is checked against the slot's own tenant, so holding a slot id
+  // is not enough to delete another account's staged archive.
+  string tenant_id = 2;
+}
+message DiscardStagingResponse { bool success = 1; }

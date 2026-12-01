@@ -1,0 +1,126 @@
+package nginx
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+)
+
+func TestProtectedDirectoryAuthFilesAndTemplate(t *testing.T) {
+	configDir := t.TempDir()
+	p := NewProvisioner(configDir, t.TempDir(), t.TempDir(), nil).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+	tenant := &provisioner.TenantInfo{Username: "alice", HomeDir: "/home/alice", Runtime: provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"}}
+	domain := provisioner.DomainInfo{
+		Name:         "example.com",
+		DocumentRoot: "public_html",
+		ProtectedDirs: []provisioner.ProtectedDirectoryInfo{{
+			Path:  "/admin",
+			Realm: "Members",
+			Users: []provisioner.ProtectedDirectoryUserInfo{{Username: "alice", PasswordHash: "$2y$hash"}},
+		}},
+	}
+
+	protected, err := p.writeProtectedDirectoryFiles(tenant, domain)
+	require.NoError(t, err)
+	require.Len(t, protected, 1)
+	body, err := os.ReadFile(protected[0].UserFile)
+	require.NoError(t, err)
+	require.Equal(t, "alice:$2y$hash\n", string(body))
+
+	vhost, err := RenderVHostWithAuth(tenant, domain, t.TempDir(), t.TempDir(), protected, nil, "")
+	require.NoError(t, err)
+	require.Contains(t, vhost, "location = /admin")
+	require.Contains(t, vhost, "auth_basic \"Members\";")
+	require.Contains(t, vhost, protected[0].UserFile)
+}
+
+func TestProtectedDirectoryRejectsTraversal(t *testing.T) {
+	p := NewProvisioner(t.TempDir(), t.TempDir(), t.TempDir(), nil).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+	tenant := &provisioner.TenantInfo{Username: "alice", HomeDir: "/home/alice"}
+	domain := provisioner.DomainInfo{
+		Name:         "example.com",
+		DocumentRoot: "public_html",
+		ProtectedDirs: []provisioner.ProtectedDirectoryInfo{{
+			Path:  "/../secret",
+			Users: []provisioner.ProtectedDirectoryUserInfo{{Username: "alice", PasswordHash: "hash"}},
+		}},
+	}
+
+	_, err := p.writeProtectedDirectoryFiles(tenant, domain)
+	require.Error(t, err)
+	require.True(t, strings.Contains(err.Error(), "invalid path") || strings.Contains(err.Error(), "escapes"))
+	require.NoFileExists(t, filepath.Join(p.configDir, ".auth", tenant.Username, "example.com.htpasswd"))
+}
+
+func TestProtectedDirectoryPreservesRequestHandlers(t *testing.T) {
+	for _, runtime := range []string{"php", "static", "python"} {
+		t.Run(runtime, func(t *testing.T) {
+			tenant := &provisioner.TenantInfo{Username: "alice", HomeDir: "/home/alice", Runtime: provisioner.RuntimeInfo{Runtime: runtime}}
+			domain := provisioner.DomainInfo{
+				Name:              "site.example",
+				ProtectedDirs:     []provisioner.ProtectedDirectoryInfo{{Path: "/admin", Users: []provisioner.ProtectedDirectoryUserInfo{{Username: "editor", PasswordHash: "hash"}}}},
+				HotlinkProtection: &provisioner.HotlinkProtectionInfo{Enabled: true, ProtectedExtensions: []string{"jpg"}},
+				ErrorPages:        []provisioner.ErrorPageInfo{{StatusCode: 500, Content: "error"}},
+			}
+			vhost, err := RenderVHostWithDirs(tenant, domain, VHostDirs{ConfigDir: t.TempDir(), CertDir: t.TempDir(), SocketDir: "/run/phpanel", DomlogsDir: t.TempDir()})
+			require.NoError(t, err)
+			start := strings.Index(vhost, "location ^~ /admin/ {")
+			require.NotEqual(t, -1, start)
+			end := strings.Index(vhost[start:], "\n    }\n")
+			require.NotEqual(t, -1, end)
+			prefix := vhost[start : start+end]
+			require.Contains(t, prefix, "auth_basic_user_file ")
+			require.Contains(t, prefix, `location ~* \.(jpg)$ {`, "hotlink handling must remain inside the authenticated prefix")
+			if runtime == "php" {
+				require.Contains(t, prefix, `location ~ /\. {`, "hidden files must stay blocked")
+				require.Contains(t, prefix, `location ~ \.php(?:$|/) {`, "PHP must keep executing instead of being served as source")
+				require.Contains(t, prefix, "fastcgi_intercept_errors on;")
+			} else {
+				require.NotContains(t, prefix, "fastcgi_pass")
+			}
+		})
+	}
+}
+
+func TestDirectoryIndexRuleRejectsProtectedDirectoryOverlap(t *testing.T) {
+	cases := []struct {
+		name string
+		rule provisioner.DirectoryIndexRuleInfo
+	}{
+		{
+			name: "same prefix",
+			rule: provisioner.DirectoryIndexRuleInfo{Path: "/private", Mode: "enabled"},
+		},
+		{
+			name: "child prefix",
+			rule: provisioner.DirectoryIndexRuleInfo{Path: "/private/downloads", Mode: "enabled"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewProvisioner(t.TempDir(), t.TempDir(), t.TempDir(), nil).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+			tenant := &provisioner.TenantInfo{Username: "alice", HomeDir: "/home/alice"}
+			domain := provisioner.DomainInfo{
+				Name:         "example.com",
+				DocumentRoot: "public_html",
+				ProtectedDirs: []provisioner.ProtectedDirectoryInfo{{
+					Path:  "/private",
+					Users: []provisioner.ProtectedDirectoryUserInfo{{Username: "alice", PasswordHash: "hash"}},
+				}},
+				DirectoryIndexRules: []provisioner.DirectoryIndexRuleInfo{tc.rule},
+			}
+
+			protected, err := p.writeProtectedDirectoryFiles(tenant, domain)
+			require.NoError(t, err)
+			_, err = RenderVHostWithAuth(tenant, domain, t.TempDir(), t.TempDir(), protected, nil, "")
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "overlaps protected directory")
+		})
+	}
+}

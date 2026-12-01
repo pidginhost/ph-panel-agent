@@ -1,0 +1,259 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+// DatabaseService gives the panel-side db-manager and Account ->
+// Databases page a tunnel into a tenant's databases without exposing
+// MariaDB / PostgreSQL on the public network. The agent runs the SQL
+// using credentials it already has cached in DesiredState (set when
+// the panel sent the Database CREATE), so the panel doesn't need to
+// re-decrypt or re-pass credentials per call.
+//
+// Result rows are returned as a column header + a list of typed
+// values per row. JSON-encoded values are passed through as
+// strings; binary blobs are base64'd by the worker. The panel and
+// db-manager interpret the column types client-side.
+service DatabaseService {
+  rpc ListAccessibleDatabases(ListAccessibleDatabasesRequest) returns (ListAccessibleDatabasesResponse);
+  rpc ExecuteSQL(ExecuteSQLRequest) returns (ExecuteSQLResponse);
+  rpc ListTables(ListTablesRequest) returns (ListTablesResponse);
+  rpc ListColumns(ListColumnsRequest) returns (ListColumnsResponse);
+  rpc GetTableData(GetTableDataRequest) returns (GetTableDataResponse);
+  rpc ListSlowQueries(ListSlowQueriesRequest) returns (ListSlowQueriesResponse);
+  rpc ExportDatabase(ExportDatabaseRequest) returns (ExportDatabaseResponse);
+  rpc ImportDatabase(ImportDatabaseRequest) returns (ImportDatabaseResponse);
+  // ExportDatabaseStream streams a database dump in bounded frames so a
+  // migration can move dumps larger than the unary 4 MiB gRPC cap.
+  rpc ExportDatabaseStream(ExportDatabaseStreamRequest) returns (stream ExportDatabaseChunk);
+  // ExportDatabaseCredential returns the tenant DB role's password sealed
+  // (AES-256-GCM) under a per-migration key the panel mints and hands to the
+  // target cluster member. The panel relays the opaque sealed blob without
+  // decrypting it, so the cluster role can be recreated with the SAME password
+  // and the tenant DSN changes host-only.
+  rpc ExportDatabaseCredential(ExportDatabaseCredentialRequest) returns (ExportDatabaseCredentialResponse);
+  // CreateMigratedDatabase recreates a PostgreSQL role+database on the cluster
+  // leader during migration, unsealing the relayed credential in memory so the
+  // role keeps its original password. Idempotent; runs only on the leader (a
+  // replica returns created=false). Called against the current leader's agent.
+  rpc CreateMigratedDatabase(CreateMigratedDatabaseRequest) returns (CreateMigratedDatabaseResponse);
+  // ImportMigratedDatabase restores a dump into a migrated PostgreSQL database
+  // on the cluster leader. It connects as the tenant role using the relayed
+  // sealed credential (the tenant is not yet in the cluster agent's desired
+  // state pre-flip), so it does not depend on desired-state ownership. The dump
+  // streams in chunks; the first message carries the header.
+  rpc ImportMigratedDatabase(stream ImportMigratedDatabaseRequest) returns (ImportMigratedDatabaseResponse);
+}
+
+message ListAccessibleDatabasesRequest {
+  string tenant_id = 1;
+}
+
+message AccessibleDatabase {
+  string name     = 1;
+  string engine   = 2; // "mariadb" or "postgresql"
+  string username = 3;
+}
+
+message ListAccessibleDatabasesResponse {
+  repeated AccessibleDatabase databases = 1;
+}
+
+message ExecuteSQLRequest {
+  string tenant_id = 1;
+  string database  = 2; // must be one of the tenant's owned databases
+  string sql       = 3;
+}
+
+message SQLValue {
+  // String form is the canonical wire shape — the worker stringifies
+  // every column. NULL is signalled by is_null=true with empty string.
+  string value   = 1;
+  bool   is_null = 2;
+}
+
+message SQLRow {
+  repeated SQLValue values = 1;
+}
+
+message ExecuteSQLResponse {
+  repeated string columns = 1; // column names in order
+  repeated SQLRow rows    = 2;
+  // affected_rows is set for INSERT/UPDATE/DELETE; zero for SELECT.
+  int64 affected_rows = 3;
+}
+
+message ListTablesRequest {
+  string tenant_id = 1;
+  string database  = 2;
+}
+
+message DatabaseTable {
+  string name      = 1;
+  int64 row_count  = 2;
+  int64 data_size  = 3;
+  string comment   = 4;
+  string engine    = 5;
+}
+
+message ListTablesResponse {
+  repeated DatabaseTable tables = 1;
+}
+
+message ListColumnsRequest {
+  string tenant_id = 1;
+  string database  = 2;
+  string table     = 3;
+}
+
+message DatabaseColumn {
+  string name              = 1;
+  string data_type         = 2;
+  bool nullable            = 3;
+  string default_value     = 4;
+  bool has_default_value   = 5;
+  bool is_primary_key      = 6;
+  bool is_auto_increment   = 7;
+  int64 max_length         = 8;
+  bool has_max_length      = 9;
+  string comment           = 10;
+  int32 ordinal_position   = 11;
+}
+
+message ListColumnsResponse {
+  repeated DatabaseColumn columns = 1;
+}
+
+message DatabaseColumnFilter {
+  string column   = 1;
+  string operator = 2;
+  string value    = 3;
+}
+
+message GetTableDataRequest {
+  string tenant_id = 1;
+  string database  = 2;
+  string table     = 3;
+  int32 offset     = 4;
+  int32 limit      = 5;
+  string sort_by   = 6;
+  string sort_dir  = 7;
+  repeated DatabaseColumnFilter filters = 8;
+}
+
+message GetTableDataResponse {
+  repeated string columns = 1;
+  repeated SQLRow rows = 2;
+  int64 total_rows = 3;
+  repeated string primary_key_columns = 4;
+}
+
+message ListSlowQueriesRequest {
+  string tenant_id = 1;
+  string database  = 2;
+  int32 limit      = 3;
+}
+
+message SlowQuerySample {
+  string digest        = 1;
+  string sample        = 2;
+  int64 count          = 3;
+  double total_time_ms = 4;
+  double avg_time_ms   = 5;
+  double max_time_ms   = 6;
+  int64 rows_examined  = 7;
+  int64 rows_sent      = 8;
+  string first_seen    = 9;
+  string last_seen     = 10;
+}
+
+message ListSlowQueriesResponse {
+  repeated SlowQuerySample queries = 1;
+}
+
+message ExportDatabaseRequest {
+  string tenant_id = 1;
+  string database  = 2;
+}
+
+message ExportDatabaseResponse {
+  string filename     = 1;
+  string content_type = 2;
+  bytes data          = 3;
+  string engine       = 4;
+}
+
+message ImportDatabaseRequest {
+  string tenant_id = 1;
+  string database  = 2;
+  bytes data        = 3;
+}
+
+message ImportDatabaseResponse {
+  bool success          = 1;
+  string message        = 2;
+  int64 bytes_imported  = 3;
+}
+
+message ExportDatabaseStreamRequest {
+  string tenant_id = 1;
+  string database  = 2;
+}
+
+message ExportDatabaseChunk {
+  bytes data = 1;
+}
+
+message ExportDatabaseCredentialRequest {
+  string tenant_id = 1;
+  string database  = 2;
+  // seal_key is the panel-minted, per-migration 32-byte AES-256 key the agent
+  // seals the password under. The agent never persists it.
+  bytes seal_key = 3;
+}
+
+message ExportDatabaseCredentialResponse {
+  string username = 1;
+  string engine   = 2; // "mariadb" or "postgresql"
+  // sealed_credential is nonce-prefixed AES-256-GCM ciphertext of the password
+  // (nonce || ciphertext), decryptable only with seal_key.
+  bytes sealed_credential = 3;
+}
+
+message CreateMigratedDatabaseRequest {
+  string tenant_id = 1; // informational (audit); the tenant need not yet exist on the target
+  string database  = 2;
+  string engine    = 3; // must canonicalize to "postgresql"
+  string username  = 4;
+  // sealed_credential + seal_key are the source agent's ExportDatabaseCredential
+  // output and the panel's per-migration key; the agent unseals in memory.
+  bytes sealed_credential = 5;
+  bytes seal_key          = 6;
+}
+
+message CreateMigratedDatabaseResponse {
+  // created is false when the call hit a replica (DDL deferred to replication);
+  // the panel should retarget the current leader.
+  bool created = 1;
+}
+
+message ImportMigratedDatabaseHeader {
+  string tenant_id = 1; // informational (audit)
+  string database  = 2;
+  string engine    = 3; // must canonicalize to "postgresql"
+  string username  = 4;
+  bytes sealed_credential = 5;
+  bytes seal_key          = 6;
+}
+
+message ImportMigratedDatabaseRequest {
+  // First stream message must carry header; every later message carries chunk.
+  oneof payload {
+    ImportMigratedDatabaseHeader header = 1;
+    bytes chunk = 2;
+  }
+}
+
+message ImportMigratedDatabaseResponse {
+  bool success         = 1;
+  int64 bytes_imported = 2;
+}

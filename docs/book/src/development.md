@@ -1,0 +1,225 @@
+# Development
+
+## Prerequisites
+
+- **Go 1.27.0+**
+- **buf** — protobuf code generation
+- **golangci-lint v2** — linting
+- **goimports** — import ordering
+
+Install all dev tools:
+
+```bash
+make tools
+```
+
+## Build
+
+```bash
+make build          # Native binaries → bin/phpanel-agent and bin/phpanel-agent-tool
+make build-linux    # Static Linux amd64 → dist/
+make build-all      # Linux amd64 + arm64 static binaries
+```
+
+Version information is injected via ldflags at build time (`-X main.version`, `-X main.buildHash`, `-X main.buildTime`).
+
+## Test
+
+```bash
+make test                                     # All tests with race detector
+go test -v -race -run TestFoo ./internal/pkg/ # Single test
+```
+
+The mailbox quota tests use temporary storage and a mock command executor.
+They check that the mail provisioner receives the requested limit and that
+the published Dovecot row changes only for the selected mailbox.
+
+The packaging tests check that CI runs for embedded asset changes. They use
+Go's resolved file lists for the current race-enabled test configuration and
+the static Linux amd64 and arm64 builds. This includes nested directories and test-only
+embeds. When adding assets outside the existing CI patterns, extend
+`.go_changes` in `.gitlab-ci.yml`. Keep the guard's target list aligned with
+the release architectures.
+
+Run the shell regression tests without Go or live host services:
+
+```bash
+bash scripts/test-package-hooks.sh
+bash scripts/test-update-rollback-smoke.sh
+bash scripts/test-mail-smoke.sh
+```
+
+The package tests cover private permissions, hot-patch staging isolation,
+failed replacements and retries. On Linux they also replace each runtime
+binary while it is executing. CI runs these tests in Alpine with Bash,
+coreutils and diffutils on every main push and version tag. On merge requests,
+shell scripts, packaging files or CI changes select the job. The Go packaging
+tests also check the workflow rule order and the rules for each validation job.
+
+Live distro smoke tests are opt-in because they mutate host services:
+
+```bash
+sudo phpanel-agent --validate-bootstrap --config /etc/phpanel/agent.yaml
+sudo PHPANEL_CRON_E2E=1 go test ./internal/provisioner/cron -run TestCronProvisionerLiveE2E -count=1
+sudo PHPANEL_NSJAIL_E2E=1 go test ./internal/provisioner/runtime -run TestNsjailIsolationE2E -count=1
+sudo PHPANEL_MAIL_E2E=1 go test ./internal/provisioner/mail -run TestMailProvisionerLiveDeliveryE2E -count=1
+scripts/smoke-test-mail.sh <mail-host> __smoketest@example.com <password>
+PHPANEL_BACKUP_S3_E2E=1 \
+  PHPANEL_BACKUP_S3_REPO=s3:http://127.0.0.1:9000/phpanel-e2e/restic-$(date +%s) \
+  PHPANEL_BACKUP_S3_ENDPOINT=http://127.0.0.1:9000 \
+  PHPANEL_BACKUP_S3_BUCKET=phpanel-e2e \
+  PHPANEL_BACKUP_S3_ACCESS_KEY=minioadmin \
+  PHPANEL_BACKUP_S3_SECRET_KEY=minioadmin \
+  PHPANEL_BACKUP_S3_RESTIC_PASSWORD=test-passphrase \
+  go test ./internal/backup -run TestResticS3E2E -count=1
+sudo PHPANEL_BACKUP_DB_E2E=1 go test ./internal/backup -run 'TestRestore.*E2E' -count=1
+```
+
+Run them only on disposable validation hosts. The 1.0 release matrix is
+Ubuntu 26.04, Ubuntu 24.04, and Debian 13. The bootstrap validator rejects
+other distros, including AlmaLinux 10, for first-release evidence.
+The bootstrap validator checks
+the converged package repositories, installed package prerequisites, cron service,
+quota enforcement, the nftables tenant listener rule, live and persistent kernel link protection
+(`fs.protected_hardlinks` and `fs.protected_symlinks` both 1, with no effective
+sysctl configuration overrides), mail host config, nsjail binary/profiles, PHP
+runtime binaries, and package-manager visibility for pinned agent updates.
+PHP versions are required when all their packages are installed or offered by
+configured package sources. Other PHP versions are noted by the runtime check;
+at least one must be usable. Node and Python packages declared for the host's
+platform remain required even when a package source does not offer them.
+Quota validation reads `LC_ALL=C quotaon -p -u -v` output. Active quotas may
+return a nonzero exit code; accounting without enforcement does not pass.
+Mail validation requires active, nonempty storage settings in the managed
+Dovecot fragment. Comments and empty assignments do not count.
+The cron test requires a running cron daemon, `useradd`, and writable
+`/etc/cron.d` plus `/home`;
+the nsjail test requirements are listed in [Security](security.md). The
+mail test requires a bootstrapped Postfix/Dovecot node with `/etc/phpanel/mail`
+as the active virtual map directory, then provisions a disposable mailbox and
+sends one local message through `sendmail`. `scripts/smoke-test-mail.sh`
+checks the externally reachable SMTP and IMAP path against an existing
+disposable mailbox.
+
+The cPanel database import regression needs Linux root, a local MariaDB server,
+and a disposable database login with access to its database. Set
+`PHPANEL_DB_E2E_TENANT_UID` and `PHPANEL_DB_E2E_TENANT_GID` to an unprivileged
+tenant account, and set `PHPANEL_DB_E2E_DATABASE`, `PHPANEL_DB_E2E_USERNAME`,
+and `PHPANEL_DB_E2E_PASSWORD` for the disposable database. Run it on a test
+host only:
+
+```bash
+PHPANEL_DB_E2E=1 go test -race ./internal/databases -run TestImportCpanelDumpCannotRunCommandsAsRootE2E -count=1
+```
+
+The test checks the privilege drop by executing a command that can write a
+tenant marker but cannot write a root-only marker. When MariaDB supports
+sandboxing, it tests sandbox refusal separately and disables sandboxing only
+for the privilege-drop control. Both checks use the real import client.
+
+The Sieve sender regression uses the same `PHPANEL_MAIL_E2E` opt-in:
+
+```bash
+PHPANEL_MAIL_E2E=1 go test -race ./internal/host -run TestSieveEnvelopeSendersLiveE2E -count=1
+```
+
+It requires Dovecot 2.3 or 2.4 and `sieve-test`. It executes real Sieve actions
+with temporary config and captures their outgoing envelope senders. It checks
+vacation aliases, forged original recipients, inherited user email settings,
+notifications and redirects. It changes no daemon config and queues no mail.
+
+backup S3 test requires `restic` plus a pre-created disposable bucket on
+MinIO or another S3-compatible service. The backup DB restore tests use a
+local restic repository and require `restic`, MariaDB socket-root access,
+and `sudo -u postgres` access to PostgreSQL; set
+`PHPANEL_BACKUP_MARIADB_E2E=1` or `PHPANEL_BACKUP_POSTGRES_E2E=1` to run
+only one engine.
+
+The nginx symlink serving test is also opt-in. On Linux, run it as root with
+nginx installed:
+
+```bash
+GOWORK=off PHPANEL_TEST_NGINX=/usr/sbin/nginx go test -race ./internal/provisioner/web/nginx -run TestSymlinkGuardWithLiveNginx -count=1
+```
+
+It starts a private nginx process on a loopback port, drops that process to an
+unprivileged UID with both fixture tenants' groups, and uses only temporary
+files. It checks allowed same-owner links and refused foreign file, directory,
+and ACME token links, including a document root or ancestor replaced after
+nginx starts. It requires no running nginx service and leaves host nginx
+configuration untouched.
+
+**Testing conventions:**
+
+- Framework: `github.com/stretchr/testify` (`assert` + `require`).
+- Table-driven tests with inline mock structs implementing interfaces.
+- Race detector is always on (`-race` flag).
+- Use `t.TempDir()` for filesystem operations in tests.
+- Platform command execution is mocked via the `platform.Executor` interface.
+- No external service dependencies by default; tests that need host services
+  or S3-compatible storage are opt-in and gated by environment variables.
+
+**CGO note:** The race detector requires CGO. On Alpine Linux:
+
+```bash
+apk add gcc musl-dev
+CGO_ENABLED=1 go test -race ./...
+```
+
+## Lint & format
+
+```bash
+make lint           # golangci-lint config verify + run (errcheck, govet, staticcheck, gocritic, misspell, bodyclose, nilerr, unused, ineffassign)
+make sec            # gosec
+make vuln           # govulncheck
+make vet            # go vet
+make fmt            # gofmt + goimports
+make fmt-check      # Fails if code is not formatted (used in CI)
+```
+
+Linter configuration is in `.golangci.yml` (golangci-lint v2 format). `make
+lint` and the CI lint job both run `golangci-lint config verify` first,
+because v2 drops a config key it does not recognise without reporting it --
+a stale v1 key turns its gate off in silence.
+
+## Protobuf
+
+Proto definitions are in `api/proto/agent/v1/`. Generated Go code goes to `gen/proto/agent/v1/`.
+
+```bash
+make proto          # cd api/proto && buf generate
+```
+
+**Never edit files in `gen/proto/`** — always regenerate with `make proto`.
+
+Uses [buf](https://buf.build/) v2 with config files at `api/proto/buf.yaml` and `api/proto/buf.gen.yaml`.
+
+## Full CI locally
+
+```bash
+make ci             # fmt-check → vet → lint → sec → vuln → test → build
+```
+
+This runs the same checks as the GitLab CI pipeline.
+
+## Code style
+
+- **Import ordering** (enforced by goimports): stdlib, then external, then local (`github.com/pidginhost/phpanel-server-agent/...`).
+- **Logging**: `log/slog` with JSON handler. No `log.Fatal` or `fmt.Println` for runtime logging.
+- **Error wrapping**: Always wrap errors with context: `fmt.Errorf("operation failed: %w", err)`.
+- **Platform abstraction**: Provisioners use `platform.Executor` to run commands, never `os/exec` directly. This enables testing without real system services.
+
+## macOS development
+
+The agent is designed for Linux but supports macOS for development:
+
+- `platform.Detect()` returns nil on macOS — always nil-check before using.
+- The runtime provisioner uses `DirectLauncher` instead of `NsjailLauncher` on macOS (checked via `runtime.IsDarwin()`).
+- File confinement falls back from `openat2` to standard path validation on macOS.
+
+## Packaging
+
+```bash
+make package-deb    # Build .deb packages (requires dpkg-deb, Linux only)
+make clean          # Remove bin/, dist/
+```

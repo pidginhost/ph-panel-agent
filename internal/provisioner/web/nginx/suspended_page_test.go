@@ -1,0 +1,164 @@
+package nginx
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+)
+
+func TestRenderSuspendedPage_BrandedFields(t *testing.T) {
+	b := &provisioner.TenantBranding{
+		BrandName:    "Acme Hosting",
+		LogoURL:      "https://cdn.example.com/logo.png",
+		PrimaryColor: "#ff8800",
+		ContactEmail: "help@acme.example",
+		ContactURL:   "https://acme.example",
+	}
+
+	out, err := renderSuspendedPage(b)
+	require.NoError(t, err)
+	page := string(out)
+
+	assert.Contains(t, page, "Acme Hosting", "brand name must appear")
+	assert.Contains(t, page, "#ff8800", "valid primary color must be injected into --brand")
+	assert.Contains(t, page, "https://cdn.example.com/logo.png", "logo url must appear when set")
+	assert.Contains(t, page, "mailto:help@acme.example", "contact email button must appear when set")
+	assert.Contains(t, page, `href="https://acme.example"`, "contact url button must appear when set")
+	// The fixed generic message is always present.
+	assert.Contains(t, page, "temporarily paused")
+}
+
+func TestRenderSuspendedPage_InvalidPrimaryColorFallsBack(t *testing.T) {
+	b := &provisioner.TenantBranding{
+		BrandName: "Acme",
+		// CSS-injection attempt: must be rejected and replaced by the default.
+		PrimaryColor: "red; } body { display:none }",
+	}
+
+	out, err := renderSuspendedPage(b)
+	require.NoError(t, err)
+	page := string(out)
+
+	assert.Contains(t, page, defaultSuspendedPrimaryColor, "invalid color must fall back to the default")
+	assert.NotContains(t, page, "display:none", "injected CSS must never reach the output")
+}
+
+func TestRenderSuspendedPage_ValidRGBAccepted(t *testing.T) {
+	b := &provisioner.TenantBranding{PrimaryColor: "rgb(12, 34, 56)"}
+	out, err := renderSuspendedPage(b)
+	require.NoError(t, err)
+	assert.Contains(t, string(out), "rgb(12, 34, 56)")
+}
+
+func TestRenderSuspendedPage_EmptyContactsHideButtons(t *testing.T) {
+	b := &provisioner.TenantBranding{BrandName: "Acme", PrimaryColor: "#123abc"}
+
+	out, err := renderSuspendedPage(b)
+	require.NoError(t, err)
+	page := string(out)
+
+	assert.NotContains(t, page, "mailto:", "empty contact email must not produce a mailto button")
+	assert.NotContains(t, page, "Contact support", "contact button must be hidden with no email")
+	assert.NotContains(t, page, `href=""`, "no empty hrefs may be emitted")
+	// Footer degrades to plain brand text (no link) when no contact URL.
+	assert.Contains(t, page, "Powered by")
+	assert.Contains(t, page, "Acme")
+}
+
+func TestRenderSuspendedPage_NilBrandingGeneric(t *testing.T) {
+	out, err := renderSuspendedPage(nil)
+	require.NoError(t, err)
+	page := string(out)
+
+	assert.Contains(t, page, defaultSuspendedBrandName, "nil branding must use the neutral brand fallback")
+	assert.Contains(t, page, defaultSuspendedPrimaryColor, "nil branding must use the default accent color")
+	assert.NotContains(t, page, "mailto:", "nil branding must not render contact buttons")
+	assert.NotContains(t, page, "<img", "nil branding must not render a logo img")
+}
+
+func TestRenderSuspendedPage_EmptyLogoOmitsImg(t *testing.T) {
+	b := &provisioner.TenantBranding{BrandName: "Acme", PrimaryColor: "#123abc"}
+	out, err := renderSuspendedPage(b)
+	require.NoError(t, err)
+	assert.NotContains(t, string(out), "<img", "empty logo must omit the img tag (no empty src)")
+}
+
+// TestNginxSuspendServesBrandedPage proves Suspend writes a branded
+// index.html and emits the error_page-based vhost that returns the HTML
+// body under a 503 status (not a bare `return 503;` with no body).
+func TestNginxSuspendServesBrandedPage(t *testing.T) {
+	configDir := t.TempDir()
+	suspendedDir := t.TempDir()
+	homeDir := t.TempDir()
+
+	tenant := &provisioner.TenantInfo{
+		Username: "dave",
+		HomeDir:  homeDir,
+		Branding: &provisioner.TenantBranding{
+			BrandName:    "Dave Hosting",
+			PrimaryColor: "#0a84ff",
+			ContactEmail: "support@dave.example",
+		},
+		Domains: []provisioner.DomainInfo{
+			{Name: "dave.example.com", DocumentRoot: filepath.Join(homeDir, "public_html")},
+		},
+	}
+
+	p := NewProvisioner(configDir, "/run/phpanel", t.TempDir(), nil).WithSuspendedDir(suspendedDir).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+	result, err := p.Suspend(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Changed)
+
+	// The rendered placeholder carries the tenant's branding.
+	indexPath := filepath.Join(suspendedDir, "dave.example.com", "index.html")
+	pageBytes, err := os.ReadFile(indexPath)
+	require.NoError(t, err, "suspended index.html must be written per domain")
+	page := string(pageBytes)
+	assert.Contains(t, page, "Dave Hosting")
+	assert.Contains(t, page, "#0a84ff")
+	assert.Contains(t, page, "mailto:support@dave.example")
+
+	// The vhost uses the error_page pattern so the 503 carries the body.
+	confPath := filepath.Join(configDir, "dave.example.com.conf")
+	confBytes, err := os.ReadFile(confPath)
+	require.NoError(t, err)
+	conf := string(confBytes)
+	assert.Contains(t, conf, "error_page 503 /index.html;", "must intercept 503 to serve the page")
+	assert.Contains(t, conf, "location = /index.html { internal; }", "internal location gates the served file")
+	assert.Contains(t, conf, "return 503;", "requests must still error with 503")
+	assert.Contains(t, conf, "root "+filepath.Join(suspendedDir, "dave.example.com"), "vhost must root at the per-domain suspended docroot")
+}
+
+// TestNginxSuspendGenericPageWhenNoBranding proves a nil branding yields
+// the generic placeholder while still using the error_page vhost shape.
+func TestNginxSuspendGenericPageWhenNoBranding(t *testing.T) {
+	configDir := t.TempDir()
+	suspendedDir := t.TempDir()
+
+	tenant := &provisioner.TenantInfo{
+		Username: "erin",
+		HomeDir:  t.TempDir(),
+		Domains: []provisioner.DomainInfo{
+			{Name: "erin.example.com"},
+		},
+	}
+
+	p := NewProvisioner(configDir, "/run/phpanel", t.TempDir(), nil).WithSuspendedDir(suspendedDir).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+	_, err := p.Suspend(context.Background(), tenant)
+	require.NoError(t, err)
+
+	page, err := os.ReadFile(filepath.Join(suspendedDir, "erin.example.com", "index.html"))
+	require.NoError(t, err)
+	assert.Contains(t, string(page), defaultSuspendedBrandName, "generic page must use the neutral brand")
+	assert.Contains(t, string(page), defaultSuspendedPrimaryColor)
+
+	conf, err := os.ReadFile(filepath.Join(configDir, "erin.example.com.conf"))
+	require.NoError(t, err)
+	assert.Contains(t, string(conf), "error_page 503 /index.html;")
+}

@@ -1,0 +1,10 @@
+#!/bin/bash
+set -e
+SYSTEMCTL="${PHPANEL_AGENT_SYSTEMCTL:-systemctl}"
+
+case "${1:-}" in
+  remove|deconfigure)
+    "$SYSTEMCTL" stop phpanel-agent.service || true
+    "$SYSTEMCTL" disable phpanel-agent.service || true
+    ;;
+esac

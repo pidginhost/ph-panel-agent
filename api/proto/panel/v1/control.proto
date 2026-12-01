@@ -1,0 +1,293 @@
+syntax = "proto3";
+package panel.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1;panelv1";
+
+import "google/protobuf/timestamp.proto";
+
+// ControlService is hosted by the panel (control plane) — agents dial the
+// panel over mTLS and call into this service for the lifetime of the agent
+// process. This is the first and only outbound gRPC direction from agent to
+// panel; all other services in agent.v1 are hosted by the agent.
+//
+// The service is intentionally small. It carries runtime truth that the
+// agent alone knows (health, events) to the panel, which owns the
+// fleet-wide view.
+service ControlService {
+  // Heartbeat announces that the agent is alive. Agents call this on a
+  // fixed interval (typically 15s).
+  //
+  // The panel records the receive time against the node and uses it as the
+  // liveness signal that gates user-initiated writes — a node whose last
+  // heartbeat is older than a configured staleness window is considered
+  // offline and writes to it are refused at the API edge.
+  //
+  // Heartbeat is idempotent and carries no durable side effects beyond
+  // updating the panel's node_health row. It is safe to retry.
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatResponse);
+
+  // ReportEvents uploads a batch of runtime events from the agent's
+  // local outbox. Events describe things the panel could not learn by
+  // sending requests: cert expiry warnings, ACME renewal outcomes,
+  // drift detection, service restarts, disk-use alerts.
+  //
+  // Delivery is at-least-once. The agent retries any event whose
+  // event_id does not appear in ReportEventsResponse.accepted_event_ids,
+  // so the panel MUST dedupe by event_id — ids are agent-generated
+  // UUIDs that stay stable across retries.
+  //
+  // The agent's outbox is bounded and drops the oldest pending events
+  // on overflow. If the panel is unreachable for longer than the
+  // outbox can cover, older events are lost silently. Critical
+  // per-operation outcomes belong on the synchronous ApplyChange path,
+  // not on this one.
+  rpc ReportEvents(ReportEventsRequest) returns (ReportEventsResponse);
+
+  // RenewCert re-issues the agent's mTLS client certificate before it
+  // expires. The agent generates a fresh ECDSA private key, builds a
+  // CSR whose CommonName is its node id, and sends the DER-encoded
+  // CSR to the panel. The panel verifies the caller's CURRENT mTLS
+  // cert against the supplied node_id (CN must match), checks the
+  // node is not revoked, signs the CSR with the CA (1-year validity,
+  // client-auth EKU), and returns the new certificate.
+  //
+  // Agent-driven by design: each agent tracks its own expiry and
+  // calls RenewCert when within the renewal window (default 30
+  // days), so a missed panel-side scan cannot strand a fleet. The
+  // panel bumps nodes.agent_cert_fingerprint + agent_cert_not_after
+  // as a side effect; those columns are the admin-facing source of
+  // truth for "when does this agent's cert expire".
+  //
+  // Rate-limited: the panel may reject (ResourceExhausted) renewal
+  // attempts more frequent than once every 24h for the same node
+  // to prevent a compromised-but-not-yet-revoked agent from churning
+  // through certificates.
+  rpc RenewCert(CertRenewalRequest) returns (CertRenewalResponse);
+}
+
+// HeartbeatRequest carries the agent's identity plus a current load
+// snapshot. Load is optional on the wire — agents that cannot gather
+// it accurately on the host OS leave the sub-message empty, and the
+// panel treats a missing Load as "unknown" rather than zero.
+message HeartbeatRequest {
+  // Stable identifier of the agent/node. This is redundant with the SAN
+  // of the agent's mTLS client certificate (the panel MUST verify the two
+  // agree before trusting the payload) but is carried explicitly so that
+  // audit and debug logs are self-describing.
+  string node_id = 1;
+
+  // Semantic version of the agent binary (e.g. "v0.7.3"). Populated from
+  // the build-time -X main.version ldflag.
+  string agent_version = 2;
+
+  // Short git commit hash the binary was built from. Useful for
+  // distinguishing dev builds and for correlating fleet rollouts.
+  string build_hash = 3;
+
+  // Seconds since the agent process started. Monotonic with respect to
+  // the process lifetime; not affected by wall-clock adjustments.
+  int64 uptime_seconds = 4;
+
+  // Number of tenants the agent is currently managing. Reported for
+  // capacity planning and fleet dashboards; the panel already knows its
+  // own view of this number and divergence is itself a useful signal.
+  int32 tenant_count = 5;
+
+  // Wall-clock time at the agent at the moment of send. The panel uses
+  // this together with its own receive time to surface clock-drift
+  // warnings, but it does NOT trust this value for liveness decisions.
+  google.protobuf.Timestamp sent_at = 6;
+
+  // Current host-level load snapshot. Optional: agents that cannot
+  // gather accurate readings on their host (for example, dev builds
+  // on an unsupported OS) leave this unset, and the panel records
+  // "no load reported" rather than treating zero as real.
+  HostLoad load = 7;
+
+  // Optional host features this node can currently serve, as stable
+  // lowercase tokens ("waf"). The set is host state, not configuration:
+  // it changes when bootstrap installs packages or an operator upgrades
+  // the host, so it rides the heartbeat rather than enrollment. The panel
+  // uses it to gate the controls it offers, so a tenant is never given a
+  // switch the node would reject at provisioning time.
+  //
+  // Absent or empty means the node serves no optional feature. Agents that
+  // predate this field send nothing, which the panel must treat the same
+  // way — as "no optional features", never as "unknown, assume yes".
+  repeated string capabilities = 8;
+
+  // DNS cluster identity and readiness of this node. Set only by agents
+  // that run the Knot DNS provisioner; absent means the node reports no DNS
+  // cluster status. Unmet prerequisites are reported here and never affect
+  // heartbeat liveness.
+  DNSClusterIdentity dns_cluster = 9;
+}
+
+// DNSClusterIdentity is the node's DNS transfer identity and cluster status.
+message DNSClusterIdentity {
+  // Raw SHA-256 over the DER SubjectPublicKeyInfo of the persistent Knot
+  // TLS key (`knotc status cert-key` prints it in base64). Empty when no
+  // usable identity exists yet.
+  bytes tls_pin = 1;
+  string knot_version = 2;
+  // Knot is 3.4 or newer and built with GnuTLS (XFR-over-TLS).
+  bool knot_tls = 3;
+  // The installed CSM advertises firewall.tcp_in_allow.v1.
+  bool csm_tcp_in_allow = 4;
+  // CSM's configured firewall.enabled.
+  bool csm_firewall_active = 5;
+  // CSM's configured firewall.ipv6 with the firewall enabled.
+  bool csm_ipv6_filtering = 6;
+  DNSClusterNodeState state = 7;
+  // Why the node is not ready, for operators. Empty when ready.
+  string reason = 8;
+  uint64 desired_generation = 9;
+  uint64 applied_generation = 10;
+  repeated string tls_listen_addresses = 11;
+  // Single-host infra or allowed entries that admit port 853.
+  repeated string csm_warnings = 12;
+}
+
+enum DNSClusterNodeState {
+  DNS_CLUSTER_NODE_STATE_UNSPECIFIED = 0;
+  DNS_CLUSTER_NODE_STATE_STANDALONE = 1;
+  DNS_CLUSTER_NODE_STATE_PREREQUISITES_MISSING = 2;
+  DNS_CLUSTER_NODE_STATE_CONFIGURING = 3;
+  DNS_CLUSTER_NODE_STATE_READY = 4;
+  DNS_CLUSTER_NODE_STATE_DEGRADED = 5;
+  DNS_CLUSTER_NODE_STATE_BLOCKED = 6;
+}
+
+// HostLoad is a point-in-time resource utilisation snapshot. All
+// percentages are floats in [0.0, 100.0]; values outside that range
+// indicate a sampler bug and should be surfaced as warnings by the
+// panel rather than stored as-is.
+message HostLoad {
+  // CPU utilisation averaged over the sampler's internal window
+  // (typically the interval between heartbeats). 100 * busy / total
+  // across all cores.
+  double cpu_pct = 1;
+
+  // Physical memory utilisation. (total - available) / total * 100.
+  double mem_pct = 2;
+
+  // Root-filesystem utilisation. (total - free) / total * 100 on the
+  // mountpoint the agent runs out of. Multi-disk hosts surface their
+  // non-root mounts through the Prometheus /metrics surface; a
+  // single scalar here keeps the heartbeat small.
+  double disk_pct = 3;
+
+  // Number of logical CPUs on the host. Reported once (value is
+  // stable per-process) but included here rather than in a separate
+  // static-info RPC to keep the heartbeat self-contained.
+  int32 cpu_count = 4;
+
+  // Total physical memory in bytes. Same rationale as cpu_count.
+  uint64 mem_total_bytes = 5;
+
+  // Total bytes on the filesystem measured by disk_pct.
+  uint64 disk_total_bytes = 6;
+}
+
+// HeartbeatResponse is intentionally small. It echoes the panel's wall
+// clock so agents can detect significant drift.
+message HeartbeatResponse {
+  // Wall-clock time at the panel at the moment the heartbeat was received.
+  google.protobuf.Timestamp server_time = 1;
+}
+
+// ReportEventsRequest uploads a batch of runtime events.
+message ReportEventsRequest {
+  // Stable identifier of the reporting agent. Same semantics as in
+  // HeartbeatRequest — carried explicitly for audit even though it is
+  // redundant with the mTLS cert SAN.
+  string node_id = 1;
+
+  // Events in the batch. There is no required ordering guarantee; the
+  // panel should order by occurred_at if chronology matters.
+  repeated Event events = 2;
+}
+
+// ReportEventsResponse tells the agent which events the panel
+// successfully persisted. Any event_id not present here remains in the
+// agent's outbox for retry on the next drain.
+message ReportEventsResponse {
+  // event_ids the panel accepted and durably stored. The agent deletes
+  // these from its outbox. Omitting an id is equivalent to a transient
+  // failure — the event will be retried.
+  repeated string accepted_event_ids = 1;
+}
+
+// CertRenewalRequest carries the agent's new CSR. The DER encoding is
+// what `crypto/x509.CreateCertificateRequest` produces; the panel
+// parses it with `x509.ParseCertificateRequest` and verifies the
+// self-signature before signing.
+message CertRenewalRequest {
+  // Node identifier. Redundant with the peer mTLS cert's CN but
+  // carried explicitly so the panel can log/reject a mismatch
+  // loudly instead of trusting either side implicitly.
+  string node_id = 1;
+
+  // DER-encoded x509.CertificateRequest. The CSR's Subject.CommonName
+  // MUST equal node_id; the panel rejects otherwise.
+  bytes csr = 2;
+}
+
+// CertRenewalResponse returns the freshly signed leaf cert. The agent
+// swaps its in-memory TLS state atomically and writes the new cert
+// + key to disk. The old key is discarded once the swap is confirmed
+// (no key-rollover grace period; mTLS server-side resumes immediately
+// on the next handshake).
+message CertRenewalResponse {
+  // PEM-encoded signed leaf certificate.
+  bytes cert_pem = 1;
+
+  // Wall-clock expiry. Agents record this to decide when the next
+  // renewal is due; the panel also returns it in NodeHealth readouts
+  // so operators can see cert lifecycle at a glance.
+  google.protobuf.Timestamp not_after = 2;
+}
+
+// Event is a single runtime condition the agent reports to the panel.
+// Events are informational/observational; they do not participate in
+// the panel's write-path gating (that is what Heartbeat is for).
+message Event {
+  // Agent-generated UUID. Stable across retries so the panel can
+  // dedupe. The agent must use the same id for every retry of the
+  // same underlying condition.
+  string event_id = 1;
+
+  // Machine-readable category. Values the agent sends:
+  //   service_down, service_up,
+  //   cert_renewal_started, cert_renewed, cert_renewal_failed,
+  //   drift_fixed, reconcile_failed,
+  //   runtime_progress, runtime_degraded, runtime_recovered,
+  //   dns_zone_expiring, dns_zone_ok,
+  //   backup_progress, restore_progress, backup_forget_progress,
+  //   agent_update_started, agent_update_succeeded, agent_update_failed,
+  //   state_key_unavailable,
+  //   tenant_usage, mailbox_usage (usage samples),
+  //   mail_queue_metrics, mail_queue_message, rspamd_metrics (telemetry),
+  //   webmail.* (webmail index changes)
+  // New types may be added; the panel should treat unknown types as
+  // informational rather than failing validation.
+  string event_type = 2;
+
+  // Human-facing severity:
+  //   info  — normal operation observation
+  //   warn  — degraded but not actionable
+  //   error — operator attention required
+  string severity = 3;
+
+  // Optional resource this event is about. Empty for agent-wide events.
+  string resource_type = 4;
+  string resource_id = 5;
+
+  // Free-form human-readable summary. Panel surfaces this in dashboards.
+  string message = 6;
+
+  // Optional structured key-value context (sizes, counts, durations).
+  map<string, string> metadata = 7;
+
+  // Wall-clock time the condition was observed on the agent.
+  google.protobuf.Timestamp occurred_at = 8;
+}

@@ -1,0 +1,1069 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+import "google/protobuf/timestamp.proto";
+
+service ProvisioningService {
+  rpc SyncState(DesiredState) returns (SyncResult);
+  rpc ApplyChange(ChangeRequest) returns (ChangeResult);
+  rpc SyncStateStream(DesiredState) returns (stream ProvisioningEvent);
+
+  // ListResources enumerates every provisioned resource the agent
+  // currently believes it manages, drawn from its local desired-state
+  // cache. The panel uses this for periodic orphan reconciliation:
+  // compare against its own authoritative list and flag drift in
+  // either direction — resources the agent has but the panel does
+  // not (agent-side orphans) and resources the panel has but the
+  // agent does not (agent missed a sync). The RPC is cheap: state
+  // lives in-process in bbolt, no orchestrator work runs.
+  rpc ListResources(ListResourcesRequest) returns (ListResourcesResponse);
+
+  // GetResource returns the agent's full per-type detail for a
+  // single (tenant_id, resource_type, resource_id) triple. The
+  // panel's orphan-adoption flow calls it to learn the agent's
+  // actual document_root, engine, password_hash, etc. before
+  // inserting a matching panel-side row — without this round-trip
+  // the operator would have to type those fields by hand and any
+  // typo would silently diverge the panel's metadata from the
+  // agent's reality.
+  //
+  // Returns NOT_FOUND if the tenant doesn't exist, or if the tenant
+  // exists but doesn't carry a resource of that type+id. Unknown
+  // resource_type values return INVALID_ARGUMENT.
+  rpc GetResource(GetResourceRequest) returns (GetResourceResponse);
+
+  // SetFleetConfig pushes panel-owned, fleet-scoped settings to the
+  // agent. Today the only field is `acme_email`, but the message is
+  // a struct so additional fleet-level knobs (default rate caps,
+  // global block-lists, etc.) can be added without a new RPC.
+  //
+  // Semantics:
+  //   - Idempotent. The agent overwrites its locally persisted
+  //     copy on every call.
+  //   - Empty fields mean "fall back to local agent.yaml config".
+  //     This lets the panel turn off fleet-pushed values without
+  //     redeploying agents.
+  //   - The agent's ACME renewer reads from this store ahead of its
+  //     local config; when both differ, the fleet value wins.
+  //
+  // The panel calls this on settings save AND on a periodic
+  // reconciliation tick so an agent that bounced during a save
+  // catches up on its next push.
+  rpc SetFleetConfig(FleetConfigRequest) returns (FleetConfigResult);
+
+  // SetRuntimes overwrites the panel-managed runtime definition set
+  // on the agent. Each call is the authoritative panel view of every
+  // runtime the operator has CRUD'd through the admin SPA; defs not
+  // in the request are removed from /etc/phpanel/runtimes/operator/
+  // so a deletion in the UI propagates without a separate Delete
+  // RPC.
+  //
+  // The agent reads runtime YAMLs in three layers (last writer
+  // wins): builtin embedded defaults → on-disk SSH overrides at
+  // /etc/phpanel/runtimes/<name>.yaml → operator pushes at
+  // /etc/phpanel/runtimes/operator/<name>.yaml. SetRuntimes only
+  // touches the operator layer.
+  //
+  // Idempotent. The handler computes the file-system delta and
+  // replies with which YAMLs were written / removed so the panel
+  // can surface "applied X, removed Y" in the audit log.
+  rpc SetRuntimes(SetRuntimesRequest) returns (SetRuntimesResult);
+
+  // SetBackupConfig pushes the panel-managed backup configuration
+  // to the agent: restic repo URL + S3 endpoint / bucket / region /
+  // credentials + per-node restic encryption passphrase. The agent
+  // persists these in encrypted bbolt state and uses them for every
+  // subsequent BackupTenant / RestoreTenant / ForgetBackup call
+  // (Phase 2).
+  //
+  // Setting `enabled = false` (or sending an all-empty payload)
+  // disables backups. Empty config fields preserve the stored value
+  // so a re-enable doesn't force the operator to re-paste credentials,
+  // but the agent skips scheduled runs and refuses on-demand RPCs
+  // while disabled.
+  //
+  // Idempotent. Non-empty config fields replace stored values; empty
+  // config fields are treated as "unchanged". The enabled boolean is
+  // always authoritative. Phase 1 has no field-level clear RPC.
+  rpc SetBackupConfig(SetBackupConfigRequest) returns (SetBackupConfigResult);
+
+  // InitRepo runs `restic init` against the configured repo. Safe to
+  // call against an already-initialised repo: the agent inspects the
+  // repo first and returns success with already_initialised=true
+  // rather than re-initialising. Required before the first
+  // BackupTenant call against a fresh S3 prefix.
+  rpc InitRepo(InitRepoRequest) returns (InitRepoResult);
+
+  // BackupTenant runs one tenant snapshot end-to-end:
+  //   1. dump every tenant database (mysqldump / pg_dump) to a
+  //      per-tenant stage dir under /var/lib/phpanel/backup-stage/;
+  //   2. restic backup /home/<user> + the stage dir, tagging the
+  //      snapshot with tenant=<id> + retention=<class>;
+  //   3. wipe the stage dir;
+  //   4. return the snapshot id + bytes + sha256 of the stage
+  //      manifest so the panel catalog row can be marked complete.
+  //
+  // Failures at any step return a structured error with the step
+  // name so the panel can surface "dump failed" vs. "restic upload
+  // failed" without log scraping. Stage dir is wiped on failure
+  // too (defer-style cleanup).
+  rpc BackupTenant(BackupTenantRequest) returns (BackupTenantResult);
+
+  // RestoreTenant rolls one tenant back to a named snapshot:
+  //   1. suspend the tenant (panel pushed status=suspended before
+  //      the call; agent verifies via DesiredState);
+  //   2. wipe /home/<user> and reload it from the snapshot;
+  //   3. drop+recreate every tenant database from the dump files
+  //      restored alongside;
+  //   4. return success so the panel can flip status back to
+  //      active.
+  //
+  // Destructive — caller MUST have locked the tenant first via the
+  // suspended-status push. Returns FailedPrecondition if the
+  // tenant is still active when the call lands.
+  rpc RestoreTenant(RestoreTenantRequest) returns (RestoreTenantResult);
+
+  // ForgetBackup runs `restic forget <snapshot_id> --prune`. Used
+  // by the panel retention sweep when a catalog row ages past its
+  // class boundary. Prune reclaims unreferenced data immediately
+  // so storage cost tracks the catalog without a separate cron.
+  //
+  // Idempotent: forgetting a snapshot id that's already gone
+  // returns success with already_forgotten=true.
+  rpc ForgetBackup(ForgetBackupRequest) returns (ForgetBackupResult);
+
+  // ListBackupSnapshots returns every restic snapshot the agent's
+  // configured repository carries for the given tenant. The list
+  // is sourced from `restic snapshots --json` and filtered to the
+  // tenant via the `tenant=<id>` tag. Pagination is unnecessary
+  // for the panel's restore UX — restic's snapshot count per
+  // tenant tops out at a few hundred even on aggressive retention,
+  // and the panel renders them as a sortable list.
+  //
+  // The panel calls this to populate the granular-restore picker
+  // UI when an operator opens "Restore from backup" for a tenant.
+  // Returns FailedPrecondition when the backup runner is not
+  // configured. Unknown / missing tenants come back as an empty
+  // snapshot list, not an error — the panel UI surfaces "no
+  // snapshots" rather than a wire-level failure.
+  rpc ListBackupSnapshots(ListBackupSnapshotsRequest) returns (ListBackupSnapshotsResponse);
+
+  // BrowseBackupSnapshot returns the in-snapshot directory listing
+  // for `path` (empty path = snapshot root). Backed by
+  // `restic ls <snapshot> <path> --json`. The panel renders this as
+  // a tree-style file picker so the operator can pick exactly the
+  // subtrees to restore (one Maildir folder, one vCard collection,
+  // a single document_root subdir, etc.) without restoring the
+  // whole snapshot.
+  //
+  // Path is validated to reject `..` traversal segments before the
+  // restic shell-out — even though restic itself is robust, the
+  // agent treats the path as untrusted input and rejects malformed
+  // values at the boundary. Returns InvalidArgument on rejection.
+  rpc BrowseBackupSnapshot(BrowseBackupSnapshotRequest) returns (BrowseBackupSnapshotResponse);
+
+  // RestoreBackupPaths kicks off a granular restore of one or more
+  // in-snapshot paths and returns immediately with a job_id the
+  // panel polls for status. The actual restore runs in a controlled
+  // goroutine pool (configurable max concurrency, default 2) so a
+  // burst of operator-driven restores can't saturate the agent's
+  // CPU + S3 bandwidth.
+  //
+  // Two modes:
+  //   - RESTORE_MODE_STAGING — restored bytes land under
+  //     `/home/<tenant>/.restore-staging/<snapshot_id>/...` so the
+  //     operator can diff before promoting. Safe to run against
+  //     an active tenant; nothing live is mutated.
+  //   - RESTORE_MODE_OVERWRITE — restored bytes overwrite the live
+  //     tenant tree. Destructive. The agent rejects this with
+  //     FailedPrecondition when the tenant is not in `suspended`
+  //     desired-state — the operator must first push status
+  //     suspended via DesiredState, identical to the gate
+  //     RestoreTenant enforces.
+  //
+  // RestoreKind drives the post-restic-restore application step
+  // (e.g. vCard reimport into a fresh CardDAV collection, Maildir
+  // hot-link into the live mailbox). Phase 6 wires the staging
+  // path and the overwrite precondition; the per-kind apply steps
+  // land alongside the SPA picker UI.
+  rpc RestoreBackupPaths(RestoreBackupPathsRequest) returns (RestoreBackupPathsResponse);
+
+  // StreamBackupArchive streams a whole snapshot to the caller as a
+  // tar archive. The agent runs `restic dump --archive tar
+  // <snapshot_id> /` and forwards its stdout in chunks — nothing is
+  // staged on disk and the archive never lands in agent memory. Used
+  // by the panel's tenant self-service backup-download endpoint so a
+  // tenant can pull one of their own snapshots as a single tarball.
+  //
+  // The snapshot is verified to belong to `tenant_id` (same
+  // tag-scoped check the browse/restore RPCs enforce) before any
+  // bytes flow, so one tenant cannot download another's snapshot.
+  rpc StreamBackupArchive(StreamBackupArchiveRequest) returns (stream BackupArchiveChunk);
+
+  rpc SetApps(SetAppsRequest) returns (SetAppsResult);
+}
+
+message DesiredState {
+  string node_id = 1;
+  string hostname = 2;
+  repeated Tenant tenants = 3;
+  reserved 4;
+}
+
+message Tenant {
+  string id = 1;
+  string username = 2;
+  string status = 3;
+  ResourceLimits limits = 4;
+  repeated Domain domains = 5;
+  repeated Database databases = 6;
+  repeated EmailAccount emails = 7;
+  RuntimeConfig runtime = 8;
+  // Subdomains are carried as a flat list (not nested under a parent
+  // Domain) because the agent's provisioners treat each subdomain
+  // vhost independently and the panel's lifecycle events fire per
+  // subdomain. Nesting would force extra traversal code on both
+  // sides of every sync for no semantic gain.
+  repeated Subdomain subdomains = 9;
+  // Email forwarders likewise live alongside email accounts rather
+  // than under a parent Domain: postfix configures both from the
+  // same virtual-alias / mailbox maps and keying by the fully
+  // qualified source address is the primary-key identity the
+  // provisioner uses.
+  repeated EmailForwarder forwarders = 10;
+  // Cron jobs scheduled by the tenant (GL #42). The agent's cron
+  // provisioner truncates+rewrites /etc/cron.d/phpanel-<username>
+  // on every push; absence here means "tenant has no scheduled
+  // tasks", which clears the file rather than leaving stale jobs.
+  repeated CronJob cron_jobs = 11;
+  // Optional tenant spam-filter policy. Absence means the node's
+  // default rspamd actions.conf thresholds and subject prefix apply.
+  MailSpamPolicy spam_policy = 12;
+  // Additional tenant-created database users and their per-database
+  // grants. The legacy Database.username field remains the primary
+  // database owner/user for compatibility; entries here are separate
+  // credentials tenants manage after database creation.
+  repeated DatabaseUser database_users = 13;
+  // Effective whitelabel branding for this tenant, resolved on the
+  // panel side (reseller-or-owner cascade, capability-gated). The
+  // agent uses it to render the branded "account suspended"
+  // placeholder page. Absence means "render the generic page".
+  TenantBranding branding = 14;
+}
+
+// TenantBranding carries the panel-resolved whitelabel identity used to
+// render tenant-facing agent surfaces (currently the suspended-account
+// placeholder page). Every field is optional: the agent degrades to a
+// generic, unbranded page when a field — or the whole message — is
+// absent.
+message TenantBranding {
+  string brand_name = 1;
+  string logo_url = 2;
+  string primary_color = 3;
+  string contact_email = 4;
+  string contact_url = 5;
+}
+
+message ResourceLimits {
+  uint64 cpu_quota_us = 1;
+  uint64 cpu_period_us = 2;
+  uint64 memory_max_bytes = 3;
+  uint64 io_read_bps = 4;
+  uint64 io_write_bps = 5;
+  uint32 pids_max = 6;
+  uint64 disk_quota_bytes = 7;
+  // Per-connection egress cap in KB/s, applied via nginx's
+  // limit_rate directive. Zero = no cap. Sourced from the plan's
+  // bandwidth_mb (MB/month → steady-state KB/s on the panel side).
+  uint32 bandwidth_kbps = 8;
+  // Per-authenticated-user outbound mail cap in messages per hour.
+  // Zero means the node's default rspamd rate limit applies.
+  uint32 outbound_mail_per_hour = 9;
+  // Per-tenant Redis cache ceiling in bytes. Zero = Redis not
+  // available to this tenant (the app-install gate denies it).
+  // Enforced by the agent's redis usage reporter via prefix-scoped
+  // eviction of the tenant's own ph_<tag>_* keys.
+  uint64 redis_max_memory_bytes = 10;
+
+  // Per-tenant inode quota, enforced via setquota's inode soft/hard
+  // columns on VFS (ext4/xfs) home bases. Zero = unlimited (the
+  // setquota inode columns stay 0). ZFS has no inode quota, so the
+  // ZFS backend ignores these. Sourced from plan.inodes_soft /
+  // plan.inodes_hard.
+  uint64 inodes_soft = 11;
+  uint64 inodes_hard = 12;
+
+  // Per-tenant IOPS caps, applied to the tenant cgroup's io.max
+  // riops=/wiops= keys symmetrically from the plan's single
+  // iops_limit. Zero = unlimited; the agent OMITS the key entirely
+  // (cgroup v2 treats a missing key as "max" — writing riops=0 would
+  // block all IO). Sourced from plan.iops_limit.
+  uint64 io_read_iops = 13;
+  uint64 io_write_iops = 14;
+
+  // Per-tenant php-fpm pm.max_children ceiling. Zero keeps the
+  // built-in default (10). Sourced from plan.max_entry_procs.
+  uint32 max_entry_procs = 15;
+}
+
+enum MailSpamFilterMode {
+  MAIL_SPAM_FILTER_MODE_UNSPECIFIED = 0;
+  MAIL_SPAM_FILTER_MODE_STANDARD = 1;
+  MAIL_SPAM_FILTER_MODE_STRICT = 2;
+  MAIL_SPAM_FILTER_MODE_RELAXED = 3;
+}
+
+message MailSpamPolicy {
+  MailSpamFilterMode mode = 1;
+  // Prefix used when rspamd rewrites the subject for this tenant's
+  // inbound mail. The agent appends the original subject pattern.
+  string subject_prefix = 2;
+  // Sender addresses or domains this tenant always trusts. Allowlisted
+  // senders bypass every spam action; matched case-insensitively, a
+  // bare domain matches any sender at that domain.
+  repeated string allowlist = 3;
+  // Sender addresses or domains this tenant rejects outright.
+  repeated string blocklist = 4;
+  // Optional override for the flag-as-spam score threshold. 0 leaves
+  // the mode's default thresholds untouched.
+  double score_threshold = 5;
+}
+
+message Domain {
+  string name = 1;
+  string document_root = 2;
+  bool ssl_enabled = 3;
+  SSLConfig ssl = 4;
+  repeated string aliases = 5;
+  repeated DNSRecord dns_records = 6;
+  MailRouting mail_routing = 7;
+  repeated HTTPRedirect redirects = 8;
+  repeated ProtectedDirectory protected_directories = 9;
+  repeated CustomErrorPage error_pages = 10;
+  // MTA-STS (RFC 8461) policy mode for this domain's mail:
+  // "none" (default/off), "testing", or "enforce". Drives the policy
+  // file the agent serves at mta-sts.<domain>/.well-known/mta-sts.txt.
+  string mta_sts_mode = 11;
+  // Per-domain hotlink (referer) protection. Nil or disabled leaves
+  // assets openly embeddable. Tenant-scoped, application-layer only.
+  HotlinkProtection hotlink_protection = 12;
+  // Per-domain IP allow/deny rules rendered as nginx access directives
+  // in the server block. Tenant-scoped application-layer access control,
+  // distinct from CSM's host-wide nftables blocking.
+  repeated IPAccessRule ip_access_rules = 13;
+  // Whole-site directory-listing (autoindex) control: "default" (leave
+  // nginx default = off), "enabled" (autoindex on), "disabled"
+  // (autoindex off explicitly). Empty is treated as "default".
+  string directory_index_mode = 14;
+  // Per-directory directory-listing overrides for path prefixes, applied
+  // on top of directory_index_mode. The longest matching path wins
+  // (nginx longest-prefix location semantics).
+  repeated DirectoryIndexRule directory_index_rules = 15;
+  // Per-domain PHP version override (MultiPHP). Empty inherits
+  // Tenant.runtime.version. Only meaningful when Tenant.runtime.runtime
+  // is "php"; ignored for other runtime families. Subdomains follow
+  // their parent domain (longest suffix match on the FQDN).
+  string php_version = 16;
+  // Per-domain WAF mode: "" or "off" (no WAF), "on" (ModSecurity
+  // blocking), "detect" (DetectionOnly, log without blocking).
+  // Subdomains follow their parent domain (longest suffix match on
+  // the FQDN). Enabling requires the node's nginx ModSecurity module;
+  // provisioning fails closed when it is missing.
+  string waf_mode = 17;
+  // SOA MNAME (primary nameserver hostname) for this domain's zone,
+  // usually the panel's first published nameserver. Empty keeps the
+  // current MNAME (the zone name for new zones). Applied only to
+  // agent-managed SOAs on primary zones; secondaries receive the SOA
+  // by transfer.
+  string soa_mname = 18;
+}
+
+message HotlinkProtection {
+  // When false the agent renders no referer gate (assets stay open).
+  bool enabled = 1;
+  // Extra referer hostnames allowed to embed protected assets, on top
+  // of the domain and its aliases (always allowed via nginx
+  // server_names). e.g. "cdn.example.com". The agent validates each.
+  repeated string allowed_hosts = 2;
+  // Lowercase file extensions (no leading dot) the gate applies to:
+  // "jpg", "png", "gif", "mp4". Empty disables the gate even when
+  // enabled is true (nothing to protect).
+  repeated string protected_extensions = 3;
+  // When true, requests with no Referer header are allowed (direct
+  // hits, bookmarks). cPanel's "Allow direct requests".
+  bool allow_empty_referer = 4;
+  // Optional absolute http(s) URL blocked requests redirect to.
+  // Empty returns 403.
+  string redirect_url = 5;
+}
+
+message IPAccessRule {
+  // IPv4/IPv6 address or CIDR. The agent validates again before
+  // rendering an allow/deny directive.
+  string cidr = 1;
+  // "allow" or "deny". Rules render in order; nginx applies the first
+  // match (ngx_http_access_module semantics).
+  string action = 2;
+}
+
+message DirectoryIndexRule {
+  // Absolute document-root-relative path prefix the override applies to,
+  // e.g. "/downloads". The agent normalises and validates it (no "..",
+  // must stay within the document root) before rendering a location.
+  string path = 1;
+  // "enabled" renders autoindex on for the subtree (file listing shown,
+  // front-controller fallback suppressed); "disabled" renders autoindex
+  // off (listing hidden even when the whole site has it enabled).
+  string mode = 2;
+}
+
+enum MailRouting {
+  MAIL_ROUTING_UNSPECIFIED = 0;
+  MAIL_ROUTING_LOCAL = 1;
+  MAIL_ROUTING_REMOTE = 2;
+}
+
+message SSLConfig {
+  bool acme = 1;
+  bytes custom_cert = 2;
+  bytes custom_key = 3;
+}
+
+message DNSRecord {
+  string name = 1;
+  string type = 2;
+  string data = 3;
+  uint32 ttl = 4;
+}
+
+message HTTPRedirect {
+  // Path on this domain that should redirect. "/" with
+  // preserve_path=true is a whole-domain redirect.
+  string source_path = 1;
+  // Absolute http(s) target URL. The agent validates this before
+  // rendering nginx config.
+  string target_url = 2;
+  // 301/302/307/308. Zero defaults to 301.
+  uint32 status_code = 3;
+  // When true nginx appends the original request URI to target_url.
+  // When false only the exact source_path redirects.
+  bool preserve_path = 4;
+}
+
+message ProtectedDirectory {
+  // Path under the domain document root. "/" protects the whole
+  // document root. The agent validates this again before rendering
+  // nginx config or htpasswd material.
+  string path = 1;
+  string realm = 2;
+  repeated ProtectedDirectoryUser users = 3;
+}
+
+message ProtectedDirectoryUser {
+  string username = 1;
+  // htpasswd-compatible hash. The panel never sends plaintext
+  // passwords to the agent.
+  string password_hash = 2;
+}
+
+message CustomErrorPage {
+  // HTTP status the page replaces. The panel constrains this to
+  // 403, 404 or 500; the agent validates it again before rendering.
+  uint32 status_code = 1;
+  // Raw HTML body served for that status. The agent writes it into
+  // an internal error-page directory and points nginx error_page at
+  // it. Empty content clears the override.
+  string content = 2;
+}
+
+message Database {
+  string name = 1;
+  string engine = 2;
+  string username = 3;
+  string password = 4;
+}
+
+message DatabaseGrant {
+  string database_name = 1;
+  repeated string privileges = 2;
+}
+
+message DatabaseUser {
+  string username = 1;
+  string engine = 2;
+  string password = 3;
+  repeated DatabaseGrant grants = 4;
+}
+
+message EmailAccount {
+  string address = 1;
+  string password_hash = 2;
+  uint64 quota_bytes = 3;
+  // When enabled, the mail provisioner renders a Dovecot Sieve
+  // vacation script for this mailbox. Subject/body are required by
+  // the panel when enabled; empty values disable the managed script.
+  bool autoresponder_enabled = 4;
+  string autoresponder_subject = 5;
+  string autoresponder_body = 6;
+  repeated MailFilter filters = 7;
+  // Each flag withdraws one part of the mailbox's service; clearing it
+  // restores that part. All false is a mailbox in full service.
+  // login_suspended refuses IMAP, POP3, DAV and SMTP sending for the
+  // mailbox's own login and ends its open sessions. Mail still arrives.
+  bool login_suspended = 8;
+  // incoming_suspended refuses mail to the address at SMTP with a
+  // permanent error, and forwarders stop delivering into the mailbox.
+  // Stored mail is untouched.
+  bool incoming_suspended = 9;
+  // outgoing_suspended refuses SMTP sending for the mailbox's login, stops
+  // other logins from sending as the address, and pauses its
+  // autoresponder and redirect filters.
+  bool outgoing_suspended = 10;
+}
+
+message MailFilter {
+  string id = 1;
+  string name = 2;
+  bool enabled = 3;
+  string field = 4;
+  string operator = 5;
+  string value = 6;
+  string action = 7;
+  string destination = 8;
+}
+
+// Subdomain is a web-facing vhost that shares a parent domain's zone
+// but has its own document root. The fully-qualified name is carried
+// as one string so the agent does not reassemble it from
+// (prefix, parent) — that split is structural on the panel side and
+// not relevant to the vhost machinery here.
+message Subdomain {
+  // Fully-qualified name, e.g. "blog.example.com".
+  string name = 1;
+  string document_root = 2;
+  bool ssl_enabled = 3;
+  SSLConfig ssl = 4;
+}
+
+// EmailForwarder maps one source address to a destination. Both are
+// full RFC-style addresses; the provisioner renders them into
+// postfix's virtual_alias_maps.
+message EmailForwarder {
+  // Source address that receives mail, e.g. "alice@example.com".
+  string source = 1;
+  // Destination address where mail is forwarded, e.g.
+  // "bob@elsewhere.com".
+  string destination = 2;
+}
+
+// CronJob is one tenant-scheduled recurring task. The agent's cron
+// provisioner renders all enabled jobs into a single
+// /etc/cron.d/phpanel-<username> file owned by root and run as the
+// tenant user.
+message CronJob {
+  string id = 1;
+  // 5-field cron expression or @-shortcut (@hourly, @daily, ...).
+  string schedule = 2;
+  // Shell command to run. Rendered verbatim; quoting is the
+  // tenant's responsibility.
+  string command = 3;
+  string comment = 4;
+  bool enabled = 5;
+}
+
+message RuntimeConfig {
+  string runtime = 1;
+  string version = 2;
+  string entrypoint = 3;
+  map<string, string> env = 4;
+  map<string, string> settings = 5;
+}
+
+message ProvisioningEvent {
+  string provisioner = 1;
+  string action = 2;
+  string tenant_id = 3;
+  bool success = 4;
+  string message = 5;
+  google.protobuf.Timestamp timestamp = 6;
+}
+
+message SyncResult {
+  bool success = 1;
+  repeated ProvisionerResult results = 2;
+  google.protobuf.Timestamp timestamp = 3;
+}
+
+message ProvisionerResult {
+  string name = 1;
+  bool success = 2;
+  int32 changed = 3;
+  repeated string errors = 4;
+}
+
+message ChangeRequest {
+  string tenant_id = 1;
+  ChangeType type = 2;
+  oneof change {
+    Tenant tenant = 3;
+    Domain domain = 4;
+    Database database = 5;
+    EmailAccount email = 6;
+    Subdomain subdomain = 8;
+    EmailForwarder forwarder = 9;
+    CronJob cron_job = 10;
+    DatabaseUser database_user = 11;
+  }
+
+  // operation_id is the panel-generated UUID that identifies this
+  // specific user-initiated change. It enables safe retries: if the
+  // panel re-issues the same ApplyChange after an RPC timeout, the
+  // agent returns the cached response from the first attempt instead
+  // of re-executing the change.
+  //
+  // When empty, the agent falls back to non-idempotent behaviour
+  // (every call executes). This preserves backwards compatibility
+  // with older panels that do not yet populate the field.
+  //
+  // The panel is responsible for:
+  //   - Generating a fresh UUID per user-initiated operation.
+  //   - Reusing the same UUID for every retry of that operation.
+  //   - Never reusing a UUID across semantically different operations.
+  //
+  // The agent caches the ChangeResult per operation_id for the TTL
+  // configured in state.idempotency_ttl (default 24h). After that the
+  // entry is evicted and a new call with the same ID executes fresh.
+  string operation_id = 7;
+}
+
+message ChangeResult {
+  bool success = 1;
+  string message = 2;
+}
+
+enum ChangeType {
+  CREATE = 0;
+  UPDATE = 1;
+  DELETE = 2;
+}
+
+// ListResourcesRequest is currently empty. Node identity is already
+// carried by the mTLS connection (the agent is the node), so there
+// is nothing for the panel to address beyond the connection itself.
+// Kept as a named message so future pagination or type-filter fields
+// can be added without a breaking signature change.
+message ListResourcesRequest {}
+
+// ListResourcesResponse is a flat enumeration of every resource the
+// agent's local desired state contains, across all tenants and all
+// supported types. Ordering is stable (tenant by tenant_id, then
+// resource_type, then resource_id) so callers can diff against
+// sorted panel-side lists without re-sorting.
+message ListResourcesResponse {
+  repeated ResourceRef resources = 1;
+}
+
+// GetResourceRequest identifies a single resource by the same
+// (tenant_id, resource_type, resource_id) triple ResourceRef carries.
+message GetResourceRequest {
+  string tenant_id = 1;
+  string resource_type = 2;
+  string resource_id = 3;
+}
+
+// GetResourceResponse wraps one of the per-type messages from the
+// DesiredState shape. The oneof mirrors ChangeRequest's so callers
+// can pattern-match on the same branches. Empty oneof is invalid —
+// the agent returns a gRPC status (NOT_FOUND / INVALID_ARGUMENT)
+// instead of a response with no resource set.
+message GetResourceResponse {
+  oneof resource {
+    Tenant tenant = 1;
+    Domain domain = 2;
+    Database database = 3;
+    EmailAccount email = 4;
+    Subdomain subdomain = 5;
+    EmailForwarder forwarder = 6;
+    CronJob cron_job = 7;
+    DatabaseUser database_user = 8;
+  }
+}
+
+// FleetConfigRequest carries panel-owned settings that apply to the
+// whole agent rather than a particular tenant. Fields are individually
+// optional; an empty string means "no fleet override, use agent.yaml".
+message FleetConfigRequest {
+  // ACME registration email. The renewer uses this as the contact
+  // address on the lego account; if empty, the agent's local
+  // ssl.acme.email is used. Changing this value requires the agent
+  // to rebuild its ACME account, which lego does lazily on the next
+  // issuance — operators rotating the email should expect the next
+  // renewal to register a fresh account.
+  string acme_email = 1;
+
+  // Pinned agent version (e.g. "0.8.2"). The agent's update
+  // reconciler reads this on every tick: when it differs from the
+  // running build's version, the agent invokes the platform's
+  // package manager (apt-get install phpanel-agent=<version> on
+  // Debian/Ubuntu, dnf install on AlmaLinux) to install the
+  // pinned version. Empty disables version reconciliation; the
+  // agent stays on whatever version was installed manually.
+  //
+  // The panel decides which version to pin from
+  // mirrors.pidginhost.com/phpanel/{apt,rpm}/<channel>/versions.json; the
+  // agent has no opinion about "latest" — it does what it's
+  // pinned to.
+  string agent_target_version = 2;
+
+  // Channel selector — "stable" or "beta". The agent's local
+  // sources.list / yum.repos.d points at one channel; this field
+  // is mostly informational on the agent side (the source list
+  // gates what's installable) but the panel uses it to pick which
+  // versions.json to read.
+  string agent_update_channel = 3;
+}
+
+// FleetConfigResult acknowledges a SetFleetConfig push. Failure to
+// persist surfaces as a gRPC Internal error; this message only ever
+// reports success today, but is named so the field set can grow if
+// the agent later needs to report which fields it accepted vs.
+// ignored.
+message FleetConfigResult {
+  bool success = 1;
+  string message = 2;
+}
+
+// RuntimeDef mirrors the per-runtime YAML the agent's runtime
+// registry consumes from /etc/phpanel/runtimes/. Field names match
+// the YAML keys so the agent's SetRuntimes handler can marshal
+// one-to-one without a translation layer.
+message RuntimeDef {
+  // name is the runtime family (e.g. "php", "python", "node",
+  // "static"). Multiple versions of the same family share a name —
+  // the agent merges them into a single registry entry.
+  string name = 1;
+  // version is the registry id (e.g. "8.4", "3.12", "20"). Forms
+  // the (name, version) primary key the panel UI exposes.
+  string version = 2;
+  // binary is the absolute path to the runtime executable inside
+  // the tenant's nsjail mount tree (e.g. /usr/sbin/php-fpm8.4).
+  string binary = 3;
+  // args carry the per-tenant launch arguments. Templated against
+  // the tenant context — `{{.FpmConfigPath}}`, `{{.Username}}`,
+  // etc. Same template variables the on-disk YAML uses.
+  repeated string args = 4;
+  // socket_type: "unix" or "none". "unix" produces a per-tenant
+  // /run/phpanel/<user>.sock; "none" means stdio / no socket
+  // (static runtime).
+  string socket_type = 5;
+  string socket_path = 6;
+  // packages carries per-distro apt/dnf install lists. Map key is
+  // the distro id ("debian", "rhel"); value is the package set.
+  map<string, RuntimePackages> packages = 7;
+  string config_template = 8;
+  string nsjail_profile = 9;
+  // env is a flat key/value override layer applied on top of the
+  // runtime's per-tenant env at spawn time.
+  map<string, string> env = 10;
+  RuntimeHealthCheck health_check = 11;
+  // scope (Phase B): node label set this def applies to. Empty
+  // means fleet-wide. Non-empty means push only to nodes whose
+  // labels intersect this list. Phase A senders leave this empty.
+  repeated string scope = 12;
+}
+
+message RuntimePackages {
+  repeated string packages = 1;
+}
+
+message RuntimeHealthCheck {
+  string type = 1;    // "socket_connect" / "process_alive" / etc.
+  string timeout = 2; // duration string ("5s")
+  string path = 3;    // for HTTP-style probes
+}
+
+// SetRuntimesRequest is the authoritative panel-managed runtime
+// list for the agent. The handler reconciles
+// /etc/phpanel/runtimes/operator/ against `runtimes` — writes each
+// def in the request, removes any operator-layer YAML whose
+// (name, version) is no longer in the request.
+message SetRuntimesRequest {
+  repeated RuntimeDef runtimes = 1;
+}
+
+message SetRuntimesResult {
+  bool success = 1;
+  // written lists files the agent created or overwrote. Empty
+  // when the request matched on-disk state.
+  repeated string written = 2;
+  // removed lists files the agent deleted because their
+  // (name, version) no longer appears in the request.
+  repeated string removed = 3;
+  string message = 4;
+}
+
+// ResourceRef is the minimal identifying triple for a provisioned
+// resource. Matches the identifying fields in ChangeRequest so
+// orphan reconciliation can turn a diff entry directly into a
+// delete-side ApplyChange if the panel decides to clean it up.
+message ResourceRef {
+  // Tenant scope the resource belongs to. Always populated, including
+  // on resource_type="tenant" rows (where it equals resource_id).
+  // Making this consistent rather than "empty for tenant rows" keeps
+  // sort order natural — all entries in a tenant's scope group
+  // together — and removes a special case callers must remember.
+  string tenant_id = 1;
+
+  // Machine-readable type: "tenant", "domain", "database", "email",
+  // "subdomain", "email_forwarder". New types are permitted;
+  // unknown-to-panel types should be surfaced in the admin UI as
+  // "unrecognised" rather than discarded.
+  string resource_type = 2;
+
+  // Stable identifier within the type's namespace:
+  //   tenant          → tenant id (equal to tenant_id)
+  //   domain          → domain name (FQDN)
+  //   database        → database name
+  //   email           → email address
+  //   subdomain       → fully-qualified subdomain name (FQDN)
+  //   email_forwarder → source address
+  string resource_id = 3;
+}
+
+// SetBackupConfigRequest carries the panel-managed backup
+// configuration for one agent node. Credentials and the restic
+// passphrase are sent in plaintext over mTLS-encrypted gRPC; the
+// agent re-encrypts them at rest in its bbolt state.
+message SetBackupConfigRequest {
+  // enabled toggles whether the agent honours scheduled or
+  // on-demand backup RPCs. False = backups effectively off; the
+  // agent retains stored config values so re-enabling later is a
+  // single boolean flip once a full config has been pushed.
+  bool enabled = 1;
+
+  // S3 endpoint URL, e.g. "https://s3.wasabisys.com" or
+  // "https://nyc3.digitaloceanspaces.com". restic uses this
+  // alongside repo_url to construct the upstream connection.
+  string s3_endpoint = 2;
+
+  // S3 bucket name. Carried separately from repo_url so the agent
+  // can verify connectivity to the bucket (HEAD /bucket) before a
+  // backup run, surfacing credential errors before the first
+  // restic process spawns.
+  string s3_bucket = 3;
+
+  // S3 region. Several non-AWS S3-compatible providers require it
+  // even when the endpoint already encodes the region; restic /
+  // aws-sdk-go reads it from AWS_DEFAULT_REGION at exec time.
+  string s3_region = 4;
+
+  // S3 IAM access key. Carried plaintext on the wire (mTLS),
+  // encrypted at rest on both panel (AES-256-GCM) and agent
+  // (bbolt-level encryption).
+  string s3_access_key = 5;
+  string s3_secret_key = 6;
+
+  // restic repo URL such as
+  // "s3:s3.amazonaws.com/bucket-name/<node-id>". The agent does
+  // not synthesise this from s3_endpoint+bucket; the panel passes
+  // a fully-qualified value so the operator can override layout
+  // (path vs. virtual-hosted, custom prefix) without an agent
+  // change.
+  string repo_url = 7;
+
+  // restic repository encryption passphrase. Generated per-node
+  // by the panel at first config write; never displayed to the
+  // operator. Required when enabled = true.
+  string repo_passphrase = 8;
+}
+
+message SetBackupConfigResult {
+  bool success = 1;
+  string message = 2;
+}
+
+message InitRepoRequest {}
+
+message InitRepoResult {
+  bool success = 1;
+  // already_initialised true when the agent skipped `restic init`
+  // because the repo metadata header already existed.
+  bool already_initialised = 2;
+  string message = 3;
+}
+
+message BackupTenantRequest {
+  // Tenant whose /home/<user> + DBs are bundled into one snapshot.
+  string tenant_id = 1;
+  // Posix username; agent already knows it from DesiredState but
+  // accepting it here lets the panel side construct a stage path
+  // identical to the agent's without an extra round-trip.
+  string username = 2;
+  // retention_class lands in the restic snapshot tag set
+  // (`retention=<class>`) AND is echoed back so the panel writes
+  // the same value into the catalog row.
+  string retention_class = 3;
+  // catalog_id is the panel's pending-row UUID; the agent echoes
+  // it in BackupTenantResult so the panel callback updates the
+  // exact row it pre-inserted (no risk of the panel guessing
+  // which row to mark when two runs land out-of-order).
+  string catalog_id = 4;
+}
+
+message BackupTenantResult {
+  bool success = 1;
+  // restic snapshot id (8 lowercase hex chars in restic's format,
+  // sometimes longer for the full id; agent returns whatever
+  // restic prints).
+  string snapshot_id = 2;
+  int64 bytes = 3;
+  // sha256 of the per-snapshot stage manifest (a JSON file the
+  // agent assembles describing each DB dump's filename + size +
+  // sha so a future restore can verify before reload).
+  string sha256 = 4;
+  // catalog_id from the request, echoed for the panel callback.
+  string catalog_id = 5;
+  string message = 6;
+  // step that failed, populated only on success=false. Values:
+  // "dump", "restic_backup", "stage_cleanup". Lets the panel
+  // surface root cause without log scraping.
+  string failed_step = 7;
+}
+
+message RestoreTenantRequest {
+  string tenant_id = 1;
+  string username = 2;
+  // restic snapshot id to restore from.
+  string snapshot_id = 3;
+}
+
+message RestoreTenantResult {
+  bool success = 1;
+  string message = 2;
+  // step that failed on success=false. Values: "verify_suspended",
+  // "restic_restore", "db_reload".
+  string failed_step = 3;
+}
+
+message ForgetBackupRequest {
+  // snapshot_id is the restic id from a prior BackupTenant.
+  string snapshot_id = 1;
+}
+
+message ForgetBackupResult {
+  bool success = 1;
+  // already_forgotten true when the snapshot id wasn't found in
+  // the repo (idempotent retry path).
+  bool already_forgotten = 2;
+  string message = 3;
+}
+
+// ListBackupSnapshotsRequest scopes the listing to one tenant.
+// The agent filters by the `tenant=<id>` restic tag rather than
+// trusting the caller to pre-filter; restic's snapshot list is the
+// authoritative inventory.
+message ListBackupSnapshotsRequest {
+  string tenant_id = 1;
+}
+
+message ListBackupSnapshotsResponse {
+  repeated BackupSnapshot snapshots = 1;
+}
+
+// BackupSnapshot mirrors the subset of restic's snapshot record
+// the panel UI needs to render the picker. ID is restic's short
+// snapshot id (8 hex chars); the agent does not synthesise it.
+message BackupSnapshot {
+  string id = 1;
+  google.protobuf.Timestamp time = 2;
+  string host = 3;
+  repeated string tags = 4;
+}
+
+// BrowseBackupSnapshotRequest asks the agent to list `path` inside
+// `snapshot_id` for `tenant_id`. Empty path = snapshot root. The
+// agent rejects `..` segments at the boundary to keep restic from
+// being asked to traverse upward.
+message BrowseBackupSnapshotRequest {
+  string tenant_id = 1;
+  string snapshot_id = 2;
+  string path = 3;
+}
+
+message BrowseBackupSnapshotResponse {
+  repeated BackupEntry entries = 1;
+}
+
+// BackupEntry is one filesystem node inside a snapshot. Size is
+// zero for directories; mtime is the on-disk modification time
+// restic recorded at backup time (not the snapshot's own ctime).
+message BackupEntry {
+  string path = 1;
+  int64 size = 2;
+  google.protobuf.Timestamp mtime = 3;
+  bool is_dir = 4;
+}
+
+// RestoreKind drives the post-restore application step. Phase 6
+// wires the staging-vs-overwrite plumbing; the per-kind apply
+// steps (vCard reimport, Maildir hot-link, etc.) hang off this
+// enum so a single RPC surface serves every restore flavour.
+enum RestoreKind {
+  RESTORE_KIND_UNSPECIFIED = 0;
+  RESTORE_KIND_MAILDIR_FOLDER = 1;
+  RESTORE_KIND_VCARD = 2;
+  RESTORE_KIND_CALENDAR = 3;
+  RESTORE_KIND_DATABASE = 4;
+  RESTORE_KIND_SITE_FILES = 5;
+}
+
+// RestoreMode picks between safe staging and destructive overwrite.
+// STAGING is always safe; OVERWRITE is gated on the tenant being
+// in `suspended` desired-state (cross-checked against the agent's
+// state store before any restic invocation).
+enum RestoreMode {
+  RESTORE_MODE_UNSPECIFIED = 0;
+  RESTORE_MODE_STAGING = 1;
+  RESTORE_MODE_OVERWRITE = 2;
+}
+
+// RestoreBackupPathsRequest carries the granular restore selection.
+// `paths` are in-snapshot absolute paths the operator picked in the
+// SPA file-picker; the agent validates each one is non-empty and
+// free of `..` segments before kicking restic.
+message RestoreBackupPathsRequest {
+  string tenant_id = 1;
+  string snapshot_id = 2;
+  repeated string paths = 3;
+  RestoreKind restore_kind = 4;
+  RestoreMode mode = 5;
+}
+
+// RestoreBackupPathsResponse hands back the in-memory job id so the
+// panel can poll status. The job runs asynchronously in a goroutine
+// pool — the RPC returns as soon as the job is queued.
+message RestoreBackupPathsResponse {
+  string job_id = 1;
+}
+
+// StreamBackupArchiveRequest identifies the snapshot to stream. The
+// agent scopes the snapshot to `tenant_id` before dumping so the
+// caller cannot download a snapshot that isn't the tenant's own.
+message StreamBackupArchiveRequest {
+  string tenant_id = 1;
+  string snapshot_id = 2;
+}
+
+// BackupArchiveChunk is one frame of the tar stream produced by
+// `restic dump --archive tar`. Chunks are emitted in order; the
+// concatenation of every chunk's data is the complete tar archive.
+message BackupArchiveChunk {
+  bytes data = 1;
+}
+
+message SetAppsRequest { repeated AppManifest apps = 1; }
+message AppManifest { string slug = 1; string version = 2; string manifest_json = 3; }
+message SetAppsResult { bool success = 1; string message = 2; repeated string written = 3; repeated string removed = 4; }

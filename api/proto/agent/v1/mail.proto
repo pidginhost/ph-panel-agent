@@ -1,0 +1,170 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+// MailService exposes mail-stack metadata the panel needs to wire
+// receiver-visible surfaces — DNS records, primarily DKIM since
+// the agent owns the private key. The panel calls this AFTER an
+// EmailAccount has been pushed to the tenant; the agent's mail
+// provisioner generates the DKIM key on the first mailbox per
+// domain, so reading it before that returns has=false.
+service MailService {
+  rpc GetMailDNS(GetMailDNSRequest) returns (GetMailDNSResponse);
+  rpc ManageMailQueue(ManageMailQueueRequest) returns (MailActionResult);
+  rpc LearnQueuedMessage(LearnQueuedMessageRequest) returns (MailActionResult);
+  rpc ExportMailbox(ExportMailboxRequest) returns (stream MailboxArchiveChunk);
+  rpc ImportMailbox(stream ImportMailboxRequest) returns (MailboxImportResponse);
+  rpc GetMailboxUsage(GetMailboxUsageRequest) returns (MailboxUsageResponse);
+  rpc CleanupMailbox(CleanupMailboxRequest) returns (MailboxCleanupResponse);
+}
+
+message GetMailDNSRequest {
+  // domain is the fully qualified domain the lookup targets.
+  // Trailing dot is optional; the agent normalises.
+  string domain = 1;
+}
+
+message GetMailDNSResponse {
+  // dkim_record is empty when no key has been generated for the
+  // domain yet (e.g. the panel raced the agent's mail provisioner).
+  // Callers should retry after the EmailAccount push has settled.
+  DKIMRecord dkim_record = 1;
+
+  // mail_host is the hostname the panel should target for the
+  // domain's MX record. Pulled from the agent's hostname so a
+  // multi-node fleet ends up with one MX per node.
+  string mail_host = 2;
+
+  // mail_ipv4 / mail_ipv6 are the agent's externally-reachable IPs
+  // — the addresses receiving MTAs will see in the SMTP HELO and
+  // that the panel embeds in SPF (`ip4:...` / `ip6:...`) and in
+  // the per-domain `mail.<domain>` A/AAAA record. Empty when the
+  // agent can't determine a global IP (e.g. NAT'd dev box) — the
+  // panel falls back to the panel-known node.public_ipv4 in that
+  // case.
+  string mail_ipv4 = 3;
+  string mail_ipv6 = 4;
+}
+
+message DKIMRecord {
+  // selector is the per-host DKIM selector tag. The published TXT
+  // record lives at <selector>._domainkey.<domain>.
+  string selector = 1;
+
+  // value is the full TXT record value
+  // ("v=DKIM1; k=rsa; p=…"). DNS engines truncate at 255 bytes
+  // per chunk; receivers reassemble. Callers must NOT split it
+  // here — the DNS provisioner handles chunking.
+  string value = 2;
+
+  // present mirrors the existence check on the private key file.
+  // false means the agent has not generated a key yet for this
+  // domain; selector and value are empty in that case.
+  bool present = 3;
+}
+
+enum MailQueueAction {
+  MAIL_QUEUE_ACTION_UNSPECIFIED = 0;
+  MAIL_QUEUE_ACTION_HOLD = 1;
+  MAIL_QUEUE_ACTION_RELEASE = 2;
+  MAIL_QUEUE_ACTION_DELETE = 3;
+  MAIL_QUEUE_ACTION_REQUEUE = 4;
+}
+
+message ManageMailQueueRequest {
+  // queue_id is a single Postfix queue ID. Bulk selectors such as ALL
+  // are intentionally not represented here; panel callers must target
+  // one reviewed message at a time.
+  string queue_id = 1;
+  MailQueueAction action = 2;
+}
+
+enum RspamdLearnClass {
+  RSPAMD_LEARN_CLASS_UNSPECIFIED = 0;
+  RSPAMD_LEARN_CLASS_SPAM = 1;
+  RSPAMD_LEARN_CLASS_HAM = 2;
+}
+
+message LearnQueuedMessageRequest {
+  // queue_id is a single Postfix queue ID whose full message content is
+  // read with postcat and passed to rspamc learn_spam / learn_ham.
+  string queue_id = 1;
+  RspamdLearnClass learn_class = 2;
+}
+
+message MailActionResult {
+  bool success = 1;
+  string message = 2;
+  string stdout = 3;
+  string stderr = 4;
+}
+
+message ExportMailboxRequest {
+  string address = 1;
+}
+
+message MailboxArchiveChunk {
+  bytes data = 1;
+}
+
+message ImportMailboxMetadata {
+  string address = 1;
+  string filename = 2;
+}
+
+message ImportMailboxRequest {
+  oneof payload {
+    ImportMailboxMetadata metadata = 1;
+    bytes data = 2;
+  }
+}
+
+message MailboxImportResponse {
+  bool success = 1;
+  string message = 2;
+  int64 bytes_imported = 3;
+}
+
+message GetMailboxUsageRequest {
+  string address = 1;
+}
+
+message MailboxFolderUsage {
+  string folder = 1;
+  string display_name = 2;
+  uint64 bytes = 3;
+  uint64 messages = 4;
+}
+
+message MailboxUsageResponse {
+  string address = 1;
+  uint64 total_bytes = 2;
+  uint64 total_messages = 3;
+  repeated MailboxFolderUsage folders = 4;
+}
+
+enum MailboxCleanupAction {
+  MAILBOX_CLEANUP_ACTION_UNSPECIFIED = 0;
+  MAILBOX_CLEANUP_ACTION_EMPTY_FOLDER = 1;
+  MAILBOX_CLEANUP_ACTION_DELETE_OLDER_THAN = 2;
+}
+
+message CleanupMailboxRequest {
+  string address = 1;
+  MailboxCleanupAction action = 2;
+  // Folder names use Maildir vocabulary returned by
+  // MailboxFolderUsage.folder: INBOX, Junk, Trash, Sent, Drafts, or
+  // another safe folder stem.
+  string folder = 3;
+  uint32 older_than_days = 4;
+}
+
+message MailboxCleanupResponse {
+  bool success = 1;
+  string message = 2;
+  uint64 removed_messages = 3;
+  uint64 removed_bytes = 4;
+  MailboxUsageResponse usage = 5;
+}

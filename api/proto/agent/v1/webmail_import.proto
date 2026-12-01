@@ -1,0 +1,283 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+import "google/protobuf/timestamp.proto";
+
+// AgentWebmailImportService is the dedicated mTLS-only RPC surface used
+// by `phpanelctl migrate-webmail-tenant` to import legacy panel rows
+// into the agent's authoritative DAV / recipient-history stores during
+// the Phase 7-B panel-to-agent migration.
+//
+// It is not reachable over tenant Basic auth, it does not require the
+// user's IMAP password, and it does not use `ProvisioningService.ApplyChange`
+// (which is reserved for desired-state resources). Every RPC is gated
+// by the panel's mTLS client certificate (see
+// internal/server/interceptors.go).
+//
+// All methods are idempotent: re-running an already-imported artifact
+// returns OK with the existing identity. A conflict where the agent
+// already holds a different artifact at the same deterministic path
+// returns FailedPrecondition; the operator must resolve the conflict
+// before retrying, and the migrator's ledger row stays at the failing
+// cursor.
+service AgentWebmailImportService {
+  // CreateAddressBook creates an addressbook collection with the given
+  // slug under the tenant's CardDAV store. Equivalent to MKCOL on the
+  // runtime CardDAV path. Idempotent: a pre-existing collection with
+  // the same slug returns OK.
+  rpc CreateAddressBook(CreateAddressBookRequest) returns (CreateAddressBookResponse);
+
+  // PutContact writes a vCard resource under an existing addressbook.
+  // Equivalent to PUT on the runtime CardDAV resource path. If a
+  // resource with the same path already holds a different body the
+  // call returns FailedPrecondition with reason
+  // "contact_body_mismatch".
+  rpc PutContact(PutContactRequest) returns (PutContactResponse);
+
+  // AppendRecipientHistory imports one or more recipient-history rows
+  // from the legacy panel store. Hit counts and last-seen timestamps
+  // are preserved (the runtime SMTP path bumps the counter by one;
+  // import preserves the source counter so panel ranking stays stable
+  // across the migration). Entries whose email_lower already exists at
+  // a hit_count greater than or equal to the imported value are
+  // skipped so the agent never regresses the runtime-observed counter.
+  rpc AppendRecipientHistory(AppendRecipientHistoryRequest) returns (AppendRecipientHistoryResponse);
+
+  // CreateCalendar creates a calendar collection with the given slug
+  // under the tenant's CalDAV store. Equivalent to MKCALENDAR on the
+  // runtime CalDAV path. Idempotent: a pre-existing collection with
+  // the same slug returns OK.
+  rpc CreateCalendar(CreateCalendarRequest) returns (CreateCalendarResponse);
+
+  // PutEvent writes an iCalendar resource under an existing calendar.
+  // Equivalent to PUT on the runtime CalDAV resource path. The body
+  // ships as-is from the legacy `webmail_event.raw_ical` column; the
+  // agent rebuilds attendee + instance projections from the iCal
+  // RRULE / EXDATE / RECURRENCE-ID chain on snapshot, so the migrator
+  // does not need separate event_instance or event_attendee RPCs. If
+  // a resource with the same path already holds a different body the
+  // call returns FailedPrecondition with reason "event_body_mismatch".
+  rpc PutEvent(PutEventRequest) returns (PutEventResponse);
+
+  // ImportUploadBlob streams a draft attachment blob into the agent's
+  // per-tenant .draft-blobs/<sha256> store. The first stream message
+  // MUST carry metadata (oneof.metadata); subsequent messages MUST
+  // carry chunk bytes (oneof.chunk). The agent hashes the body
+  // mid-stream and rejects content whose SHA-256 does not match the
+  // metadata.sha256_hex. Idempotent: a body that matches an existing
+  // blob's SHA-256 returns OK with already_existed=true without
+  // rewriting the on-disk bytes.
+  rpc ImportUploadBlob(stream ImportUploadBlobRequest) returns (ImportUploadBlobResponse);
+
+  // ImportDraft writes a legacy draft as an IMAP APPEND to the
+  // tenant's Drafts folder via the same Dovecot master-credential
+  // path the runtime drafthttp PUT handler uses, but reached through
+  // mTLS instead of tenant Basic auth. The supplied mime_body MUST
+  // already include X-PHPanel-Draft-ID: <draft_id> and one
+  // X-PHPanel-Attachment-SHA256: <hex> header per referenced blob;
+  // the agent re-validates them against the request's draft_id and
+  // attachment_sha256 list before APPEND. The migrator ships drafts
+  // only after the corresponding upload blobs have been imported.
+  rpc ImportDraft(ImportDraftRequest) returns (ImportDraftResponse);
+}
+
+// CreateAddressBookRequest selects the tenant + mailbox via the same
+// resolution path as AgentDAVService.Snapshot.
+message CreateAddressBookRequest {
+  // tenant_id matches the panel `accounts.id` for the mailbox owner.
+  string tenant_id = 1;
+  // mailbox_address is the canonical mailbox address (e.g.
+  // "alice@example.org"). The agent re-validates ownership.
+  string mailbox_address = 2;
+  // slug is the CardDAV collection slug. The agent applies the same
+  // ValidateSlug rules used by MKCOL.
+  string slug = 3;
+  // display_name is the addressbook's human-readable name. Stored as
+  // collection metadata for clients that read it.
+  string display_name = 4;
+  // description is optional free-text. Stored as collection metadata.
+  string description = 5;
+}
+
+message CreateAddressBookResponse {
+  // slug echoes the created (or pre-existing) collection slug.
+  string slug = 1;
+  // already_existed is true when the collection was already present
+  // at the same slug. The collection's contents are not inspected.
+  bool already_existed = 2;
+}
+
+message PutContactRequest {
+  string tenant_id = 1;
+  string mailbox_address = 2;
+  // addressbook_slug must reference an existing collection created via
+  // CreateAddressBook (or runtime MKCOL).
+  string addressbook_slug = 3;
+  // resource_name is the on-disk filename, typically "<uid>.vcf". The
+  // agent applies the same ValidateUID rules used by runtime PUT.
+  string resource_name = 4;
+  // vcard is the full vCard 3.0 (or later) body. Size capped server-side
+  // at the same maxSnapshotContactBytes limit the snapshot path uses.
+  bytes vcard = 5;
+}
+
+message PutContactResponse {
+  // etag is the freshly-written (or pre-existing) resource ETag, the
+  // same SHA-1-hex value the runtime CardDAV path returns.
+  string etag = 1;
+  // already_existed is true when the resource was present with the
+  // exact same body and no write was performed.
+  bool already_existed = 2;
+}
+
+// RecipientEntry mirrors one row of the agent's recipient-history
+// NDJSON file. last_seen_at is required (the recorder rejects
+// zero-value timestamps); the migrator fills it from the legacy panel
+// `last_seen_at` column.
+message RecipientEntry {
+  string email_lower = 1;
+  string display_name = 2;
+  uint64 hit_count = 3;
+  google.protobuf.Timestamp last_seen_at = 4;
+}
+
+message AppendRecipientHistoryRequest {
+  string tenant_id = 1;
+  string mailbox_address = 2;
+  // entries is the batch to import. The recorder takes the
+  // recipient-history file lock once for the whole batch.
+  repeated RecipientEntry entries = 3;
+}
+
+message AppendRecipientHistoryResponse {
+  // imported is the count of entries that produced a new on-disk row.
+  // Entries that were skipped because the agent already holds a
+  // greater-or-equal hit_count are not counted here.
+  uint64 imported = 1;
+  // skipped is the count of entries that were noops.
+  uint64 skipped = 2;
+}
+
+// CreateCalendarRequest selects the tenant + mailbox via the same
+// resolution path as AgentDAVService.Snapshot.
+message CreateCalendarRequest {
+  // tenant_id matches the panel `accounts.id` for the mailbox owner.
+  string tenant_id = 1;
+  // mailbox_address is the canonical mailbox address (e.g.
+  // "alice@example.org"). The agent re-validates ownership.
+  string mailbox_address = 2;
+  // slug is the CalDAV collection slug. The agent applies the same
+  // ValidateSlug rules used by MKCALENDAR.
+  string slug = 3;
+  // display_name is the calendar's human-readable name from the
+  // legacy row. Current agent DAV collection metadata is slug-only;
+  // callers must not rely on this being visible to CalDAV clients.
+  string display_name = 4;
+  // description is optional legacy free-text retained for forward
+  // compatibility with metadata-aware agents.
+  string description = 5;
+  // color is an optional "#RRGGBB" hex string echoing the legacy
+  // panel `webmail_calendar.color` column. Current agents accept the
+  // field for API compatibility but do not expose it over CalDAV.
+  string color = 6;
+  // timezone is the calendar's default IANA timezone (e.g.
+  // "Europe/Berlin"). Optional; empty string means the agent default.
+  // Current agents accept the field for API compatibility but do not
+  // expose it over CalDAV.
+  string timezone = 7;
+}
+
+message CreateCalendarResponse {
+  // slug echoes the created (or pre-existing) collection slug.
+  string slug = 1;
+  // already_existed is true when the collection was already present
+  // at the same slug. The collection's contents are not inspected.
+  bool already_existed = 2;
+}
+
+message PutEventRequest {
+  string tenant_id = 1;
+  string mailbox_address = 2;
+  // calendar_slug must reference an existing collection created via
+  // CreateCalendar (or runtime MKCALENDAR).
+  string calendar_slug = 3;
+  // resource_name is the on-disk filename, typically "<uid>.ics". The
+  // agent applies the same ValidateUID rules used by runtime PUT.
+  string resource_name = 4;
+  // ical is the full iCalendar 2.0 body (the legacy
+  // `webmail_event.raw_ical` column). Size capped server-side at the
+  // same maxImportEventBytes limit the panel CHECK constraint enforces.
+  bytes ical = 5;
+}
+
+message PutEventResponse {
+  // etag is the freshly-written (or pre-existing) resource ETag, the
+  // same SHA-256-hex value the runtime CalDAV path returns.
+  string etag = 1;
+  // already_existed is true when the resource was present with the
+  // exact same body and no write was performed.
+  bool already_existed = 2;
+}
+
+// ImportUploadBlobRequest is the stream payload for ImportUploadBlob.
+// The first message MUST set metadata; every subsequent message MUST
+// set chunk. The agent rejects a stream that violates either rule
+// with InvalidArgument.
+message ImportUploadBlobRequest {
+  oneof payload {
+    ImportUploadBlobMetadata metadata = 1;
+    bytes chunk = 2;
+  }
+}
+
+message ImportUploadBlobMetadata {
+  string tenant_id = 1;
+  string mailbox_address = 2;
+  // sha256_hex is the lowercase 64-char SHA-256 of the body. The
+  // agent rejects streams whose computed hash does not match.
+  string sha256_hex = 3;
+  // size_bytes is the expected body size in bytes. The agent
+  // enforces the same 50 MiB cap the runtime PUT path uses and
+  // verifies the final written length matches this value.
+  uint64 size_bytes = 4;
+}
+
+message ImportUploadBlobResponse {
+  string sha256_hex = 1;
+  // already_existed is true when a blob with the same SHA-256 was
+  // already on disk and the streamed body's hash matched it; no
+  // on-disk write occurred.
+  bool already_existed = 2;
+  // size_bytes echoes the on-disk blob size.
+  uint64 size_bytes = 3;
+}
+
+message ImportDraftRequest {
+  string tenant_id = 1;
+  string mailbox_address = 2;
+  // draft_id is the panel-minted UUID stamped onto the IMAP message
+  // via X-PHPanel-Draft-ID. The mime_body MUST include the matching
+  // header; the agent rejects mismatched values with InvalidArgument.
+  string draft_id = 3;
+  // mime_body is the panel-built RFC 5322 envelope. Size capped at
+  // 50 MiB to match the runtime drafthttp PUT cap.
+  bytes mime_body = 4;
+  // attachment_sha256 is the lowercase-hex SHA-256 of each
+  // attachment part body referenced from mime_body. The migrator
+  // ships drafts only after the corresponding ImportUploadBlob
+  // calls have completed.
+  repeated string attachment_sha256 = 5;
+}
+
+message ImportDraftResponse {
+  // revision is the "<uidvalidity>:<uid>" the agent stamped after
+  // the APPEND.
+  string revision = 1;
+  // already_existed is true when a prior draft with the same
+  // draft_id was already on disk and the streamed body matched;
+  // no APPEND was performed.
+  bool already_existed = 2;
+}

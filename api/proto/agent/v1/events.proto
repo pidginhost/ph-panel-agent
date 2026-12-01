@@ -1,0 +1,31 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+import "google/protobuf/timestamp.proto";
+
+// EventService is hosted by the agent — core calls it to pull and ack queued events.
+service EventService {
+  rpc GetEvents(GetEventsRequest) returns (GetEventsResponse);
+  rpc AckEvents(AckEventsRequest) returns (AckEventsResponse);
+}
+
+message GetEventsRequest {
+  int32 max_events = 1; // 0 = all
+}
+
+message GetEventsResponse {
+  repeated Event events = 1;
+}
+
+message AckEventsRequest {
+  repeated uint64 event_ids = 1;
+}
+
+message AckEventsResponse {}
+
+message Event {
+  uint64 id = 1;
+  string type = 2;
+  bytes payload = 3;
+  google.protobuf.Timestamp timestamp = 4;
+}

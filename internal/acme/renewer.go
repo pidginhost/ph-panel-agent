@@ -1,0 +1,540 @@
+package acme
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sync"
+	"time"
+
+	"github.com/go-acme/lego/v5/challenge"
+	"google.golang.org/protobuf/proto"
+
+	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/phpanel-server-agent/internal/acme/solver"
+	"github.com/pidginhost/phpanel-server-agent/internal/control"
+	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/web/nginx"
+	"github.com/pidginhost/phpanel-server-agent/internal/state"
+)
+
+// Alert represents a certificate lifecycle event for observability.
+type Alert struct {
+	Severity string
+	Source   string
+	Message  string
+}
+
+// EventEmitter is the narrow interface the Renewer uses to publish
+// certificate lifecycle events onto the agent→panel stream. A nil
+// emitter is supported (see RenewerConfig.EventEmitter) and disables
+// event emission without affecting the in-memory Alert path.
+type EventEmitter interface {
+	Emit(event control.Event)
+}
+
+// RenewerConfig holds dependencies for the Renewer.
+type RenewerConfig struct {
+	Issuer      CertIssuer
+	BundleStore *BundleStore
+	StateStore  *state.Store
+	CertDir     string
+	HomeBase    string
+	Interval    time.Duration
+	Window      time.Duration
+	SolverFor   func(challengeType, dnsProvider string, domainRoots map[string]solver.Webroot) challenge.Provider
+
+	// Issue 3: nginx reload after renewal
+	Platform platform.Platform // for nginx reload (nil in tests)
+
+	// Issue 4: shared cert write mutex
+	CertMu *sync.Mutex // shared with ACMEHelper; nil in tests
+
+	// Issue 5: ManagesOwnTLS gate
+	ManagesOwnTLS bool
+
+	// EventEmitter, if non-nil, receives a control.Event for every
+	// certificate lifecycle transition (renewal success, renewal
+	// failure). Nil disables event emission; in-memory Alerts are
+	// still collected so the legacy AlertService surface keeps working.
+	EventEmitter EventEmitter
+}
+
+// Renewer periodically checks for expiring ACME certificates and renews them.
+type Renewer struct {
+	cfg      RenewerConfig
+	mu       sync.Mutex
+	alerts   []Alert
+	alertsMu sync.Mutex
+}
+
+// NewRenewer creates a Renewer.
+func NewRenewer(cfg RenewerConfig) *Renewer {
+	if cfg.Interval == 0 {
+		cfg.Interval = 12 * time.Hour
+	}
+	if cfg.Window == 0 {
+		cfg.Window = 30 * 24 * time.Hour
+	}
+	return &Renewer{cfg: cfg}
+}
+
+// Run starts the renewal loop. Blocks until ctx is cancelled.
+func (r *Renewer) Run(ctx context.Context) {
+	// Issue 5: skip if web server manages own TLS
+	if r.cfg.ManagesOwnTLS {
+		slog.Info("renewer disabled: web server manages own TLS")
+		<-ctx.Done()
+		return
+	}
+
+	// Run once immediately at startup
+	if renewed, err := r.CheckAndRenew(ctx); err != nil {
+		slog.Warn("renewal check failed", "error", err)
+	} else if renewed > 0 {
+		slog.Info("renewed certificates at startup", "count", renewed)
+	}
+
+	ticker := time.NewTicker(r.cfg.Interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if renewed, err := r.CheckAndRenew(ctx); err != nil {
+				slog.Warn("renewal check failed", "error", err)
+			} else if renewed > 0 {
+				slog.Info("renewed certificates", "count", renewed)
+			}
+		}
+	}
+}
+
+// CheckAndRenew inspects all ACME bundles and renews those within the renewal window.
+// Returns the number of bundles renewed.
+func (r *Renewer) CheckAndRenew(ctx context.Context) (renewed int, retErr error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	// Issue 5: skip if web server manages own TLS
+	if r.cfg.ManagesOwnTLS {
+		return 0, nil
+	}
+	defer func() {
+		retErr = errors.Join(retErr, r.activateRenewals(ctx))
+	}()
+
+	bundles, err := r.cfg.BundleStore.All()
+	if err != nil {
+		return 0, fmt.Errorf("list bundles: %w", err)
+	}
+	if len(bundles) == 0 {
+		return 0, nil
+	}
+
+	// Load desired state
+	desired, err := r.loadDesiredState()
+	if err != nil {
+		return 0, err
+	}
+	tenantByID := make(map[string]*agentv1.Tenant)
+	if desired != nil {
+		for _, t := range desired.Tenants {
+			tenantByID[t.Id] = t
+		}
+	}
+
+	var renewErrs []error
+	for _, candidate := range bundles {
+		didRenew, err := r.checkAndRenewBundle(ctx, candidate.BundleID, tenantByID)
+		if didRenew {
+			renewed++
+		}
+		if err != nil {
+			renewErrs = append(renewErrs, err)
+		}
+	}
+
+	return renewed, errors.Join(renewErrs...)
+}
+
+const renewalActivationBucket = "acme_activation"
+
+// Publication and activation are separate. Persist pending work before writes
+// so partial installs, fresh expiry metadata and restarts cannot hide a reload.
+func (r *Renewer) activateRenewals(ctx context.Context) error {
+	if r.cfg.Platform == nil {
+		return nil
+	}
+	unlock := nginx.LockConfigMutation()
+	defer unlock()
+	store := r.cfg.BundleStore.store
+	pending, err := store.Get(renewalActivationBucket, "nginx")
+	if err != nil {
+		return fmt.Errorf("read renewal activation: %w", err)
+	}
+	if pending == nil {
+		return nil
+	}
+	if err := r.cfg.Platform.ValidateServiceConfig(ctx, "nginx"); err != nil {
+		return fmt.Errorf("validate nginx after renewal: %w", err)
+	}
+	if err := r.cfg.Platform.ServiceReload(ctx, "nginx"); err != nil {
+		return fmt.Errorf("reload nginx after renewal: %w", err)
+	}
+	if err := store.Delete(renewalActivationBucket, "nginx"); err != nil {
+		return fmt.Errorf("clear renewal activation: %w", err)
+	}
+	return nil
+}
+
+// Teardown can invalidate either the initial snapshot or an issued certificate
+// waiting for the nginx lock, so both phases recheck the stored bundle.
+func (r *Renewer) checkAndRenewBundle(ctx context.Context, bundleID string, tenantByID map[string]*agentv1.Tenant) (bool, error) {
+	certLocked := r.cfg.CertMu != nil
+	if certLocked {
+		r.cfg.CertMu.Lock()
+	}
+	defer func() {
+		if certLocked {
+			r.cfg.CertMu.Unlock()
+		}
+	}()
+
+	bundle, err := r.cfg.BundleStore.Get(bundleID)
+	if err != nil {
+		return false, fmt.Errorf("reload bundle %s: %w", bundleID, err)
+	}
+	if bundle == nil {
+		return false, nil
+	}
+
+	tenant, ok := tenantByID[bundle.TenantID]
+	if !ok {
+		slog.Info("deleting stale bundle (tenant gone)", "bundle_id", bundle.BundleID, "tenant_id", bundle.TenantID)
+		if err := r.cfg.BundleStore.Delete(bundle.BundleID); err != nil {
+			return false, fmt.Errorf("delete stale bundle %s: %w", bundle.BundleID, err)
+		}
+		return false, nil
+	}
+
+	currentSSLDomains := make([]string, 0, len(tenant.Domains))
+	for _, d := range tenant.Domains {
+		if d.SslEnabled && len(d.GetSsl().GetCustomCert()) == 0 {
+			currentSSLDomains = append(currentSSLDomains, d.Name)
+		}
+	}
+	domainSet := make(map[string]bool, len(currentSSLDomains))
+	for _, d := range currentSSLDomains {
+		domainSet[d] = true
+	}
+	for _, d := range bundle.Domains {
+		if !domainSet[d] {
+			slog.Info("bundle shape changed, skipping renewal (will reconcile on next sync)",
+				"bundle_id", bundle.BundleID, "domains", bundle.Domains)
+			return false, nil
+		}
+	}
+	if time.Until(bundle.ExpiresAt) > r.cfg.Window {
+		return false, nil
+	}
+
+	// The HTTP-01 solver writes challenge files as root, so an unsafe
+	// webroot fails the renewal before the CA is contacted, and each webroot
+	// is anchored at the tenant home, which the tenant cannot replace (see
+	// solver.Webroot). DNS-01 does not use a webroot and must still renew
+	// certificates for legacy sites whose document roots no longer pass the
+	// vhost provisioning policy.
+	var domainRoots map[string]solver.Webroot
+	var issueErr error
+	if bundle.ChallengeType != "dns-01" {
+		domainRoots, issueErr = renewalWebroots(filepath.Join(r.cfg.HomeBase, tenant.Username), tenant.Domains, bundle.Domains)
+	}
+	var certPEM, keyPEM []byte
+	if issueErr == nil {
+		provider := r.cfg.SolverFor(bundle.ChallengeType, bundle.DNSProvider, domainRoots)
+		certPEM, keyPEM, issueErr = r.cfg.Issuer.Issue(ctx, bundle.Domains, bundle.ChallengeType, provider)
+	}
+	if issueErr != nil && ctx.Err() != nil {
+		// Shutdown cut the attempt short: that is not the CA's answer, so
+		// no failure is counted and no alert raised. The next start retries.
+		slog.Info("renewal stopped by shutdown", "bundle_id", bundle.BundleID, "error", issueErr)
+		return false, nil
+	}
+	if issueErr != nil {
+		slog.Warn("renewal failed", "bundle_id", bundle.BundleID, "domains", bundle.Domains, "error", issueErr)
+		bundle.ConsecutiveFailures++
+		bundle.LastRenewalAttempt = time.Now()
+
+		severity := "warning"
+		if time.Until(bundle.ExpiresAt) < 7*24*time.Hour {
+			severity = "critical"
+		}
+		msg := fmt.Sprintf("cert renewal failed for %v: %v", bundle.Domains, issueErr)
+		r.addAlert(Alert{Severity: severity, Source: "acme-renewer", Message: msg})
+		r.emitEvent(control.Event{
+			Type:     "cert_renewal_failed",
+			Severity: mapSeverityToEventSeverity(severity),
+			Message:  msg,
+			Metadata: map[string]string{
+				"bundle_id":            bundle.BundleID,
+				"domains":              fmt.Sprintf("%v", bundle.Domains),
+				"consecutive_failures": fmt.Sprintf("%d", bundle.ConsecutiveFailures),
+			},
+		})
+		if err := r.cfg.BundleStore.Put(bundle); err != nil {
+			return false, fmt.Errorf("store renewal failure for bundle %s: %w", bundle.BundleID, err)
+		}
+		return false, nil
+	}
+
+	// Nginx opens the certificate and key separately. Publication must wait
+	// for its readers without reversing the config-lock-before-CertMu order.
+	if certLocked {
+		r.cfg.CertMu.Unlock()
+		certLocked = false
+	}
+	return r.publishRenewal(ctx, bundle, certPEM, keyPEM)
+}
+
+func (r *Renewer) publishRenewal(ctx context.Context, bundle *BundleRecord, certPEM, keyPEM []byte) (bool, error) {
+	unlock := nginx.LockConfigMutation()
+	defer unlock()
+	if r.cfg.CertMu != nil {
+		r.cfg.CertMu.Lock()
+		defer r.cfg.CertMu.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	current, err := r.cfg.BundleStore.Get(bundle.BundleID)
+	if err != nil {
+		return false, fmt.Errorf("recheck renewal bundle %s: %w", bundle.BundleID, err)
+	}
+	if !reflect.DeepEqual(current, bundle) {
+		return false, nil
+	}
+	if err := r.cfg.BundleStore.store.Set(renewalActivationBucket, "nginx", []byte{1}); err != nil {
+		return false, fmt.Errorf("persist renewal activation: %w", err)
+	}
+
+	writeCerts := func() error {
+		for _, domain := range bundle.Domains {
+			if _, err := provisioner.InstallCertPair(filepath.Join(r.cfg.CertDir, domain), certPEM, keyPEM); err != nil {
+				return fmt.Errorf("install cert for %s: %w", domain, err)
+			}
+		}
+		return nil
+	}
+	if writeErr := writeCerts(); writeErr != nil {
+		slog.Warn("renewal cert write failed", "bundle_id", bundle.BundleID, "domains", bundle.Domains, "error", writeErr)
+		bundle.ConsecutiveFailures++
+		bundle.LastRenewalAttempt = time.Now()
+
+		msg := fmt.Sprintf("cert renewal write failed for %v: %v", bundle.Domains, writeErr)
+		r.addAlert(Alert{Severity: "critical", Source: "acme-renewer", Message: msg})
+		r.emitEvent(control.Event{
+			Type:     "cert_renewal_failed",
+			Severity: "error",
+			Message:  msg,
+			Metadata: map[string]string{
+				"bundle_id":            bundle.BundleID,
+				"domains":              fmt.Sprintf("%v", bundle.Domains),
+				"consecutive_failures": fmt.Sprintf("%d", bundle.ConsecutiveFailures),
+			},
+		})
+		if err := r.cfg.BundleStore.Put(bundle); err != nil {
+			return false, errors.Join(writeErr, fmt.Errorf("store renewal write failure for bundle %s: %w", bundle.BundleID, err))
+		}
+		return false, writeErr
+	}
+
+	bundle.IssuedAt = time.Now()
+	bundle.ExpiresAt = ParseCertExpiry(certPEM)
+	bundle.LastRenewalAttempt = time.Now()
+	bundle.ConsecutiveFailures = 0
+	if err := r.cfg.BundleStore.Put(bundle); err != nil {
+		return true, fmt.Errorf("store renewed bundle %s: %w", bundle.BundleID, err)
+	}
+
+	issuer, fingerprint := ParseCertMetadata(certPEM)
+	msg := fmt.Sprintf("cert renewed for %v", bundle.Domains)
+	r.addAlert(Alert{Severity: "info", Source: "acme-renewer", Message: msg})
+	r.emitEvent(control.Event{
+		Type:     "cert_renewed",
+		Severity: "info",
+		Message:  msg,
+		Metadata: map[string]string{
+			"bundle_id":   bundle.BundleID,
+			"domains":     fmt.Sprintf("%v", bundle.Domains),
+			"expires_at":  bundle.ExpiresAt.UTC().Format(time.RFC3339),
+			"issuer":      issuer,
+			"fingerprint": fingerprint,
+		},
+	})
+	return true, nil
+}
+
+// renewalWebroots maps each domain of the bundle to the webroot its HTTP-01
+// challenge is served from: the document root resolved inside the tenant
+// home, anchored at that home.
+func renewalWebroots(homeDir string, domains []*agentv1.Domain, bundleDomains []string) (map[string]solver.Webroot, error) {
+	inBundle := make(map[string]bool, len(bundleDomains))
+	for _, name := range bundleDomains {
+		inBundle[name] = true
+	}
+	roots := make(map[string]solver.Webroot, len(bundleDomains))
+	for _, d := range domains {
+		if !inBundle[d.GetName()] {
+			continue
+		}
+		root, err := solver.TenantWebroot(homeDir, d.GetDocumentRoot())
+		if err != nil {
+			return nil, fmt.Errorf("webroot for %s: %w", d.GetName(), err)
+		}
+		roots[d.GetName()] = root
+	}
+	return roots, nil
+}
+
+// DrainAlerts returns and clears all pending alerts.
+func (r *Renewer) DrainAlerts() []Alert {
+	r.alertsMu.Lock()
+	defer r.alertsMu.Unlock()
+	alerts := r.alerts
+	r.alerts = nil
+	return alerts
+}
+
+func (r *Renewer) addAlert(a Alert) {
+	r.alertsMu.Lock()
+	defer r.alertsMu.Unlock()
+	// Bound the in-memory list
+	if len(r.alerts) < 100 {
+		r.alerts = append(r.alerts, a)
+	}
+}
+
+// emitEvent forwards the event to the configured EventEmitter if one is
+// wired. Absence of an emitter is a supported configuration (used by
+// tests and by deployments that have not opted into the control
+// channel yet), so a missing emitter is silently a no-op.
+func (r *Renewer) emitEvent(event control.Event) {
+	if r.cfg.EventEmitter == nil {
+		return
+	}
+	r.cfg.EventEmitter.Emit(event)
+}
+
+// mapSeverityToEventSeverity translates the alert severity vocabulary
+// (info/warning/critical) used by the in-memory alert list into the
+// event severity vocabulary (info/warn/error) used on the wire. Any
+// unknown input maps to "warn" rather than erroring so an enum
+// mismatch never loses the signal.
+func mapSeverityToEventSeverity(alertSeverity string) string {
+	switch alertSeverity {
+	case "info":
+		return "info"
+	case "warning":
+		return "warn"
+	case "critical":
+		return "error"
+	default:
+		return "warn"
+	}
+}
+
+func (r *Renewer) loadDesiredState() (*agentv1.DesiredState, error) {
+	data, err := r.cfg.StateStore.Get("desired_state", "current")
+	if err != nil {
+		return nil, fmt.Errorf("load desired state: %w", err)
+	}
+	if data == nil {
+		return nil, nil
+	}
+	var ds agentv1.DesiredState
+	if err := proto.Unmarshal(data, &ds); err != nil {
+		return nil, fmt.Errorf("unmarshal desired state: %w", err)
+	}
+	return &ds, nil
+}
+
+// ParseCertExpiry returns the NotAfter time from a PEM-encoded certificate.
+// If parsing fails, it returns 90 days from now as a safe fallback.
+// atomicWriteFile writes data to path via a temp file in the same
+// directory and a rename, so a reader at any moment sees either the
+// previous or the new content — never a partial write. Mode is set
+// before the rename. The temp file is removed on any failure.
+func atomicWriteFile(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return fmt.Errorf("mktemp: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("write tmp: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close tmp: %w", err)
+	}
+	if err := os.Chmod(tmpPath, mode); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod tmp: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("rename: %w", err)
+	}
+	return nil
+}
+
+// ParseCertMetadata extracts the issuer Common Name and the SHA-256
+// fingerprint of the leaf cert so the panel can display them in the
+// admin Domains detail panel. Both are best-effort; a malformed
+// PEM returns ("", ""), the renewer treats the empty values as
+// "we don't know" and the SPA renders a placeholder.
+//
+// Fingerprint format: `sha256:<hex>` — matches what `openssl x509
+// -fingerprint -sha256` produces with the colon separator stripped,
+// prefixed so the panel side can disambiguate from a SHA-1 if we
+// ever back-fill that.
+func ParseCertMetadata(certPEM []byte) (issuer, fingerprint string) {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return "", ""
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return "", ""
+	}
+	issuer = cert.Issuer.CommonName
+	sum := sha256.Sum256(cert.Raw)
+	fingerprint = "sha256:" + hex.EncodeToString(sum[:])
+	return issuer, fingerprint
+}
+
+func ParseCertExpiry(certPEM []byte) time.Time {
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		return time.Now().Add(90 * 24 * time.Hour)
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return time.Now().Add(90 * 24 * time.Hour)
+	}
+	return cert.NotAfter
+}

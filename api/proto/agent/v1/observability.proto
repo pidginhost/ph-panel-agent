@@ -1,0 +1,8 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+// Alert is used internally by the agent for alert collection.
+// The AlertService in alerts.proto exposes alerts via gRPC.
+// This message is kept for backward compatibility with internal code.
+message Alert { string severity = 1; string source = 2; string message = 3; }

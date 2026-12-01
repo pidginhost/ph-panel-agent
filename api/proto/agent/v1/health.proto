@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+service HealthService {
+  rpc Check(HealthCheckRequest) returns (HealthCheckResponse);
+  rpc ServerStatus(ServerStatusRequest) returns (ServerStatusResponse);
+}
+
+message HealthCheckRequest {
+  string service = 1;
+}
+
+message HealthCheckResponse {
+  enum ServingStatus {
+    UNKNOWN = 0;
+    SERVING = 1;
+    NOT_SERVING = 2;
+  }
+  ServingStatus status = 1;
+}
+
+message ServerStatusRequest {}
+
+message ServerStatusResponse {
+  string agent_id = 1;
+  string hostname = 2;
+  string os = 3;
+  uint64 uptime_seconds = 4;
+  ResourceUsage resources = 5;
+  map<string, ServiceStatus> services = 6;
+  uint32 tenant_count = 7;
+}
+
+message ResourceUsage {
+  double cpu_percent = 1;
+  uint64 memory_used_bytes = 2;
+  uint64 memory_total_bytes = 3;
+  uint64 disk_used_bytes = 4;
+  uint64 disk_total_bytes = 5;
+}
+
+message ServiceStatus {
+  bool running = 1;
+  string version = 2;
+}

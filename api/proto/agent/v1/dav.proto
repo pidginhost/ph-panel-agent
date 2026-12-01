@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+import "google/protobuf/timestamp.proto";
+
+// AgentDAVService is hosted by the agent. The panel calls Snapshot to
+// rebuild its contact / addressbook / recipient-history mirror indexes
+// after a `webmail.dav.resync_required` control event or during an
+// initial sync of a freshly-connected tenant.
+//
+// Snapshot records carry only the metadata the panel indexes; the
+// canonical DAV bodies (vCard, iCal, recipient-history JSON) stay on
+// the agent. The panel never holds DAV blob bytes on disk.
+service AgentDAVService {
+  rpc Snapshot(SnapshotRequest) returns (stream SnapshotRecord);
+}
+
+// SnapshotKind selects which DAV index stream the panel wants.
+enum SnapshotKind {
+  // SNAPSHOT_KIND_UNSPECIFIED is invalid on the wire.
+  SNAPSHOT_KIND_UNSPECIFIED = 0;
+  // ADDRESSBOOK enumerates address-book collections (one record per
+  // collection). Used when the panel needs the list of slugs.
+  SNAPSHOT_KIND_ADDRESSBOOK = 1;
+  // CONTACT enumerates every contact under the tenant's address books.
+  SNAPSHOT_KIND_CONTACT = 2;
+  // RECIPIENT enumerates rows from the recipient-history file.
+  SNAPSHOT_KIND_RECIPIENT = 3;
+  // CALENDAR enumerates calendar collections (slugs only).
+  SNAPSHOT_KIND_CALENDAR = 4;
+  // EVENT enumerates every event under the tenant's calendars.
+  SNAPSHOT_KIND_EVENT = 5;
+  // DRAFT enumerates draft summaries from the tenant's IMAP Drafts
+  // folder (Phase 6.1 B4). The metadata map mirrors the
+  // `webmail.draft.changed` event payload (`tenant_id`, `mailbox`,
+  // `draft_id`, `revision`, subject/to/cc previews,
+  // `attachment_count`, `attachment_hashes_json`, `updated_at`,
+  // `seq`). The agent serves DRAFT records from the draftimap
+  // wrapper's ref index; canonical body bytes stay in IMAP.
+  SNAPSHOT_KIND_DRAFT = 6;
+}
+
+message SnapshotRequest {
+  // tenant_id identifies the tenant whose store the panel wants to walk.
+  string tenant_id = 1;
+  // mailbox_address is the canonical mailbox the panel resolved to
+  // this tenant. The agent re-validates ownership before walking.
+  string mailbox_address = 2;
+  SnapshotKind kind = 3;
+  // since_seq lets the panel skip a replay when the current
+  // per-(mailbox, kind) sequence is not newer. When newer, the agent
+  // emits a full current snapshot and stamps every record with the
+  // current sequence; per-record delta pagination is not supported.
+  uint64 since_seq = 4;
+  // page_size is reserved for future pagination. The current
+  // server-streaming RPC emits the full selected snapshot and ignores
+  // this value.
+  uint32 page_size = 5;
+}
+
+message SnapshotRecord {
+  SnapshotKind kind = 1;
+  // seq is the per-(mailbox, kind) sequence at the moment this record
+  // is emitted. The panel writes it to its progress cursor only after
+  // the metadata is applied.
+  uint64 seq = 2;
+  google.protobuf.Timestamp occurred_at = 3;
+  // metadata mirrors the `panel.v1.Event` metadata payload for the
+  // matching kind so the consumer can reuse one apply path for live
+  // events and snapshot replays. Map<string,string> matches the
+  // existing event-stream wire shape.
+  map<string, string> metadata = 4;
+}

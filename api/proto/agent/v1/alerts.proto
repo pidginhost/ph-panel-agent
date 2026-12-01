@@ -1,0 +1,31 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+import "google/protobuf/timestamp.proto";
+
+// AlertService is hosted by the agent — core calls it to pull active alerts.
+service AlertService {
+  rpc GetAlerts(GetAlertsRequest) returns (GetAlertsResponse);
+}
+
+message GetAlertsRequest {}
+
+message GetAlertsResponse {
+  repeated AlertDetail alerts = 1;
+}
+
+enum Severity {
+  SEVERITY_UNSPECIFIED = 0;
+  SEVERITY_INFO = 1;
+  SEVERITY_WARNING = 2;
+  SEVERITY_CRITICAL = 3;
+}
+
+message AlertDetail {
+  string id = 1;
+  Severity severity = 2;
+  string source = 3;
+  string message = 4;
+  google.protobuf.Timestamp created_at = 5;
+  map<string, string> labels = 6;
+}

@@ -1,0 +1,216 @@
+syntax = "proto3";
+package agent.v1;
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+// ClusterBootstrapService stands up a database HA cluster (Patroni/etcd)
+// on a member node from panel-pushed desired state. The panel mints and
+// seals all cluster-wide secrets and distributes them to each member over
+// the existing mTLS channel; the agent installs packages, templates
+// configs, and starts services in dependency order, letting Patroni
+// self-coordinate later phases. F1 covers etcd quorum only; the request
+// is designed to grow Patroni/HAProxy/PgBouncer specs in later sub-phases.
+service ClusterBootstrapService {
+  // BootstrapCluster converges this member toward its assigned cluster
+  // role. It is idempotent and resumable: the agent persists a per-cluster
+  // bootstrap phase and re-enters at the first incomplete step. It never
+  // re-initialises an already-formed etcd member directory.
+  rpc BootstrapCluster(BootstrapClusterRequest) returns (BootstrapClusterResponse);
+}
+
+message BootstrapClusterRequest {
+  // cluster_id is the panel's db_clusters.id, used as the persisted
+  // bootstrap-state key so re-pushes resume the same member.
+  string cluster_id = 1;
+  // etcd is the F1 etcd-member spec. Absent means no etcd work this call.
+  EtcdBootstrapSpec etcd = 2;
+  // patroni is the F2+ Patroni-member spec. Absent means no Patroni work
+  // this call (e.g. an etcd-only member, or a member not yet brought into
+  // the Patroni cluster). The primary is pushed first (F2); replicas join
+  // in F3.
+  PatroniBootstrapSpec patroni = 3;
+  // haproxy is the F4 routing spec: a TCP proxy with leader/replica
+  // health-checked frontends in front of the cluster's Patroni members.
+  // Absent means no HAProxy work this call.
+  HAProxyBootstrapSpec haproxy = 4;
+  // keepalived is the F4 floating-VIP spec: VRRP across the members so the
+  // cluster's write/read endpoint follows a live HAProxy. Absent means no
+  // keepalived work this call (e.g. a cluster without a configured VIP
+  // interface).
+  KeepalivedBootstrapSpec keepalived = 5;
+}
+
+// EtcdBootstrapSpec is everything one member needs to join the etcd ring.
+message EtcdBootstrapSpec {
+  // member_name is this node's etcd name (the member's patroni_name).
+  string member_name = 1;
+  // advertise_host is the cluster-network host (parsed from the member's
+  // rest_url) the peer/client URLs and serving cert are built on.
+  string advertise_host = 2;
+  // peer_port / client_port default to 2380 / 2379 when zero.
+  int32 peer_port = 3;
+  int32 client_port = 4;
+  // initial_cluster is the full static member list (all peers) used to
+  // form the ring on first start.
+  repeated EtcdPeer initial_cluster = 5;
+  // cluster_token namespaces the ring so a stray member cannot cross-join
+  // another cluster. Minted + sealed by the panel.
+  string cluster_token = 6;
+  // version pins the etcd package version the agent installs.
+  string version = 7;
+  // data_dir overrides the etcd data directory (default /var/lib/etcd).
+  string data_dir = 8;
+  // tls carries the panel-minted etcd CA + member serving/peer cert and a
+  // CN=root client cert. etcd runs with mutual TLS on both peer and client
+  // ports; the cert material is the F1 cluster secret.
+  EtcdTLS tls = 9;
+}
+
+// EtcdPeer is one member's name and advertised peer URL.
+message EtcdPeer {
+  string name = 1;
+  string peer_url = 2; // https://host:2380
+}
+
+// EtcdTLS holds PEM-encoded mutual-TLS material for one member. The keys
+// are cleartext only inside this mTLS call; the agent writes them
+// root-owned 0600 and never reports them back.
+message EtcdTLS {
+  bytes ca_cert     = 1; // CA that signs every member + client cert
+  bytes server_cert = 2; // this member's serving + peer cert
+  bytes server_key  = 3;
+  bytes client_cert = 4; // shared CN=root client cert (local etcdctl / Patroni)
+  bytes client_key  = 5;
+}
+
+// PatroniBootstrapSpec is everything one member needs to run Patroni on top
+// of the etcd quorum. F2 sends it only to the bootstrap primary; F3 sends it
+// to replicas, which Patroni joins via pg_basebackup.
+message PatroniBootstrapSpec {
+  // scope is the Patroni cluster scope (its etcd namespace). The panel uses
+  // the cluster id so every member agrees on the same DCS path.
+  string scope = 1;
+  // member_name is this node's Patroni name (== its etcd member_name).
+  string member_name = 2;
+  // advertise_host is the cluster-network host the REST + PostgreSQL
+  // connect addresses are built on (parsed from the member's rest_url).
+  string advertise_host = 3;
+  // rest_port / postgres_port default to 8008 / 5432 when zero.
+  int32 rest_port = 4;
+  int32 postgres_port = 5;
+  // etcd_endpoints is the full client URL list of the etcd quorum
+  // (https://host:2379) Patroni stores cluster state in.
+  repeated string etcd_endpoints = 6;
+  // patroni_version / postgres_version pin the installed packages. Empty
+  // postgres_version falls back to the agent default major.
+  string patroni_version = 7;
+  string postgres_version = 8;
+  // bootstrap_primary marks the single node that runs bootstrap.initdb and
+  // becomes the first leader. Exactly one member is primary per cluster.
+  bool bootstrap_primary = 9;
+  // sync_mode is the cluster's synchronous_mode ("off"/"on"/"strict").
+  string sync_mode = 10;
+  // watchdog_mode is Patroni's watchdog.mode ("automatic"/"required"/"off").
+  string watchdog_mode = 11;
+  // data_dir overrides the PostgreSQL data directory Patroni manages.
+  string data_dir = 12;
+  // secrets carries the panel-minted PostgreSQL + REST credentials.
+  PatroniSecrets secrets = 13;
+  // etcd_tls is the CA + CN=root client cert Patroni uses to talk to the
+  // mutually-authenticated etcd quorum.
+  PatroniEtcdTLS etcd_tls = 14;
+}
+
+// PatroniSecrets are the cluster-wide PostgreSQL + Patroni credentials the
+// panel mints and seals. Cleartext only inside this mTLS call; the agent
+// writes them into root-owned 0600 config and never reports them back.
+message PatroniSecrets {
+  string superuser_password   = 1; // postgres superuser
+  string replication_username = 2;
+  string replication_password = 3;
+  string rest_username        = 4; // Patroni REST API basic-auth
+  string rest_password        = 5;
+}
+
+// PatroniEtcdTLS is the client-side material for Patroni's etcd connection.
+message PatroniEtcdTLS {
+  bytes ca_cert     = 1;
+  bytes client_cert = 2; // CN=root client cert (shared, from the etcd PKI)
+  bytes client_key  = 3;
+}
+
+// HAProxyBootstrapSpec is everything one member needs to run the cluster's
+// TCP router. Two frontends proxy to the Patroni members: the write frontend
+// health-checks Patroni REST GET /leader (only the leader answers 200) and
+// the read frontend GET /replica, so writes land on the primary and reads
+// spread across streaming replicas. HAProxy needs no secret: it proxies raw
+// PostgreSQL (which does its own SCRAM auth) and health-checks the
+// unauthenticated Patroni REST endpoints.
+message HAProxyBootstrapSpec {
+  // version pins the haproxy package version the agent installs.
+  string version = 1;
+  // write_port / read_port are the leader / replica frontends (default
+  // 5000 / 5001). Apps connect to the VIP on write_port for writes.
+  int32 write_port = 2;
+  int32 read_port = 3;
+  // backends is the full Patroni member list HAProxy proxies + health-checks.
+  repeated HAProxyBackend backends = 4;
+}
+
+// HAProxyBackend is one Patroni member as an HAProxy server line.
+message HAProxyBackend {
+  // name labels the server line (the member's patroni_name).
+  string name = 1;
+  // host is the member's cluster-network host.
+  string host = 2;
+  // postgres_port is the PostgreSQL port HAProxy proxies to (default 5432).
+  int32 postgres_port = 3;
+  // patroni_rest_port is the Patroni REST port HAProxy health-checks
+  // (default 8008).
+  int32 patroni_rest_port = 4;
+}
+
+// KeepalivedBootstrapSpec is everything one member needs to take part in the
+// VRRP group that floats the cluster VIP. The panel mints + seals the VRRP
+// auth pass; it is cleartext only inside this mTLS call.
+message KeepalivedBootstrapSpec {
+  // version pins the keepalived package version the agent installs.
+  string version = 1;
+  // vip is the floating virtual IP (the cluster's endpoint_host) apps reach
+  // the write/read frontends on.
+  string vip = 2;
+  // interface is the NIC the VIP floats on.
+  string interface = 3;
+  // virtual_router_id (1-255) namespaces the VRRP group on the segment; it
+  // must be unique among clusters sharing a broadcast domain.
+  int32 virtual_router_id = 4;
+  // priority orders VRRP election; higher wins. The panel assigns a distinct
+  // value per member.
+  int32 priority = 5;
+  // auth_pass is the VRRP authentication secret (minted + sealed by the
+  // panel). keepalived truncates PASS auth to 8 bytes.
+  string auth_pass = 6;
+  // check_port is the local HAProxy write frontend keepalived's track script
+  // probes to decide VIP ownership (default = write_port).
+  int32 check_port = 7;
+}
+
+message BootstrapClusterResponse {
+  // phase is the member's persisted bootstrap phase after this call.
+  string phase = 1;
+  // etcd_healthy is true once the local etcd endpoint reports healthy,
+  // which requires quorum — so a member started before its peers reports
+  // false until enough of the ring is up; a re-push then advances it.
+  bool etcd_healthy = 2;
+  // member_name echoes the etcd member this call converged.
+  string member_name = 3;
+  // patroni_running is true once the local Patroni REST API answers.
+  bool patroni_running = 4;
+  // patroni_role is the node's Patroni role ("leader"/"replica"/"") as last
+  // probed; "leader" on the primary once it has acquired the leader lock.
+  string patroni_role = 5;
+  // haproxy_running is true once the local HAProxy router service is active.
+  bool haproxy_running = 6;
+  // vip_active is true when this member currently holds the floating VIP
+  // (exactly one member does at a time); informational, not a completion gate.
+  bool vip_active = 7;
+}

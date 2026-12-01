@@ -1,0 +1,32 @@
+[Unit]
+Description=PHPanel Server Agent
+After=network-online.target
+Wants=network-online.target
+OnFailure=phpanel-agent-rollback.service
+StartLimitBurst=3
+StartLimitIntervalSec=60
+
+[Service]
+Type=simple
+ExecStart=/var/lib/phpanel/bin/phpanel-agent --config /etc/phpanel/agent.yaml
+Restart=on-failure
+RestartSec=5
+
+# No ProtectSystem or ProtectHome: the agent provisions this host as root.
+# It and the apt, dnf, useradd, quota and service tools it runs write /etc,
+# /usr, /var, /opt, /root, tenant homes and quota files at filesystem roots,
+# so a read-only view of any of them fails bootstrap and provisioning.
+# Tenant code is confined by nsjail, which mounts its own /tmp.
+PrivateTmp=yes
+NoNewPrivileges=no
+
+# Logging
+# Creates the root-owned tenant log tree.
+LogsDirectory=phpanel/domlogs
+LogsDirectoryMode=0755
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=phpanel-agent
+
+[Install]
+WantedBy=multi-user.target

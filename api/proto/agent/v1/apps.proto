@@ -1,0 +1,224 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+
+// AppInstallerService installs pre-canned web applications inside
+// an existing tenant's runtime tree. The panel calls this after
+// it has provisioned the tenant + database and pushed the
+// matching ApplyChange messages — installation is a separate
+// concern from provisioning because it is a one-shot tenant-
+// initiated action, not part of desired-state convergence.
+//
+// Idempotency: if the target docroot already contains an installed
+// instance (`wp-config.php` for WordPress), the agent returns
+// `already_installed: true` and makes no changes. Re-running is
+// safe.
+service AppInstallerService {
+  rpc InstallWordPress(InstallWordPressRequest) returns (InstallWordPressResponse);
+  rpc WordPressInventory(WordPressInventoryRequest) returns (WordPressInventoryResponse);
+  rpc UpdateWordPress(UpdateWordPressRequest) returns (UpdateWordPressResponse);
+  rpc UninstallWordPress(UninstallWordPressRequest) returns (UninstallWordPressResponse);
+  // UninstallApp removes an installed app's filesystem layout from a tenant
+  // docroot (app-agnostic; same path-confinement as InstallApp). Database and
+  // cron removal are the panel's responsibility. Idempotent: a missing tree
+  // returns already_uninstalled=true.
+  rpc UninstallApp(UninstallAppRequest) returns (UninstallAppResponse);
+  // InstallApp starts an app install asynchronously and returns a job_id
+  // immediately; the install runs in a background goroutine. Poll
+  // InstallAppStatus with the job_id for the terminal result.
+  rpc InstallApp(InstallAppRequest) returns (InstallAppResponse);
+  rpc InstallAppStatus(InstallAppStatusRequest) returns (InstallAppStatusResponse);
+}
+
+message InstallWordPressRequest {
+  // tenant_id identifies the Linux user / home dir / runtime pool
+  // the install lands in. Must already be provisioned.
+  string tenant_id = 1;
+
+  // domain is the fully-qualified hostname the new site answers
+  // on. Used to compute siteurl / home in wp-config and to derive
+  // the docroot when document_root is empty.
+  string domain = 2;
+
+  // document_root is the absolute path WP gets extracted into.
+  // Must be inside the tenant's home tree. When empty the agent
+  // defaults to `/home/<tenant>/public_html`.
+  string document_root = 3;
+
+  // Database credentials. The panel provisions the DB first via
+  // ApplyChange{Database CREATE} and passes the same credentials
+  // through here so wp-config.php gets the same values.
+  string db_name = 4;
+  string db_user = 5;
+  string db_password = 6;
+  string db_host = 7; // typically "localhost"
+
+  // Site / admin metadata.
+  string site_title = 8;
+  string admin_user = 9;
+  string admin_email = 10;
+  string admin_password = 11;
+  string admin_locale = 12; // e.g. "en_US"; empty falls back to en_US
+
+  // site_url is the absolute URL the install will answer on
+  // (e.g. "https://example.com" or "https://example.com/blog").
+  // The agent passes it to `wp core install --url=...` so
+  // WP_HOME / WP_SITEURL get the install's real path. When empty
+  // the agent falls back to "http://<domain>".
+  string site_url = 13;
+}
+
+message InstallWordPressResponse {
+  bool success = 1;
+  // already_installed=true when wp-config.php existed at start;
+  // no changes were made and admin_password / admin_user remain
+  // whatever the prior install set.
+  bool already_installed = 2;
+  // login_url is the absolute /wp-login.php for the new site.
+  // Empty on failure or already_installed.
+  string login_url = 3;
+  // message carries either the success summary or the failure
+  // reason. Always set.
+  string message = 4;
+}
+
+// UpdateWordPressRequest updates an existing WordPress install in
+// place. The panel must take a tenant backup before calling this RPC;
+// the agent deliberately only runs the in-place wp-cli update once
+// that panel-side precondition is satisfied.
+message UpdateWordPressRequest {
+  string tenant_id = 1;
+
+  // document_root is the absolute or tenant-relative path containing
+  // wp-config.php. It is resolved and confined to the tenant home by
+  // the agent before wp-cli is invoked.
+  string document_root = 2;
+}
+
+message UpdateWordPressResponse {
+  bool success = 1;
+  string message = 2;
+}
+
+message WordPressInventoryRequest {
+  string tenant_id = 1;
+
+  // document_root is the absolute or tenant-relative path containing
+  // wp-config.php. It is resolved and confined to the tenant home by
+  // the agent before wp-cli is invoked.
+  string document_root = 2;
+}
+
+message WordPressExtension {
+  string name = 1;
+  string title = 2;
+  string version = 3;
+  string status = 4;
+  bool update_available = 5;
+  string update_version = 6;
+}
+
+message WordPressInventoryResponse {
+  bool success = 1;
+  string message = 2;
+  repeated WordPressExtension plugins = 3;
+  repeated WordPressExtension themes = 4;
+}
+
+// UninstallWordPressRequest removes the WordPress filesystem layout
+// from a tenant docroot. Database removal is the panel's
+// responsibility (ApplyChange{Database DELETE}); agent only owns
+// the file tree.
+message UninstallWordPressRequest {
+  // tenant_id matches the original install — guards against
+  // path-traversal at the panel layer (the agent further pins the
+  // docroot inside the tenant home tree).
+  string tenant_id = 1;
+
+  // document_root is the absolute path WP was installed into.
+  // Must be inside the tenant's home tree. The agent rejects any
+  // request whose path escapes /home/<tenant>/.
+  string document_root = 2;
+
+  // remove_root, when true, deletes the document_root directory
+  // itself after wiping its contents. Used for sub-path installs
+  // (e.g. /home/<tenant>/public_html/blog) where the directory
+  // exists only because of the WP install. False for root-level
+  // installs that share the docroot with other tenant content;
+  // there the agent only removes wp-* files and leaves the
+  // directory intact.
+  bool remove_root = 3;
+}
+
+message UninstallWordPressResponse {
+  bool success = 1;
+  // already_uninstalled=true when wp-config.php was already gone
+  // at start. Operator gets a clear "nothing to do" instead of an
+  // error so the panel UI can converge on missing-installs without
+  // special-casing.
+  bool already_uninstalled = 2;
+  // message carries either the success summary or the failure
+  // reason. Always set.
+  string message = 3;
+}
+
+message UninstallAppRequest {
+  // tenant_id matches the original install (guards path-traversal at the
+  // panel; the agent further pins the docroot inside /home/<tenant>/).
+  string tenant_id = 1;
+  // document_root is the absolute path the app was installed into. Must be
+  // inside the tenant's home tree; the agent rejects any path that escapes it.
+  string document_root = 2;
+  // remove_root, when true, deletes the document_root directory itself after
+  // wiping its contents (sub-path installs). False for root-level installs
+  // that share the docroot with other tenant content.
+  bool remove_root = 3;
+}
+
+message UninstallAppResponse {
+  bool success = 1;
+  // already_uninstalled=true when the docroot/app files were already gone.
+  bool already_uninstalled = 2;
+  // message carries the success summary or failure reason. Always set.
+  string message = 3;
+}
+
+message InstallAppRequest {
+  string tenant_id = 1;
+  string username = 2;       // Linux user the setup runs as
+  string slug = 3;
+  string version = 4;
+  string document_root = 5;  // absolute, inside the tenant home tree
+  string site_domain = 6;
+  string site_url = 7;
+  map<string, string> inputs = 8;   // form values (validated panel-side)
+  map<string, string> db = 9;       // name,user,password,host (empty if no DB)
+  map<string, string> sizing = 10;  // applied preset apply{} values
+  bool shared_database = 11;        // use the tenant's shared DB (agent fills db creds); isolation by db.table_prefix
+}
+
+// InstallAppResponse is the async kickoff result: the job_id to poll.
+message InstallAppResponse {
+  string job_id = 1;
+}
+
+enum InstallJobState {
+  INSTALL_JOB_STATE_UNSPECIFIED = 0;
+  RUNNING = 1;
+  SUCCEEDED = 2;
+  FAILED = 3;
+}
+
+message InstallAppStatusRequest {
+  string job_id = 1;
+}
+
+message InstallAppStatusResponse {
+  InstallJobState state = 1;
+  string message = 2;            // failure reason or success summary
+  string url = 3;               // set on SUCCEEDED
+  bool already_installed = 4;
+  bool found = 5;               // false when the job_id is unknown (e.g. agent restarted)
+}

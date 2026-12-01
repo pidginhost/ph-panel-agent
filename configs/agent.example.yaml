@@ -1,0 +1,284 @@
+# PHPanel Server Agent configuration
+#
+# Minimal config (first boot):
+#   bootstrap.token + bootstrap.core_ca_fingerprint + server.listen + state.path
+#
+# After registration, the bootstrap block is removed automatically.
+# All other fields have sensible defaults.
+
+# ── Bootstrap (first boot only) ──────────────────────────────────────
+# Core connects to this agent and provisions mTLS certs.
+# Both fields are removed automatically after successful registration.
+bootstrap:
+  token: ""
+  core_ca_fingerprint: ""  # SHA-256 fingerprint of core's CA cert
+
+# ── Paths ─────────────────────────────────────────────────────────────
+certs_dir: "/etc/phpanel/certs"
+
+# ── Server ────────────────────────────────────────────────────────────
+server:
+  listen: ":9090"
+
+# ── Tenant-facing DAV listener ────────────────────────────────────────
+# CalDAV/CardDAV HTTPS listener. Uses HTTP Basic against Dovecot and
+# emits webmail index events through the control outbox when enabled.
+dav:
+  enabled: false
+  listen: ":8843"
+  cert_file: "/etc/phpanel/certs/host.crt"
+  key_file: "/etc/phpanel/certs/host.key"
+  # acme_hostname: the public FQDN webmail connects to for DAV. When set, it is
+  # added as a SAN to the host certificate (HTTP-01), so the listener presents a
+  # trusted cert and the panel can drop WEBMAIL_AGENT_DAV_INSECURE_TLS. Its A
+  # record must point at this host; if it does not resolve locally the name is
+  # left out of the cert rather than failing the shared host cert. Empty = off.
+  acme_hostname: ""
+  draft:
+    # Draft MIME API at /api/drafts/{uuid}. Requires dav.enabled:
+    # true and a Dovecot master credential on the host. If imap_host
+    # is empty, localhost is used; localhost or IP hosts require
+    # imap_tls_server_name so TLS verification matches the cert SAN.
+    enabled: false
+    imap_host: ""
+    imap_port: 993
+    imap_tls_server_name: ""
+    imap_root_ca_file: ""              # optional PEM bundle; empty uses system roots
+    imap_master_user: "phpanel-webmail" # only empty or phpanel-webmail is supported
+    imap_timeout: "10s"
+    max_body_bytes: 52428800           # 50 MiB; 0 keeps the built-in default
+
+# ── Metrics ───────────────────────────────────────────────────────────
+metrics:
+  listen: ":9100"  # Prometheus endpoint (/metrics)
+
+# ── State ─────────────────────────────────────────────────────────────
+state:
+  path: "/var/lib/phpanel/agent.state"
+  # State key: 32 random bytes the agent creates once (mode 0600) and
+  # derives the key that protects the secrets in the state DB from. It
+  # never rotates and must stay outside certs_dir. Back it up apart from
+  # the state snapshot; without it the sealed secrets cannot be read.
+  key_path: "/etc/phpanel/state.key"
+  # How long the agent remembers responses for ApplyChange calls that
+  # carried an operation_id. Panel retries within this window get the
+  # cached response instead of re-executing. Must be positive.
+  idempotency_ttl: "24h"
+  # How often the agent writes a consistent snapshot of the state DB to
+  # "<path>.snapshot" for node-level backups to ship offsite (copying the
+  # live DB risks a torn file). "0" disables periodic snapshots.
+  snapshot_interval: "6h"
+
+# ── Observability ─────────────────────────────────────────────────────
+observability:
+  log_level: "info"               # debug, info, warn, error
+  log_format: "json"              # json or text
+  health_check_interval: "60s"    # Service health check frequency
+  otlp_endpoint: ""               # e.g. http://collector:4317; empty disables tracing
+  otlp_insecure: false            # allow plaintext OTLP/gRPC for trusted networks
+  service_name: "phpanel-agent"   # OpenTelemetry service.name
+
+# ── Provisioners ──────────────────────────────────────────────────────
+# Which services the agent manages on this server.
+# Set to "" to disable a provisioner. A DNS-only node (what the panel
+# installer renders for node type dns_only) sets system: "none", web: "",
+# dns: "knot" and mail smtp/imap/spam to "", and omits db; that agent
+# refuses tenant state and serves zones only.
+provisioners:
+  web: "nginx"                    # "" or "nginx"
+  dns: "knot"                     # "" or "knot"
+  db:                             # "mariadb" / "mysql" / "postgresql"
+    - "mariadb"
+    - "postgresql"
+  mail:
+    smtp: "postfix"               # "" or "postfix"  (smtp + imap must both be set or both empty)
+    imap: "dovecot"               # "" or "dovecot"
+    spam: "rspamd"                # "" or "rspamd"
+    outbound_rate_limit_per_hour: 100  # rspamd cap per authenticated sender
+    outbound_rate_limit_burst: 200     # short burst allowance before throttling
+  security:
+    csm: "csm"                    # "" / "none" disable, "csm" enables CSM daemon
+    waf: ""                       # ""/"modsecurity" prepare per-domain nginx WAF on debian-family web nodes; "off" clears readiness (WAF-requesting domains then fail provisioning)
+    csm_config:
+      # alert_email: where CSM emails findings. Falls back to
+      # root@<hostname> if blank.
+      alert_email: ""
+      # alert_from: required by CSM when email alerts are enabled.
+      # Falls back to csm@<hostname> if blank.
+      alert_from: ""
+      # infra_ips: IP addresses or CIDRs CSM never blocks. The agent
+      # always adds the panel and control hosts; add the admin, monitoring
+      # and jump host addresses here. A hostname, a malformed entry or a
+      # /0 range fails CSM bootstrap, including IPv4-mapped /96 ranges.
+      infra_ips: []
+      # auto_response: false runs CSM in visibility mode with
+      # dry_run: true. true means live nftables blocking and turns on
+      # CSM's firewall (on a database cluster member only when CSM can
+      # pass VRRP and the other members' addresses are known).
+      # Verified member VRRP rules remain in visibility mode, too.
+      # CSM blocks SSH logins from outside infra_ips, so true takes effect
+      # only once infra_ips lists a unicast admin address beyond the
+      # panel/control addresses, including their DNS answers. Private
+      # admin networks count; loopback and multicast do not.
+      # If those names cannot resolve, blocking stays in dry-run.
+      # Until access is verified the agent does not enable the firewall.
+      auto_response: false
+      # panel_base_url: public HTTP(S) origin used for the CSM webhook
+      # and verdict callback URLs. Empty derives https://<host> from
+      # control.panel_endpoint.
+      panel_base_url: ""
+      webhook_url: ""
+      verdict_url: ""
+      # Integration secrets are rendered by the panel install script. Leave
+      # empty only for standalone CSM; the agent will generate local secrets
+      # that the panel cannot verify until synced.
+      webhook_hmac: ""
+      verdict_hmac: ""
+      # webui_port: loopback port of CSM's web UI and API (CSM listens on
+      # 127.0.0.1 only). 9443 is CSM's default. Override only if 9443 is
+      # already taken.
+      webui_port: 9443
+      # Deprecated and ignored: webui_token, upstream_url, upstream_token.
+      # The agent generates its own CSM admin token and no longer renders
+      # reputation.upstream; existing files that set them still load.
+
+# ── Tenants ───────────────────────────────────────────────────────────
+# Default resource limits applied when not overridden by core.
+tenants:
+  home_base: "/home"
+  socket_dir: "/run/phpanel"            # root-owned; tenant sockets live in <socket_dir>/<username>/
+  default_limits:
+    cpu_cores: 1
+    memory_mb: 512
+    disk_gb: 10
+    pids_max: 50
+    io_read_mbps: 50
+    io_write_mbps: 25
+
+# ── SSL / ACME ────────────────────────────────────────────────────────
+# ACME stays idle while ssl.acme.email is empty and the panel has pushed
+# no fleet ACME email; a pushed email applies without a restart.
+ssl:
+  cert_dir: "/etc/phpanel/certs/domains"
+  acme:
+    email: ""                         # ACME account email (empty = use the fleet email, else idle)
+    provider: "letsencrypt"           # letsencrypt, letsencrypt-staging, zerossl, custom
+    # directory_url: ""               # custom only: https ACME directory, no credentials or query
+    # ca_bundle: ""                   # custom only: PEM file with the CA's root; empty = system roots
+    challenge: "http-01"              # dns-01: Knot DNS-01 for zones this node hosts; use only when public DNS delegates them here
+    renewal_interval: "12h"           # How often to check for renewals
+    renewal_window: "720h"            # Renew certs expiring within this window
+    # dns_providers:                  # Cloudflare DNS-01; Knot needs no entry
+    #   cloudflare:
+    #     api_token: "your-api-token"
+
+# ── Runtimes ──────────────────────────────────────────────────────────
+runtimes:
+  definitions_dir: "/etc/phpanel/runtimes"
+  nsjail_profiles_dir: "/etc/phpanel/nsjail"
+  # Production fail-closed mode. When true, Linux runtime hosting
+  # refuses to start without the nsjail binary instead of falling back
+  # to direct process execution, and refuses to provision a tenant when
+  # a runtime declares an nsjail_profile whose relative file is missing
+  # from nsjail_profiles_dir (no launch without the seccomp filter).
+  require_nsjail: true
+  # Linux core scheduling (PR_SCHED_CORE): each tenant jail gets its own
+  # scheduling cookie, so no tenant shares an SMT sibling with another. Opt-in
+  # and off by default — it needs a kernel >= 5.14 built with CONFIG_SCHED_CORE,
+  # SMT present, and nsjail >= 3.6-3 (the use_core_scheduling config field). The
+  # agent probes both at startup and logs and leaves it off when either is
+  # missing, because nsjail aborts the launch when the prctl fails and older
+  # nsjail builds reject the unknown field outright.
+  # use_core_scheduling: false
+  # Soft per-tenant I/O throttle (eBPF meter + cgroup v2 freezer). This is
+  # the interim control for ZFS hosts, where cgroup io.max cannot throttle
+  # disk I/O. It is a lossy, best-effort control (coarse, logical-byte based)
+  # and is disabled by default. Linux-only; on unsupported kernels the agent
+  # logs and disables it. Budgets come from each tenant's io_read_bps /
+  # io_write_bps limits. Omitted duration/fraction fields use the defaults
+  # shown.
+  # io_throttle:
+  #   enabled: false
+  #   window: "1s"          # control interval
+  #   max_freeze: "200ms"   # cap on a single freeze slice (<= window)
+  #   max_fraction: 0.8     # cap on the fraction of a window a tenant is frozen
+
+# ── App Installer ─────────────────────────────────────────────────────
+apps:
+  # dir is the on-disk manifest catalog written by the SetApps RPC. The panel
+  # pushes every supported app as a <slug>.json file here; the agent reconciles
+  # the directory so only the panel-authorised set is present.
+  dir: "/etc/phpanel/apps"
+  # cache_dir holds verified download archives for installed apps. Each archive
+  # is keyed by its SHA-256 digest so subsequent installs of the same version
+  # skip the network round-trip.
+  cache_dir: "/var/cache/phpanel/apps"
+  # redis configures a shared Redis instance that app installs may use for
+  # object and page caching (e.g. PrestaShop). When enabled is false (default)
+  # the install engine skips Redis configuration entirely and installs proceed
+  # without caching. When enabled, the agent probes the endpoint with PING
+  # before wiring Redis into a new install; if the probe fails, the install
+  # proceeds WITHOUT Redis caching (a failed/unreachable Redis never fails an
+  # install) rather than configuring a broken cache.
+  redis:
+    enabled: false          # true to activate Redis caching for app installs
+    host: "127.0.0.1"       # Redis TCP host (ignored when socket is set)
+    port: 6379              # Redis TCP port (ignored when socket is set)
+    socket: ""              # Unix socket path; overrides host+port when non-empty
+                            # e.g. /run/redis/redis.sock
+    password: ""            # password for the default Redis connection; also used
+                            # as the ACL admin password fallback when
+                            # acl_admin_password is not set
+    # Per-tenant ACL isolation: the agent provisions a dedicated Redis ACL user
+    # (t_<8hex>) per tenant so each install only accesses its own key namespace
+    # (ph_<tenantTag>_*). This requires a Redis user with ACL SETUSER permission.
+    # IMPORTANT: lock down the default Redis user (nopass → requirepass / ACL)
+    # before enabling ACL isolation — otherwise tenants could connect as default.
+    acl_admin_user: ""      # Redis user with ACL SETUSER permission; empty = default user
+    acl_admin_password: ""  # password for acl_admin_user; falls back to password when empty
+
+# DNS clustering is configured in the panel (Settings > Nameservers). The
+# agent refuses to start with a dns_cluster block here.
+
+# ── Database HA cluster (Patroni) ─────────────────────────────────────
+# Optional. Set role: "member" on a dedicated PostgreSQL cluster node.
+# Requires provisioners.db to contain only "postgresql".
+# A member runs only the db provisioner (all other desired state is
+# ignored) and the PostgreSQL engine applies the leader-guard: DDL is
+# skipped on a streaming replica and carried by replication from the
+# leader. Omit or use "standalone" for single-node PostgreSQL.
+# db_cluster:
+#   role: "standalone"        # "standalone" (default) or "member"
+
+# ── Reconciliation ────────────────────────────────────────────────────
+reconciliation:
+  interval: "30m"             # Drift check interval
+  auto_fix: true              # Automatically fix divergence
+
+# ── Updates ───────────────────────────────────────────────────────────
+updates:
+  auto_update: false
+  allow_hot_patch: true
+  gpg_key: "/etc/phpanel/release.gpg"
+
+# ── Control channel (agent → panel) ───────────────────────────────────
+# Persistent outbound mTLS connection from the agent to the panel's
+# ControlService. Used today for heartbeats; future phases add runtime
+# event reporting over the same channel.
+#
+# While disabled the agent runs in isolation and does not dial the
+# panel. This is the default so existing deployments remain unchanged
+# until explicitly opted in.
+#
+# When enabled:
+#   • panel_endpoint is required (host:port)
+#   • heartbeat_timeout must be ≤ heartbeat_interval
+#   • the agent must already be registered (bootstrap completed)
+control:
+  enabled: false
+  panel_endpoint: ""           # e.g. "panel.example.com:8443"
+  heartbeat_interval: "15s"    # how often liveness is reported
+  heartbeat_timeout: "5s"      # per-RPC deadline (≤ interval)
+  event_outbox_size: 10000     # max pending events buffered locally; usage samples get their own bound of this size
+                               # during a panel outage; oldest events
+                               # are evicted past this cap
