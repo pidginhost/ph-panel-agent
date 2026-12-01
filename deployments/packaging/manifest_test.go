@@ -278,6 +278,7 @@ func TestDevVersionFromCommit(t *testing.T) {
 type gitLabRule struct {
 	If      string         `yaml:"if"`
 	Changes []string       `yaml:"changes"`
+	Exists  []string       `yaml:"exists"`
 	Other   map[string]any `yaml:",inline"`
 }
 
@@ -556,10 +557,14 @@ func TestMainPipelineChecks(t *testing.T) {
 			assert.Contains(t, []any{nil, false}, tc.job.AllowFailure)
 			// Branch, merge request and tag conditions are mutually exclusive.
 			// Only the merge request rule may filter by changed paths.
+			var exists []string
+			if tc.name == "mirror:test" {
+				exists = []string{"ci/github-mirror/mirror_test.sh"}
+			}
 			assert.ElementsMatch(t, []gitLabRule{
-				{If: `$CI_COMMIT_BRANCH == "main"`},
-				{If: `$CI_PIPELINE_SOURCE == "merge_request_event"`, Changes: tc.mrChanges},
-				{If: `$CI_COMMIT_TAG =~ /^v/`},
+				{Exists: exists, If: `$CI_COMMIT_BRANCH == "main"`},
+				{If: `$CI_PIPELINE_SOURCE == "merge_request_event"`, Exists: exists, Changes: tc.mrChanges},
+				{Exists: exists, If: `$CI_COMMIT_TAG =~ /^v/`},
 			}, tc.job.Rules)
 		})
 	}
@@ -671,8 +676,8 @@ func TestGitHubMirror(t *testing.T) {
 	assert.Equal(t, "github", job.Stage)
 	assert.Equal(t, "github-mirror", job.ResourceGroup)
 	assert.Equal(t, []gitLabRule{
-		{If: `$CI_COMMIT_TAG =~ /^v/`},
-		{If: `$CI_COMMIT_BRANCH == "main"`, Other: map[string]any{"when": "manual", "allow_failure": true}},
+		{Exists: []string{"ci/github-mirror/mirror.sh"}, If: `$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v/`},
+		{Exists: []string{"ci/github-mirror/mirror.sh"}, If: `$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == "main"`, Other: map[string]any{"when": "manual", "allow_failure": true}},
 	}, job.Rules)
 	assert.Contains(t, strings.Join(job.Script, "\n"), "sh ci/github-mirror/mirror.sh")
 	assert.Contains(t, config.MirrorChanges, "ci/github-mirror/**/*")

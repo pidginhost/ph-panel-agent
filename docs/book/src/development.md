@@ -182,6 +182,18 @@ lint` and the CI lint job both run `golangci-lint config verify` first,
 because v2 drops a config key it does not recognise without reporting it --
 a stale v1 key turns its gate off in silence.
 
+## GitHub mirror
+
+The public history starts with the reviewed source snapshot. Later changes,
+including merge resolutions and release notes, are checked before publication.
+The release job runs on protected version tags. Maintainers can also run it on
+protected main. A job using older mirror settings must be rerun from a revision
+with the current settings.
+
+Main and release tags update together. If main has diverged or a release tag
+has moved on GitHub, publication stops for a maintainer to investigate. Other
+GitHub branches and tags are preserved.
+
 ## Protobuf
 
 Proto definitions are in `api/proto/agent/v1/`. Generated Go code goes to `gen/proto/agent/v1/`.

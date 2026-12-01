@@ -323,12 +323,13 @@ On merge requests, shell script, packaging or CI changes select the shell
 regression job. It runs in Alpine with Bash, coreutils and diffutils.
 Pages job runs on docs changes (`docs/book/**/*`).
 `deploy:github` publishes a filtered history to the public GitHub mirror on
-version tags, and on main when run by hand (`ci/github-mirror/`). Public history
+protected version tags, and on protected main when run by hand (`ci/github-mirror/`). Public history
 starts at the commit that added the mirror; internal paths are stripped,
 identities mapped, and the push is refused if denylisted text or a secret
 survives. `mirror:test` covers it. The GitHub copy is read-only: land outside
 pull requests here, adding the contributor to `identities.txt` in the same MR.
-Forks drop `deploy:github` and `mirror:test`: the mirror does not publish their files.
+Fork pipelines skip the mirror jobs when their scripts are absent. Publication
+updates main and release tags together. A conflicting public ref blocks the push.
 
 ## Config
 
