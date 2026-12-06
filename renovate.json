@@ -1,3 +1,12 @@
 {
-  "extends": ["local>infrastructure/renovate"]
+  "extends": ["local>infrastructure/renovate"],
+  "packageRules": [
+    {
+      "description": "Production runs PostgreSQL 18; adopt a new major on purpose, not through Renovate.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["postgres"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    }
+  ]
 }
