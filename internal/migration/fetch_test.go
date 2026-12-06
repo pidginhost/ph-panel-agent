@@ -610,7 +610,7 @@ func TestStageArchiveStoresFetchedArchive(t *testing.T) {
 	before := time.Now()
 	resp, err := svc.StageArchive(context.Background(), &agentv1.StageArchiveRequest{
 		TenantId:           "tenant-7",
-		SourceHost:         "cluster6.example.test",
+		SourceHost:         "node6.example.test",
 		SourcePort:         21,
 		FtpUsername:        testFTPUser,
 		FtpPassword:        testFTPPass,
@@ -624,7 +624,7 @@ func TestStageArchiveStoresFetchedArchive(t *testing.T) {
 	require.True(t, resp.GetExpiresAt().AsTime().After(before), "a slot must expire in the future")
 
 	require.Equal(t, FetchSource{
-		Host:               "cluster6.example.test",
+		Host:               "node6.example.test",
 		Port:               21,
 		Username:           testFTPUser,
 		Password:           testFTPPass,
@@ -635,7 +635,7 @@ func TestStageArchiveStoresFetchedArchive(t *testing.T) {
 	slot, err := svc.staging.Get(resp.GetStagingId())
 	require.NoError(t, err)
 	require.Equal(t, "tenant-7", slot.TenantID)
-	require.Equal(t, "cluster6.example.test", slot.SourceHost)
+	require.Equal(t, "node6.example.test", slot.SourceHost)
 
 	staged, err := os.ReadFile(slot.ArchivePath())
 	require.NoError(t, err)
@@ -662,7 +662,7 @@ func TestStageArchiveDiscardsPartialArchiveOnFailure(t *testing.T) {
 
 	resp, err := svc.StageArchive(context.Background(), &agentv1.StageArchiveRequest{
 		TenantId:    "tenant-7",
-		SourceHost:  "cluster6.example.test",
+		SourceHost:  "node6.example.test",
 		SourcePort:  21,
 		FtpUsername: testFTPUser,
 		FtpPassword: testFTPPass,
@@ -694,7 +694,7 @@ func TestStageArchiveRejectsNegativeFetchCount(t *testing.T) {
 
 	resp, err := svc.StageArchive(context.Background(), &agentv1.StageArchiveRequest{
 		TenantId:    "tenant-7",
-		SourceHost:  "cluster6.example.test",
+		SourceHost:  "node6.example.test",
 		SourcePort:  21,
 		FtpUsername: testFTPUser,
 		FtpPassword: testFTPPass,
