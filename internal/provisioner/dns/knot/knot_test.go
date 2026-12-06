@@ -751,7 +751,7 @@ func TestSeededSOAUsesACMENegativeCacheTTL(t *testing.T) {
 	}, soaArgs)
 }
 
-const fleetMNAME = "ns1.[redacted]"
+const fleetMNAME = "ns1.fleet.example.net"
 
 // existingPrimaryExec serves soa as the SOA of a configured primary
 // example.com and fails the test on any SOA transaction when noWrite is set.
@@ -787,7 +787,7 @@ func TestSeedDefaultSOAUsesMNAME(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, result.Changed)
 	assert.Contains(t, knotcCalls(exec.History()),
-		"zone-set example.com. example.com. 3600 SOA ns1.[redacted]. hostmaster.example.com. 1 3600 600 1209600 60")
+		"zone-set example.com. example.com. 3600 SOA ns1.fleet.example.net. hostmaster.example.com. 1 3600 600 1209600 60")
 }
 
 func TestCreateZoneRewritesMNAMEAndExpire(t *testing.T) {
@@ -801,13 +801,13 @@ func TestCreateZoneRewritesMNAMEAndExpire(t *testing.T) {
 		"the SOA must be rechecked inside the transaction before it is replaced")
 	assert.Contains(t, calls, "zone-unset example.com. example.com. SOA")
 	assert.Contains(t, calls,
-		"zone-set example.com. example.com. 3600 SOA ns1.[redacted]. hostmaster.example.com. 43 3600 600 1209600 60")
+		"zone-set example.com. example.com. 3600 SOA ns1.fleet.example.net. hostmaster.example.com. 43 3600 600 1209600 60")
 	assert.Contains(t, calls, "zone-commit example.com.")
 }
 
 func TestCreateZoneSOAAlreadyCurrentNoWrite(t *testing.T) {
-	const current = "example.com. 3600 SOA ns1.[redacted]. hostmaster.example.com. 42 3600 600 1209600 60"
-	for _, mname := range []string{fleetMNAME, fleetMNAME + ".", "NS1.[redacted]", ""} {
+	const current = "example.com. 3600 SOA ns1.fleet.example.net. hostmaster.example.com. 42 3600 600 1209600 60"
+	for _, mname := range []string{fleetMNAME, fleetMNAME + ".", "NS1.Fleet.Example.net", ""} {
 		t.Run(mname, func(t *testing.T) {
 			result, err := provisionZone(existingPrimaryExec(t, current, true), mname)
 			require.NoError(t, err)
@@ -852,7 +852,7 @@ func TestCreateZoneSerialWraps(t *testing.T) {
 	_, err := provisionZone(exec, fleetMNAME)
 	require.NoError(t, err)
 	assert.Contains(t, knotcCalls(exec.History()),
-		"zone-set example.com. example.com. 3600 SOA ns1.[redacted]. hostmaster.example.com. 1 3600 600 1209600 60",
+		"zone-set example.com. example.com. 3600 SOA ns1.fleet.example.net. hostmaster.example.com. 1 3600 600 1209600 60",
 		"serial 0 is skipped on wrap")
 }
 
@@ -916,7 +916,7 @@ func TestProvisionInvalidMNAMEFailsOnlyThatZone(t *testing.T) {
 	}
 	assert.Contains(t, calls, "conf-set zone[good.example.com]")
 	assert.Contains(t, calls,
-		"zone-set good.example.com. good.example.com. 3600 SOA ns1.[redacted]. hostmaster.good.example.com. 1 3600 600 1209600 60")
+		"zone-set good.example.com. good.example.com. 3600 SOA ns1.fleet.example.net. hostmaster.good.example.com. 1 3600 600 1209600 60")
 }
 
 func TestLegacySOAConvergesInOnePass(t *testing.T) {

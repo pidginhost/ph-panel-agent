@@ -544,7 +544,7 @@ func TestToTenantInfoMapsSOAMName(t *testing.T) {
 			Username: "alice",
 			Status:   "active",
 			Domains: []*agentv1.Domain{
-				{Name: "fleet.com", SoaMname: "ns1.[redacted]."},
+				{Name: "fleet.com", SoaMname: "ns1.fleet.example.net."},
 				{Name: "legacy.com"},
 			},
 		}},
@@ -553,7 +553,7 @@ func TestToTenantInfoMapsSOAMName(t *testing.T) {
 	require.Len(t, dnsProv.tenants, 1)
 	require.Len(t, dnsProv.tenants[0].Domains, 2)
 
-	assert.Equal(t, "ns1.[redacted].", dnsProv.tenants[0].Domains[0].SOAMName)
+	assert.Equal(t, "ns1.fleet.example.net.", dnsProv.tenants[0].Domains[0].SOAMName)
 	assert.Empty(t, dnsProv.tenants[0].Domains[1].SOAMName)
 }
 
