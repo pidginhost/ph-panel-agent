@@ -224,7 +224,7 @@ test:pg:
     - kubernetes
   <<: *go_cache
   services:
-    - name: postgres:18@sha256:eb63372c1e05c755f55fa30cbd07aecc443676fc6c0fa90b9002d01537841e1a
+    - name: postgres:18@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
       command: ["postgres", "-c", "listen_addresses=127.0.0.1", "-c", "max_prepared_transactions=10"]
   variables:
     # A throwaway service password, not a secret.
@@ -298,7 +298,7 @@ mirror:test:
 
 repo:test:
   stage: check
-  image: debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
+  image: debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
   interruptible: true
   tags:
     - kubernetes
@@ -581,7 +581,7 @@ cleanup:packages:
 
 repo:publish:
   stage: release
-  image: debian:13@sha256:9c6e381421d0f48d1b8133e573f33c185ee16cbf505eda9c4a8a4791b25ea8a6
+  image: debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
   tags:
     - kubernetes
   needs:
