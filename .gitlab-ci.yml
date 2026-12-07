@@ -48,7 +48,7 @@ workflow:
   - "configs/agent.example.yaml"
 
 # The test job also runs the documentation drift tests (internal/docs),
-# which read docs/ and CLAUDE.md. YAML anchors cannot extend a list, so this
+# which read docs/ and AGENTS.md. YAML anchors cannot extend a list, so this
 # repeats .go_changes; TestDocChangesRunTheTestJob keeps it a superset.
 .test_changes: &test_changes
   - "**/*.go"
@@ -63,7 +63,7 @@ workflow:
   - "deployments/systemd/**/*"
   - "configs/agent.example.yaml"
   - "docs/**/*"
-  - "CLAUDE.md"
+  - "AGENTS.md"
 
 # Run when the GitHub mirror tooling changes.
 .mirror_changes: &mirror_changes

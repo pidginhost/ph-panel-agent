@@ -25,13 +25,13 @@ func TestStatusDocListsAllAgentProtoServices(t *testing.T) {
 	}
 }
 
-func TestClaudeListsExactAgentProtoServices(t *testing.T) {
+func TestAgentsDocListsExactAgentProtoServices(t *testing.T) {
 	root := repoRoot(t)
-	claude := readDoc(t, filepath.Join(root, "CLAUDE.md"))
+	agents := readDoc(t, filepath.Join(root, "AGENTS.md"))
 
 	for _, service := range protoServiceNames(t, root) {
 		t.Run(service, func(t *testing.T) {
-			assert.Contains(t, claude, service)
+			assert.Contains(t, agents, service)
 		})
 	}
 }
@@ -139,7 +139,7 @@ func TestDocsProvisionerOrderMatchesOrchestrator(t *testing.T) {
 		want string
 	}{
 		{name: "status", path: filepath.Join(root, "docs", "STATUS.md"), want: commaOrder},
-		{name: "claude", path: filepath.Join(root, "CLAUDE.md"), want: arrowOrder},
+		{name: "agents", path: filepath.Join(root, "AGENTS.md"), want: arrowOrder},
 		{name: "architecture", path: filepath.Join(root, "docs", "book", "src", "architecture.md"), want: arrowOrder},
 		{name: "provisioners", path: filepath.Join(root, "docs", "book", "src", "provisioners.md"), want: arrowOrder},
 	} {
