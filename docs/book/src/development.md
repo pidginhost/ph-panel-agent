@@ -216,7 +216,7 @@ This runs the same checks as the GitLab CI pipeline.
 
 ## Code style
 
-- **Import ordering** (enforced by goimports): stdlib, then external, then local (`github.com/pidginhost/phpanel-server-agent/...`).
+- **Import ordering** (enforced by goimports): stdlib, then external, then local (`github.com/pidginhost/ph-panel-agent/...`).
 - **Logging**: `log/slog` with JSON handler. No `log.Fatal` or `fmt.Println` for runtime logging.
 - **Error wrapping**: Always wrap errors with context: `fmt.Errorf("operation failed: %w", err)`.
 - **Platform abstraction**: Provisioners use `platform.Executor` to run commands, never `os/exec` directly. This enables testing without real system services.

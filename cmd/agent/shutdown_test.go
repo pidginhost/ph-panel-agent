@@ -20,7 +20,7 @@ import (
 	healthv1 "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/test/bufconn"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 func TestAgentWorkersDrainBeforeFinalSnapshot(t *testing.T) {

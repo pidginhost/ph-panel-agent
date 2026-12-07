@@ -593,7 +593,7 @@ const file_agent_v1_logs_proto_rawDesc = "" +
 	"LogService\x12;\n" +
 	"\bTailLogs\x12\x19.agent.v1.TailLogsRequest\x1a\x12.agent.v1.LogEntry0\x01\x129\n" +
 	"\aReadLog\x12\x18.agent.v1.ReadLogRequest\x1a\x12.agent.v1.LogChunk0\x01\x12\\\n" +
-	"\x11DomainAccessStats\x12\".agent.v1.DomainAccessStatsRequest\x1a#.agent.v1.DomainAccessStatsResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x11DomainAccessStats\x12\".agent.v1.DomainAccessStatsRequest\x1a#.agent.v1.DomainAccessStatsResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_logs_proto_rawDescOnce sync.Once

@@ -14,7 +14,7 @@ import (
 	"github.com/go-acme/lego/v5/challenge/dns01"
 	"github.com/miekg/dns"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/acme/solver"
+	"github.com/pidginhost/ph-panel-agent/internal/acme/solver"
 )
 
 // publisherAddrs reports the DNS cluster generation, the address of every

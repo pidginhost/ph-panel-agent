@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dnscluster"
+	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
 )
 
 // PrimaryZoneConfig defines notify/ACL settings for a primary zone.

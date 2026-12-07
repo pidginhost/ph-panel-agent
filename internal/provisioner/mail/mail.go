@@ -3,7 +3,7 @@ package mail
 import (
 	"context"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // MailProvisioner extends Provisioner with mailbox-level operations.

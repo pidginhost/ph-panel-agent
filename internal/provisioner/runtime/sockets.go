@@ -10,8 +10,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // tenantSocketDirMode lets the owning tenant create its pool sockets and the

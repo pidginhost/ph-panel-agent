@@ -12,8 +12,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	panelv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	panelv1 "github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // Emitter is the producer side of the agent→panel event pipeline.

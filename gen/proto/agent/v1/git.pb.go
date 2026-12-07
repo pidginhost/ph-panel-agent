@@ -614,7 +614,7 @@ const file_agent_v1_git_proto_rawDesc = "" +
 	"\x10ListRepositories\x12!.agent.v1.ListRepositoriesRequest\x1a\".agent.v1.ListRepositoriesResponse\x12R\n" +
 	"\x0ePullRepository\x12\x1f.agent.v1.PullRepositoryRequest\x1a\x1f.agent.v1.GitRepositoryResponse\x12V\n" +
 	"\x10DeployRepository\x12!.agent.v1.DeployRepositoryRequest\x1a\x1f.agent.v1.GitRepositoryResponse\x12Y\n" +
-	"\x10DeleteRepository\x12!.agent.v1.DeleteRepositoryRequest\x1a\".agent.v1.DeleteRepositoryResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x10DeleteRepository\x12!.agent.v1.DeleteRepositoryRequest\x1a\".agent.v1.DeleteRepositoryResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_git_proto_rawDescOnce sync.Once

@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
 
 // Core scheduling is a Linux prctl. Everywhere else the probe must report

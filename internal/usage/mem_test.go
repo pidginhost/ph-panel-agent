@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/orchestrator"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 )
 
 // writeMemCgroup lays down memory.current (+ memory.max) at the

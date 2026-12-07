@@ -689,7 +689,7 @@ deploy:github:
   resource_group: github-mirror
   before_script: *mirror_tools
   script:
-    - sh ci/github-mirror/mirror.sh "${CI_REPOSITORY_URL}" "${CI_PROJECT_DIR}/mirror.git" https://github.com/pidginhost/phpanel-server-agent.git
+    - sh ci/github-mirror/mirror.sh "${CI_REPOSITORY_URL}" "${CI_PROJECT_DIR}/mirror.git" https://github.com/pidginhost/ph-panel-agent.git
   rules:
     - if: $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v/
       exists: [ci/github-mirror/mirror.sh]

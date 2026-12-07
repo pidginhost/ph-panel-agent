@@ -3,7 +3,7 @@ package quota
 import (
 	"fmt"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // Select picks the quota Backend for the filesystem backing homeBase.

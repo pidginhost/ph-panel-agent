@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // nsjail is shipped from the PHPanel-managed mirror as signed deb /

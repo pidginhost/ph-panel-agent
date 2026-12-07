@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // MariaDBEngine provisions databases and users on a MariaDB/MySQL instance

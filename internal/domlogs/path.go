@@ -11,7 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // openLogParent walks from the filesystem root, checking each directory

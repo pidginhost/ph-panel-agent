@@ -13,10 +13,10 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/mail"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/mail"
 )
 
 // vmailUID/vmailGID are the legacy static virtual-mail user/group.

@@ -26,8 +26,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // Stages at which testHook runs during a mailbox move.

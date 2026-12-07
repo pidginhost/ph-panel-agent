@@ -18,12 +18,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/backup"
-	"github.com/pidginhost/phpanel-server-agent/internal/backup/restore"
-	"github.com/pidginhost/phpanel-server-agent/internal/backupcfg"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/backup"
+	"github.com/pidginhost/ph-panel-agent/internal/backup/restore"
+	"github.com/pidginhost/ph-panel-agent/internal/backupcfg"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 // fixture builds a fully-wired backupcfg.Store + MockExecutor pair

@@ -13,7 +13,7 @@
 
 **Clone and build:**
 ```bash
-git clone https://github.com/pidginhost/phpanel-server-agent.git
+git clone https://github.com/pidginhost/ph-panel-agent.git
 cd phpanel-server-agent
 make tools        # install pinned lint/sec/vuln binaries
 make build        # native binary at bin/phpanel-agent

@@ -12,8 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/dnscluster"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
 )
 
 // digestVectorHex is SHA-256 over testdata/digest_vector.bin, computed with

@@ -13,9 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/backupcfg"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/backupcfg"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // fixture builds a state.Store + Encryptor pair on a temp dir so

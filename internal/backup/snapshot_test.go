@@ -12,8 +12,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/backup"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/backup"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 const backupSnapshotID = "abc123454d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8"

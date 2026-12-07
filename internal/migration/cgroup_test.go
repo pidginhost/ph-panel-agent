@@ -7,7 +7,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/databases"
+	"github.com/pidginhost/ph-panel-agent/internal/databases"
 )
 
 func TestDatabaseImporterRequiresTenantCgroup(t *testing.T) {

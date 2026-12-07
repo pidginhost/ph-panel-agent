@@ -9,8 +9,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/identity"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/identity"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 func TestEncryptorSealOpen(t *testing.T) {

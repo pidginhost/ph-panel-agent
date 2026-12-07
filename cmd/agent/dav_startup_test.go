@@ -11,10 +11,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
-	"github.com/pidginhost/phpanel-server-agent/internal/identity"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/backend"
+	"github.com/pidginhost/ph-panel-agent/internal/identity"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 func TestStartDAVListenerCertificateErrors(t *testing.T) {

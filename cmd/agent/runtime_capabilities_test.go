@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	phpruntime "github.com/pidginhost/phpanel-server-agent/internal/provisioner/runtime"
+	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
 
 // The panel builds the same token from a runtime choice and matches it

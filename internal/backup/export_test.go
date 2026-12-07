@@ -4,7 +4,7 @@ import (
 	"context"
 	"io"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 // WithDatabaseClientsForTest replaces how the runner resolves the tenant's

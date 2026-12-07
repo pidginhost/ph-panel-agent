@@ -12,8 +12,8 @@ import (
 	"github.com/emersion/go-ical"
 	"github.com/emersion/go-vcard"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/store"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/store"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // maxImportContactBytes caps a single imported vCard body. Mirrors the

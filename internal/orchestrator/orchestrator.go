@@ -9,10 +9,10 @@ import (
 	"slices"
 	"strings"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/db"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/db"
 )
 
 var provisionOrder = []string{"system", "cron", "runtime", "web", "dns", "ssl", "db", "mail"}

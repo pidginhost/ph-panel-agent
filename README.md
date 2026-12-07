@@ -1,6 +1,6 @@
 # PHPanel Server Agent
 
-Go agent that runs on each hosting server, managing web, mail, DNS, and database services for [PHPanel](https://github.com/pidginhost/phpanel) tenants. Communicates with PHPanel Core via gRPC + mTLS.
+Go agent that runs on each hosting server, managing web, mail, DNS, and database services for [PHPanel](https://github.com/pidginhost/ph-panel) tenants. Communicates with PHPanel Core via gRPC + mTLS.
 
 ```text
 PHPanel Core  <── gRPC/mTLS ──>  Server Agent  ──>  Nginx, Knot DNS, MariaDB/PostgreSQL,

@@ -9,7 +9,7 @@ import (
 	"os/exec"
 	"syscall"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // configureProcessCgroup asks os/exec to use clone3(CLONE_INTO_CGROUP). This

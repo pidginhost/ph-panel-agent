@@ -18,9 +18,9 @@ import (
 	wcaldav "github.com/emersion/go-webdav/caldav"
 	wcarddav "github.com/emersion/go-webdav/carddav"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/store"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/store"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // Prefix is the URL prefix the listener mounts the DAV handlers at.

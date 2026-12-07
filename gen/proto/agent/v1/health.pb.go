@@ -451,7 +451,7 @@ const file_agent_v1_health_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x01(\tR\aversion2\xa4\x01\n" +
 	"\rHealthService\x12D\n" +
 	"\x05Check\x12\x1c.agent.v1.HealthCheckRequest\x1a\x1d.agent.v1.HealthCheckResponse\x12M\n" +
-	"\fServerStatus\x12\x1d.agent.v1.ServerStatusRequest\x1a\x1e.agent.v1.ServerStatusResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\fServerStatus\x12\x1d.agent.v1.ServerStatusRequest\x1a\x1e.agent.v1.ServerStatusResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_health_proto_rawDescOnce sync.Once

@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/knotctl"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/knotctl"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // DNSSECStatusInfo is the operator-facing DNSSEC state for one zone.

@@ -4,7 +4,7 @@ package agent.v1;
 
 import "google/protobuf/timestamp.proto";
 
-option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+option go_package = "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1";
 
 // CSMService exposes the node-local CSM firewall state to the panel. The
 // agent talks to CSM's web API on loopback with a token that never leaves

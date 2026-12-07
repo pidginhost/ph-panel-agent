@@ -11,6 +11,6 @@ build-dir = "book"
 [output.html]
 default-theme = "light"
 preferred-dark-theme = "ayu"
-git-repository-url = "https://github.com/pidginhost/phpanel-server-agent"
+git-repository-url = "https://github.com/pidginhost/ph-panel-agent"
 site-url = "/phpanel-server-agent/"
-edit-url-template = "https://github.com/pidginhost/phpanel-server-agent/edit/main/docs/book/src/{path}"
+edit-url-template = "https://github.com/pidginhost/ph-panel-agent/edit/main/docs/book/src/{path}"

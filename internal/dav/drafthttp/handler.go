@@ -40,9 +40,9 @@ import (
 	"github.com/google/uuid"
 	"github.com/prometheus/client_golang/prometheus"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/draftimap"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/backend"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/draftimap"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // RoutePrefix is the ServeMux pattern the listener mounts.

@@ -23,7 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 )
 
 // ftpsFake speaks just enough of RFC 959 plus explicit TLS for the fetcher to

@@ -11,9 +11,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	phpruntime "github.com/pidginhost/phpanel-server-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
 
 // BootstrapValidationStatus is the machine-readable result of a

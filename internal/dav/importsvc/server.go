@@ -33,14 +33,14 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/draftblobs"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/draftimap"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/recipient"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/snapshot"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/store"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/backend"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/draftblobs"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/draftimap"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/recipient"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/snapshot"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/store"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 var (

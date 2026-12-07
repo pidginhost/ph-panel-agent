@@ -4,8 +4,8 @@ import (
 	"context"
 	"log/slog"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/acme"
-	"github.com/pidginhost/phpanel-server-agent/internal/acme/solver"
+	"github.com/pidginhost/ph-panel-agent/internal/acme"
+	"github.com/pidginhost/ph-panel-agent/internal/acme/solver"
 )
 
 // startDNSAndRenewal loads cluster roles before cleaning up challenges left

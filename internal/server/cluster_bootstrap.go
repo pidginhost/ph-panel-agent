@@ -8,11 +8,11 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/etcd"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/haproxy"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/keepalived"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/patroni"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/etcd"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/haproxy"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/keepalived"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/patroni"
 )
 
 const responsePhaseDone = "done"

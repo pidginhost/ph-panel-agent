@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/files"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
 )
 
 // escapeFixture is a home with links that lead out of it, an absolute one

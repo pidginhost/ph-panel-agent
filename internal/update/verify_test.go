@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/update"
+	"github.com/pidginhost/ph-panel-agent/internal/update"
 )
 
 func TestVerifySHA256Valid(t *testing.T) {

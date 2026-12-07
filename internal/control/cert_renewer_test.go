@@ -21,9 +21,9 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	panelv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1"
+	panelv1 "github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/server"
+	"github.com/pidginhost/ph-panel-agent/internal/server"
 )
 
 // stubRenewClient is a fake panelv1.ControlServiceClient that only

@@ -12,11 +12,11 @@ import (
 	"math/big"
 	"sync"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/orchestrator"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/db"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/db"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 const (

@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/domlogs"
+	"github.com/pidginhost/ph-panel-agent/internal/domlogs"
 )
 
 func statOwner(t *testing.T, path string) (uid, gid uint32, mode os.FileMode) {

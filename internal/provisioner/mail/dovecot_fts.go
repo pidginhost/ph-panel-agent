@@ -10,7 +10,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // ftsConfPath is the conf.d snippet that enables Dovecot full-text

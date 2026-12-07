@@ -249,7 +249,7 @@ const file_agent_v1_bootstrap_proto_rawDesc = "" +
 	"\x19BootstrapFinalizeResponse2\xbc\x01\n" +
 	"\x10BootstrapService\x12S\n" +
 	"\bInitiate\x12\".agent.v1.BootstrapInitiateRequest\x1a#.agent.v1.BootstrapInitiateResponse\x12S\n" +
-	"\bFinalize\x12\".agent.v1.BootstrapFinalizeRequest\x1a#.agent.v1.BootstrapFinalizeResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\bFinalize\x12\".agent.v1.BootstrapFinalizeRequest\x1a#.agent.v1.BootstrapFinalizeResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_bootstrap_proto_rawDescOnce sync.Once

@@ -19,9 +19,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/identity"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/identity"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 func recoveryCertificate(t *testing.T, ca *testCA, key *ecdsa.PrivateKey, cn string, usages []x509.ExtKeyUsage, expired bool) []byte {

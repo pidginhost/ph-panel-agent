@@ -4,7 +4,7 @@ Release:        1%{?dist}
 Summary:        PHPanel Server Agent
 
 License:        AGPL-3.0-or-later
-URL:            https://github.com/pidginhost/phpanel-server-agent
+URL:            https://github.com/pidginhost/ph-panel-agent
 
 %description
 Manages hosting services (web, mail, DNS, databases) on server nodes.

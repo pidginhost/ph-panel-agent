@@ -26,7 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/host"
+	"github.com/pidginhost/ph-panel-agent/internal/host"
 )
 
 type liveKnot struct {

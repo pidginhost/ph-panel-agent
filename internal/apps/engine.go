@@ -19,8 +19,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // owner is the tenant identity that entries the agent creates in a docroot

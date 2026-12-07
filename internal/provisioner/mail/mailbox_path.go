@@ -10,8 +10,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // mailboxStorage locates one mailbox's Maildir. tenantHome is the anchor

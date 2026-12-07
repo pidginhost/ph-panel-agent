@@ -25,8 +25,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/backupcfg"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/backupcfg"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // Snapshot mirrors the subset of restic's snapshot record the

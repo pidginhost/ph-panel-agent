@@ -9,11 +9,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/acme"
-	"github.com/pidginhost/phpanel-server-agent/internal/domlogs"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/web/nginx"
+	"github.com/pidginhost/ph-panel-agent/internal/acme"
+	"github.com/pidginhost/ph-panel-agent/internal/domlogs"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 )
 
 type CertInfo struct {

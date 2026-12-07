@@ -42,10 +42,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/listener"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/store"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/backend"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/listener"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/store"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 const (

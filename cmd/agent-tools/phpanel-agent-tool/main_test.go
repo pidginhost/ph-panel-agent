@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.etcd.io/bbolt"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
 )
 
 func TestProvisionerRejectsUnsafeStateKeyBeforeOpeningState(t *testing.T) {

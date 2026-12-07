@@ -150,8 +150,8 @@ restarts must not lose that work, even after all bundle records are removed.
 
 ## Code Style
 
-- **Go 1.27.0+**, module path: `github.com/pidginhost/phpanel-server-agent`
-- **Import ordering** (enforced by goimports): stdlib, external, then local (`github.com/pidginhost/phpanel-server-agent/...`)
+- **Go 1.27.0+**, module path: `github.com/pidginhost/ph-panel-agent`
+- **Import ordering** (enforced by goimports): stdlib, external, then local (`github.com/pidginhost/ph-panel-agent/...`)
 - **Logging**: `log/slog` with JSON handler, no `log.Fatal` or `fmt.Println` for runtime logging
 - **Error wrapping**: Use `fmt.Errorf("context: %w", err)` — always wrap with context
 - **Gosec suppressions**: Use `// #nosec GNNN -- <reason>` with explicit rule IDs and a reviewable justification. `internal/docs` rejects blanket, malformed, or unexplained directives.

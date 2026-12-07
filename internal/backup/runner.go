@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/backupcfg"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/backupcfg"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 // Runner orchestrates a single tenant snapshot lifecycle:

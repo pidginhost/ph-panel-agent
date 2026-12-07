@@ -21,7 +21,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dnscluster"
+	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
 )
 
 // CSMDNSClusterFragment holds the CSM rules that let DNS cluster peers, and

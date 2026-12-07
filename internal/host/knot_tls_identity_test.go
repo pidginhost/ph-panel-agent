@@ -22,7 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/knotctl"
+	"github.com/pidginhost/ph-panel-agent/internal/knotctl"
 )
 
 // fakeKnotConf is a minimal confdb that answers the commands

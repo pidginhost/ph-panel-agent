@@ -5,7 +5,7 @@ import (
 	"syscall"
 	"time"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 )
 
 // Collector gathers system metrics.

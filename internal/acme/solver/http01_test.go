@@ -9,7 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/acme/solver"
+	"github.com/pidginhost/ph-panel-agent/internal/acme/solver"
 )
 
 func TestHTTP01Present(t *testing.T) {

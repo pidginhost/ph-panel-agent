@@ -35,7 +35,7 @@ import (
 	"golang.org/x/net/idna"
 	"golang.org/x/sys/unix"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 const (

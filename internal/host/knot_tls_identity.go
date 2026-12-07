@@ -22,8 +22,8 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/knotctl"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/knotctl"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // KnotTLSKeyPath is the persistent Knot transfer identity. Peers pin its

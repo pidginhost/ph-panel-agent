@@ -18,10 +18,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/cpanelarchive"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/mail"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/cpanelarchive"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/mail"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // maxWorkerStderrBytes caps how much of a worker's stderr the agent keeps

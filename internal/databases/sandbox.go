@@ -4,7 +4,7 @@ import (
 	"context"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 // mariadbClientArgs prefixes args with --sandbox when the installed mariadb

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // dkimSelector is the per-host selector tag baked into every

@@ -36,8 +36,8 @@ import (
 	"strconv"
 	"syscall"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/cgexec"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/cgexec"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // cgroupBase is the root of the agent's cgroup v2 hierarchy. Every tenant has

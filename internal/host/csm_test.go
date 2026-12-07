@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
 )
 
 // Existing rendering fixtures use panel.example.com. Keep its DNS answer

@@ -11,9 +11,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/control"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/dns/knot"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/control"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/dns/knot"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // zoneExpiryBucket holds one key per zone reported dns_zone_expiring and

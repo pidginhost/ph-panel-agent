@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 func chmodPath(baseDir, relPath string, mode os.FileMode) (err error) {

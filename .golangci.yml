@@ -31,9 +31,9 @@ linters:
         - (*google.golang.org/grpc.ClientConn).Close
         - (*google.golang.org/grpc.Server).Serve
         - (*go.etcd.io/bbolt.DB).Close
-        - (*github.com/pidginhost/phpanel-server-agent/internal/state.Store).Close
-        - (*github.com/pidginhost/phpanel-server-agent/internal/state.Store).Delete
-        - (*github.com/pidginhost/phpanel-server-agent/internal/connection.CoreConnection).Close
+        - (*github.com/pidginhost/ph-panel-agent/internal/state.Store).Close
+        - (*github.com/pidginhost/ph-panel-agent/internal/state.Store).Delete
+        - (*github.com/pidginhost/ph-panel-agent/internal/connection.CoreConnection).Close
         - os.Setenv
         - os.Remove
         - os.RemoveAll
@@ -63,7 +63,7 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/pidginhost/phpanel-server-agent
+        - github.com/pidginhost/ph-panel-agent
 
 issues:
   max-issues-per-linter: 0

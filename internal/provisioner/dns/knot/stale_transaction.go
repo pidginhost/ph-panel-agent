@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/knotctl"
+	"github.com/pidginhost/ph-panel-agent/internal/knotctl"
 )
 
 // agentZone reports a zone the agent manages: a local tenant's zone or a DNS

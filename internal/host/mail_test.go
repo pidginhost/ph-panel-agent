@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
 )
 
 func TestRspamdManagedFilesIncludeOutboundRateLimit(t *testing.T) {

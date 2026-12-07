@@ -12,9 +12,9 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/domlogs"
-	"github.com/pidginhost/phpanel-server-agent/internal/files"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/domlogs"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
 )
 
 // accessStatsMaxBytes bounds how much of a (possibly huge) access log is

@@ -25,11 +25,11 @@ import (
 	"github.com/google/uuid"
 	"gopkg.in/yaml.v3"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/etcd"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/haproxy"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/patroni"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/etcd"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/haproxy"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/patroni"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // CSM (Continuous Security Monitor) is the host-level security daemon the

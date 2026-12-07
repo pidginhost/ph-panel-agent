@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/apps"
+	"github.com/pidginhost/ph-panel-agent/internal/apps"
 )
 
 // validSHA256 is a valid 64-character lowercase hex SHA-256 digest used in test fixtures.

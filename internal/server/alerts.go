@@ -3,7 +3,7 @@ package server
 import (
 	"context"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 )
 
 // AlertProvider supplies alerts using the new AlertDetail proto type.

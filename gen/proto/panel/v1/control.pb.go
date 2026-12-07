@@ -958,7 +958,7 @@ const file_panel_v1_control_proto_rawDesc = "" +
 	"\x0eControlService\x12D\n" +
 	"\tHeartbeat\x12\x1a.panel.v1.HeartbeatRequest\x1a\x1b.panel.v1.HeartbeatResponse\x12M\n" +
 	"\fReportEvents\x12\x1d.panel.v1.ReportEventsRequest\x1a\x1e.panel.v1.ReportEventsResponse\x12H\n" +
-	"\tRenewCert\x12\x1c.panel.v1.CertRenewalRequest\x1a\x1d.panel.v1.CertRenewalResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1;panelv1b\x06proto3"
+	"\tRenewCert\x12\x1c.panel.v1.CertRenewalRequest\x1a\x1d.panel.v1.CertRenewalResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1;panelv1b\x06proto3"
 
 var (
 	file_panel_v1_control_proto_rawDescOnce sync.Once

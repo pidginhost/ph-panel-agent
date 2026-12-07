@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/system"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/system"
 )
 
 // TestDeprovisionKillsCgroupProcessesBeforeTeardown runs a process in the

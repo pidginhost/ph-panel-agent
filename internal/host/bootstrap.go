@@ -27,12 +27,12 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/runtime"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/web/nginx"
-	"github.com/pidginhost/phpanel-server-agent/internal/quota"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
+	"github.com/pidginhost/ph-panel-agent/internal/quota"
 )
 
 // nsjailProfilesFS embeds the bundled seccomp policy files so the

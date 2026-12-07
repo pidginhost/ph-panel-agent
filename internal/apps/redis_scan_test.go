@@ -11,7 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/apps"
+	"github.com/pidginhost/ph-panel-agent/internal/apps"
 )
 
 // readRESPCommand reads one RESP array command ("*N\r\n$len\r\narg\r\n"...) from

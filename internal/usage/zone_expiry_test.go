@@ -12,10 +12,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	panelv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/control"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/dns/knot"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	panelv1 "github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/control"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/dns/knot"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // zoneHealthSteps returns one zone-status result per call, repeating the

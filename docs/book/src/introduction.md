@@ -1,6 +1,6 @@
 # PHPanel Server Agent
 
-A single-binary Go agent that runs on each hosting server, managing web, mail, DNS, and database services for [PHPanel](https://github.com/pidginhost/phpanel) tenants.
+A single-binary Go agent that runs on each hosting server, managing web, mail, DNS, and database services for [PHPanel](https://github.com/pidginhost/ph-panel) tenants.
 
 The agent receives **desired state** from PHPanel Core via gRPC with mutual TLS, diffs it against the current state on the server, and provisions resources in dependency order.
 

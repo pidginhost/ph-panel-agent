@@ -7,8 +7,8 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/files"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 // homeRestore is one checked home apply: the live home, the restored copy of

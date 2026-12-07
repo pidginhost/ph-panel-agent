@@ -278,7 +278,7 @@ const file_agent_v1_events_proto_rawDesc = "" +
 	"\ttimestamp\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp2\x9a\x01\n" +
 	"\fEventService\x12D\n" +
 	"\tGetEvents\x12\x1a.agent.v1.GetEventsRequest\x1a\x1b.agent.v1.GetEventsResponse\x12D\n" +
-	"\tAckEvents\x12\x1a.agent.v1.AckEventsRequest\x1a\x1b.agent.v1.AckEventsResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\tAckEvents\x12\x1a.agent.v1.AckEventsRequest\x1a\x1b.agent.v1.AckEventsResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_events_proto_rawDescOnce sync.Once

@@ -7,7 +7,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dnstemplate"
+	"github.com/pidginhost/ph-panel-agent/internal/dnstemplate"
 )
 
 type knotCommandRunner func(context.Context, ...string) ([]byte, error)

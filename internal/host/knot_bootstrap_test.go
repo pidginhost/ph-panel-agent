@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dnstemplate"
+	"github.com/pidginhost/ph-panel-agent/internal/dnstemplate"
 )
 
 // knotBootstrapLab is a converged Knot host in a temporary tree: confdb mode,

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // Transactions is the process-wide gate. The DNS provisioner and the ACME

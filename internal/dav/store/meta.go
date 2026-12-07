@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"unicode"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // Per-mailbox + kind sequence numbers ride in `.dav/.meta/seq.json`.
