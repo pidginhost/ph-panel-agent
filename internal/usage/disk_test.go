@@ -11,10 +11,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/control"
-	"github.com/pidginhost/phpanel-server-agent/internal/orchestrator"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/control"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // fakeUsageSource is a canned DiskUsageSource for the reporter tests.

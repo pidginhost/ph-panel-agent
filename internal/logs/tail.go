@@ -7,7 +7,7 @@ import (
 	"io"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/files"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
 )
 
 const (

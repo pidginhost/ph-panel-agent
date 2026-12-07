@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // TenantInfo is a tenant's identity and I/O budget as the agent knows it from

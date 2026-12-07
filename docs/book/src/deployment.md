@@ -68,7 +68,7 @@ a release.
 
 ## Bootstrap (first boot)
 
-On first boot, the agent registers with PHPanel Core to obtain mTLS certificates:
+On first boot, the agent registers with PH Panel Core to obtain mTLS certificates:
 
 1. Create the configuration file:
 
@@ -127,7 +127,7 @@ filesystem protection in an override.
 
 ## Self-update
 
-PHPanel Core can trigger a hot-patch update via the `UpdateService.TriggerUpdate` RPC:
+PH Panel Core can trigger a hot-patch update via the `UpdateService.TriggerUpdate` RPC:
 
 1. Agent downloads the new binary from the URL provided by core.
 2. Verifies GPG signature and SHA-256 checksum.

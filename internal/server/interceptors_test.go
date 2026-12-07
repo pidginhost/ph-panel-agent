@@ -22,9 +22,9 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/dns/knot"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/dns/knot"
 )
 
 // testPanelCN is the Subject CN the panel stamps on its own leaf

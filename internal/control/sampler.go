@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	panelv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1"
+	panelv1 "github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1"
 )
 
 // TenantCounter reports how many tenants the agent is currently managing.

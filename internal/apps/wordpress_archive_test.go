@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/apps"
+	"github.com/pidginhost/ph-panel-agent/internal/apps"
 )
 
 func cachedWordPressInstaller(t *testing.T, body []byte) (*apps.WordPressInstaller, apps.InstallRequest, string) {

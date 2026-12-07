@@ -66,7 +66,7 @@ vet:
 # Format code
 fmt:
 	gofmt -w -s .
-	@test -f $(GOBIN)/goimports && $(GOBIN)/goimports -w -local github.com/pidginhost/phpanel-server-agent . || true
+	@test -f $(GOBIN)/goimports && $(GOBIN)/goimports -w -local github.com/pidginhost/ph-panel-agent . || true
 
 # Check formatting (fails if not formatted)
 fmt-check:

@@ -1252,7 +1252,7 @@ const file_agent_v1_webmail_import_proto_rawDesc = "" +
 	"\x0eCreateCalendar\x12\x1f.agent.v1.CreateCalendarRequest\x1a .agent.v1.CreateCalendarResponse\x12A\n" +
 	"\bPutEvent\x12\x19.agent.v1.PutEventRequest\x1a\x1a.agent.v1.PutEventResponse\x12[\n" +
 	"\x10ImportUploadBlob\x12!.agent.v1.ImportUploadBlobRequest\x1a\".agent.v1.ImportUploadBlobResponse(\x01\x12J\n" +
-	"\vImportDraft\x12\x1c.agent.v1.ImportDraftRequest\x1a\x1d.agent.v1.ImportDraftResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\vImportDraft\x12\x1c.agent.v1.ImportDraftRequest\x1a\x1d.agent.v1.ImportDraftResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_webmail_import_proto_rawDescOnce sync.Once

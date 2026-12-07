@@ -10,10 +10,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
-	"github.com/pidginhost/phpanel-server-agent/internal/dnscluster"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
-	"github.com/pidginhost/phpanel-server-agent/internal/update"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/update"
 )
 
 // runCheckRollback tells the rollback unit whether it may restore the

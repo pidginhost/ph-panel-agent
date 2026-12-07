@@ -26,13 +26,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	panelv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/dnscluster"
-	"github.com/pidginhost/phpanel-server-agent/internal/host"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/dns/knot"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	panelv1 "github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
+	"github.com/pidginhost/ph-panel-agent/internal/host"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/dns/knot"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // Snapshot validation accepts only unicast addresses outside loopback.

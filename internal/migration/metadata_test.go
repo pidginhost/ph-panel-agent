@@ -22,7 +22,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 )
 
 type tarEntry struct {

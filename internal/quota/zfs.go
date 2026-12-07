@@ -10,8 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // ZFSQuota is the Backend for ZFS home bases. Each tenant gets its own

@@ -26,10 +26,10 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/identity"
-	"github.com/pidginhost/phpanel-server-agent/internal/server"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/identity"
+	"github.com/pidginhost/ph-panel-agent/internal/server"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // TestIntegration_BootstrapFlow verifies the full end-to-end bootstrap flow:

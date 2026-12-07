@@ -48,8 +48,8 @@ import (
 
 	sha512crypt "github.com/GehirnInc/crypt/sha512_crypt"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // ErrDovecotUnavailable is returned by Ensure when Dovecot is not

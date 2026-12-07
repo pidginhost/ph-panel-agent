@@ -2209,7 +2209,7 @@ const file_agent_v1_databases_proto_rawDesc = "" +
 	"\x14ExportDatabaseStream\x12%.agent.v1.ExportDatabaseStreamRequest\x1a\x1d.agent.v1.ExportDatabaseChunk0\x01\x12q\n" +
 	"\x18ExportDatabaseCredential\x12).agent.v1.ExportDatabaseCredentialRequest\x1a*.agent.v1.ExportDatabaseCredentialResponse\x12k\n" +
 	"\x16CreateMigratedDatabase\x12'.agent.v1.CreateMigratedDatabaseRequest\x1a(.agent.v1.CreateMigratedDatabaseResponse\x12m\n" +
-	"\x16ImportMigratedDatabase\x12'.agent.v1.ImportMigratedDatabaseRequest\x1a(.agent.v1.ImportMigratedDatabaseResponse(\x01BGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x16ImportMigratedDatabase\x12'.agent.v1.ImportMigratedDatabaseRequest\x1a(.agent.v1.ImportMigratedDatabaseResponse(\x01BAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_databases_proto_rawDescOnce sync.Once

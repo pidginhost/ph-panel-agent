@@ -16,8 +16,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dnscluster"
-	"github.com/pidginhost/phpanel-server-agent/internal/knotctl"
+	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
+	"github.com/pidginhost/ph-panel-agent/internal/knotctl"
 )
 
 // Listener manages Knot's zone transfer listener for the DNS cluster: the

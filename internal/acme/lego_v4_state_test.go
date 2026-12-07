@@ -22,7 +22,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // testdata/lego-v4-state holds the state database and state key file as a

@@ -2,7 +2,7 @@
 
 The agent reads its configuration from a YAML file (default: `/etc/phpanel/agent.yaml`). Environment variables can override any setting using the `PHPANEL_` prefix with double underscores for nesting (e.g., `PHPANEL_BOOTSTRAP__TOKEN=xxx`).
 
-A complete example is provided in [`configs/agent.example.yaml`](https://github.com/pidginhost/phpanel-server-agent/blob/main/configs/agent.example.yaml).
+A complete example is provided in [`configs/agent.example.yaml`](https://github.com/pidginhost/ph-panel-agent/blob/main/configs/agent.example.yaml).
 
 ## CSM integration
 

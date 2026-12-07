@@ -1247,7 +1247,7 @@ const file_agent_v1_mail_proto_rawDesc = "" +
 	"\rExportMailbox\x12\x1e.agent.v1.ExportMailboxRequest\x1a\x1d.agent.v1.MailboxArchiveChunk0\x01\x12R\n" +
 	"\rImportMailbox\x12\x1e.agent.v1.ImportMailboxRequest\x1a\x1f.agent.v1.MailboxImportResponse(\x01\x12S\n" +
 	"\x0fGetMailboxUsage\x12 .agent.v1.GetMailboxUsageRequest\x1a\x1e.agent.v1.MailboxUsageResponse\x12S\n" +
-	"\x0eCleanupMailbox\x12\x1f.agent.v1.CleanupMailboxRequest\x1a .agent.v1.MailboxCleanupResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x0eCleanupMailbox\x12\x1f.agent.v1.CleanupMailboxRequest\x1a .agent.v1.MailboxCleanupResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_mail_proto_rawDescOnce sync.Once

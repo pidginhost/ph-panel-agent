@@ -14,10 +14,10 @@ import (
 
 	"google.golang.org/grpc"
 
-	panelv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1"
+	panelv1 "github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/identity"
-	"github.com/pidginhost/phpanel-server-agent/internal/server"
+	"github.com/pidginhost/ph-panel-agent/internal/identity"
+	"github.com/pidginhost/ph-panel-agent/internal/server"
 )
 
 // Default renewal knobs. A cert issued with a 1-year validity is

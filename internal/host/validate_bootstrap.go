@@ -11,9 +11,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	phpruntime "github.com/pidginhost/phpanel-server-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
 
 // BootstrapValidationStatus is the machine-readable result of a
@@ -170,7 +170,7 @@ func validatePhpanelPackageSource(opts BootstrapValidationOptions, add addValida
 		add("phpanel package source", ValidationStatusFail, "unsupported platform family "+opts.Platform.ID())
 		return
 	}
-	add("phpanel package source", ValidationStatusPass, "signed PHPanel package source configured")
+	add("phpanel package source", ValidationStatusPass, "signed PH Panel package source configured")
 }
 
 func validatePHPPackageSource(opts BootstrapValidationOptions, add addValidationCheck) {

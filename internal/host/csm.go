@@ -25,11 +25,11 @@ import (
 	"github.com/google/uuid"
 	"gopkg.in/yaml.v3"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/etcd"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/haproxy"
-	"github.com/pidginhost/phpanel-server-agent/internal/dbcluster/patroni"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/etcd"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/haproxy"
+	"github.com/pidginhost/ph-panel-agent/internal/dbcluster/patroni"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // CSM (Continuous Security Monitor) is the host-level security daemon the
@@ -397,7 +397,7 @@ func runCSMCommand(ctx context.Context, argv, extraEnv []string) ([]byte, error)
 }
 
 // installCSMRepo lays down the apt source (Debian family) or yum repo
-// (RHEL family) for the signed PHPanel CSM package mirror. Network
+// (RHEL family) for the signed PH Panel CSM package mirror. Network
 // failures are surfaced so the operator can retry or pre-stage keys.
 func installCSMRepo(ctx context.Context, plat platform.Platform) error {
 	if plat == nil {

@@ -17,9 +17,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/draftimap"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/backend"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/draftimap"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 func TestNew_RejectsNilManager(t *testing.T) {

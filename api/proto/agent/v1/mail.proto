@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package agent.v1;
 
-option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+option go_package = "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1";
 
 // MailService exposes mail-stack metadata the panel needs to wire
 // receiver-visible surfaces — DNS records, primarily DKIM since

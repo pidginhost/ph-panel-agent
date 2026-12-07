@@ -12,9 +12,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	phpruntime "github.com/pidginhost/phpanel-server-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
 
 func TestValidateBootstrapUbuntuFullStack(t *testing.T) {
@@ -61,9 +61,11 @@ func TestValidateBootstrapUbuntuFullStack(t *testing.T) {
 	if !report.OK() {
 		t.Fatalf("expected validation to pass, got failures: %#v", failedValidationChecks(report))
 	}
-	if !hasValidationCheck(report, "phpanel package source", ValidationStatusPass) {
-		t.Fatalf("expected phpanel package source pass, got %#v", report.Checks)
-	}
+	assert.Contains(t, report.Checks, BootstrapValidationCheck{
+		Name:   "phpanel package source",
+		Status: ValidationStatusPass,
+		Detail: "signed PH Panel package source configured",
+	})
 	// 26.04 installs PHP from its own archive; the PPA has no resolute suite.
 	if !hasValidationCheck(report, "php package source", ValidationStatusSkip) {
 		t.Fatalf("expected php package source skip, got %#v", report.Checks)

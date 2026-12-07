@@ -13,7 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/store"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/store"
 )
 
 // treeState records every entry below dir with its mode, owner and content,

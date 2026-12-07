@@ -9,11 +9,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/backup"
-	"github.com/pidginhost/phpanel-server-agent/internal/backup/restore"
-	"github.com/pidginhost/phpanel-server-agent/internal/backupcfg"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/backup"
+	"github.com/pidginhost/ph-panel-agent/internal/backup/restore"
+	"github.com/pidginhost/ph-panel-agent/internal/backupcfg"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 type snapshotBackupRunner struct {

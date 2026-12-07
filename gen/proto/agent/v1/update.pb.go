@@ -155,7 +155,7 @@ const file_agent_v1_update_proto_rawDesc = "" +
 	"\baccepted\x18\x01 \x01(\bR\baccepted\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage2S\n" +
 	"\rUpdateService\x12B\n" +
-	"\rTriggerUpdate\x12\x17.agent.v1.UpdateRequest\x1a\x18.agent.v1.UpdateResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\rTriggerUpdate\x12\x17.agent.v1.UpdateRequest\x1a\x18.agent.v1.UpdateResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_update_proto_rawDescOnce sync.Once

@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/store"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/store"
 )
 
 func testVCardBytes(t *testing.T, uid, fn string, emails ...string) []byte {

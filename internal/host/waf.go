@@ -46,7 +46,7 @@ var csmRulePack []byte
 
 // wafBaseConfig imports the distro's complete ModSecurity baseline (request
 // body processors, parser-error handling, limits, and the packaged Unicode
-// map) and overrides only the PHPanel/CSM audit-log contract. It deliberately
+// map) and overrides only the PH Panel/CSM audit-log contract. It deliberately
 // does NOT set SecRuleEngine: the engine mode is applied after this include by
 // each domain's rules file.
 const wafBaseConfig = `# Managed by phpanel-agent. Do not edit; changes are overwritten.

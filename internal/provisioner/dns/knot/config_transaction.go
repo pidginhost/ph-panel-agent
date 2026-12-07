@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/knotctl"
+	"github.com/pidginhost/ph-panel-agent/internal/knotctl"
 )
 
 // withConfLock runs fn holding the configuration gate, so reads, diffs and

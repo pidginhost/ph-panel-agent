@@ -21,9 +21,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/apps"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/apps"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // tgz builds a gzip'd tar with a top-level dir/ so strip_components=1 is exercised.

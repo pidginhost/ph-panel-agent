@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/control"
-	"github.com/pidginhost/phpanel-server-agent/internal/fleetcfg"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/control"
+	"github.com/pidginhost/ph-panel-agent/internal/fleetcfg"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // pinReader is the narrow interface the reconciler needs. Decouples
@@ -21,7 +21,7 @@ type pinReader interface {
 }
 
 // ErrNoPackageSource marks a pin the node cannot install: host
-// bootstrap left no PHPanel package source, so apt/dnf has nowhere
+// bootstrap left no PH Panel package source, so apt/dnf has nowhere
 // to fetch the agent package from.
 var ErrNoPackageSource = errors.New("no PHPanel package source configured on this node")
 
@@ -39,7 +39,7 @@ type Emitter interface {
 //  1. Read fleetcfg.Settings.AgentTargetVersion via pinReader.
 //  2. If empty, no-op.
 //  3. If matches the build-time `runningVersion`, no-op.
-//  4. If host bootstrap left no PHPanel package source, report
+//  4. If host bootstrap left no PH Panel package source, report
 //     ErrNoPackageSource without running apt/dnf.
 //  5. Otherwise, invoke `platform.InstallPackageVersion`. apt/dnf
 //     handles the actual fetch + signature verification + dpkg /
@@ -85,7 +85,7 @@ type Reconciler struct {
 // cmd/agent/main.go); pkgName is the .deb/.rpm package name
 // (typically "phpanel-agent"). nil platform disables — the agent
 // running on macOS dev would otherwise crash trying to apt-get.
-// sourceReady reports whether the node has the PHPanel package source.
+// sourceReady reports whether the node has the PH Panel package source.
 func NewReconciler(pin pinReader, plat platform.Platform, emitter Emitter, runningVersion, pkgName string, sourceReady func() bool) (*Reconciler, error) {
 	if pin == nil {
 		return nil, errors.New("update: nil pin reader")

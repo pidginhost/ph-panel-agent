@@ -22,9 +22,9 @@ import (
 
 	"golang.org/x/crypto/hkdf"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
-	"github.com/pidginhost/phpanel-server-agent/internal/orchestrator"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/backend"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // IMAPVerifier is the seam the auth middleware uses to confirm a

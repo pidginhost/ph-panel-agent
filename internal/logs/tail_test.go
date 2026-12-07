@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/logs"
+	"github.com/pidginhost/ph-panel-agent/internal/logs"
 )
 
 func TestTailFile(t *testing.T) {

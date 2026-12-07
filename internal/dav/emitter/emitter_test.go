@@ -13,10 +13,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	panelv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/control"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	panelv1 "github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/control"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/backend"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 type stubEmitter struct {

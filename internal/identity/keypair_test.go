@@ -10,7 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/identity"
+	"github.com/pidginhost/ph-panel-agent/internal/identity"
 )
 
 func TestGenerateKeypair(t *testing.T) {

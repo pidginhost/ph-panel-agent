@@ -3,8 +3,8 @@ package dns
 import (
 	"context"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/dns/knot"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/dns/knot"
 )
 
 // DNSProvisioner extends Provisioner with zone and record management.

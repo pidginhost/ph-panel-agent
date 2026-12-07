@@ -1,13 +1,13 @@
-# PHPanel Server Agent
+# PH Panel Server Agent
 
-Go agent that runs on each hosting server, managing web, mail, DNS, and database services for [PHPanel](https://github.com/pidginhost/phpanel) tenants. Communicates with PHPanel Core via gRPC + mTLS.
+Go agent that runs on each hosting server, managing web, mail, DNS, and database services for [PH Panel](https://github.com/pidginhost/ph-panel) tenants. Communicates with PH Panel Core via gRPC + mTLS.
 
 ```text
-PHPanel Core  <── gRPC/mTLS ──>  Server Agent  ──>  Nginx, Knot DNS, MariaDB/PostgreSQL,
+PH Panel Core  <── gRPC/mTLS ──>  Server Agent  ──>  Nginx, Knot DNS, MariaDB/PostgreSQL,
                                                      Postfix/Dovecot, nsjail sandboxes
 ```
 
-**[Read the full documentation](https://pidginhost.pages.[redacted]/phpanel/phpanel-server-agent/)**
+**[Read the full documentation](docs/book/src/SUMMARY.md)**
 
 ## Highlights
 
@@ -52,14 +52,14 @@ cargo install mdbook
 mdbook serve docs/book --open
 ```
 
-Documentation is auto-deployed to GitLab Pages on every push to `main`.
+Documentation is auto-deployed to GitLab Pages when book changes reach `main`.
 
 ## License
 
 AGPL-3.0-or-later. Copyright PidginHost. See [LICENSE](LICENSE).
 
-Running unmodified `phpanel-server-agent` — including commercially on
-your own hosting infrastructure — has no source-disclosure obligation.
+Running the unmodified PH Panel agent, including commercially on
+your own hosting infrastructure, has no source-disclosure obligation.
 Redistributing the agent (binary or source) or running a *modified*
 version that users interact with over a network triggers AGPL §13's
 source-availability requirement.

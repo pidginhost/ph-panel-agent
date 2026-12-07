@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dnscluster"
-	"github.com/pidginhost/phpanel-server-agent/internal/dnstemplate"
-	"github.com/pidginhost/phpanel-server-agent/internal/knotctl"
+	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
+	"github.com/pidginhost/ph-panel-agent/internal/dnstemplate"
+	"github.com/pidginhost/ph-panel-agent/internal/knotctl"
 )
 
 // Agent-owned Knot names. Every agent object id starts with clusterPrefix.

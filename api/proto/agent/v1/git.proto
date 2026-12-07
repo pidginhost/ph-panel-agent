@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package agent.v1;
 
-option go_package = "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1";
+option go_package = "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1";
 
 // GitService manages tenant-owned Git repositories under the tenant's
 // home directory. All git commands run as the tenant Linux user (via

@@ -1,4 +1,4 @@
-module github.com/pidginhost/phpanel-server-agent
+module github.com/pidginhost/ph-panel-agent
 
 go 1.27.0
 

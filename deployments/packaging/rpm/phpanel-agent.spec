@@ -1,14 +1,14 @@
 Name:           phpanel-agent
 Version:        0.1.0
 Release:        1%{?dist}
-Summary:        PHPanel Server Agent
+Summary:        PH Panel Server Agent
 
 License:        AGPL-3.0-or-later
-URL:            https://github.com/pidginhost/phpanel-server-agent
+URL:            https://github.com/pidginhost/ph-panel-agent
 
 %description
 Manages hosting services (web, mail, DNS, databases) on server nodes.
-Communicates with PHPanel Core via gRPC + mTLS.
+Communicates with PH Panel Core via gRPC + mTLS.
 
 %install
 mkdir -p %{buildroot}/usr/share/phpanel-agent

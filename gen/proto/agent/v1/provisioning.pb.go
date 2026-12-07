@@ -5660,7 +5660,7 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\x14BrowseBackupSnapshot\x12%.agent.v1.BrowseBackupSnapshotRequest\x1a&.agent.v1.BrowseBackupSnapshotResponse\x12_\n" +
 	"\x12RestoreBackupPaths\x12#.agent.v1.RestoreBackupPathsRequest\x1a$.agent.v1.RestoreBackupPathsResponse\x12[\n" +
 	"\x13StreamBackupArchive\x12$.agent.v1.StreamBackupArchiveRequest\x1a\x1c.agent.v1.BackupArchiveChunk0\x01\x12<\n" +
-	"\aSetApps\x12\x18.agent.v1.SetAppsRequest\x1a\x17.agent.v1.SetAppsResultBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\aSetApps\x12\x18.agent.v1.SetAppsRequest\x1a\x17.agent.v1.SetAppsResultBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_provisioning_proto_rawDescOnce sync.Once

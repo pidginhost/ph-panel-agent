@@ -10,7 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/apps"
+	"github.com/pidginhost/ph-panel-agent/internal/apps"
 )
 
 func TestRedisTenantTag(t *testing.T) {

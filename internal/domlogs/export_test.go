@@ -1,6 +1,6 @@
 package domlogs
 
-import "github.com/pidginhost/phpanel-server-agent/internal/platform"
+import "github.com/pidginhost/ph-panel-agent/internal/platform"
 
 // SetTenantIDFloor replaces the floor that group-writable ancestors are
 // checked against and returns a function that restores it.

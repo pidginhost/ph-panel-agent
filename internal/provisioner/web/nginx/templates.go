@@ -13,8 +13,8 @@ import (
 	"text/template"
 	"unicode"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/domlogs"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/domlogs"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // runtimeKind classifies how nginx must talk to the tenant's runtime.

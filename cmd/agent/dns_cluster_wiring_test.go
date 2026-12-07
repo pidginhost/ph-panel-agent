@@ -11,14 +11,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	panelv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/panel/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/dnscluster"
-	"github.com/pidginhost/phpanel-server-agent/internal/orchestrator"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/dns/knot"
-	"github.com/pidginhost/phpanel-server-agent/internal/server"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	panelv1 "github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/dns/knot"
+	"github.com/pidginhost/ph-panel-agent/internal/server"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 func openStateDB(t *testing.T, marker []byte) *state.Store {

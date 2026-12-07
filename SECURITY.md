@@ -36,7 +36,7 @@ Please include:
 **Out of scope:**
 - Third-party dependencies — report those upstream.
 - Hosts running the agent that you do not own or have explicit permission to test.
-- Issues in the panel (PHPanel core) repo — use that repo's SECURITY.md.
+- Issues in the panel (PH Panel core) repo — use that repo's SECURITY.md.
 
 ## Cryptographic Assumptions
 

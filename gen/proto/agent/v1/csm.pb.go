@@ -407,7 +407,7 @@ const file_agent_v1_csm_proto_rawDesc = "" +
 	"\rListCSMBlocks\x12\x1e.agent.v1.ListCSMBlocksRequest\x1a\x1f.agent.v1.ListCSMBlocksResponse\x12P\n" +
 	"\rCheckCSMBlock\x12\x1e.agent.v1.CheckCSMBlockRequest\x1a\x1f.agent.v1.CheckCSMBlockResponse\x12G\n" +
 	"\n" +
-	"UnbanCSMIP\x12\x1b.agent.v1.UnbanCSMIPRequest\x1a\x1c.agent.v1.UnbanCSMIPResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"UnbanCSMIP\x12\x1b.agent.v1.UnbanCSMIPRequest\x1a\x1c.agent.v1.UnbanCSMIPResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_csm_proto_rawDescOnce sync.Once

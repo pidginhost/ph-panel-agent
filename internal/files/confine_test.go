@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/files"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
 )
 
 // fifoBlockBound separates a pass that finished from one stuck in a FIFO

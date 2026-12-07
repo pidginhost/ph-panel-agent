@@ -5,8 +5,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/acme"
-	"github.com/pidginhost/phpanel-server-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/acme"
+	"github.com/pidginhost/ph-panel-agent/internal/config"
 )
 
 // The ACME email can arrive from the panel over SetFleetConfig rather

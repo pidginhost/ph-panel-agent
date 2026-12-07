@@ -9,10 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
-// nsjail is shipped from the PHPanel-managed mirror as signed deb /
+// nsjail is shipped from the PH Panel-managed mirror as signed deb /
 // rpm packages. The agent installs it from there instead of building
 // from upstream source — pre-baked binaries cut first-boot install
 // time from minutes to seconds and remove the build-toolchain pkg
@@ -30,7 +30,7 @@ const (
 )
 
 // installNsjailRepo writes the apt keyring + source list (Debian /
-// Ubuntu) or yum repo file (RHEL family) that points at the PHPanel
+// Ubuntu) or yum repo file (RHEL family) that points at the PH Panel
 // nsjail mirror. Idempotent: keyring re-fetch is skipped when the
 // dearmored file already exists, source/repo writes are
 // last-writer-wins.

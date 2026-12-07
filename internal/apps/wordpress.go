@@ -20,8 +20,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantfs"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // WordPressInstaller drives `wp-cli` to install WordPress into a

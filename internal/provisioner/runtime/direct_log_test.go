@@ -12,9 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/runtime"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 // A pre-drop direct PHP master created its error log as root. The next

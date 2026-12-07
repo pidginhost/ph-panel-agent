@@ -1089,7 +1089,7 @@ const file_agent_v1_migration_proto_rawDesc = "" +
 	"\x10GetStagingStatus\x12!.agent.v1.GetStagingStatusRequest\x1a\".agent.v1.GetStagingStatusResponse\x12N\n" +
 	"\x0fExtractMetadata\x12 .agent.v1.ExtractMetadataRequest\x1a\x17.agent.v1.MetadataChunk0\x01\x12B\n" +
 	"\tApplyData\x12\x1a.agent.v1.ApplyDataRequest\x1a\x17.agent.v1.ApplyProgress0\x01\x12S\n" +
-	"\x0eDiscardStaging\x12\x1f.agent.v1.DiscardStagingRequest\x1a .agent.v1.DiscardStagingResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x0eDiscardStaging\x12\x1f.agent.v1.DiscardStagingRequest\x1a .agent.v1.DiscardStagingResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_migration_proto_rawDescOnce sync.Once

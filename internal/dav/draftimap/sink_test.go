@@ -8,8 +8,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/control"
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/emitter"
+	"github.com/pidginhost/ph-panel-agent/internal/control"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/emitter"
 )
 
 // stubControlEmitter is a minimal *control.Emitter substitute that

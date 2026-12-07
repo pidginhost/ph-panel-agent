@@ -1,13 +1,12 @@
 # Implementation Status and Gap Analysis
 
-Status document for **phpanel-server-agent**, the per-server agent that the
-phpanel control panel drives over mTLS gRPC. The agent provisions and reconciles
+PH Panel drives its per-server agent over gRPC with mutual TLS. The agent provisions and reconciles
 the host: system users and isolation, nginx, php-fpm and other runtimes,
 databases, DNS, mail, certificates, backups, and PostgreSQL HA.
 
 This file tracks what the agent implements and where the gaps are. The
 cross-project source of truth (panel plus agent feature matrix, cPanel parity,
-release readiness) is `../phpanel/docs/STATUS.md`. The operator and developer
+release readiness) is [the panel status guide](https://github.com/pidginhost/ph-panel/blob/main/docs/STATUS.md). The operator and developer
 guide is in `docs/book/`. Last updated 2026-11-14.
 
 ## Model
@@ -230,7 +229,7 @@ pinned by a test:
 - **Open gap: agent package mirror.** The tag pipeline publishes the signed
   apt repository and `versions.json`, and the agent bundles the release
   signing key, but no release has been tagged. Until one is published,
-  bootstrap configures no PHPanel package source (and removes one an earlier agent
+  bootstrap configures no PH Panel package source (and removes one an earlier agent
   wrote), and a pinned agent version is reported as not attempted. No RPM
   repository is published.
   Source probes are bounded and staged before publication; uncertain failures
@@ -270,7 +269,7 @@ pinned by a test:
 
 | Topic | Location |
 |-------|----------|
-| Cross-project status and gap analysis | `../phpanel/docs/STATUS.md` |
+| Cross-project status and gap analysis | [the panel status guide](https://github.com/pidginhost/ph-panel/blob/main/docs/STATUS.md) |
 | This agent status | `docs/STATUS.md` |
 | Agent roadmap | `ROADMAP.md` |
 | Architecture, provisioners, gRPC services, security, HA clusters | `docs/book/` |

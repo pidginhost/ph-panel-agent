@@ -20,7 +20,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 // appSetupTimeout caps the total wall time a manifest setup script may run.

@@ -14,8 +14,8 @@ import (
 	"syscall"
 	"time"
 
-	dbprov "github.com/pidginhost/phpanel-server-agent/internal/provisioner/db"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
+	dbprov "github.com/pidginhost/ph-panel-agent/internal/provisioner/db"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 const (

@@ -1299,7 +1299,7 @@ const file_agent_v1_apps_proto_rawDesc = "" +
 	"\fUninstallApp\x12\x1d.agent.v1.UninstallAppRequest\x1a\x1e.agent.v1.UninstallAppResponse\x12G\n" +
 	"\n" +
 	"InstallApp\x12\x1b.agent.v1.InstallAppRequest\x1a\x1c.agent.v1.InstallAppResponse\x12Y\n" +
-	"\x10InstallAppStatus\x12!.agent.v1.InstallAppStatusRequest\x1a\".agent.v1.InstallAppStatusResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x10InstallAppStatus\x12!.agent.v1.InstallAppStatusRequest\x1a\".agent.v1.InstallAppStatusResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_apps_proto_rawDescOnce sync.Once

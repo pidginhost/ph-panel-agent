@@ -9,7 +9,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // Spec configures one tenant subprocess. It replaces the older Run* family for

@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	phpruntime "github.com/pidginhost/phpanel-server-agent/internal/provisioner/runtime"
+	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
 
 // runtimeCapability is the heartbeat token for one installed runtime

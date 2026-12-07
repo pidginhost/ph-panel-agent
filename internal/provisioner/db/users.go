@@ -5,7 +5,7 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 var supportedGrantPrivileges = map[string]struct{}{

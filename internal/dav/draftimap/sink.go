@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/emitter"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/emitter"
 )
 
 // EmitterSink wraps an *emitter.Adapter so the wrapper can hand every

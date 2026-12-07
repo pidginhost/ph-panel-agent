@@ -512,12 +512,11 @@ func TestMainPipelineWorkflow(t *testing.T) {
 }
 
 // The test job runs the documentation drift tests (internal/docs), which
-// read the docs tree and CLAUDE.md, so a merge request that only changes
-// those still runs it.
+// read the docs tree and the project and contributor guides.
 func TestDocChangesRunTheTestJob(t *testing.T) {
 	config := readGitLabConfig(t)
 	assert.Subset(t, config.TestChanges, config.GoChanges)
-	for _, file := range []string{"docs/STATUS.md", "docs/book/src/dns-clustering.md", "CLAUDE.md"} {
+	for _, file := range []string{"docs/STATUS.md", "docs/book/src/dns-clustering.md", "AGENTS.md", "CONTRIBUTING.md"} {
 		assert.True(t, coveredByChanges(config.TestChanges, file), file)
 		assert.False(t, coveredByChanges(config.GoChanges, file), file)
 	}

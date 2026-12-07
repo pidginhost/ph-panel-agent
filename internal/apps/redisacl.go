@@ -8,7 +8,7 @@ import (
 	"math/big"
 	"sync"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 const (

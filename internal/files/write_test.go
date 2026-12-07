@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/files"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
 )
 
 // failingReader returns its data and then err, like an upload whose client

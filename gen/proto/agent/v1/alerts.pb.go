@@ -263,7 +263,7 @@ const file_agent_v1_alerts_proto_rawDesc = "" +
 	"\x10SEVERITY_WARNING\x10\x02\x12\x15\n" +
 	"\x11SEVERITY_CRITICAL\x10\x032T\n" +
 	"\fAlertService\x12D\n" +
-	"\tGetAlerts\x12\x1a.agent.v1.GetAlertsRequest\x1a\x1b.agent.v1.GetAlertsResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\tGetAlerts\x12\x1a.agent.v1.GetAlertsRequest\x1a\x1b.agent.v1.GetAlertsResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_alerts_proto_rawDescOnce sync.Once

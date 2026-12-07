@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/backend"
 )
 
 const maxPrincipalPropFindBodyBytes int64 = 64 << 10

@@ -10,7 +10,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // ctxAuthKey is the context key carrying the authenticated tenant

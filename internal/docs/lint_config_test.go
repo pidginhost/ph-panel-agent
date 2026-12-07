@@ -12,7 +12,7 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const repositoryModulePath = "github.com/pidginhost/phpanel-server-agent"
+const repositoryModulePath = "github.com/pidginhost/ph-panel-agent"
 
 type lintConfig struct {
 	Version    string `yaml:"version"`

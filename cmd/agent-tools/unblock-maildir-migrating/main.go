@@ -3,7 +3,7 @@ package main
 import (
 	"os"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/agenttools/maildirunblock"
+	"github.com/pidginhost/ph-panel-agent/internal/agenttools/maildirunblock"
 )
 
 func main() {

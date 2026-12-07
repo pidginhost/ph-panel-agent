@@ -18,7 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dnscluster"
+	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
 )
 
 var (

@@ -3,7 +3,7 @@ package main
 import (
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // acmeDomainClassifier picks each tenant domain's ACME challenge. http-01

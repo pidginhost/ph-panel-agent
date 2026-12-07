@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/mail"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/mail"
 )
 
 // A root agent's mailbox import must write as the mailbox owner, never as

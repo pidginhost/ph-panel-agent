@@ -18,13 +18,13 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/backup"
-	"github.com/pidginhost/phpanel-server-agent/internal/backup/restore"
-	"github.com/pidginhost/phpanel-server-agent/internal/files"
-	"github.com/pidginhost/phpanel-server-agent/internal/orchestrator"
-	"github.com/pidginhost/phpanel-server-agent/internal/platform"
-	"github.com/pidginhost/phpanel-server-agent/internal/tenantcmd"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/backup"
+	"github.com/pidginhost/ph-panel-agent/internal/backup/restore"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 // restoreStagingDir is the per-tenant staging tree, relative to the

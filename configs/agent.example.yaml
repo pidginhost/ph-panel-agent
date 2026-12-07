@@ -1,4 +1,4 @@
-# PHPanel Server Agent configuration
+# PH Panel Server Agent configuration
 #
 # Minimal config (first boot):
 #   bootstrap.token + bootstrap.core_ca_fingerprint + server.listen + state.path

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/backup/restore"
-	"github.com/pidginhost/phpanel-server-agent/internal/backupcfg"
+	"github.com/pidginhost/ph-panel-agent/internal/backup/restore"
+	"github.com/pidginhost/ph-panel-agent/internal/backupcfg"
 )
 
 // Older restic releases report only a short id after backup. Publishing it

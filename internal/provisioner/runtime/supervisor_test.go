@@ -12,7 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
 
 // blockingLauncher blocks inside Start until release is closed, so a

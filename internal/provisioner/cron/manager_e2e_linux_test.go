@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
-	cron "github.com/pidginhost/phpanel-server-agent/internal/provisioner/cron"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	cron "github.com/pidginhost/ph-panel-agent/internal/provisioner/cron"
 )
 
 func TestCronProvisionerLiveE2E(t *testing.T) {

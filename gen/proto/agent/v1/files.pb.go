@@ -1725,7 +1725,7 @@ const file_agent_v1_files_proto_rawDesc = "" +
 	"\x0eDirectoryUsage\x12\x1f.agent.v1.DirectoryUsageRequest\x1a .agent.v1.DirectoryUsageResponse\x12;\n" +
 	"\x06Search\x12\x17.agent.v1.SearchRequest\x1a\x18.agent.v1.SearchResponse\x12P\n" +
 	"\rCreateArchive\x12\x1e.agent.v1.CreateArchiveRequest\x1a\x1f.agent.v1.CreateArchiveResponse\x12S\n" +
-	"\x0eExtractArchive\x12\x1f.agent.v1.ExtractArchiveRequest\x1a .agent.v1.ExtractArchiveResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x0eExtractArchive\x12\x1f.agent.v1.ExtractArchiveRequest\x1a .agent.v1.ExtractArchiveResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_files_proto_rawDescOnce sync.Once

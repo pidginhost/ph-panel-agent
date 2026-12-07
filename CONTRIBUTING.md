@@ -1,4 +1,4 @@
-# Contributing to phpanel-server-agent
+# Contributing to the PH Panel agent
 
 ## Development Environment
 
@@ -11,9 +11,10 @@
   and nftables paths are Linux-only. macOS builds succeed with
   `DirectLauncher` stubs in place of nsjail.
 
-**Clone and build:**
+The panel workspace looks for the agent in a sibling directory named `phpanel-server-agent`.
+
 ```bash
-git clone https://github.com/pidginhost/phpanel-server-agent.git
+git clone https://github.com/pidginhost/ph-panel-agent.git phpanel-server-agent
 cd phpanel-server-agent
 make tools        # install pinned lint/sec/vuln binaries
 make build        # native binary at bin/phpanel-agent
@@ -87,7 +88,17 @@ Every behavioural change updates [`CHANGELOG.md`](CHANGELOG.md) and any affected
 
 The GitHub repository mirrors our internal repository. Open issues and pull requests there as usual. A maintainer reviews each pull request, lands it internally with your authorship kept, and closes it once the change reaches the mirror.
 
-By opening a pull request you agree to license your contribution under the project's AGPL-3.0 license.
+## Developer Certificate of Origin
+
+Every commit in a pull request must be signed off under the [Developer Certificate of Origin 1.1](https://developercertificate.org/). By signing off, you certify your right to submit the contribution under the project's AGPL-3.0-or-later license and acknowledge the public, permanent record of your sign-off.
+
+Add it with `git commit -s`, which appends:
+
+```
+Signed-off-by: Your Name <you@example.com>
+```
+
+Use the same name and email as your commit author identity. If you omitted the sign-off on your latest commit, run `git commit --amend --no-edit --signoff`. For an earlier commit, mark it for editing during an interactive rebase and amend it the same way. Each author must sign off their own commits before merge.
 
 ## Merge Request Process
 

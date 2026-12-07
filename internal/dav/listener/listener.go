@@ -13,7 +13,7 @@ import (
 	wcaldav "github.com/emersion/go-webdav/caldav"
 	wcarddav "github.com/emersion/go-webdav/carddav"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/backend"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/backend"
 )
 
 // Config bundles the operator-supplied knobs the listener needs.

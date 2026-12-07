@@ -10,8 +10,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/drafthttp"
-	"github.com/pidginhost/phpanel-server-agent/internal/server"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/drafthttp"
+	"github.com/pidginhost/ph-panel-agent/internal/server"
 )
 
 // ListenAndServe starts an mTLS HTTP server that exposes a /metrics endpoint

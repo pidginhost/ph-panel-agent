@@ -20,9 +20,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	agentv1 "github.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/phpanel-server-agent/internal/cpanelarchive"
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/mail"
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/cpanelarchive"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/mail"
 )
 
 // testLogger is where a failed resource's verbose error goes when the test is

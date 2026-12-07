@@ -1956,7 +1956,7 @@ const file_agent_v1_dns_proto_rawDesc = "" +
 	"\fDNSSECStatus\x12\x1d.agent.v1.DNSSECStatusRequest\x1a\x1e.agent.v1.DNSSECStatusResponse\x12G\n" +
 	"\tSetDNSSEC\x12\x1a.agent.v1.SetDNSSECRequest\x1a\x1e.agent.v1.DNSSECStatusResponse\x12S\n" +
 	"\x0fRotateDNSSECKey\x12 .agent.v1.RotateDNSSECKeyRequest\x1a\x1e.agent.v1.DNSSECActionResponse\x12g\n" +
-	"\x19ConfirmDNSSECKSKSubmitted\x12*.agent.v1.ConfirmDNSSECKSKSubmittedRequest\x1a\x1e.agent.v1.DNSSECActionResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x19ConfirmDNSSECKSKSubmitted\x12*.agent.v1.ConfirmDNSSECKSKSubmittedRequest\x1a\x1e.agent.v1.DNSSECActionResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_dns_proto_rawDescOnce sync.Once

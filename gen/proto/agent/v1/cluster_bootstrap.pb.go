@@ -1136,7 +1136,7 @@ const file_agent_v1_cluster_bootstrap_proto_rawDesc = "" +
 	"\n" +
 	"vip_active\x18\a \x01(\bR\tvipActive2t\n" +
 	"\x17ClusterBootstrapService\x12Y\n" +
-	"\x10BootstrapCluster\x12!.agent.v1.BootstrapClusterRequest\x1a\".agent.v1.BootstrapClusterResponseBGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x10BootstrapCluster\x12!.agent.v1.BootstrapClusterRequest\x1a\".agent.v1.BootstrapClusterResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_cluster_bootstrap_proto_rawDescOnce sync.Once

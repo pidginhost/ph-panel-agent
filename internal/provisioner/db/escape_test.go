@@ -6,7 +6,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner/db"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/db"
 )
 
 func TestEscapeMySQL(t *testing.T) {

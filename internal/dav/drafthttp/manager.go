@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/dav/draftimap"
-	"github.com/pidginhost/phpanel-server-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/dav/draftimap"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 var _ Manager = (*draftIMAPManager)(nil)

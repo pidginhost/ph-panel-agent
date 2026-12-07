@@ -288,7 +288,7 @@ const file_agent_v1_dav_proto_rawDesc = "" +
 	"\x13SNAPSHOT_KIND_EVENT\x10\x05\x12\x17\n" +
 	"\x13SNAPSHOT_KIND_DRAFT\x10\x062T\n" +
 	"\x0fAgentDAVService\x12A\n" +
-	"\bSnapshot\x12\x19.agent.v1.SnapshotRequest\x1a\x18.agent.v1.SnapshotRecord0\x01BGZEgithub.com/pidginhost/phpanel-server-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\bSnapshot\x12\x19.agent.v1.SnapshotRequest\x1a\x18.agent.v1.SnapshotRecord0\x01BAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_dav_proto_rawDescOnce sync.Once

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 
-	"github.com/pidginhost/phpanel-server-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // ErrReplicaSkip is returned by an engine method when the node is a
