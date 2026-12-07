@@ -1,6 +1,6 @@
 # Redis Per-Tenant ACL Isolation
 
-phpanel agents can share a single Redis instance across all hosted applications
+PH Panel agents can share a single Redis instance across all hosted applications
 while still keeping each tenant's keys private. This page explains how the
 isolation works, what to configure, and the mandatory operator steps that turn
 it into a real security boundary.

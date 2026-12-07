@@ -1,9 +1,9 @@
-# phpanel-server-agent Roadmap
+# PH Panel Agent Roadmap
 
 This roadmap tracks agent-side work. The fleet roadmap, including panel work and
-cross-repo release gates, lives at `../phpanel/ROADMAP.md`. For the agent
+cross-repo release gates, lives at [the panel roadmap](https://github.com/pidginhost/ph-panel/blob/main/ROADMAP.md). For the agent
 capability matrix and gaps see `docs/STATUS.md`; for the full cross-project
-implemented/missing/gaps matrix see `../phpanel/docs/STATUS.md`.
+implemented/missing/gaps matrix see [the panel status guide](https://github.com/pidginhost/ph-panel/blob/main/docs/STATUS.md).
 
 Last updated: 2026-10-06.
 

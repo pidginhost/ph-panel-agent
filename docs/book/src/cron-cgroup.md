@@ -11,7 +11,7 @@ daemon (`cron` on Debian and Ubuntu, `cronie` on RHEL). It enables and starts
 is already installed. Startup failures are reported, and bootstrap validation
 requires the daemon to be enabled and active before scheduled jobs count as ready.
 
-phpanel solves this by routing every tenant cron job through `phpanel-cgexec`, a
+PH Panel routes every tenant cron job through `phpanel-cgexec`, a
 small root-trampoline binary that places the job inside the tenant's own cgroup
 before dropping privileges and executing the command.
 

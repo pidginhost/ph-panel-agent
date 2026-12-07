@@ -170,7 +170,7 @@ func validatePhpanelPackageSource(opts BootstrapValidationOptions, add addValida
 		add("phpanel package source", ValidationStatusFail, "unsupported platform family "+opts.Platform.ID())
 		return
 	}
-	add("phpanel package source", ValidationStatusPass, "signed PHPanel package source configured")
+	add("phpanel package source", ValidationStatusPass, "signed PH Panel package source configured")
 }
 
 func validatePHPPackageSource(opts BootstrapValidationOptions, add addValidationCheck) {

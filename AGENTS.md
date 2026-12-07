@@ -120,7 +120,7 @@ Single-binary Go agent (`cmd/agent/main.go`) that runs on hosting servers. Recei
 
 ### Key abstractions
 
-- **Provisioner interface** (`internal/provisioner/provisioner.go`): All provisioners implement `Name()`, `Provision()`, `Deprovision()`, `Suspend()`, `Resume()`, `Validate()`. Each receives `*TenantInfo` with all tenant state.
+- **Provisioner interface** (`internal/provisioner/provisioner.go`): All provisioners implement `Name()`, `Provision()`, `Deprovision()`, `Suspend()`, `Resume()`, `Validate()`. The four tenant lifecycle methods receive `*TenantInfo`. `Validate` checks the provisioner itself.
 - **Registry** (`internal/provisioner/registry.go`): Holds registered provisioners, looked up by name.
 - **Orchestrator** (`internal/orchestrator/`): Coordinates provisioners in dependency order (system → cron → runtime → web → dns → ssl → db → mail).
 - **State store** (`internal/state/`): bbolt-backed with AES-256-GCM encryption for secrets. Event queue for offline resilience.
@@ -322,7 +322,7 @@ routes that must remain available to crawlers.
 - **Generated code**: Never edit files in `gen/proto/` — regenerate with `make proto`
 - **CGO for tests**: Race detector requires CGO. On Alpine: `apk add gcc musl-dev` then `CGO_ENABLED=1`
 - **Platform nil**: `platform.Detect()` can return nil on macOS/unsupported OS. Always nil-check `plat` before using.
-- **Runtime on macOS**: Uses `DirectLauncher` (no nsjail). Linux uses `NsjailLauncher`. Checked via `runtime.IsDarwin()`. A root agent's `DirectLauncher` runs the runtime as `LaunchRequest.Tenant` (checked by `tenantcmd.ProcessCredential`, tenant id floor) with only `LaunchRequest.Env`, or refuses; it never runs tenant code as root. Direct-launch socket health checks accept the tenant uid, with the agent uid accepted only for a non-root developer agent. Before a root agent launches direct PHP, `archiveRootPHPLog` moves a legacy root-owned error log to `.php-fpm.log.root-*` through tenantfs directory descriptors; its inode and access rights stay intact and PHP creates the new log as the tenant.
+- **Runtime on macOS**: Uses `DirectLauncher` (no nsjail). On Linux, `selectRuntimeLauncher` uses nsjail when available. Without nsjail, startup fails if `runtimes.require_nsjail` is set and falls back to direct launch otherwise. A root agent's `DirectLauncher` runs the runtime as `LaunchRequest.Tenant` (checked by `tenantcmd.ProcessCredential`, tenant id floor) with only `LaunchRequest.Env`, or refuses; it never runs tenant code as root. Direct-launch socket health checks accept the tenant uid, with the agent uid accepted only for a non-root developer agent. Before a root agent launches direct PHP, `archiveRootPHPLog` moves a legacy root-owned error log to `.php-fpm.log.root-*` through tenantfs directory descriptors; its inode and access rights stay intact and PHP creates the new log as the tenant.
 - **Runtime env**: definition + tenant env reaches the jailed child only as `envar` entries in the `0600` jail config (nsjail clears the child env). `LaunchRequest.Env` is for `DirectLauncher` only; `NsjailLauncher.Start` refuses it so nothing lands in the root nsjail process env. Tenant env is validated in `validateTenantEnv` (no `LD_*`/`GCONV_PATH`, no NUL/CR/LF, bounded) and refused outright for an unsandboxed launcher.
 - **Runtime cgroups on Linux**: launchers use `clone3(CLONE_INTO_CGROUP)` to create the process directly in `/sys/fs/cgroup/phpanel/tenant-<username>`; nsjail's separate cgroup manager stays disabled so jailed children inherit the same enforcement and accounting leaf. The system provisioner creates that leaf and writes its limits for every tenant (static runtime included) through `provisioner.EnsureTenantCgroup`, and removes it before the firewall rule, quota container, or account. `RemoveCgroup` kills what is left in the leaf first (a running cron job, a runtime worker still exiting; `provisioner.DrainCgroup`, which never writes `cgroup.kill` to an empty cgroup) and preserves them if a process does not exit. `phpanel-cgexec` verifies the opened control file is on cgroup v2 and fails closed (exit 4) when the cron job cannot attach. The base path is `tenantCgroupBase` in `cmd/agent`. wp-cli, git and app setup scripts (`tenantcmd.RunAsTenant`) start in their own `agent-cmd-*` child of the leaf, also through `clone3`, so the leaf's limits cover them; launch first checks that the child has `cgroup.kill` by opening it, never writing it (on kernel 7.0 a written `cgroup.kill` kills every process later cloned into that cgroup, even one written while empty); a timeout kills that child with `cgroup.kill` and its process group, anything left when the command ends is killed (the same `provisioner.DrainCgroup`), and the child is removed. `RemoveCgroup` preflights both the leaf and command children before killing; unrelated descendants stop removal. Before draining it creates a sibling `.removing-tenant-<username>` cgroup as a persistent guard. Runtime, tenant commands and cgexec refuse guarded leaves. `WriteCgroupLimits` finishes a pending removal before recreating the leaf, so an interrupted kill cannot poison the next runtime. Remove the guard only after the leaf is gone. Missing population data on an existing cgroup fails cleanup. Startup (`tenantcmd.SweepCommandCgroups`) kills and removes children an earlier agent process left; inspection or cleanup failure stops startup. The soft I/O meter charges ancestor counters in the kernel, so commands removed between samples still count and userspace must not sum child counters. The server gets the base through `server.WithTenantCgroupBase`, set under the same condition as cron's cgexec.
 - **MultiPHP pools**: a PHP tenant runs one php-fpm pool per distinct effective version (`Domain.php_version` override, else tenant default). Pool and socket names resolve through `provisioner.EffectivePHPVersion`/`PHPSocketName` — the runtime and nginx provisioners must both use those helpers, never derive names locally. Default pool keeps `<username>.sock`/`<username>.conf`; override pools use the dot-separated `<username>.php-<version>` forms.
@@ -373,25 +373,25 @@ mdBook docs live in `docs/book/src/` and are built by the `pages` CI job.
 
 ## CI
 
-GitLab CI (`.gitlab-ci.yml`) is the source of truth; the GitHub repository is a
-read-only mirror. Stages: lint/test → build → package:deb + package:rpm →
-publish → cleanup → release → pages.
+GitLab CI defines the pipeline stages in `.gitlab-ci.yml`. GitHub hosts a
+read-only mirror.
 
-- Main pushes and `v*` tags run every validation job. Merge requests select Go
+- Main pushes and `v*` tags run the Go and shell checks. Merge requests select Go
   and shell checks by changed paths. The `test` job also runs the documentation
-  drift tests (`internal/docs`) when only docs or `AGENTS.md` change. The
-  packaging tests verify these rules from the parsed CI config.
+  drift tests (`internal/docs`) for changes to the docs tree, this guide or
+  `CONTRIBUTING.md`. The packaging tests check these rules against the CI config.
 - The packaging tests use `go list -test` to check resolved embedded files
   against `.go_changes`, including test fixtures and both static Linux release
   architectures. Keep that target list aligned with the CI build targets.
 - A tag fails `release:notes` without a `CHANGELOG.md` section for it. Tags
-  publish signed packages and rebuild the signed apt repository
+  publish signed package checksums and rebuild the signed apt repository
   (`scripts/publish-apt-repo.sh`, `scripts/build-apt-repo.sh`);
   `scripts/test-apt-repo.sh` is its test harness.
 - Shell script, packaging or CI changes select the shell regression job, which
   runs in Alpine with Bash, coreutils and diffutils.
 - `deploy:github` publishes the filtered public history. Outside pull requests
-  are applied on GitLab and published from there.
+  are applied on GitLab. Add the contributor's public identity to
+  `ci/github-mirror/identities.txt` in the same merge request to preserve authorship.
 
 ## Config
 

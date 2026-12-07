@@ -11,10 +11,11 @@
   and nftables paths are Linux-only. macOS builds succeed with
   `DirectLauncher` stubs in place of nsjail.
 
-**Clone and build:**
+The panel workspace looks for the agent in a sibling directory named `phpanel-server-agent`.
+
 ```bash
-git clone https://github.com/pidginhost/ph-panel-agent.git
-cd ph-panel-agent
+git clone https://github.com/pidginhost/ph-panel-agent.git phpanel-server-agent
+cd phpanel-server-agent
 make tools        # install pinned lint/sec/vuln binaries
 make build        # native binary at bin/phpanel-agent
 make build-linux  # static linux amd64 at dist/
@@ -89,7 +90,7 @@ The GitHub repository mirrors our internal repository. Open issues and pull requ
 
 ## Developer Certificate of Origin
 
-Every commit in a pull request must be signed off under the [Developer Certificate of Origin 1.1](https://developercertificate.org/). The sign-off certifies that you wrote the change or otherwise have the right to submit it under the project's AGPL-3.0 license.
+Every commit in a pull request must be signed off under the [Developer Certificate of Origin 1.1](https://developercertificate.org/). By signing off, you certify your right to submit the contribution under the project's AGPL-3.0-or-later license and acknowledge the public, permanent record of your sign-off.
 
 Add it with `git commit -s`, which appends:
 
@@ -97,7 +98,7 @@ Add it with `git commit -s`, which appends:
 Signed-off-by: Your Name <you@example.com>
 ```
 
-The name and email must match the commit author. A pull request with an unsigned commit is not merged until every commit carries a sign-off; `git rebase --signoff main` adds it to existing commits.
+Use the same name and email as your commit author identity. If you omitted the sign-off on your latest commit, run `git commit --amend --no-edit --signoff`. For an earlier commit, mark it for editing during an interactive rebase and amend it the same way. Each author must sign off their own commits before merge.
 
 ## Merge Request Process
 
