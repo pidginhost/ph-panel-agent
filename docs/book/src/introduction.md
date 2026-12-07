@@ -1,11 +1,11 @@
-# PHPanel Server Agent
+# PH Panel Server Agent
 
-A single-binary Go agent that runs on each hosting server, managing web, mail, DNS, and database services for [PHPanel](https://github.com/pidginhost/ph-panel) tenants.
+A single-binary Go agent that runs on each hosting server, managing web, mail, DNS, and database services for [PH Panel](https://github.com/pidginhost/ph-panel) tenants.
 
-The agent receives **desired state** from PHPanel Core via gRPC with mutual TLS, diffs it against the current state on the server, and provisions resources in dependency order.
+The agent receives **desired state** from PH Panel Core via gRPC with mutual TLS, diffs it against the current state on the server, and provisions resources in dependency order.
 
 ```text
-PHPanel Core  <── gRPC/mTLS ──>  Server Agent  ──>  Nginx, Knot DNS, MariaDB/PostgreSQL,
+PH Panel Core  <── gRPC/mTLS ──>  Server Agent  ──>  Nginx, Knot DNS, MariaDB/PostgreSQL,
                                                      Postfix/Dovecot, nsjail sandboxes
 ```
 

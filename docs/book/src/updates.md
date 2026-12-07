@@ -55,13 +55,13 @@ temporary configuration before publishing the source and key, with a
 30-second deadline. It requires both:
 
 - the agent binary ships a real OpenPGP public key. The bundled
-  `package-keyring/phpanel.gpg` is the PHPanel release key, fingerprint
+  `package-keyring/phpanel.gpg` is the PH Panel release key, fingerprint
   `78E8 FD62 D85C 3A8D E0D5  BFF2 A371 3ECE 9EDB 31F5`, in the binary form
   [APT](https://manpages.debian.org/trixie/apt/apt-secure.8.en.html)
   requires. An armored key is decoded with GnuPG before it is written;
 - the mirror serves the source. Bootstrap runs `apt-get update` on the
   phpanel list alone and drops it when apt reports no Release file or an
-  unsigned suite. On AlmaLinux it refreshes only the PHPanel metadata, with
+  unsigned suite. On AlmaLinux it refreshes only the PH Panel metadata, with
   [unavailable-repository skipping disabled](https://dnf.readthedocs.io/en/latest/conf_ref.html#skip-if-unavailable),
   and drops the repo only on a confirmed missing metadata URL (404 or 410).
   Locks, network errors, cancellation, timeouts and unknown failures preserve

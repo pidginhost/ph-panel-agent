@@ -4,5 +4,5 @@ set -e
 "${PHPANEL_AGENT_SHARE_DIR:-/usr/share/phpanel-agent}/install-agent-runtime.sh"
 # An enrolled agent has its certificate; upgrades of one need no setup.
 if [[ ! -f "${PHPANEL_AGENT_ETC_DIR:-/etc/phpanel}/certs/agent-cert.pem" ]]; then
-  echo "PHPanel Agent installed. Set bootstrap.token and bootstrap.core_ca_fingerprint in /etc/phpanel/agent.yaml, then start phpanel-agent.service to register with the panel."
+  echo "PH Panel Agent installed. Set bootstrap.token and bootstrap.core_ca_fingerprint in /etc/phpanel/agent.yaml, then start phpanel-agent.service to register with the panel."
 fi

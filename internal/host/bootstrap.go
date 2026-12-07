@@ -242,7 +242,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	}
 
 	// nsjail — primary tenant-isolation layer (PID/mount/UTS/IPC
-	// namespaces + cgroup + seccomp). Installed from the PHPanel
+	// namespaces + cgroup + seccomp). Installed from the PH Panel
 	// nsjail mirror as a signed deb/rpm; cmd/agent/main.go picks
 	// NsjailLauncher iff `nsjail` is on PATH, otherwise falls back
 	// to DirectLauncher with a loud warn (see #16 in fleet ROADMAP).
@@ -376,7 +376,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 		}
 	}
 
-	// PHPanel package mirror sources. The agent's update
+	// PH Panel package mirror sources. The agent's update
 	// reconciler relies on apt / dnf knowing about
 	// mirrors.pidginhost.com — drop the apt source list (Debian
 	// and Ubuntu) or yum.repos.d entry (AlmaLinux) on every
@@ -986,7 +986,7 @@ func knotListenIP(ip net.IP) bool {
 	return ip != nil && ip.IsGlobalUnicast()
 }
 
-// ensureNsjail installs the nsjail package from the PHPanel mirror
+// ensureNsjail installs the nsjail package from the PH Panel mirror
 // when it is not already on PATH. Debian / Ubuntu hosts go through
 // apt with a signed-by keyring; RHEL family hosts go through dnf
 // with a gpg-checked yum repo. Helpers live in nsjail_repo.go.

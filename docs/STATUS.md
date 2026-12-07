@@ -230,7 +230,7 @@ pinned by a test:
 - **Open gap: agent package mirror.** The tag pipeline publishes the signed
   apt repository and `versions.json`, and the agent bundles the release
   signing key, but no release has been tagged. Until one is published,
-  bootstrap configures no PHPanel package source (and removes one an earlier agent
+  bootstrap configures no PH Panel package source (and removes one an earlier agent
   wrote), and a pinned agent version is reported as not attempted. No RPM
   repository is published.
   Source probes are bounded and staged before publication; uncertain failures

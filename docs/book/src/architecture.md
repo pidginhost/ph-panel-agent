@@ -2,11 +2,11 @@
 
 ## Overview
 
-The PHPanel Server Agent is a single Go binary (`phpanel-agent`) that runs on each hosting server managed by PHPanel. It acts as the bridge between the central PHPanel Core and the services running on the host.
+The PH Panel Server Agent is a single Go binary (`phpanel-agent`) that runs on each hosting server managed by PH Panel. It acts as the bridge between the central PH Panel Core and the services running on the host.
 
 ```text
                         ┌─────────────────────┐
-                        │    PHPanel Core      │
+                        │    PH Panel Core     │
                         │                      │
                         │  Defines desired     │
                         │  state for tenants   │

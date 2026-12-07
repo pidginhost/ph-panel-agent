@@ -2,7 +2,7 @@
 
 ## Mutual TLS (mTLS)
 
-All communication between PHPanel Core and the agent is authenticated with mutual TLS:
+All communication between PH Panel Core and the agent is authenticated with mutual TLS:
 
 - **Agent → Core**: The agent verifies core's certificate against the CA received during bootstrap.
 - **Core → Agent**: Core verifies the agent's certificate, which was signed by core's CA during registration.

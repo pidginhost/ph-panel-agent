@@ -10,7 +10,7 @@ authenticated with mTLS once bootstrap has completed.
 
 ## Agent-hosted services
 
-These services run on the agent. PHPanel Core (or authorized clients) calls them.
+These services run on the agent. PH Panel Core (or authorized clients) calls them.
 
 Every RPC, unary and streaming, runs behind panic recovery. A panic on the
 handler goroutine ends only its own call, with `Internal` and the message

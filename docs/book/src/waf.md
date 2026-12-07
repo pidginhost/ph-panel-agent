@@ -21,7 +21,7 @@ family (`libnginx-mod-http-modsecurity`, `modsecurity-crs`) and writes
 the agent-owned tree `/etc/nginx/modsec/phpanel/`:
 
 - `modsecurity.conf` — includes the distro's complete engine baseline,
-  then applies PHPanel's audit-log settings. The audit trail keeps only
+  then applies PH Panel's audit-log settings. The audit trail keeps only
   transaction metadata and rule messages (`AHZ`), not raw request headers,
   bodies, responses, or upload metadata. It deliberately sets no
   `SecRuleEngine`; the mode is applied after the distro baseline.

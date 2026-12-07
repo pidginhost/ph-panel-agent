@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The agent source code is published on GitHub under the AGPL-3.0 license.
 
+### Changed
+
+- The agent package and documentation now use the PH Panel name.
+
 ## [1.4.0] - 2026-11-26
 
 No change to how the agent behaves. Released to pair with PHPanel 1.4.0.

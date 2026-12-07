@@ -1,6 +1,6 @@
 [book]
-title = "PHPanel Server Agent"
-description = "Documentation for the PHPanel Server Agent — a Go binary that manages web, mail, DNS, and database services on hosting servers."
+title = "PH Panel Server Agent"
+description = "Documentation for the PH Panel Server Agent — a Go binary that manages web, mail, DNS, and database services on hosting servers."
 authors = ["PidginHost"]
 language = "en"
 src = "src"

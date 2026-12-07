@@ -5,6 +5,6 @@ Priority: optional
 Architecture: amd64
 Depends: nsjail
 Maintainer: PidginHost <support@pidginhost.com>
-Description: PHPanel Server Agent
+Description: PH Panel Server Agent
  Manages hosting services (web, mail, DNS, databases) on server nodes.
- Communicates with PHPanel Core via gRPC + mTLS.
+ Communicates with PH Panel Core via gRPC + mTLS.

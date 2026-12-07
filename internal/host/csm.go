@@ -397,7 +397,7 @@ func runCSMCommand(ctx context.Context, argv, extraEnv []string) ([]byte, error)
 }
 
 // installCSMRepo lays down the apt source (Debian family) or yum repo
-// (RHEL family) for the signed PHPanel CSM package mirror. Network
+// (RHEL family) for the signed PH Panel CSM package mirror. Network
 // failures are surfaced so the operator can retry or pre-stage keys.
 func installCSMRepo(ctx context.Context, plat platform.Platform) error {
 	if plat == nil {
