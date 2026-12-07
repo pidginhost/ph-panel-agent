@@ -1,4 +1,4 @@
-# Contributing to phpanel-server-agent
+# Contributing to the PH Panel agent
 
 ## Development Environment
 
@@ -14,7 +14,7 @@
 **Clone and build:**
 ```bash
 git clone https://github.com/pidginhost/ph-panel-agent.git
-cd phpanel-server-agent
+cd ph-panel-agent
 make tools        # install pinned lint/sec/vuln binaries
 make build        # native binary at bin/phpanel-agent
 make build-linux  # static linux amd64 at dist/
@@ -87,7 +87,17 @@ Every behavioural change updates [`CHANGELOG.md`](CHANGELOG.md) and any affected
 
 The GitHub repository mirrors our internal repository. Open issues and pull requests there as usual. A maintainer reviews each pull request, lands it internally with your authorship kept, and closes it once the change reaches the mirror.
 
-By opening a pull request you agree to license your contribution under the project's AGPL-3.0 license.
+## Developer Certificate of Origin
+
+Every commit in a pull request must be signed off under the [Developer Certificate of Origin 1.1](https://developercertificate.org/). The sign-off certifies that you wrote the change or otherwise have the right to submit it under the project's AGPL-3.0 license.
+
+Add it with `git commit -s`, which appends:
+
+```
+Signed-off-by: Your Name <you@example.com>
+```
+
+The name and email must match the commit author. A pull request with an unsigned commit is not merged until every commit carries a sign-off; `git rebase --signoff main` adds it to existing commits.
 
 ## Merge Request Process
 
