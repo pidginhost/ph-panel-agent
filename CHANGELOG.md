@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The agent package, bootstrap validation report and documentation now use the PH Panel name.
 
+### Fixed
+
+- The GitHub mirror preserves source identifiers and public links that resemble internal host names.
+
 ## [1.4.0] - 2026-11-26
 
 No change to how the agent behaves. Released to pair with PHPanel 1.4.0.

@@ -180,8 +180,8 @@ func TestVIPHeld_RequiresExactAssignedAddress(t *testing.T) {
 	}{
 		{
 			name: "exact IPv4 match",
-			vip:  "10.0.0.1",
-			out:  "2: ens18    inet 10.0.0.1/32 scope global ens18\n",
+			vip:  "203.0.113.1",
+			out:  "2: ens18    inet 203.0.113.1/32 scope global ens18\n",
 			want: true,
 		},
 		{
@@ -191,10 +191,22 @@ func TestVIPHeld_RequiresExactAssignedAddress(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "IPv4 peer address is not locally held",
+			vip:  "203.0.113.1",
+			out:  "2: ens18    inet 192.0.2.5 peer 203.0.113.1/32 scope global ens18\n",
+			want: false,
+		},
+		{
 			name: "exact IPv6 match",
 			vip:  "2001:db8::10",
 			out:  "2: ens18    inet6 2001:db8::10/64 scope global\n",
 			want: true,
+		},
+		{
+			name: "IPv6 address suffix before slash does not match",
+			vip:  "2001:db8::1",
+			out:  "2: ens18    inet6 2001:db8:2001:db8::1/64 scope global\n",
+			want: false,
 		},
 		{
 			name: "IPv6 substring does not match",
