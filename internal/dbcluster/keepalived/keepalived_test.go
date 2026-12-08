@@ -186,8 +186,8 @@ func TestVIPHeld_RequiresExactAssignedAddress(t *testing.T) {
 		},
 		{
 			name: "IPv4 substring does not match",
-			vip:  "10.0.0.1",
-			out:  "2: ens18    inet 110.0.0.1/24 brd 110.0.0.255 scope global ens18\n",
+			vip:  "203.0.113.1",
+			out:  "2: ens18    inet 203.0.113.10/24 brd 203.0.113.255 scope global ens18\n",
 			want: false,
 		},
 		{
