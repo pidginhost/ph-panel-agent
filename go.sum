@@ -26,8 +26,8 @@ github.com/emersion/go-webdav v0.8.0 h1:U0vHdbGJQP3dkCv9NNexbkINZFkldDHymKMO4/+T
 github.com/emersion/go-webdav v0.8.0/go.mod h1:/CletBm2Vo0CX6I20VQsoRkkX1CzzNCK1PNCqKW//iQ=
 github.com/fsnotify/fsnotify v1.10.1 h1:b0/UzAf9yR5rhf3RPm9gf3ehBPpf0oZKIjtpKrx59Ho=
 github.com/fsnotify/fsnotify v1.10.1/go.mod h1:TLheqan6HD6GBK6PrDWyDPBaEV8LspOxvPSjC+bVfgo=
-github.com/go-acme/lego/v5 v5.8.1 h1:rfsocFZ6Z1rTow22gYK/dje5FHT39ulTE8y+wuxlWac=
-github.com/go-acme/lego/v5 v5.8.1/go.mod h1:QuzS7eDQ0Kl7DzoQ+2h6qsn81oCF4Hb3TsNjvYC+bTI=
+github.com/go-acme/lego/v5 v5.8.2 h1:pRf0+Tr5dBlYxvolqbNQaz0cT6aNJIWA3Bd+0Hmgvfk=
+github.com/go-acme/lego/v5 v5.8.2/go.mod h1:QuzS7eDQ0Kl7DzoQ+2h6qsn81oCF4Hb3TsNjvYC+bTI=
 github.com/go-jose/go-jose/v4 v4.1.9 h1:pKfeQkig1NmgK4hJrZYXLEYURXfoJB61Larw0uIW4gY=
 github.com/go-jose/go-jose/v4 v4.1.9/go.mod h1:x4oUasVrzR7071A4TnHLGSPpNOm2a21K9Kf04k1rs08=
 github.com/go-logr/logr v1.2.2/go.mod h1:jdQByPbusPIv2/zmleS9BjJVeZ6kBagPoEUsqbVz/1A=
