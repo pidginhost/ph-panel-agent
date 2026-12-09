@@ -688,6 +688,7 @@ deploy:github:
   tags:
     - kubernetes
   resource_group: github-mirror
+  dependencies: []
   before_script: *mirror_tools
   script:
     - sh ci/github-mirror/mirror.sh "${CI_REPOSITORY_URL}" "${CI_PROJECT_DIR}/mirror.git" https://github.com/pidginhost/ph-panel-agent.git

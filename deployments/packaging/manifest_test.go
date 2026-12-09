@@ -292,6 +292,7 @@ type gitLabJob struct {
 	When          string       `yaml:"when"`
 	AllowFailure  any          `yaml:"allow_failure"`
 	ResourceGroup string       `yaml:"resource_group"`
+	Dependencies  *[]string    `yaml:"dependencies"`
 	Needs         []string     `yaml:"needs"`
 	Rules         []gitLabRule `yaml:"rules"`
 	BeforeScript  []string     `yaml:"before_script"`
@@ -674,6 +675,10 @@ func TestGitHubMirror(t *testing.T) {
 	job := config.DeployGitHub
 	assert.Equal(t, "github", job.Stage)
 	assert.Equal(t, "github-mirror", job.ResourceGroup)
+	// It uses no artifacts; expired ones would fail a later manual run.
+	if assert.NotNil(t, job.Dependencies, "deploy:github must set dependencies: []") {
+		assert.Empty(t, *job.Dependencies)
+	}
 	assert.Equal(t, []gitLabRule{
 		{Exists: []string{"ci/github-mirror/mirror.sh"}, If: `$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v/`},
 		{Exists: []string{"ci/github-mirror/mirror.sh"}, If: `$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == "main"`, Other: map[string]any{"when": "manual", "allow_failure": true}},
