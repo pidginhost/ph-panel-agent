@@ -190,6 +190,10 @@ The release job runs on protected version tags. Maintainers can also run it on
 protected main. A job using older mirror settings must be rerun from a revision
 with the current settings.
 
+After a tag is published, a second job creates its GitHub release with the
+release notes, packages, binaries and signed checksums. It stops if any of
+them contains a redacted host name.
+
 The mirror redacts internal host names in file contents and messages. When
 adding a host pattern, test both a private name and an unrelated identifier
 that shares its spelling. A match in a file name blocks publication.

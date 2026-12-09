@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Each release on GitHub now has its release notes, packages, binaries and signed checksums.
+
 ## [1.5.0] - 2026-12-09
 
 First public release, under the PH Panel name. Paired with PH Panel 1.5.0.

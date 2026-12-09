@@ -317,23 +317,24 @@ type gitLabConfig struct {
 	Workflow      struct {
 		Rules []gitLabRule `yaml:"rules"`
 	} `yaml:"workflow"`
-	Scripts      gitLabJob `yaml:"scripts"`
-	Lint         gitLabJob `yaml:"lint"`
-	Sec          gitLabJob `yaml:"sec"`
-	Vuln         gitLabJob `yaml:"vuln"`
-	Test         gitLabJob `yaml:"test"`
-	TestPG       gitLabJob `yaml:"test:pg"`
-	ReleaseNotes gitLabJob `yaml:"release:notes"`
-	Build        gitLabJob `yaml:"build"`
-	PackageDeb   gitLabJob `yaml:"package:deb"`
-	PackageRPM   gitLabJob `yaml:"package:rpm"`
-	Publish      gitLabJob `yaml:"publish"`
-	Cleanup      gitLabJob `yaml:"cleanup:packages"`
-	RepoTest     gitLabJob `yaml:"repo:test"`
-	RepoPublish  gitLabJob `yaml:"repo:publish"`
-	Release      gitLabJob `yaml:"release"`
-	MirrorTest   gitLabJob `yaml:"mirror:test"`
-	DeployGitHub gitLabJob `yaml:"deploy:github"`
+	Scripts       gitLabJob `yaml:"scripts"`
+	Lint          gitLabJob `yaml:"lint"`
+	Sec           gitLabJob `yaml:"sec"`
+	Vuln          gitLabJob `yaml:"vuln"`
+	Test          gitLabJob `yaml:"test"`
+	TestPG        gitLabJob `yaml:"test:pg"`
+	ReleaseNotes  gitLabJob `yaml:"release:notes"`
+	Build         gitLabJob `yaml:"build"`
+	PackageDeb    gitLabJob `yaml:"package:deb"`
+	PackageRPM    gitLabJob `yaml:"package:rpm"`
+	Publish       gitLabJob `yaml:"publish"`
+	Cleanup       gitLabJob `yaml:"cleanup:packages"`
+	RepoTest      gitLabJob `yaml:"repo:test"`
+	RepoPublish   gitLabJob `yaml:"repo:publish"`
+	Release       gitLabJob `yaml:"release"`
+	MirrorTest    gitLabJob `yaml:"mirror:test"`
+	DeployGitHub  gitLabJob `yaml:"deploy:github"`
+	ReleaseGitHub gitLabJob `yaml:"release:github"`
 }
 
 func runsOnTags(job gitLabJob) bool {
@@ -688,4 +689,14 @@ func TestGitHubMirror(t *testing.T) {
 	assert.Contains(t, strings.Join(config.MirrorTest.Script, "\n"), "sh ci/github-mirror/mirror_test.sh")
 	assert.Equal(t, job.BeforeScript, config.MirrorTest.BeforeScript, "the test must use the tools the mirror uses")
 	assert.NotEmpty(t, job.BeforeScript)
+	assert.Contains(t, strings.Join(config.MirrorTest.Script, "\n"), "sh ci/github-mirror/release_test.sh")
+
+	// The GitHub release follows the mirror push of its tag, on protected tags only.
+	release := config.ReleaseGitHub
+	assert.Equal(t, "github", release.Stage)
+	assert.Equal(t, []string{"deploy:github"}, release.Needs)
+	assert.Equal(t, []gitLabRule{
+		{Exists: []string{"ci/github-mirror/release.sh"}, If: `$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v/`},
+	}, release.Rules)
+	assert.Contains(t, strings.Join(release.Script, "\n"), "sh ci/github-mirror/release.sh pidginhost/ph-panel-agent ")
 }
