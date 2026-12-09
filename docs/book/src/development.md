@@ -194,7 +194,8 @@ After the mirror pushes a tag, the release job verifies the signed checksums
 with the bundled PH Panel release key. It checks each downloaded asset and
 scans the notes, asset names, archive entries and contents for redacted names.
 A new GitHub release becomes public after its assets finish uploading.
-Retrying the job resumes an interrupted draft. Release candidates are marked
+Retrying the job resumes an interrupted draft. A published download that differs
+from the registry copy stops the job. Release candidates are marked
 as prereleases.
 
 The mirror redacts internal host names in file contents and messages. When
