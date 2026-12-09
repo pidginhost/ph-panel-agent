@@ -186,13 +186,16 @@ a stale v1 key turns its gate off in silence.
 
 The public history starts with the reviewed source snapshot. Later changes,
 including merge resolutions and release notes, are checked before publication.
-The release job runs on protected version tags. Maintainers can also run it on
+The mirror job runs on protected version tags. Maintainers can also run it on
 protected main. A job using older mirror settings must be rerun from a revision
 with the current settings.
 
-After a tag is published, a second job creates its GitHub release with the
-release notes, packages, binaries and signed checksums. It stops if any of
-them contains a redacted host name.
+After the mirror pushes a tag, the release job verifies the signed checksums
+with the bundled PH Panel release key. It checks each downloaded asset and
+scans the notes, asset names, archive entries and contents for redacted names.
+A new GitHub release becomes public after its assets finish uploading.
+Retrying the job resumes an interrupted draft. Release candidates are marked
+as prereleases.
 
 The mirror redacts internal host names in file contents and messages. When
 adding a host pattern, test both a private name and an unrelated identifier

@@ -392,9 +392,10 @@ read-only mirror.
 - `deploy:github` publishes the filtered public history. Outside pull requests
   are applied on GitLab. Add the contributor's public identity to
   `ci/github-mirror/identities.txt` in the same merge request to preserve authorship.
-- `release:github` then creates the GitHub release for a tag: its CHANGELOG
-  section plus `SHA256SUMS`, its signature and every file it lists.
-  `ci/github-mirror/release.sh` refuses anything matching the mirror denylist.
+- `release:github` verifies the registry manifest against the bundled PH Panel
+  release key before using its filenames. The job checks each asset digest,
+  scans the notes and package contents with the mirror denylist, then uploads
+  the assets before publishing the release. Retries reuse matching uploads.
 
 ## Config
 

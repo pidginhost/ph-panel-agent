@@ -694,9 +694,11 @@ func TestGitHubMirror(t *testing.T) {
 	// The GitHub release follows the mirror push of its tag, on protected tags only.
 	release := config.ReleaseGitHub
 	assert.Equal(t, "github", release.Stage)
+	assert.Equal(t, job.ResourceGroup, release.ResourceGroup, "serialize GitHub writes for every supported tag name")
 	assert.Equal(t, []string{"deploy:github"}, release.Needs)
 	assert.Equal(t, []gitLabRule{
 		{Exists: []string{"ci/github-mirror/release.sh"}, If: `$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_TAG =~ /^v/`},
 	}, release.Rules)
-	assert.Contains(t, strings.Join(release.Script, "\n"), "sh ci/github-mirror/release.sh pidginhost/ph-panel-agent ")
+	assert.Equal(t, []string{"sh ci/github-mirror/publish-release.sh"}, release.Script)
+	assert.Contains(t, config.MirrorTest.Script, "sh ci/github-mirror/publish-release_test.sh")
 }
