@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- GitHub releases now include release notes, verified packages, binaries and signed checksums when they first appear.
+- Each GitHub release now includes its release notes, packages, binaries and signed checksums, and release candidates are marked as prereleases.
 
 ## [1.5.0] - 2026-12-09
 
