@@ -92,7 +92,7 @@ workflow:
 # hook test replaces a running binary, which only Linux refuses.
 scripts:
   stage: check
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   interruptible: true
   tags:
     - kubernetes
@@ -257,7 +257,7 @@ test:pg:
 
 release:notes:
   stage: check
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   interruptible: true
   tags:
     - kubernetes
@@ -276,7 +276,7 @@ release:notes:
 # Checks what the GitHub mirror would publish from a throwaway repository.
 mirror:test:
   stage: check
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   interruptible: true
   tags:
     - kubernetes
@@ -479,7 +479,7 @@ package:rpm:
 publish:
   stage: publish
   resource_group: agent-package-registry
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   needs:
@@ -563,7 +563,7 @@ publish:
 cleanup:packages:
   stage: cleanup
   resource_group: agent-package-registry
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   needs:
@@ -661,7 +661,7 @@ release:
 
 pages:
   stage: deploy
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   script:
@@ -687,7 +687,7 @@ pages:
 
 deploy:github:
   stage: github
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   resource_group: github-mirror
@@ -709,7 +709,7 @@ deploy:github:
 # release.sh refuses to publish anything that matches the mirror denylist.
 release:github:
   stage: github
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   resource_group: github-mirror
