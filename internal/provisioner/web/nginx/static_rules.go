@@ -84,6 +84,9 @@ type staticState struct {
 	// scanned is set once the vhosts on disk were read for the rules they
 	// include; from then on every write keeps domains up to date.
 	scanned bool
+	// recovered is set once the rules an earlier process left unchecked
+	// were replaced.
+	recovered bool
 
 	now         func() time.Time
 	readTimeout time.Duration
@@ -125,7 +128,8 @@ type staticSite struct {
 	unapplied bool
 }
 
-// staticRules describes the rules file on disk as this process wrote it.
+// staticRules describes the rules file on disk as this process wrote it, or
+// put it in place of one nginx did not accept.
 type staticRules struct {
 	// content is the rendered rules, nil when this process has not written
 	// the file.
@@ -403,7 +407,7 @@ func (p *Provisioner) writeStaticRules(change *ConfigChange, tenant *provisioner
 		st := sites[i]
 		changed, rendered, err := p.writeSiteRules(change, tenant.Username, want.site, st, false)
 		if err != nil {
-			return nil, nil, err
+			return fromLive, nil, err
 		}
 		switch {
 		case st.warning == "":
@@ -464,7 +468,7 @@ func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, 
 		}
 		rules.fallback = false
 		st.warning = ""
-		changed, err := p.writeStaticRulesFile(change, st, path, rules)
+		changed, err := p.tryStaticRules(change, st, site, rules)
 		return changed, false, err
 	case st.refusedLive() && !retry:
 		problem, htmlFiles = staticRefusedWarning, st.live.HTMLFiles
@@ -477,7 +481,7 @@ func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, 
 		content, err := renderStaticRules(effective)
 		if err == nil {
 			st.warning = ""
-			changed, err := p.writeStaticRulesFile(change, st, path, staticRules{content: content, effective: effective})
+			changed, err := p.tryStaticRules(change, st, site, staticRules{content: content, effective: effective})
 			return changed, true, err
 		}
 		problem, htmlFiles = staticConfigWarning(err), st.live.HTMLFiles
@@ -486,12 +490,13 @@ func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, 
 	}
 
 	// The rules in force stay, unless they are the rules without a file,
-	// which follow the panel's mode, or another account's.
+	// which follow the panel's mode, or another account's. Ones this
+	// process knows are written again, in case the file changed since.
 	owner, present, err := staticRulesOwner(path)
 	if err != nil {
 		return false, false, err
 	}
-	if present && owner == tenant && (st.inForce.content == nil || !st.inForce.fallback) {
+	if present && owner == tenant && st.inForce.content == nil {
 		st.warning = problem + staticKeptRules
 		return false, false, nil
 	}
@@ -505,7 +510,7 @@ func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, 
 	} else {
 		st.warning = problem + staticKeptRules
 	}
-	changed, err = p.writeStaticRulesFile(change, st, path, rules)
+	changed, err = p.tryStaticRules(change, st, site, rules)
 	return changed, false, err
 }
 
@@ -545,33 +550,18 @@ func staticRulesOwner(path string) (owner string, present bool, err error) {
 	if err != nil {
 		return "", false, fmt.Errorf("read %s: %w", path, err)
 	}
-	first, _, _ := bytes.Cut(data, []byte("\n"))
-	owner, _ = strings.CutPrefix(string(first), staticOwnerLine)
-	if owner == string(first) {
-		owner = ""
-	}
-	return owner, true, nil
+	return staticOwnerOf(data), true, nil
 }
 
-// writeStaticRulesFile writes rules to path in change and records them as
-// the site's rules in force; a reverted change puts the record back with
-// the file.
-func (p *Provisioner) writeStaticRulesFile(change *ConfigChange, st *staticSite, path string, rules staticRules) (bool, error) {
-	if err := os.MkdirAll(p.staticDir, 0o755); err != nil { // #nosec G301 -- nginx's master reads the rules files; they hold no secret
-		return false, fmt.Errorf("create static rules dir: %w", err)
+// staticOwnerOf returns the account the first line of a rules file names,
+// "" for none.
+func staticOwnerOf(file []byte) string {
+	first, _, _ := bytes.Cut(file, []byte("\n"))
+	owner, named := strings.CutPrefix(string(first), staticOwnerLine)
+	if !named {
+		return ""
 	}
-	changed, err := change.Write(path, staticRulesFile(st.owner, rules.content), 0o644)
-	if err != nil {
-		return changed, fmt.Errorf("write static rules %s: %w", path, err)
-	}
-	if changed {
-		before := st.inForce
-		change.Record(func() error { st.inForce = before; return nil }, func() error { st.inForce = rules; return nil })
-	}
-	// Unchanged bytes describe the same rules; this records what an
-	// earlier process wrote.
-	st.inForce = rules
-	return changed, nil
+	return owner
 }
 
 // noteStaticVHost records, in change, whether the vhost written for name
@@ -696,6 +686,9 @@ func (p *Provisioner) removeUnusedStaticRules(change *ConfigChange, tenant strin
 		removed, err := change.Remove(p.staticRulesPath(site))
 		if err != nil {
 			return fmt.Errorf("remove static rules of %s: %w", site, err)
+		}
+		if _, err := change.Remove(p.acceptedRulesPath(site)); err != nil {
+			return fmt.Errorf("remove accepted static rules of %s: %w", site, err)
 		}
 		if removed {
 			p.markReloadPending(true)

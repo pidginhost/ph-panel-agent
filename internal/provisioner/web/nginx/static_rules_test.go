@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -88,7 +89,10 @@ type staticNode struct {
 	reject string
 	// anonymous makes a refused rules file's message name no file, as a
 	// refusal of the pass as a whole would.
-	anonymous   bool
+	anonymous bool
+	// outside makes nginx refuse the node's config for a reason no pass
+	// has a hand in, such as a broken file of an operator in conf.d.
+	outside     bool
 	failReload  bool
 	reloads     int
 	validations int
@@ -131,7 +135,11 @@ func newStaticNode(t *testing.T) *staticNode {
 		if n.test != nil {
 			return n.test()
 		}
-		if problem := n.checkConfig(); problem != "" {
+		problem := n.checkConfig()
+		if n.outside {
+			problem = "unknown directive in conf.d/operator.conf"
+		}
+		if problem != "" {
 			return platform.CmdResult{ExitCode: 1, Stderr: "nginx: [emerg] " + problem}, nil
 		}
 		return platform.CmdResult{}, nil
@@ -700,10 +708,10 @@ func TestStaticRulesRefusedForOneSiteOnly(t *testing.T) {
 	assert.Empty(t, n.status("a.example").Warning)
 }
 
-// refusedTogether provisions sites, the first broken and the others
-// healthy, whose new versions nginx refuses in one pass without naming a
-// file: every one of them is held back.
-func refusedTogether(t *testing.T, n *staticNode, sites []string) (*provisioner.TenantInfo, *siteconfig.Config) {
+// refusedTogether provisions sites, the first and the others broken names
+// broken and the rest healthy, whose new versions nginx refuses in one pass
+// without naming a file: every one of them is held back.
+func refusedTogether(t *testing.T, n *staticNode, sites []string, broken ...string) (*provisioner.TenantInfo, *siteconfig.Config) {
 	t.Helper()
 	var domains []provisioner.DomainInfo
 	for _, site := range sites {
@@ -717,7 +725,7 @@ func refusedTogether(t *testing.T, n *staticNode, sites []string) (*provisioner.
 	n.set(func() { n.reject, n.anonymous = "REJECTED-MARKER", true })
 	for i, site := range sites {
 		cfg := healthy
-		if i == 0 {
+		if i == 0 || slices.Contains(broken, site) {
 			cfg = refusedRules(t)
 		}
 		n.releases.set(site, &nginx.LiveRelease{ID: releaseTwo, Config: cfg}, nil)

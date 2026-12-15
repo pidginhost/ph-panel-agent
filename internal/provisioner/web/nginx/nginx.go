@@ -167,9 +167,6 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	recovery := &staticRecovery{p: p, tenant: tenant.Username}
 	pass, err := recovery.writeAndCheck(ctx, tenant, reads, logDir)
 	if err != nil {
-		if pass == nil {
-			return nil, err
-		}
 		return pass.result, err
 	}
 	if p.reloadPending {
@@ -221,9 +218,21 @@ type vhostPass struct {
 
 // writeVHosts writes the tenant's nginx config in one change and checks it
 // with nginx -t; the reload is the caller's. A failed check is the pass's
-// checkErr, not its error.
-func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.TenantInfo, reads map[string]staticRead, logDir string) (*vhostPass, error) {
-	change, pendingBefore := NewConfigChange(), p.reloadPending
+// checkErr, not its error. A pass that stopped before its check has no
+// result.
+func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.TenantInfo, reads map[string]staticRead, logDir string) (pass *vhostPass, retErr error) {
+	change, pendingBefore := p.newChange(), p.reloadPending
+	var fromLive []string
+	// A pass that stops before its check leaves the vhosts it wrote, but no
+	// rules nginx has not accepted.
+	defer func() {
+		if err := change.withdrawTrials(); err != nil {
+			retErr = errors.Join(retErr, err)
+		}
+		if pass == nil {
+			pass = &vhostPass{fromLive: fromLive}
+		}
+	}()
 	result := &provisioner.Result{}
 	sharedConfigChanged, err := EnsureSharedHTTPConfig(change, p.configDir)
 	if err != nil {
@@ -385,7 +394,7 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 		result.Messages = append(result.Messages, "supporting nginx config reconciled")
 	}
 
-	pass := &vhostPass{result: result, authFiles: authFiles, errorPageDirs: errorPageDirs, fromLive: fromLive, current: current}
+	pass = &vhostPass{result: result, authFiles: authFiles, errorPageDirs: errorPageDirs, fromLive: fromLive, current: current}
 	if err := p.applyRHELSELinuxContexts(ctx, tenant, logDir); err != nil {
 		return pass, err
 	}
@@ -662,7 +671,7 @@ func (o *documentRootOpener) close() error {
 func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	unlock := LockConfigMutation()
 	defer unlock()
-	change, pendingBefore := NewConfigChange(), p.reloadPending
+	change, pendingBefore := p.newChange(), p.reloadPending
 
 	if err := validateTeardownTenant(tenant); err != nil {
 		return nil, err
@@ -805,7 +814,7 @@ func removeFileIfExists(path string) (bool, error) {
 func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	unlock := LockConfigMutation()
 	defer unlock()
-	change, pendingBefore := NewConfigChange(), p.reloadPending
+	change, pendingBefore := p.newChange(), p.reloadPending
 
 	if err := validateTeardownTenant(tenant); err != nil {
 		return nil, err

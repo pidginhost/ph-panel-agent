@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
-	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
 )
 
@@ -36,8 +35,8 @@ func (p *Provisioner) GuardStaticRules() func() {
 }
 
 // ValidateNode runs nginx -t over the node's config once every guarded
-// static vhost's rules file is in place. The caller holds
-// LockConfigMutation.
+// static vhost's rules file is in place, and none is one a killed agent
+// left unchecked. The caller holds LockConfigMutation.
 func ValidateNode(ctx context.Context, plat platform.Platform) error {
 	restoreStaticRules()
 	return plat.ValidateServiceConfig(ctx, "nginx")
@@ -59,6 +58,7 @@ func ReloadNode(ctx context.Context, plat platform.Platform) error {
 
 func restoreStaticRules() {
 	for p := range guardedStatic {
+		p.recoverStaticRules()
 		p.restoreIncludedRules()
 	}
 }
@@ -91,12 +91,11 @@ func (p *Provisioner) restoreIncludedRules() {
 	}
 	sort.Strings(sites)
 	for _, site := range sites {
-		path := p.staticRulesPath(site)
-		present, err := regularFile(path)
+		present, err := regularFile(p.staticRulesPath(site))
 		if err == nil && present {
 			continue
 		}
-		if err := p.restoreSiteRules(site, owners[site], path); err != nil {
+		if err := p.restoreSiteRules(site, owners[site]); err != nil {
 			slog.Warn("static site rules: putting back a missing file failed", "site", site, "error", err)
 			continue
 		}
@@ -104,30 +103,25 @@ func (p *Provisioner) restoreIncludedRules() {
 	}
 }
 
-func (p *Provisioner) restoreSiteRules(site, owner, path string) error {
+func (p *Provisioner) restoreSiteRules(site, owner string) error {
 	st := p.static.sites[site]
 	if st == nil || st.owner != owner {
 		st = &staticSite{owner: owner, mode: siteconfig.ModeAuto}
 		p.static.sites[site] = st
 	}
-	rules := st.inForce
-	if rules.content == nil {
-		var err error
-		if rules, err = fallbackRules(st.mode, 0); err != nil {
-			return err
-		}
-		st.inForce, st.read = rules, false
-		st.warning = staticReadWarning + staticServedWithout
-	}
-	if err := os.MkdirAll(p.staticDir, 0o755); err != nil { // #nosec G301 -- nginx's master reads the rules files; they hold no secret
-		return fmt.Errorf("create static rules dir: %w", err)
-	}
 	// Outside any change: whatever a pass later reverts, a vhost on disk
-	// includes this file.
-	if _, err := provisioner.WriteFileIfChanged(path, staticRulesFile(st.owner, rules.content), 0o644); err != nil {
-		return fmt.Errorf("write static rules %s: %w", path, err)
+	// includes this file. The rules in memory can be on trial in the pass
+	// that runs this check, so the copy of the accepted ones stays.
+	if st.inForce.content != nil {
+		return p.installStaticRules(site, staticRulesFile(st.owner, st.inForce.content))
 	}
-	return nil
+	rules, err := fallbackRules(st.mode, 0)
+	if err != nil {
+		return err
+	}
+	st.inForce, st.read = rules, false
+	st.warning = staticReadWarning + staticServedWithout
+	return p.putAcceptedRules(site, staticRulesFile(st.owner, rules.content))
 }
 
 // scanStaticVHosts records the static vhosts an earlier process left on

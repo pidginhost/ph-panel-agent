@@ -159,6 +159,28 @@ http {
 	require.NoError(t, err)
 	assert.Zero(t, result.ExitCode, result.Stderr)
 
+	// An agent was killed before it checked new rules, which nginx refuses,
+	// while an operator's file breaks the node's config as well. Once that
+	// file is gone, nothing the agent left stands in the way.
+	written := n.rules("site.example")
+	broken := "# Account: alice\nadd_header X-Broken\n"
+	require.NoError(t, os.WriteFile(n.rulesPath("site.example"), []byte(broken), 0o644))
+	operator := filepath.Join(prefix, "conf.d", "operator.conf")
+	require.NoError(t, os.WriteFile(operator, []byte("no_such_directive;\n"), 0o644))
+	n.restart()
+	unlock = nginx.LockConfigMutation()
+	err = nginx.ValidateNode(t.Context(), n.plat)
+	unlock()
+	require.ErrorContains(t, err, "no_such_directive")
+	assert.Equal(t, written, n.rules("site.example"))
+	require.NoError(t, os.Remove(operator))
+	result, err = run("-t", "-q")
+	require.NoError(t, err)
+	require.Zero(t, result.ExitCode, result.Stderr)
+	n.provision(tenant)
+	assert.Equal(t, written, n.rules("site.example"))
+	assert.Empty(t, n.status("site.example").Warning)
+
 	// The domain leaves: its vhost and then its rules go, and nginx -t
 	// passes all along.
 	gone := n.tenant()

@@ -25,10 +25,15 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
-type liveRelease struct{ live *nginx.LiveRelease }
+const (
+	releaseOne = "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11"
+	releaseTwo = "9a41c0de-1b2c-4d3e-8f4a-5b6c7d8e9f00"
+)
+
+type liveRelease struct{ s *staticTLS }
 
 func (r liveRelease) Live(context.Context, *provisioner.TenantInfo, string, string) (*nginx.LiveRelease, error) {
-	return r.live, nil
+	return r.s.live, nil
 }
 
 // staticTLS runs the web and SSL provisioners for a static domain over a
@@ -56,6 +61,14 @@ type staticTLS struct {
 	failReload bool
 	reloads    int
 	missing    []string
+	// live is the live version the web provisioner reads.
+	live *nginx.LiveRelease
+	// reject makes nginx refuse a rules file that holds it, outside the
+	// whole config for a reason no pass has a hand in. inCheck, when set,
+	// runs once inside the next nginx -t, which is then interrupted.
+	reject  string
+	outside bool
+	inCheck func()
 }
 
 func newStaticTLS(t *testing.T, viaACME bool) *staticTLS {
@@ -76,6 +89,7 @@ func newStaticTLS(t *testing.T, viaACME bool) *staticTLS {
 		acmeBase:  filepath.Join(root, "static-acme"),
 		rulesPath: filepath.Join(staticDir, domain+".conf"),
 		confPath:  filepath.Join(nginxDir, domain+".conf"),
+		live:      &nginx.LiveRelease{ID: releaseOne, Config: redirectConfig(t)},
 	}
 	t.Cleanup(func() { s.unguard() })
 	t.Cleanup(func() {
@@ -90,9 +104,18 @@ func newStaticTLS(t *testing.T, viaACME bool) *staticTLS {
 	exec.RegisterFunc("nginx", func([]string) (platform.CmdResult, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.inCheck != nil {
+			s.inCheck()
+			s.inCheck = nil
+			return platform.CmdResult{ExitCode: -1}, nil
+		}
+		passed := platform.CmdResult{}
+		if s.outside {
+			passed = platform.CmdResult{ExitCode: 1, Stderr: "unknown directive in conf.d/operator.conf"}
+		}
 		data, err := os.ReadFile(s.confPath)
 		if os.IsNotExist(err) {
-			return platform.CmdResult{}, nil
+			return passed, nil
 		}
 		require.NoError(t, err)
 		scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -102,12 +125,16 @@ func newStaticTLS(t *testing.T, viaACME bool) *staticTLS {
 				continue
 			}
 			path := staticDir + strings.TrimSuffix(include, ";")
-			if _, err := os.Stat(path); err != nil {
+			rules, err := os.ReadFile(path)
+			if err != nil {
 				s.missing = append(s.missing, path)
 				return platform.CmdResult{ExitCode: 1, Stderr: "open() " + path + " failed"}, nil
 			}
+			if s.reject != "" && !s.outside && bytes.Contains(rules, []byte(s.reject)) {
+				return platform.CmdResult{ExitCode: 1, Stderr: "rejected " + path}, nil
+			}
 		}
-		return platform.CmdResult{}, nil
+		return passed, nil
 	})
 	exec.RegisterFunc("systemctl", func(args []string) (platform.CmdResult, error) {
 		s.mu.Lock()
@@ -131,7 +158,7 @@ func newStaticTLS(t *testing.T, viaACME bool) *staticTLS {
 			Name:         domain,
 			SSLEnabled:   true,
 			DocumentRoot: provisioner.StaticDocumentRoot(domain),
-			StaticSite:   &provisioner.StaticSiteInfo{SPAMode: "auto", ReleaseID: "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11", Site: domain},
+			StaticSite:   &provisioner.StaticSiteInfo{SPAMode: "auto", ReleaseID: releaseOne, Site: domain},
 		}},
 	}
 	if !viaACME {
@@ -154,7 +181,7 @@ func (s *staticTLS) restart() {
 		WithLogrotateDir(t.TempDir()).
 		WithDomlogsDir(s.domlogs).
 		WithStaticDir(s.staticDir).
-		WithStaticReleases(liveRelease{live: &nginx.LiveRelease{ID: "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11", Config: redirectConfig(t)}})
+		WithStaticReleases(liveRelease{s})
 	s.unguard = s.web.GuardStaticRules()
 	s.restartTLS()
 }
@@ -318,6 +345,114 @@ func TestStaticLoadedOnlyAfterTheTLSReload(t *testing.T) {
 		_, err = s.tls.Provision(context.Background(), s.tenant)
 		require.NoError(t, err)
 		assert.True(t, s.web.StaticStatus("site.example").Loaded)
+	})
+}
+
+// refuseNewVersion makes a version live whose rules nginx refuses.
+func (s *staticTLS) refuseNewVersion() {
+	c, err := siteconfig.Parse([]byte("[[headers]]\nfor = \"/*\"\nvalues = { X-Mark = \"REJECTED-MARKER\" }\n"))
+	require.NoError(s.t, err)
+	s.reject, s.live = "REJECTED-MARKER", &nginx.LiveRelease{ID: releaseTwo, Config: c}
+	s.tenant.Domains[0].StaticSite = &provisioner.StaticSiteInfo{SPAMode: "auto", ReleaseID: releaseTwo, Site: "site.example"}
+}
+
+// forEachStaticStart runs a test for a domain that is static already and
+// one that becomes static, through both TLS paths. start serves the domain
+// and then makes it static with a version nginx refuses; redirect tells
+// whether the rules in force hold the first version's redirect.
+func forEachStaticStart(t *testing.T, run func(t *testing.T, s *staticTLS, start func(), redirect bool)) {
+	forEachTLSPath(t, func(t *testing.T, viaACME bool) {
+		for _, served := range []bool{true, false} {
+			t.Run(map[bool]string{true: "static already", false: "becomes static"}[served], func(t *testing.T) {
+				s := newStaticTLS(t, viaACME)
+				run(t, s, func() {
+					if served {
+						s.pass(t)
+					} else {
+						static := s.tenant.Domains[0]
+						s.tenant.Domains[0].StaticSite, s.tenant.Domains[0].DocumentRoot = nil, "public_html"
+						s.pass(t)
+						cert, key := s.tenant.Domains[0].CustomCert, s.tenant.Domains[0].CustomKey
+						s.tenant.Domains[0] = static
+						s.tenant.Domains[0].CustomCert, s.tenant.Domains[0].CustomKey = cert, key
+					}
+					s.refuseNewVersion()
+				}, served)
+			})
+		}
+	})
+}
+
+// assertRulesAccepted checks the rules on disk are ones nginx accepts: the
+// first version's, or the ones without a file.
+func (s *staticTLS) assertRulesAccepted(redirect bool) {
+	s.t.Helper()
+	rules := readFile(s.t, s.rulesPath)
+	assert.NotContains(s.t, rules, s.reject, "rules nginx did not accept never stay")
+	assert.Equal(s.t, redirect, strings.Contains(rules, "return 301"))
+}
+
+// TestTLSRewriteWhileTheNodeIsInvalid proves a TLS rewrite that runs while
+// nginx refuses the node's config for another reason finds and leaves only
+// rules nginx accepts, whether or not the web pass ran before it, and that
+// both recover once the reason is gone.
+func TestTLSRewriteWhileTheNodeIsInvalid(t *testing.T) {
+	for _, web := range []bool{true, false} {
+		t.Run(map[bool]string{true: "after a web pass", false: "alone"}[web], func(t *testing.T) {
+			forEachStaticStart(t, func(t *testing.T, s *staticTLS, start func(), redirect bool) {
+				ctx := context.Background()
+				start()
+				s.outside = true
+				if web {
+					_, err := s.web.Provision(ctx, s.tenant)
+					require.Error(t, err)
+				}
+				s.rewriteTLS()
+				_, err := s.tls.Provision(ctx, s.tenant)
+				if err == nil {
+					require.True(t, s.viaACME, "a new certificate is always checked")
+				}
+				require.Contains(t, readFile(t, s.confPath), "include "+s.rulesPath+";")
+				s.assertRulesAccepted(redirect)
+
+				s.outside = false
+				s.rewriteTLS()
+				_, err = s.tls.Provision(ctx, s.tenant)
+				require.NoError(t, err)
+				s.assertRulesAccepted(redirect)
+				s.pass(t)
+				s.assertRulesAccepted(redirect)
+				status := s.web.StaticStatus("site.example")
+				assert.True(t, status.Loaded)
+				assert.Contains(t, status.Warning, "nginx refused the rules of the live version")
+			})
+		})
+	}
+}
+
+// TestTLSRewriteAfterAKilledAgent proves a TLS rewrite that is the first to
+// check the node after an agent was killed in the check of new rules finds
+// only rules nginx accepts.
+func TestTLSRewriteAfterAKilledAgent(t *testing.T) {
+	forEachStaticStart(t, func(t *testing.T, s *staticTLS, start func(), redirect bool) {
+		ctx := context.Background()
+		start()
+		var vhost, rules string
+		s.inCheck = func() { vhost, rules = readFile(t, s.confPath), readFile(t, s.rulesPath) }
+		_, err := s.web.Provision(ctx, s.tenant)
+		require.Error(t, err)
+		require.Contains(t, rules, s.reject)
+		require.NoError(t, os.WriteFile(s.confPath, []byte(vhost), 0o644))
+		require.NoError(t, os.WriteFile(s.rulesPath, []byte(rules), 0o644))
+		s.restart()
+
+		s.rewriteTLS()
+		_, err = s.tls.Provision(ctx, s.tenant)
+		require.NoError(t, err)
+		s.assertRulesAccepted(redirect)
+		s.pass(t)
+		s.assertRulesAccepted(redirect)
+		assert.Contains(t, s.web.StaticStatus("site.example").Warning, "nginx refused the rules of the live version")
 	})
 }
 

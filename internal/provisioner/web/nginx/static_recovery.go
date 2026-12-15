@@ -13,8 +13,9 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
-// staticPassChecks bounds the nginx -t runs of one pass: its own check and
-// at most 8 more, to hold back or try again static rules nginx refused.
+// staticPassChecks bounds the nginx -t runs of one pass: its own check,
+// counted whether or not it had anything to check, and at most 8 more, to
+// hold back or try again static rules nginx refused.
 const staticPassChecks = 9
 
 // staticRecovery keeps a pass going when nginx -t refuses the rules of a
@@ -55,9 +56,7 @@ type staticBlame struct {
 func (r *staticRecovery) writeAndCheck(ctx context.Context, tenant *provisioner.TenantInfo, reads map[string]staticRead, logDir string) (*vhostPass, error) {
 	for {
 		pass, err := r.p.writeVHosts(ctx, tenant, reads, logDir)
-		if pass != nil {
-			r.written = append(r.written, pass.fromLive...)
-		}
+		r.written = append(r.written, pass.fromLive...)
 		if err != nil {
 			r.failed()
 			return pass, err
@@ -67,6 +66,7 @@ func (r *staticRecovery) writeAndCheck(ctx context.Context, tenant *provisioner.
 		}
 		if pass.checkErr == nil {
 			r.cured()
+			r.checks = max(r.checks, 1)
 			retried, err := r.retryDue(ctx, tenant)
 			pass.current = append(pass.current, retried...)
 			if err != nil {
@@ -151,8 +151,10 @@ func (r *staticRecovery) failed() {
 
 // retryDue tries again, each in a change of its own, the tenant's held back
 // versions whose retry is due, longest waiting first, while the pass has
-// checks left; the rest wait for the next pass. A refusal reverts only that
-// site's rules. It returns the sites whose rules nginx accepted.
+// checks left; the rest wait for the next pass. A try that does not end in
+// accepted rules changes nothing on disk: the version stays held back with
+// its warning and waits longer. Only an error other than a refusal of the
+// rules ends the pass. It returns the sites whose rules nginx accepted.
 func (r *staticRecovery) retryDue(ctx context.Context, tenant *provisioner.TenantInfo) ([]string, error) {
 	p := r.p
 	var accepted []string
@@ -161,33 +163,45 @@ func (r *staticRecovery) retryDue(ctx context.Context, tenant *provisioner.Tenan
 			break
 		}
 		st := p.static.sites[site]
-		change, pendingBefore, warning := NewConfigChange(), p.reloadPending, st.warning
-		changed, rendered, err := p.writeSiteRules(change, r.tenant, site, st, true)
-		if err != nil {
-			return accepted, err
-		}
-		if !changed {
+		warning := st.warning
+		ok, err := r.retry(ctx, site, st)
+		if ok {
+			st.refused = ""
+			accepted = append(accepted, site)
 			continue
 		}
-		p.markReloadPending(true)
-		r.written = append(r.written, site)
-		err = p.validate(ctx, change, pendingBefore)
-		r.count(err)
-		switch {
-		case err == nil:
-			if rendered {
-				st.refused = ""
-				accepted = append(accepted, site)
-			}
-		case errors.Is(err, ErrConfigReverted):
-			st.warning = warning
-			p.backOffStatic(st)
+		st.warning = warning
+		p.backOffStatic(st)
+		if errors.Is(err, ErrConfigReverted) {
 			logStaticRefusal(r.tenant, staticBlame{site: site, release: st.live.ID, err: err})
-		default:
+		} else if err != nil {
 			return accepted, err
 		}
 	}
 	return accepted, nil
+}
+
+// retry tries the rules of site's refused version and reports whether they
+// are new and nginx accepted them.
+func (r *staticRecovery) retry(ctx context.Context, site string, st *staticSite) (bool, error) {
+	p := r.p
+	change, pendingBefore := p.newChange(), p.reloadPending
+	changed, rendered, err := p.writeSiteRules(change, r.tenant, site, st, true)
+	if err != nil {
+		return false, errors.Join(err, change.withdrawTrials())
+	}
+	if !changed {
+		return false, nil
+	}
+	p.markReloadPending(true)
+	r.written = append(r.written, site)
+	err = p.validate(ctx, change, pendingBefore)
+	r.count(err)
+	if err != nil {
+		// Whatever the reason, the rules in force are back on disk.
+		p.reloadPending = pendingBefore
+	}
+	return err == nil && rendered, err
 }
 
 // dueStaticRetries lists the tenant's sites whose refused version is due
