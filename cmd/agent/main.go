@@ -595,6 +595,9 @@ func run(configPath string) (err error) {
 		bundleStore := acme.NewBundleStore(store)
 		sslProv.SetBundleStore(bundleStore)
 		sslProv.SetIssueQueue(issueQueue)
+		// TLS rewrites of static vhosts keep their rules file in place
+		// and report reloads to the web provisioner.
+		sslProv.SetStaticSites(webProv)
 		reg.Register(sslProv)
 
 		// Issue 5: Check ManagesOwnTLS before setting up ACME. The stack

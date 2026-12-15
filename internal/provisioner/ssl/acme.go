@@ -109,6 +109,8 @@ type ACMEHelperConfig struct {
 // ACMEHelper handles ACME certificate provisioning within the SSL provisioner.
 type ACMEHelper struct {
 	cfg ACMEHelperConfig
+	// static is the owning SSL provisioner's StaticSites.
+	static StaticSites
 }
 
 // ACMEProvisionResult carries the public provisioning result plus the
@@ -775,6 +777,11 @@ func (h *ACMEHelper) rewriteVhost(change *nginx.ConfigChange, tenant *provisione
 	if err != nil {
 		return false, fmt.Errorf("render tls vhost %s: %w", d.Name, err)
 	}
+	if h.static != nil {
+		if err := h.static.PrepareTLSVHost(change, tenant, d); err != nil {
+			return false, fmt.Errorf("tls vhost %s: %w", d.Name, err)
+		}
+	}
 	swap, err := provisioner.PrepareCertPairConfig(filepath.Join(h.cfg.CertDir, d.Name))
 	if swap != nil {
 		change.Record(swap.Undo, swap.Redo)
@@ -793,13 +800,17 @@ func (h *ACMEHelper) rewriteVhost(change *nginx.ConfigChange, tenant *provisione
 // vhostDirs returns the trees TLS vhost rewrites render with; SetACMEHelper
 // aligns the WAF and log trees with the owning SSL provisioner.
 func (h *ACMEHelper) vhostDirs() nginx.VHostDirs {
-	return nginx.VHostDirs{
+	dirs := nginx.VHostDirs{
 		ConfigDir:  h.cfg.ConfigDir,
 		SocketDir:  h.cfg.SocketDir,
 		CertDir:    h.cfg.CertDir,
 		ModsecDir:  h.cfg.ModsecDir,
 		DomlogsDir: h.cfg.DomlogsDir,
 	}
+	if h.static != nil {
+		dirs.StaticDir = h.static.StaticDir()
+	}
+	return dirs
 }
 
 // Pair publication and cleanup must not bisect nginx's separate file reads.

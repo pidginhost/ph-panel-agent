@@ -1,0 +1,165 @@
+package nginx_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
+)
+
+// TestStaticRulesLifecycleWithLiveNginx runs the provisioner against a real
+// nginx master: every pass's nginx -t and reload go to it, so a vhost on disk
+// without its rules file fails the pass, and the rules a pass writes are
+// what the running nginx serves.
+func TestStaticRulesLifecycleWithLiveNginx(t *testing.T) {
+	nginxBin := os.Getenv("PHPANEL_TEST_NGINX")
+	if nginxBin == "" {
+		t.Skip("set PHPANEL_TEST_NGINX to an nginx binary to test serving as Linux root")
+	}
+	require.Zero(t, os.Geteuid(), "root is needed to listen on port 80 and drop the worker's privileges")
+
+	n := newStaticNode(t)
+	require.NoError(t, os.Chmod(filepath.Dir(n.root), 0o755))
+	require.NoError(t, os.Chmod(n.root, 0o755))
+	docroot := filepath.Join(n.home, "sites", "site.example", "releases", releaseOne)
+	require.NoError(t, os.MkdirAll(docroot, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(docroot, "index.html"), []byte("index"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(docroot, "new.html"), []byte("new"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Join("releases", releaseOne), filepath.Join(n.home, "sites", "site.example", "current")))
+	require.NoError(t, filepath.Walk(filepath.Join(n.home, "sites"), func(path string, _ os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		return os.Lchown(path, 1001, testTenantGID())
+	}))
+
+	prefix := filepath.Join(n.root, "nginx")
+	conf := filepath.Join(prefix, "nginx.conf")
+	require.NoError(t, os.WriteFile(conf, fmt.Appendf(nil, `user nobody nogroup;
+pid %[1]s/nginx.pid;
+error_log stderr;
+events {}
+http {
+    access_log off;
+    log_format phpanel_usage '$bytes_sent';
+    client_body_temp_path %[1]s/client;
+    proxy_temp_path %[1]s/proxy;
+    fastcgi_temp_path %[1]s/fastcgi;
+    uwsgi_temp_path %[1]s/uwsgi;
+    scgi_temp_path %[1]s/scgi;
+    include %[1]s/conf.d/*.conf;
+    include %[2]s/*.conf;
+}
+`, prefix, n.configDir), 0o644))
+	run := func(args ...string) (platform.CmdResult, error) {
+		var out bytes.Buffer
+		cmd := exec.CommandContext(context.Background(), nginxBin, append([]string{"-e", "stderr", "-p", prefix + "/", "-c", conf}, args...)...) // #nosec G204 -- test-only binary from the operator's environment
+		cmd.Stdout, cmd.Stderr = &out, &out
+		err := cmd.Run()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return platform.CmdResult{ExitCode: exitErr.ExitCode(), Stderr: out.String()}, nil
+		}
+		return platform.CmdResult{Stderr: out.String()}, err
+	}
+
+	// The master starts with no server and loads each pass's vhosts on reload.
+	output, err := os.Create(filepath.Join(n.root, "nginx-output.log"))
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	master := exec.CommandContext(ctx, nginxBin, "-g", "daemon off;", "-e", "stderr", "-p", prefix+"/", "-c", conf) // #nosec G204 -- test-only binary from the operator's environment
+	master.Stdout, master.Stderr = output, output
+	require.NoError(t, master.Start())
+	t.Cleanup(func() {
+		cancel()
+		err := master.Wait()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			assert.NoError(t, err)
+		}
+		if t.Failed() {
+			data, readErr := os.ReadFile(output.Name())
+			assert.NoError(t, readErr)
+			t.Logf("nginx output: %s", data)
+		}
+		assert.NoError(t, output.Close())
+	})
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(prefix, "nginx.pid"))
+		return err == nil
+	}, 30*time.Second, 20*time.Millisecond, "nginx must start")
+	n.set(func() {
+		n.test = func() (platform.CmdResult, error) { return run("-t", "-q") }
+		n.reload = func() (platform.CmdResult, error) { return run("-s", "reload") }
+	})
+
+	client := &http.Client{
+		Timeout:       2 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport:     &http.Transport{DisableKeepAlives: true},
+	}
+	// serves reports what the running nginx answers for site.example/old:
+	// the redirect from the rules, or 0 once nothing listens.
+	serves := func() (int, string) {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/old", nil)
+		require.NoError(t, err)
+		req.Host = "site.example"
+		resp, err := client.Do(req)
+		if err != nil {
+			var opErr *net.OpError
+			require.ErrorAs(t, err, &opErr)
+			return 0, ""
+		}
+		require.NoError(t, resp.Body.Close())
+		return resp.StatusCode, resp.Header.Get("Location")
+	}
+
+	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, redirectConfig), HTMLFiles: 2}, nil)
+	tenant := n.tenant(staticSite("site.example", "site.example", releaseOne, "auto"))
+	n.provision(tenant)
+	assert.True(t, n.status("site.example").Loaded)
+	assert.Eventually(t, func() bool {
+		status, location := serves()
+		return status == http.StatusMovedPermanently && location == "http://site.example/new"
+	}, 10*time.Second, 50*time.Millisecond, "the running nginx serves the live version's redirect")
+
+	// Someone removed the rules file: nginx -t over the node fails until a
+	// pass puts it back, and the next pass does.
+	require.NoError(t, os.Remove(n.rulesPath("site.example")))
+	result, err := run("-t", "-q")
+	require.NoError(t, err)
+	require.NotZero(t, result.ExitCode, "nginx -t fails for the whole node without the rules file")
+	n.provision(tenant)
+	assert.FileExists(t, n.rulesPath("site.example"))
+	result, err = run("-t", "-q")
+	require.NoError(t, err)
+	assert.Zero(t, result.ExitCode, result.Stderr)
+
+	// The domain leaves: its vhost and then its rules go, and nginx -t
+	// passes all along.
+	gone := n.tenant()
+	gone.RemovedDomains = []provisioner.DomainInfo{{Name: "site.example"}}
+	n.provision(gone)
+	assert.NoFileExists(t, n.vhostPath("site.example"))
+	assert.NoFileExists(t, n.rulesPath("site.example"))
+	assert.Equal(t, nginx.StaticStatus{}, n.status("site.example"))
+	assert.Eventually(t, func() bool {
+		status, _ := serves()
+		return status != http.StatusMovedPermanently
+	}, 10*time.Second, 50*time.Millisecond, "the running nginx no longer serves the site")
+}

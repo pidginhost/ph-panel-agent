@@ -39,6 +39,31 @@ type Provisioner struct {
 	// issueQueue receives tenants whose certificates a deferred apply left
 	// pending; nil leaves them to the next periodic reconcile pass.
 	issueQueue *provisioner.IssueQueue
+	// static is the web provisioner's record of static sites; nil when
+	// none is wired, as in tests of other domain kinds.
+	static StaticSites
+}
+
+// StaticSites is the web provisioner's record of static sites. A TLS
+// rewrite renders with its rules directory, keeps a static site's rules file
+// in place before writing the vhost that includes it, and reports reloads,
+// so the web provisioner knows when nginx serves the site.
+type StaticSites interface {
+	StaticDir() string
+	// PrepareTLSVHost runs in change before the domain's TLS vhost is
+	// written, under the nginx config lock.
+	PrepareTLSVHost(change *nginx.ConfigChange, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo) error
+	// NginxReloaded runs after each reload, under the nginx config lock.
+	NginxReloaded()
+}
+
+// SetStaticSites wires the web provisioner's record of static sites into
+// TLS rewrites, the ACME helper's included.
+func (p *Provisioner) SetStaticSites(s StaticSites) {
+	p.static = s
+	if p.acme != nil {
+		p.acme.static = s
+	}
 }
 
 // SetIssueQueue routes tenants with certificates pending after a deferred
@@ -61,6 +86,7 @@ func (p *Provisioner) SetACMEHelper(h *ACMEHelper) {
 			p.bundles = h.cfg.BundleStore
 		}
 		p.certMu = h.cfg.CertMu
+		h.static = p.static
 	}
 }
 
@@ -118,13 +144,17 @@ func (p *Provisioner) Name() string { return "ssl" }
 // vhostDirs returns the trees TLS vhost rewrites render with. They match the
 // web provisioner's, so a rewrite reproduces the vhost the web pass wrote.
 func (p *Provisioner) vhostDirs() nginx.VHostDirs {
-	return nginx.VHostDirs{
+	dirs := nginx.VHostDirs{
 		ConfigDir:  p.configDir,
 		SocketDir:  p.socketDir,
 		CertDir:    p.certDir,
 		ModsecDir:  p.modsecDir,
 		DomlogsDir: p.domlogsDir,
 	}
+	if p.static != nil {
+		dirs.StaticDir = p.static.StaticDir()
+	}
+	return dirs
 }
 
 func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantInfo) (result *provisioner.Result, retErr error) {
@@ -301,6 +331,11 @@ func (p *Provisioner) applyCustomCertificate(ctx context.Context, tenant *provis
 	if err != nil {
 		return fmt.Errorf("render tls vhost %s: %w", domain.Name, err)
 	}
+	if p.static != nil {
+		if err := p.static.PrepareTLSVHost(change, tenant, domain); err != nil {
+			return fmt.Errorf("tls vhost %s: %w", domain.Name, err)
+		}
+	}
 	confPath := filepath.Join(p.configDir, domain.Name+".conf")
 	vhostChanged, err := change.Write(confPath, []byte(vhost), 0644)
 	if err != nil {
@@ -451,7 +486,8 @@ func (p *Provisioner) Validate(ctx context.Context) error {
 // validateAndReload runs nginx -t over change and reloads when a reload is
 // due. The caller holds the nginx config lock. A reverted change leaves the
 // reload due: another tenant's ACME pass may have marked it meanwhile, and a
-// reload of the restored config is harmless.
+// reload of the restored config is harmless. A reload is reported to the
+// web provisioner's record of static sites.
 func (p *Provisioner) validateAndReload(ctx context.Context, change *nginx.ConfigChange) error {
 	p.reloadMu.Lock()
 	defer p.reloadMu.Unlock()
@@ -461,14 +497,15 @@ func (p *Provisioner) validateAndReload(ctx context.Context, change *nginx.Confi
 	if err := change.Validate(ctx, p.platform); err != nil {
 		return err
 	}
-	if p.platform == nil {
-		p.reloadDue = false
-		return nil
-	}
-	if err := p.platform.ServiceReload(ctx, "nginx"); err != nil {
-		return fmt.Errorf("reload nginx: %w", err)
+	if p.platform != nil {
+		if err := p.platform.ServiceReload(ctx, "nginx"); err != nil {
+			return fmt.Errorf("reload nginx: %w", err)
+		}
 	}
 	p.reloadDue = false
+	if p.static != nil {
+		p.static.NginxReloaded()
+	}
 	return nil
 }
 
