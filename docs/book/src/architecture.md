@@ -103,7 +103,8 @@ reload.
 Whether a domain is served as a static site is desired state, like everything
 else about a domain. Which release is live is not: the links in the tenant's home
 record it. The agent reads the live release from there after a start, and again
-after a warning or a switch whose outcome is unknown. Every web pass writes the
+after a warning, after a switch whose outcome is unknown, or when the panel names
+another release than the one the agent last got from it. Every web pass writes the
 rules of the release it knows, so drift in the rules file is repaired like drift
 in a vhost.
 

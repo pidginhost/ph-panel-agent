@@ -284,7 +284,8 @@ therefore serves them under the same
 [symbolic link check](#symbolic-links-in-document-roots) as any other site.
 Files changed that way are served at once. Changed settings are not: the agent
 reads them when a release goes live and after its own restart, and again while a
-site has a warning or after a switch whose outcome is unknown. Each read checks
+site has a warning, after a switch whose outcome is unknown, or when the panel
+names another release than the one the agent last got from it. Each read checks
 them in full.
 
 **Text from `pidgin.toml` in the nginx config.** Redirects and headers end up in a
