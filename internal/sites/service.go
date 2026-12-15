@@ -77,9 +77,11 @@ type WebServer interface {
 	StaticSiteInUse(site string) (bool, error)
 }
 
-// Tenants finds the home and the system user of an account.
+// Tenants finds the home and the system user of an account: Resolve by its id
+// in the stored desired state, Info from a desired state the caller has read.
 type Tenants interface {
 	Resolve(tenantID string) (*files.TenantInfo, error)
+	Info(t *agentv1.Tenant) (*files.TenantInfo, error)
 }
 
 // Deps is what a Service works with.
@@ -230,10 +232,7 @@ func (s *Service) lookup(tenantID, domain string) (*target, error) {
 				served[strings.ToLower(d.GetStaticSite().GetSite())] = true
 			}
 			if found == nil && strings.EqualFold(d.GetName(), domain) {
-				found = &target{
-					tenantID: tenantID, username: t.GetUsername(), suspended: t.GetStatus() == "suspended",
-					domain: d.GetName(), site: strings.ToLower(d.GetName()), static: d.GetStaticSite(),
-				}
+				found = targetOf(t, d)
 			}
 		}
 		if found == nil {
@@ -243,6 +242,14 @@ func (s *Service) lookup(tenantID, domain string) (*target, error) {
 		return found, nil
 	}
 	return nil, status.Errorf(codes.NotFound, "no account %q on this node", tenantID)
+}
+
+// targetOf is the domain d of the account t, without what else it serves.
+func targetOf(t *agentv1.Tenant, d *agentv1.Domain) *target {
+	return &target{
+		tenantID: t.GetId(), username: t.GetUsername(), suspended: t.GetStatus() == "suspended",
+		domain: d.GetName(), site: strings.ToLower(d.GetName()), static: d.GetStaticSite(),
+	}
 }
 
 // lockSite waits for the domain's site and returns the domain as it stands
@@ -514,27 +521,25 @@ func (s *Service) pruneAll(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			s.pruneIdle(ctx, t.GetId(), d.GetName())
+			s.pruneIdle(ctx, t, d)
 		}
 	}
 }
 
 // pruneIdle prunes one site unless a call is at work on it: a deploy prunes
-// its site itself.
-func (s *Service) pruneIdle(ctx context.Context, tenantID, domain string) {
-	t, err := s.lookup(tenantID, domain)
-	if err != nil {
-		// It went away since the round began.
-		return
-	}
+// its site itself. The round read account and domain when it began, as one
+// read per site would load the state of the whole node each time. That is
+// recent enough: a prune removes nothing a site keeps, whoever has it now.
+func (s *Service) pruneIdle(ctx context.Context, account *agentv1.Tenant, domain *agentv1.Domain) {
+	t := targetOf(account, domain)
 	unlock, err := s.lockBriefly(ctx, t.site, idleSiteWait)
 	if err != nil {
 		return
 	}
 	defer unlock()
-	home, err := s.home(t)
+	home, err := s.tenants.Info(account)
 	if err != nil {
-		s.log.Warn("static sites: hourly prune skipped a site", "tenant", tenantID, "site", t.site, "error", err)
+		s.log.Warn("static sites: hourly prune skipped a site", "tenant", t.tenantID, "site", t.site, "error", err)
 		return
 	}
 	s.prune(ctx, home, t)

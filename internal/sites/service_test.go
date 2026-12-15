@@ -1418,6 +1418,22 @@ func TestHourlyPrune(t *testing.T) {
 	assert.Len(t, n.worker.requests(sitefs.OpPrune), before+1)
 }
 
+// The round reads the desired state of the node once, not once per site.
+func TestHourlyPruneReadsTheStateOnce(t *testing.T) {
+	n := newNode(t)
+	n.change(alice, func(a *agentv1.Tenant) {
+		a.Domains = []*agentv1.Domain{static("example.com", "example.com", ""), static("second.example", "second.example", "")}
+	})
+	n.change(bob, func(b *agentv1.Tenant) { b.Domains = []*agentv1.Domain{static("bob.example", "bob.example", "")} })
+	n.worker.set(func(context.Context, sitefs.Request) error { return n.store.Close() }, nil)
+	n.svc.pruneAll(ctxOf(t))
+	var sites []string
+	for _, r := range n.worker.requests(sitefs.OpPrune) {
+		sites = append(sites, r.Domain)
+	}
+	assert.Equal(t, []string{"example.com", "second.example", "bob.example"}, sites)
+}
+
 func TestRunStopsWithItsContext(t *testing.T) {
 	n := newNode(t)
 	n.stop()
