@@ -224,6 +224,39 @@ func (p *Provisioner) StaticStatus(domain string) StaticStatus {
 	return status
 }
 
+// StaticSiteInUse reports whether nginx may serve site: a vhost on disk
+// includes its rules, or one stopped to in a pass that has not succeeded, so
+// that nginx can still run it as it was. It reads the disk every time, as
+// the site's files go when the answer is no: this process may not have met a
+// vhost yet. On an error nobody knows.
+func (p *Provisioner) StaticSiteInUse(site string) (bool, error) {
+	unlock := LockConfigMutation()
+	defer unlock()
+	for _, d := range p.static.domains {
+		if d.static && strings.EqualFold(d.site, site) || strings.EqualFold(d.left, site) {
+			return true, nil
+		}
+	}
+	entries, err := os.ReadDir(p.configDir)
+	if err != nil {
+		return false, fmt.Errorf("read %s: %w", p.configDir, err)
+	}
+	for _, entry := range entries {
+		name, ok := strings.CutSuffix(entry.Name(), ".conf")
+		if !ok || !entry.Type().IsRegular() {
+			continue
+		}
+		included, err := p.includedStaticSite(name)
+		if err != nil {
+			return false, err
+		}
+		if included != "" && strings.EqualFold(included, site) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // NginxReloaded records that nginx reloaded the configuration on disk. The
 // SSL provisioner calls it after its own reloads. The caller holds
 // LockConfigMutation.
@@ -641,7 +674,8 @@ func (p *Provisioner) noteStaticVHost(change *ConfigChange, tenant, name, site s
 
 // collectIncludedStaticSite adds to sites the site whose rules the vhost of
 // name on disk includes, before the vhost is replaced or removed. An agent
-// that restarted knows a static vhost only from its file.
+// that restarted knows a static vhost only from its file; it is remembered
+// here, as nginx runs it until the pass reloads.
 // A name the preflight refuses names no vhost the agent wrote.
 func (p *Provisioner) collectIncludedStaticSite(name string, sites map[string]bool) error {
 	if !validDomainName(name) {
@@ -650,6 +684,9 @@ func (p *Provisioner) collectIncludedStaticSite(name string, sites map[string]bo
 	site, err := p.includedStaticSite(name)
 	if site != "" {
 		sites[site] = true
+		if p.static.domains[name] == nil {
+			p.static.domains[name] = &staticVHost{site: site, static: true, loaded: p.static.reloaded}
+		}
 	}
 	return err
 }

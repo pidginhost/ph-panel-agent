@@ -358,3 +358,81 @@ func TestStaticRestoreKeepsTheKnownOwner(t *testing.T) {
 		require.Empty(t, n.status("site.example").Warning, "check %d", i)
 	}
 }
+
+// TestStaticSiteInUse proves the answer comes from the vhosts on disk: the
+// site's files go when it is no, and the memory of a restarted agent is
+// empty.
+func TestStaticSiteInUse(t *testing.T) {
+	setup := func(t *testing.T) (*staticNode, func() bool) {
+		n := newStaticNode(t)
+		n.releases.set("site.example", &nginx.LiveRelease{ID: releaseOne}, nil)
+		n.provision(n.tenant(
+			staticSite("site.example", "site.example", releaseOne, "auto"),
+			staticSite("parked.example", "site.example", releaseOne, "auto"),
+		))
+		return n, func() bool {
+			t.Helper()
+			used, err := n.p.StaticSiteInUse("site.example")
+			require.NoError(t, err)
+			return used
+		}
+	}
+	plain := func(n *staticNode) *provisioner.TenantInfo {
+		return n.tenant(provisioner.DomainInfo{Name: "site.example", DocumentRoot: "public_html"})
+	}
+
+	t.Run("until a pass leaves no vhost with it", func(t *testing.T) {
+		n, used := setup(t)
+		assert.True(t, used())
+		n.restart()
+		assert.True(t, used(), "after a restart")
+		require.NoError(t, os.Remove(n.vhostPath("site.example")))
+		n.restart()
+		assert.True(t, used(), "a parked domain's vhost")
+		other, err := n.p.StaticSiteInUse("parked.example")
+		require.NoError(t, err)
+		assert.False(t, other)
+		require.NoError(t, os.Remove(n.vhostPath("parked.example")))
+		n.restart()
+		n.provision(plain(n))
+		assert.False(t, used())
+	})
+
+	// The new vhost stays on disk, and nginx was not reloaded.
+	t.Run("after a pass nginx refused", func(t *testing.T) {
+		n, used := setup(t)
+		require.NoError(t, os.Remove(n.vhostPath("parked.example")))
+		n.restart()
+		n.guard()
+		n.set(func() { n.outside = true })
+		_, err := n.p.Provision(context.Background(), plain(n))
+		require.Error(t, err)
+		require.NotContains(t, n.vhost("site.example"), n.rulesPath("site.example"))
+		assert.True(t, used(), "nginx still runs the vhost as it was")
+		n.set(func() { n.outside = false })
+		n.provision(plain(n))
+		assert.False(t, used())
+	})
+
+	t.Run("after a pass that stopped before its check", func(t *testing.T) {
+		n, used := setup(t)
+		require.NoError(t, os.Remove(n.vhostPath("parked.example")))
+		n.restart()
+		require.NoError(t, os.Mkdir(n.vhostPath("broken.example"), 0o755))
+		tenant := plain(n)
+		tenant.Domains = append(tenant.Domains, provisioner.DomainInfo{Name: "broken.example", DocumentRoot: "broken"})
+		_, err := n.p.Provision(context.Background(), tenant)
+		require.Error(t, err)
+		require.NotContains(t, n.vhost("site.example"), n.rulesPath("site.example"))
+		assert.True(t, used())
+	})
+
+	t.Run("unknown when the vhosts cannot be read", func(t *testing.T) {
+		n, _ := setup(t)
+		n.restart()
+		require.NoError(t, os.Rename(n.configDir, n.configDir+".away"))
+		_, err := n.p.StaticSiteInUse("site.example")
+		require.Error(t, err)
+		require.NoError(t, os.Rename(n.configDir+".away", n.configDir))
+	})
+}
