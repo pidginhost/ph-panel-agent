@@ -1,0 +1,146 @@
+syntax = "proto3";
+
+package agent.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1";
+
+// SiteService stores, activates and removes the releases of static sites.
+// A customer mistake (a bad archive, a bad pidgin.toml) is returned as a
+// SiteError with gRPC status OK. Everything worth a retry is a gRPC error.
+service SiteService {
+  // UploadArchive receives one archive in a stream. An empty staging_id
+  // starts a new slot; otherwise the upload continues the slot at `offset`.
+  rpc UploadArchive(stream UploadSiteArchiveRequest) returns (UploadSiteArchiveResponse);
+  // GetUploadStatus reports how many bytes a slot holds, so an upload that
+  // was cut off can continue.
+  rpc GetUploadStatus(GetSiteUploadStatusRequest) returns (GetSiteUploadStatusResponse);
+  // Deploy unpacks an uploaded archive into a release and makes it live.
+  rpc Deploy(DeploySiteRequest) returns (DeploySiteResponse);
+  // GetSite reports the live release and the settings in force.
+  rpc GetSite(GetSiteRequest) returns (GetSiteResponse);
+  // ListReleases returns the releases kept for a domain.
+  rpc ListReleases(ListSiteReleasesRequest) returns (ListSiteReleasesResponse);
+  // Activate makes an existing release live.
+  rpc Activate(ActivateSiteRequest) returns (ActivateSiteResponse);
+  // DeleteRelease removes a release that is not live.
+  rpc DeleteRelease(DeleteSiteReleaseRequest) returns (DeleteSiteReleaseResponse);
+  // RemoveSite removes every release of the site.
+  rpc RemoveSite(RemoveSiteRequest) returns (RemoveSiteResponse);
+}
+
+// SiteError is a customer mistake, not a failure of the agent.
+message SiteError {
+  string code = 1;
+  string message = 2;
+  uint32 line = 3;      // line of pidgin.toml, or 0
+}
+
+message SiteRelease {
+  string id = 1;
+  google.protobuf.Timestamp created_at = 2;
+  uint32 files = 3;
+  uint64 bytes = 4;
+  bool live = 5;
+  bool previous = 6;
+}
+
+message UploadSiteArchiveRequest {
+  string tenant_id = 1;
+  string staging_id = 2;   // empty starts a new slot
+  uint64 offset = 3;       // where this chunk continues the slot
+  bytes data = 4;
+  uint64 max_bytes = 5;
+}
+
+message UploadSiteArchiveResponse {
+  string staging_id = 1;
+  uint64 bytes_written = 2;
+}
+
+message GetSiteUploadStatusRequest {
+  string tenant_id = 1;
+  string staging_id = 2;
+}
+
+message GetSiteUploadStatusResponse {
+  bool found = 1;
+  uint64 bytes = 2;
+}
+
+message DeploySiteRequest {
+  string tenant_id = 1;
+  string domain = 2;
+  string release_id = 3;
+  string staging_id = 4;
+  bytes sha256 = 5;                 // of the whole archive
+  uint64 max_extracted_bytes = 6;
+  uint32 max_entries = 7;
+}
+
+message DeploySiteResponse {
+  SiteError error = 1;
+  SiteRelease release = 2;
+  uint32 skipped = 3;
+  repeated string notices = 4;
+}
+
+message GetSiteRequest {
+  string tenant_id = 1;
+  string domain = 2;
+}
+
+message SiteSettings {
+  bool spa = 1;
+  string spa_source = 2;   // file, panel or auto
+  string not_found = 3;
+  uint32 redirects = 4;
+  uint32 header_rules = 5;
+  bool has_file = 6;
+}
+
+message GetSiteResponse {
+  SiteRelease live = 1;    // not set when the site has no live version
+  bool vhost_loaded = 2;
+  SiteSettings settings = 3;
+  string warning = 4;
+}
+
+message ListSiteReleasesRequest {
+  string tenant_id = 1;
+  string domain = 2;
+}
+
+message ListSiteReleasesResponse {
+  repeated SiteRelease releases = 1;
+}
+
+message ActivateSiteRequest {
+  string tenant_id = 1;
+  string domain = 2;
+  string release_id = 3;
+}
+
+message ActivateSiteResponse {
+  SiteError error = 1;
+  SiteRelease release = 2;
+  repeated string notices = 3;
+}
+
+message DeleteSiteReleaseRequest {
+  string tenant_id = 1;
+  string domain = 2;
+  string release_id = 3;
+}
+
+message DeleteSiteReleaseResponse {
+  SiteError error = 1;
+}
+
+message RemoveSiteRequest {
+  string tenant_id = 1;
+  string domain = 2;
+}
+
+message RemoveSiteResponse {}

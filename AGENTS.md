@@ -215,7 +215,8 @@ restarts must not lose that work, even after all bundle records are removed.
   `AgentDAVService`, `AgentWebmailImportService`, `BootstrapService`,
   `ClusterBootstrapService`, `CSMService`, `DatabaseService`, `DNSService`,
   `EventService`, `FileService`, `GitService`, `HealthService`, `LogService`,
-  `MailService`, `MigrationService`, `ProvisioningService`, `UpdateService`.
+  `MailService`, `MigrationService`, `ProvisioningService`, `SiteService`,
+  `UpdateService`.
   Full reference in `docs/book/src/grpc-services.md`.
 - `CSMService` (`internal/csmapi`) calls CSM's web API on loopback with the
   agent-local admin token (`host.CSMWebUIAdminTokenPath`) and pins the

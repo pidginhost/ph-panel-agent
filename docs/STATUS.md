@@ -71,6 +71,7 @@ for has no caller).
 | AlertService | GetAlerts (ACME renewal failures, DNS zone expiry). The panel never calls it | PARTIAL |
 | AppInstallerService | InstallWordPress, WordPressInventory, UpdateWordPress, UninstallWordPress, InstallApp, InstallAppStatus, UninstallApp | SHIPPED |
 | GitService | CreateRepository, ListRepositories, PullRepository, DeployRepository, DeleteRepository | SHIPPED |
+| SiteService | UploadArchive, GetUploadStatus, Deploy, GetSite, ListReleases, Activate, DeleteRelease, RemoveSite; the contract is defined, the agent does not serve it yet | PARTIAL |
 | DNSService | ManageZone, SyncZoneRecords, ListZones, ApplyDNSCluster, DNSClusterResult, ZoneHealth (paged), PromoteZone, DNSSEC status/set/rotate/confirm. Cluster-managed zones refuse manual promotion and writes to secondary copies. The panel does not send cluster snapshots yet | PARTIAL |
 | MailService | GetMailDNS, Export/Import mailbox, ManageMailQueue, LearnQueuedMessage, GetMailboxUsage, CleanupMailbox; mailbox opens verify both desired and published ownership | SHIPPED |
 | AgentDAVService | Snapshot (address book, contact, recipient-history, calendar, event and draft metadata streams that rebuild the webmail indexes; not a backup path) | SHIPPED |

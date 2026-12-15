@@ -270,6 +270,23 @@ bounded stdout/stderr, hooks disabled, and an explicit protocol allowlist of
 Git, embedded credentials are rejected, and branch names reject option-like and
 invalid ref forms.
 
+### SiteService
+
+Stores, activates and removes the releases of static sites. A customer mistake
+is returned as a `SiteError` with gRPC status OK; everything worth a retry is a
+gRPC error. The contract is defined; the agent does not serve it yet.
+
+| RPC | Type | Description |
+|-----|------|-------------|
+| `UploadArchive` | Client streaming | Receives an archive; an empty `staging_id` starts a slot, otherwise the upload continues at `offset` |
+| `GetUploadStatus` | Unary | Reports how many bytes a slot holds |
+| `Deploy` | Unary | Unpacks an uploaded archive (checked against its SHA-256) into a release and makes it live |
+| `GetSite` | Unary | Returns the live release, whether the vhost is loaded, and the settings in force |
+| `ListReleases` | Unary | Lists the releases kept for a domain |
+| `Activate` | Unary | Makes an existing release live |
+| `DeleteRelease` | Unary | Removes a release that is not live |
+| `RemoveSite` | Unary | Removes every release of the site |
+
 ### DNSService
 
 Manages Knot DNS zones, records, and cluster operations.
