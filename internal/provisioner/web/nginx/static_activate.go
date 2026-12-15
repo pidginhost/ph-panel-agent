@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime/debug"
 	"slices"
 	"time"
 
@@ -22,17 +23,30 @@ var (
 	// a later one for the same site took its place. Its version did not go
 	// live.
 	ErrActivationSuperseded = errors.New("a later activation of the site took its place")
+	// ErrSiteOfOtherAccount is returned when the site belongs to another
+	// account. Another try does not help.
+	ErrSiteOfOtherAccount = errors.New("the site belongs to another account")
 
 	errRulesNotWritten     = errors.New("the site rules could not be written")
 	errActivationAbandoned = errors.New("the activation was stopped by an internal error")
 )
 
-// What one group of activations may spend under the config lock. At most
+// What one group of activations may spend under the config lock: at most
 // staticPassChecks runs of nginx -t, one reload, and no new check of a
-// single member, or switch, once staticGroupBudget went into those before;
-// what is left goes with the next group.
+// single member, or switch of one that needs only its links, once
+// staticGroupBudget went into those before; what is left goes with the next
+// group.
+//
+// A member whose rules change shows its new files with its old rules from
+// its own switch until nginx runs the new rules. staticMoveBudget keeps that
+// short: no new switch starts once it went into those before. So the first
+// member waits at most staticMoveBudget, one more switch that hangs, with
+// its undo, and the reload: 5 + 10 + 10 + 60 s if everything hangs, and
+// then up to staticUndoBudget more as the reload failed. Normally it is
+// milliseconds, plus the moment nginx needs to start its new workers.
 const (
 	staticGroupBudget   = 30 * time.Second
+	staticMoveBudget    = 5 * time.Second
 	staticCheckTimeout  = 2 * time.Minute
 	staticReloadTimeout = time.Minute
 	staticMoveTimeout   = 10 * time.Second
@@ -41,6 +55,12 @@ const (
 )
 
 // StaticActivation makes a version of a static site live.
+//
+// Move runs under the node-wide config lock, like the undo it returns: while
+// it runs, no other account's domain, certificate or site changes. Both must
+// return as soon as their ctx ends, which is within ten seconds and not when
+// the caller's does. Neither may call the provisioner, or wait for a lock
+// that a caller of ActivateStatic holds.
 type StaticActivation struct {
 	// Tenant is the account the site belongs to.
 	Tenant string
@@ -52,9 +72,8 @@ type StaticActivation struct {
 	// site's rules before, and one that does so later outranks it.
 	Mode siteconfig.Mode
 	// Move switches the site's links to the version and returns how to put
-	// them back. It runs under the node-wide config lock: it must end when
-	// ctx does and must not call the provisioner. A Move that fails leaves
-	// the links as they were, or returns undo as well, which is then run.
+	// them back. A Move that fails leaves the links as they were, or returns
+	// undo as well, which is then run.
 	Move func(ctx context.Context) (undo func(context.Context) error, err error)
 }
 
@@ -65,6 +84,9 @@ type StaticActivation struct {
 // within staticReloadPace of the last one wait, with nothing written, and
 // share the next. Reloads for domains and certificates neither wait for
 // this pace nor count for it.
+//
+// Once it returned nil, the new files are served. nginx takes a reload as a
+// signal, so changed rules follow when its new workers have started.
 //
 // On an error the version is not live, and links, rules and what is known
 // of the site's versions are as before, unless the error says they could
@@ -101,29 +123,18 @@ func (p *Provisioner) activateStatic(ctx context.Context, a StaticActivation) er
 
 	// The ticket is taken before the wait for the config lock: a pass that
 	// holds the lock knows a newer choice.
-	m := &staticMember{
-		StaticActivation: a, ctx: ctx, modeTicket: p.nextStaticTicket(),
-		lead: make(chan struct{}, 1), done: make(chan error, 1),
-	}
+	m := &staticMember{StaticActivation: a, ctx: ctx, modeTicket: p.nextStaticTicket(), done: make(chan error, 1)}
 	if waits, err := p.startStaticActivation(m); !waits {
 		return err
 	}
-	var turn <-chan time.Time
-	for {
-		select {
-		case err := <-m.done:
-			return err
-		case <-m.lead:
-			turn = time.After(p.activations.delay())
-		case <-turn:
-			turn = nil
-			p.runStaticGroup(m)
-		case <-ctx.Done():
-			if p.activations.leave(m) {
-				return ctx.Err()
-			}
-			return <-m.done
+	select {
+	case err := <-m.done:
+		return err
+	case <-ctx.Done():
+		if p.activations.leave(m) {
+			return ctx.Err()
 		}
+		return <-m.done
 	}
 }
 
@@ -139,7 +150,9 @@ func (p *Provisioner) startStaticActivation(m *staticMember) (waits bool, err er
 		return false, err
 	}
 	if m.reload {
-		p.activations.join(m)
+		if p.activations.join(m) {
+			go p.runStaticGroups()
+		}
 		return true, nil
 	}
 	if err := p.switchStatic(m); err != nil {
@@ -157,9 +170,7 @@ type staticMember struct {
 	ctx context.Context
 	// modeTicket orders Mode among the passes and other calls.
 	modeTicket uint64
-	// lead tells the caller that it leads the waiting members; done holds
-	// the call's result. Each has room for one, so no sender ever waits.
-	lead chan struct{}
+	// done holds the call's result; it has room for it, so no sender waits.
 	done chan error
 
 	staticPlan
@@ -182,7 +193,7 @@ type staticPlan struct {
 
 	// written is set while the version's rules, accepted by nginx, are on
 	// disk, moved while its links are in place, and over once the member
-	// was answered or left for the next group.
+	// was answered or postponed to the next group.
 	written, moved, over bool
 	undo                 func(context.Context) error
 }
@@ -254,7 +265,7 @@ func (p *Provisioner) staticSiteServed(tenant, site string) (bool, error) {
 	}
 	// One read from disk may name no account.
 	if slices.ContainsFunc(owners, func(o string) bool { return o != "" && o != tenant }) {
-		return false, errors.New("the site belongs to another account")
+		return false, ErrSiteOfOtherAccount
 	}
 	return served, nil
 }
@@ -354,40 +365,55 @@ func runStaticMove(ctx context.Context, move func(context.Context) error) (err e
 // staticGroup is one hold of the config lock for the members that waited.
 type staticGroup struct {
 	p *Provisioner
-	// ctx outlives the leader's call: the group is not only the leader's.
+	// ctx is nobody's: one caller that gives up must not stop the others.
 	ctx     context.Context
 	members []*staticMember
-	later   []*staticMember
 	// checks counts the nginx -t runs, a refused one as two, see
 	// staticRecovery.
 	checks int
+	// postponed is set once a member was left for the next group.
+	postponed bool
 	// pending is whether a reload was due before the group wrote anything.
 	pending bool
 }
 
-// runStaticGroup activates everything that waits, led by m.
-func (p *Provisioner) runStaticGroup(m *staticMember) {
+// runStaticGroups runs group after group, each at its time, until nobody
+// waits. At most one runs on a node. It needs no shutdown of its own: the
+// calls it works for wait for it, and once they are gone it ends within
+// staticReloadPace, having written nothing more.
+func (p *Provisioner) runStaticGroups() {
+	for {
+		wait, more := p.activations.next()
+		if !more {
+			return
+		}
+		time.Sleep(wait)
+		p.runStaticGroup()
+	}
+}
+
+// runStaticGroup activates everything that waits.
+func (p *Provisioner) runStaticGroup() {
 	unlock := LockConfigMutation()
 	defer unlock()
-	g := &staticGroup{p: p, ctx: context.WithoutCancel(m.ctx), members: p.activations.take(m), pending: p.reloadPending}
-	if len(g.members) == 0 {
-		return
-	}
+	g := &staticGroup{p: p, ctx: context.Background(), members: p.activations.take(), pending: p.reloadPending}
 	for _, m := range g.members {
 		m.staticPlan = staticPlan{}
 	}
-	finished := false
 	defer func() {
-		// Others waiting for the config lock go first when some are left.
-		defer func() { p.activations.finish(g.later, g.checks > 0 || len(g.later) > 0) }()
-		if !finished {
-			// A panic, which goes on to the leader's caller. It may have
-			// come after nginx got its reload.
+		if recover() != nil {
+			// No caller's handler would report it, and it must not end the
+			// agent. The value may hold anything, so it is not shown. It
+			// may have come after nginx got its reload.
+			slog.Error("static site activation panicked", "stack", string(debug.Stack()))
 			g.abort(errActivationAbandoned, true)
+		}
+		// Others waiting for the config lock go first when some are left.
+		if g.checks > 0 || g.postponed {
+			p.activations.paced()
 		}
 	}()
 	g.run()
-	finished = true
 }
 
 func (g *staticGroup) run() {
@@ -431,8 +457,8 @@ func (g *staticGroup) run() {
 }
 
 func (g *staticGroup) postpone(m *staticMember) {
-	m.over = true
-	g.later = append(g.later, m)
+	g.postponed = true
+	g.p.activations.postpone(m)
 }
 
 // check writes the members' rules and returns those nginx accepts. They are
@@ -538,7 +564,7 @@ func (g *staticGroup) moveAndReload(accepted []*staticMember) {
 	var moved []*staticMember
 	start := time.Now()
 	for _, m := range accepted {
-		if time.Since(start) >= staticGroupBudget {
+		if time.Since(start) >= staticMoveBudget {
 			if err := g.putBack(m); err != nil {
 				m.answer(err)
 			} else {

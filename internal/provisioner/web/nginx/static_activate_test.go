@@ -542,8 +542,8 @@ func TestActivateStaticFailedMoveWithUndo(t *testing.T) {
 // the wait leaves at once and without a trace, and that the rest of the
 // group goes on at the same time as before, also when it led the group.
 func TestActivateStaticCancelledWhileWaiting(t *testing.T) {
-	for _, leader := range []bool{true, false} {
-		t.Run(fmt.Sprintf("leader=%t", leader), func(t *testing.T) {
+	for _, first := range []bool{true, false} {
+		t.Run(fmt.Sprintf("first=%t", first), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				n := newActivationNode(t)
 				tenant := n.serve("a.example", "b.example", "c.example", "z.example")
@@ -556,7 +556,7 @@ func TestActivateStaticCancelledWhileWaiting(t *testing.T) {
 					return done
 				}
 				var a, b <-chan error
-				if leader {
+				if first {
 					b = wait(ctx, "b.example")
 					a = wait(t.Context(), "a.example")
 				} else {
@@ -584,7 +584,7 @@ func TestActivateStaticCancelledWhileWaiting(t *testing.T) {
 	}
 }
 
-// TestActivateStaticCancelledAtTheLock proves a leader that gives up while
+// TestActivateStaticCancelledAtTheLock proves a caller that gives up while
 // another change holds the config lock is left out of the group it then
 // runs for the others.
 func TestActivateStaticCancelledAtTheLock(t *testing.T) {
@@ -744,7 +744,7 @@ func TestActivateStaticSameSiteTwice(t *testing.T) {
 				second := n.start(t.Context(), n.activation("alice", "a.example", version(t, releaseThree, mark)))
 				require.NoError(t, <-second)
 				require.ErrorIs(t, <-first, nginx.ErrActivationSuperseded)
-				require.NoError(t, <-other, "the group goes on without its leader")
+				require.NoError(t, <-other, "the group goes on without its first member")
 				assert.Equal(t, releaseThree, n.live("a.example"))
 				assert.Equal(t, 1, count(n.events(), "move a.example"), "the earlier version never went live")
 				n.assertAgrees(tenant)
@@ -799,7 +799,7 @@ func TestActivateStaticOtherAccount(t *testing.T) {
 				}
 				for _, mark := range []string{"one of a.example", "two"} {
 					err := n.p.ActivateStatic(t.Context(), n.activation("bob", "a.example", version(t, releaseTwo, mark)))
-					require.ErrorContains(t, err, "another account")
+					require.ErrorIs(t, err, nginx.ErrSiteOfOtherAccount)
 					require.NotErrorIs(t, err, nginx.ErrRulesRejected)
 				}
 				assert.Empty(t, n.events())
@@ -826,7 +826,7 @@ func TestActivateStaticSiteChangesHandsWhileWaiting(t *testing.T) {
 		n.provision(rest)
 		bobs := n.bob(staticSite("a.example", "a.example", releaseOne, "auto"))
 		n.provision(bobs)
-		require.ErrorContains(t, <-a, "another account")
+		require.ErrorIs(t, <-a, nginx.ErrSiteOfOtherAccount)
 		assert.Equal(t, releaseOne, n.live("a.example"))
 		n.assertAgrees(bobs)
 	})
@@ -1361,7 +1361,8 @@ func TestActivateStaticOneRefusedOfMany(t *testing.T) {
 }
 
 // TestActivateStaticSlowSwitches proves slow switches do not add up under
-// the config lock: those that no longer fit go with the next group.
+// the config lock, and even less while new files are served with old rules:
+// those that no longer fit go with the next group.
 func TestActivateStaticSlowSwitches(t *testing.T) {
 	for name, mark := range map[string]string{"changed rules": "two", "no vhost any more": ""} {
 		t.Run(name, func(t *testing.T) {
@@ -1399,12 +1400,16 @@ func TestActivateStaticSlowSwitches(t *testing.T) {
 				for i, done := range results {
 					require.NoError(t, <-done, sites[i])
 				}
-				assert.LessOrEqual(t, longest, 40*time.Second)
+				if mark != "" {
+					assert.Equal(t, 8*time.Second, longest, "no switch starts after five seconds")
+				} else {
+					assert.Equal(t, 32*time.Second, longest, "nor, with the same rules, after thirty")
+				}
 				events := n.events()
 				assert.Equal(t, len(sites), count(events, "move"), "each switched once")
 				n.onMove(nil)
 				if mark != "" {
-					assert.Equal(t, 3, count(events, "reload"))
+					assert.Equal(t, 10, count(events, "reload"))
 				} else {
 					assert.Zero(t, count(events, "reload"))
 					n.provision(tenant)
@@ -1413,6 +1418,152 @@ func TestActivateStaticSlowSwitches(t *testing.T) {
 			})
 		})
 	}
+}
+
+// TestActivateStaticPostponedGivesUp has more switches than fit into a
+// group, and one caller that gives up at any moment: while it waits, in a
+// group's hold before or after its member was postponed, or between two
+// groups. It gets a true answer, and the others and later calls go on.
+func TestActivateStaticPostponedGivesUp(t *testing.T) {
+	// Two switches of four seconds fit into a group: the groups run from 5 to
+	// 13 s, 18 to 26 s and 31 to 39 s.
+	for position, moments := range map[int][]int{
+		2: {1, 5, 7, 11, 13, 15, 18, 20, 24},
+		4: {7, 13, 15, 20, 26, 28, 31, 33},
+	} {
+		for _, moment := range moments {
+			after := time.Duration(moment) * time.Second
+			t.Run(fmt.Sprintf("number %d after %s", position, after), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					n := newActivationNode(t)
+					sites := make([]string, 6)
+					for i := range sites {
+						sites[i] = fmt.Sprintf("s%02d.example", i)
+					}
+					tenant := n.serve(append(slices.Clone(sites), "z.example")...)
+					n.pace(tenant)
+					n.onMove(func(string) error { time.Sleep(4 * time.Second); return nil })
+					ctx, cancel := context.WithTimeout(t.Context(), after)
+					defer cancel()
+					results := make([]<-chan error, len(sites))
+					start, answered := time.Now(), make(chan time.Duration, 1)
+					for i, site := range sites {
+						a := n.activation("alice", site, version(t, releaseTwo, "two"))
+						if i != position {
+							results[i] = n.start(t.Context(), a)
+						} else {
+							done := make(chan error, 1)
+							results[i] = done
+							go func() {
+								err := n.p.ActivateStatic(ctx, a)
+								answered <- time.Since(start)
+								done <- err
+							}()
+						}
+						synctest.Wait()
+					}
+					for i, done := range results {
+						err := <-done
+						if i == position && err != nil {
+							require.ErrorIs(t, err, context.DeadlineExceeded)
+							assert.Equal(t, releaseOne, n.live(sites[i]))
+							assert.LessOrEqual(t, <-answered-after, 8*time.Second, "at the latest when its group postpones it")
+							continue
+						}
+						require.NoError(t, err, sites[i])
+						assert.Equal(t, releaseTwo, n.live(sites[i]))
+					}
+					n.onMove(nil)
+					require.NoError(t, n.p.ActivateStatic(t.Context(), n.activation("alice", sites[position], version(t, releaseThree, "three"))))
+					n.assertAgrees(tenant)
+				})
+			})
+		}
+	}
+}
+
+// TestActivateStaticAnswersAtOnce proves a refused member does not wait for
+// the end of its group, whoever came first.
+func TestActivateStaticAnswersAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newActivationNode(t)
+		tenant := n.serve("a.example", "b.example", "z.example")
+		n.pace(tenant)
+		start := time.Now()
+		a := n.start(t.Context(), n.activation("alice", "a.example", version(t, releaseTwo, rejectMark)))
+		synctest.Wait()
+		n.onMove(func(string) error { time.Sleep(4 * time.Second); return nil })
+		b := n.start(t.Context(), n.activation("alice", "b.example", version(t, releaseTwo, "two")))
+		require.ErrorIs(t, <-a, nginx.ErrRulesRejected)
+		assert.Equal(t, 5*time.Second, time.Since(start))
+		require.NoError(t, <-b)
+		assert.Equal(t, 9*time.Second, time.Since(start))
+		n.onMove(nil)
+		n.assertAgrees(tenant)
+	})
+}
+
+// TestActivateStaticLastOneLeaves proves a call finds its turn whenever it
+// comes after the only waiting one left.
+func TestActivateStaticLastOneLeaves(t *testing.T) {
+	for _, pause := range []time.Duration{0, time.Second, 4 * time.Second, 5 * time.Second, time.Minute} {
+		t.Run(pause.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newActivationNode(t)
+				tenant := n.serve("a.example", "z.example")
+				n.pace(tenant)
+				paced := time.Now()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				require.ErrorIs(t, n.p.ActivateStatic(ctx, n.activation("alice", "a.example", version(t, releaseTwo, "two"))), context.DeadlineExceeded)
+				time.Sleep(pause)
+				called := time.Now()
+				require.NoError(t, n.p.ActivateStatic(t.Context(), n.activation("alice", "a.example", version(t, releaseThree, "three"))))
+				assert.Equal(t, max(5*time.Second, called.Sub(paced)), time.Since(paced), "neither early nor late")
+				assert.Equal(t, 1, count(n.events(), "reload"))
+				n.assertAgrees(tenant)
+			})
+		})
+	}
+}
+
+// TestActivateStaticNothingLeftBehind ends once the pace is over: synctest
+// fails a test that leaves a goroutine, so none outlives an empty queue.
+func TestActivateStaticNothingLeftBehind(t *testing.T) {
+	for _, leaves := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the last one leaves=%t", leaves), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newActivationNode(t)
+				n.pace(n.serve("a.example"))
+				if !leaves {
+					synctest.Wait()
+					return
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				require.ErrorIs(t, n.p.ActivateStatic(ctx, n.activation("alice", "a.example", version(t, releaseTwo, "two"))), context.DeadlineExceeded)
+				time.Sleep(4 * time.Second)
+				synctest.Wait()
+				assert.Empty(t, n.events())
+			})
+		})
+	}
+}
+
+// TestActivateStaticOneAfterAnother lets every call arrive right after the
+// answer to the one before, when the goroutine that runs the groups ends.
+func TestActivateStaticOneAfterAnother(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newActivationNode(t)
+		tenant := n.serve("a.example")
+		for i := range 200 {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			a := n.activation("alice", "a.example", version(t, releaseTwo, fmt.Sprintf("rules %d", i)))
+			require.NoError(t, n.p.ActivateStatic(ctx, a), i)
+			cancel()
+		}
+		n.assertAgrees(tenant)
+	})
 }
 
 // TestActivateStaticRulesCannotBeWritten proves a rules file that cannot be
@@ -1517,20 +1668,21 @@ func TestActivateStaticPanicInCheck(t *testing.T) {
 						n.reload = boom
 					}
 				})
-				panicked := make(chan bool, 1)
-				a := n.activation("alice", "a.example", version(t, releaseTwo, "two"))
-				go func() {
-					defer func() { panicked <- recover() != nil }()
-					_ = n.p.ActivateStatic(context.Background(), a)
-				}()
+				logs := captureLogs(t)
+				a := n.start(t.Context(), n.activation("alice", "a.example", version(t, releaseTwo, "two")))
 				synctest.Wait()
 				b := n.start(t.Context(), n.activation("alice", "b.example", version(t, releaseTwo, "two")))
 				require.ErrorContains(t, <-b, "internal error")
-				assert.True(t, <-panicked, "the leader's own handler reports the panic")
+				require.ErrorContains(t, <-a, "internal error")
+				assert.Equal(t, 1, logs.count("static site activation panicked"))
 				assert.Equal(t, releaseOne, n.live("a.example"))
 				assert.Equal(t, releaseOne, n.live("b.example"))
 				n.set(func() { n.test, n.reload = innerTest, innerReload })
+				n.events()
 				n.provision(tenant)
+				if at == "reload" {
+					assert.Equal(t, 1, count(n.events(), "reload"), "nginx may have got the one that panicked")
+				}
 				n.assertAgrees(tenant)
 				require.NoError(t, n.p.ActivateStatic(t.Context(), n.activation("alice", "b.example", version(t, releaseTwo, "two"))))
 			})

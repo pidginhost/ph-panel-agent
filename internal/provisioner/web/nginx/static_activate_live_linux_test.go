@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,9 +23,9 @@ import (
 )
 
 // TestActivateStaticWithLiveNginx activates versions against a real nginx
-// master: a changed rule and the new files reach a client once
-// ActivateStatic returned, and no request to a site being activated or to
-// its neighbour fails while fifty of them change their rules.
+// master: the new files reach a client once ActivateStatic returned and the
+// changed rule a moment later, and no request to a site being activated or
+// to its neighbour fails while fifty of them change their rules.
 func TestActivateStaticWithLiveNginx(t *testing.T) {
 	n := newLiveStaticNode(t)
 	n.startLiveNginx()
@@ -103,49 +105,75 @@ func TestActivateStaticWithLiveNginx(t *testing.T) {
 		data, err := io.ReadAll(resp.Body)
 		return resp.StatusCode, string(data), resp.Header.Get("Location"), err
 	}
-	// serves reports whether site shows version id's files and rules.
-	serves := func(client *http.Client, site, files, rules string) bool {
-		status, body, _, err := get(client, site, "/")
-		redirect, _, location, redirectErr := get(client, site, "/old")
-		return err == nil && redirectErr == nil && status == http.StatusOK && body == files &&
-			redirect == http.StatusMovedPermanently && location == "http://"+site+"/"+rules
+	// files and rules return the version whose files, or whose rules, the
+	// running nginx serves for site. Anything but the first two versions'
+	// answers fails the test.
+	var failures atomic.Int64
+	version := func(client *http.Client, site, path string, wantStatus int, seen func(body, location string) string) string {
+		status, body, location, err := get(client, site, path)
+		id := seen(body, location)
+		if err != nil || status != wantStatus || !slices.Contains([]string{releaseOne, releaseTwo, releaseThree}, id) {
+			failures.Add(1)
+			t.Errorf("%s%s: status %d, body %q, location %q, error %v", site, path, status, body, location, err)
+		}
+		return id
 	}
-	require.Eventually(t, func() bool { return serves(client(1), sites[50], releaseOne, releaseOne) }, 10*time.Second, 100*time.Millisecond)
+	files := func(client *http.Client, site string) string {
+		return version(client, site, "/", http.StatusOK, func(body, _ string) string { return body })
+	}
+	rules := func(client *http.Client, site string) string {
+		return version(client, site, "/old", http.StatusMovedPermanently, func(_, location string) string {
+			return strings.TrimPrefix(location, "http://"+site+"/")
+		})
+	}
+	require.Eventually(t, func() bool {
+		status, _, _, err := get(client(1), sites[50], "/old")
+		return err == nil && status == http.StatusMovedPermanently
+	}, 10*time.Second, 100*time.Millisecond)
 	_, reloads := n.counts()
 
-	// Clients keep asking for the neighbour and for every site in turn.
+	// Clients keep asking for the neighbour and for every site in turn, for
+	// a file and for an address that a rule answers. Each answer is the old
+	// version's or the new one's, and the new rule never comes before the
+	// new files.
 	var stop atomic.Bool
-	var requests, failures atomic.Int64
+	var requests atomic.Int64
 	var clients sync.WaitGroup
 	for c := range 20 {
 		clients.Go(func() {
 			client := client(100 + c)
 			for i := 0; !stop.Load(); i++ {
-				time.Sleep(40 * time.Millisecond)
+				time.Sleep(80 * time.Millisecond)
 				site := sites[0]
 				if c%2 == 1 {
 					site = sites[1+(c*17+i)%50]
 				}
-				status, body, _, err := get(client, site, "/")
-				requests.Add(1)
-				if err != nil || status != http.StatusOK || (body != releaseOne && body != releaseTwo) {
+				rule, file := rules(client, site), files(client, site)
+				requests.Add(2)
+				if rule == releaseTwo && file != releaseTwo {
 					failures.Add(1)
-					t.Errorf("%s: status %d, body %q, error %v", site, status, body, err)
+					t.Errorf("%s: the rules of the new version with the files of the old one", site)
 				}
 			}
 		})
 	}
 
+	// The new files show from the first request after the call. nginx takes
+	// a reload as a signal, so the old rules may answer until its new
+	// workers have started: lag is the longest that took.
 	var activations sync.WaitGroup
+	var lag atomic.Int64
 	for i, site := range sites[1:] {
 		activations.Go(func() {
 			if !assert.NoError(t, n.p.ActivateStatic(t.Context(), activation(site, live(releaseTwo)))) {
 				return
 			}
-			// nginx takes the reload as a signal, so its new workers may
-			// be a moment behind.
-			client := client(1 + i)
-			assert.Eventually(t, func() bool { return serves(client, site, releaseTwo, releaseTwo) }, 10*time.Second, 100*time.Millisecond, site)
+			returned, client := time.Now(), client(1+i)
+			assert.Equal(t, releaseTwo, files(client, site), site)
+			assert.Eventually(t, func() bool { return rules(client, site) == releaseTwo }, 10*time.Second, 50*time.Millisecond, site)
+			took := int64(time.Since(returned))
+			for seen := lag.Load(); took > seen && !lag.CompareAndSwap(seen, took); seen = lag.Load() {
+			}
 		})
 	}
 	activations.Wait()
@@ -155,14 +183,15 @@ func TestActivateStaticWithLiveNginx(t *testing.T) {
 	assert.Greater(t, requests.Load(), int64(100))
 	_, after := n.counts()
 	assert.Equal(t, 2, after-reloads, "the first at once, the others together")
-	t.Logf("%d requests during the activations", requests.Load())
+	t.Logf("%d requests during the activations; nginx served the new rules at most %s after the call", requests.Load(), time.Duration(lag.Load()))
 
 	// A version with the rules in force: its files show at once, without a
 	// reload.
 	ordinary := live(releaseTwo)
 	ordinary.ID = releaseThree
 	require.NoError(t, n.p.ActivateStatic(t.Context(), activation(sites[1], ordinary)))
-	assert.True(t, serves(client(200), sites[1], releaseThree, releaseTwo))
+	assert.Equal(t, releaseThree, files(client(200), sites[1]))
+	assert.Equal(t, releaseTwo, rules(client(200), sites[1]))
 	_, last := n.counts()
 	assert.Equal(t, after, last)
 }
