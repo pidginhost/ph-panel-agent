@@ -37,6 +37,7 @@ type Provisioner struct {
 	staticDir      string
 	staticACMEBase string
 	static         staticState
+	activations    staticQueue
 	platform       platform.Platform // nil in tests = skip validate/reload
 	reloadPending  bool
 	// Tests that assign a directory to their unprivileged process's group

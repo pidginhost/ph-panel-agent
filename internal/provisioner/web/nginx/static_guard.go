@@ -84,12 +84,8 @@ func restoreGuardedRules() {
 // process; afterwards every write keeps the record of them, and a check is
 // one stat per static site.
 func (p *Provisioner) restoreIncludedRules() {
-	if !p.static.scanned {
-		if err := p.scanStaticVHosts(); err != nil {
-			slog.Warn("static site rules: reading the vhosts on disk failed", "error", err)
-		} else {
-			p.static.scanned = true
-		}
+	if err := p.scanStaticVHosts(); err != nil {
+		slog.Warn("static site rules: reading the vhosts on disk failed", "error", err)
 	}
 	// A vhost read from disk names no account: one this process wrote for
 	// the site does, and wins.
@@ -138,9 +134,12 @@ func (p *Provisioner) restoreSiteRules(site, owner string) error {
 	return p.putAcceptedRules(site, staticRulesFile(st.owner, rules.content))
 }
 
-// scanStaticVHosts records the static vhosts an earlier process left on
-// disk; ones this process already knows keep their record.
+// scanStaticVHosts records, once per process, the static vhosts an earlier
+// process left on disk; ones this process already knows keep their record.
 func (p *Provisioner) scanStaticVHosts() error {
+	if p.static.scanned {
+		return nil
+	}
 	entries, err := os.ReadDir(p.configDir)
 	if err != nil {
 		return fmt.Errorf("read %s: %w", p.configDir, err)
@@ -158,5 +157,6 @@ func (p *Provisioner) scanStaticVHosts() error {
 			p.static.domains[name] = &staticVHost{site: site, static: true}
 		}
 	}
+	p.static.scanned = true
 	return nil
 }

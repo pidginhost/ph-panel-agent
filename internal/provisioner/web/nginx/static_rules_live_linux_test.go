@@ -22,32 +22,26 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 )
 
-// TestStaticRulesLifecycleWithLiveNginx runs the provisioner against a real
-// nginx master: every pass's nginx -t and reload go to it, so a vhost on disk
-// without its rules file fails the pass, and the rules a pass writes are
-// what the running nginx serves.
-func TestStaticRulesLifecycleWithLiveNginx(t *testing.T) {
-	nginxBin := os.Getenv("PHPANEL_TEST_NGINX")
-	if nginxBin == "" {
+// newLiveStaticNode is a staticNode whose files a real nginx can read. It
+// skips the test when none is given.
+func newLiveStaticNode(t *testing.T) *staticNode {
+	t.Helper()
+	if os.Getenv("PHPANEL_TEST_NGINX") == "" {
 		t.Skip("set PHPANEL_TEST_NGINX to an nginx binary to test serving as Linux root")
 	}
 	require.Zero(t, os.Geteuid(), "root is needed to listen on port 80 and drop the worker's privileges")
-
 	n := newStaticNode(t)
 	require.NoError(t, os.Chmod(filepath.Dir(n.root), 0o755))
 	require.NoError(t, os.Chmod(n.root, 0o755))
-	docroot := filepath.Join(n.home, "sites", "site.example", "releases", releaseOne)
-	require.NoError(t, os.MkdirAll(docroot, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(docroot, "index.html"), []byte("index"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(docroot, "new.html"), []byte("new"), 0o644))
-	require.NoError(t, os.Symlink(filepath.Join("releases", releaseOne), filepath.Join(n.home, "sites", "site.example", "current")))
-	require.NoError(t, filepath.Walk(filepath.Join(n.home, "sites"), func(path string, _ os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		return os.Lchown(path, 1001, testTenantGID())
-	}))
+	return n
+}
 
+// startLiveNginx starts a real nginx master over the node's config and
+// makes every nginx -t and reload of the node go to it. run calls the
+// binary on the same config.
+func (n *staticNode) startLiveNginx() (run func(args ...string) (platform.CmdResult, error)) {
+	t, nginxBin := n.t, os.Getenv("PHPANEL_TEST_NGINX")
+	t.Helper()
 	prefix := filepath.Join(n.root, "nginx")
 	conf := filepath.Join(prefix, "nginx.conf")
 	require.NoError(t, os.WriteFile(conf, fmt.Appendf(nil, `user nobody nogroup;
@@ -66,7 +60,7 @@ http {
     include %[2]s/*.conf;
 }
 `, prefix, n.configDir), 0o644))
-	run := func(args ...string) (platform.CmdResult, error) {
+	run = func(args ...string) (platform.CmdResult, error) {
 		var out bytes.Buffer
 		cmd := exec.CommandContext(context.Background(), nginxBin, append([]string{"-e", "stderr", "-p", prefix + "/", "-c", conf}, args...)...) // #nosec G204 -- test-only binary from the operator's environment
 		cmd.Stdout, cmd.Stderr = &out, &out
@@ -81,17 +75,13 @@ http {
 	// The master starts with no server and loads each pass's vhosts on reload.
 	output, err := os.Create(filepath.Join(n.root, "nginx-output.log"))
 	require.NoError(t, err)
-	ctx, cancel := context.WithCancel(t.Context())
-	master := exec.CommandContext(ctx, nginxBin, "-g", "daemon off;", "-e", "stderr", "-p", prefix+"/", "-c", conf) // #nosec G204 -- test-only binary from the operator's environment
+	master := exec.CommandContext(context.Background(), nginxBin, "-g", "daemon off;", "-e", "stderr", "-p", prefix+"/", "-c", conf) // #nosec G204 -- test-only binary from the operator's environment
 	master.Stdout, master.Stderr = output, output
 	require.NoError(t, master.Start())
 	t.Cleanup(func() {
-		cancel()
-		err := master.Wait()
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
-			assert.NoError(t, err)
-		}
+		// Not a kill: its workers would live on and keep the port.
+		assert.NoError(t, master.Process.Signal(syscall.SIGTERM))
+		assert.NoError(t, master.Wait())
 		if t.Failed() {
 			data, readErr := os.ReadFile(output.Name())
 			assert.NoError(t, readErr)
@@ -107,6 +97,29 @@ http {
 		n.test = func() (platform.CmdResult, error) { return run("-t", "-q") }
 		n.reload = func() (platform.CmdResult, error) { return run("-s", "reload") }
 	})
+	return run
+}
+
+// TestStaticRulesLifecycleWithLiveNginx runs the provisioner against a real
+// nginx master: every pass's nginx -t and reload go to it, so a vhost on disk
+// without its rules file fails the pass, and the rules a pass writes are
+// what the running nginx serves.
+func TestStaticRulesLifecycleWithLiveNginx(t *testing.T) {
+	n := newLiveStaticNode(t)
+	docroot := filepath.Join(n.home, "sites", "site.example", "releases", releaseOne)
+	require.NoError(t, os.MkdirAll(docroot, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(docroot, "index.html"), []byte("index"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(docroot, "new.html"), []byte("new"), 0o644))
+	require.NoError(t, os.Symlink(filepath.Join("releases", releaseOne), filepath.Join(n.home, "sites", "site.example", "current")))
+	require.NoError(t, filepath.Walk(filepath.Join(n.home, "sites"), func(path string, _ os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		return os.Lchown(path, 1001, testTenantGID())
+	}))
+
+	prefix := filepath.Join(n.root, "nginx")
+	run := n.startLiveNginx()
 
 	client := &http.Client{
 		Timeout:       2 * time.Second,

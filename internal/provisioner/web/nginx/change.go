@@ -15,6 +15,10 @@ import (
 // rejected change has been put back, even if its recheck could not run.
 var ErrConfigReverted = errors.New("nginx config change reverted")
 
+// errRecheck marks, along with ErrConfigReverted, a change whose recheck
+// could not run: what nginx refused may not be the change's doing.
+var errRecheck = errors.New("recheck previous nginx config")
+
 // ConfigChange records config and certificate renewal state for one locked
 // mutation. nginx -t reads every vhost on the node, so a rejected file blocks
 // other tenants. Validate puts the previous files back before the config lock is
@@ -141,7 +145,7 @@ func (c *ConfigChange) Validate(ctx context.Context, plat platform.Platform) err
 	recheckErr := checkNode(ctx, plat)
 	if recheckErr == nil || !errors.Is(recheckErr, platform.ErrServiceConfigRejected) {
 		if recheckErr != nil {
-			err = errors.Join(err, fmt.Errorf("recheck previous nginx config: %w", recheckErr))
+			err = errors.Join(err, fmt.Errorf("%w: %w", errRecheck, recheckErr))
 		}
 		return fmt.Errorf("%w: %w", ErrConfigReverted, err)
 	}

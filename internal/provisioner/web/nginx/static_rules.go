@@ -94,6 +94,9 @@ type staticState struct {
 	uncopied map[string][]byte
 	// trials counts the rules files on trial in an open change.
 	trials int
+	// unloaded are the sites whose accepted rules on disk may not be those
+	// nginx runs: they changed since its last reload.
+	unloaded map[string]bool
 
 	now func() time.Time
 	// writeFile installs the rules files and their copies.
@@ -105,8 +108,16 @@ type staticState struct {
 func newStaticState() staticState {
 	return staticState{
 		sites: map[string]*staticSite{}, domains: map[string]*staticVHost{}, inflight: map[string]int{},
-		unproven: map[string]bool{}, uncopied: map[string][]byte{},
+		unproven: map[string]bool{}, uncopied: map[string][]byte{}, unloaded: map[string]bool{},
 		now: time.Now, writeFile: provisioner.WriteFileIfChanged, readTimeout: staticReadTimeout, passBudget: staticPassBudget,
+	}
+}
+
+func (s *staticState) setUnloaded(site string, unloaded bool) {
+	if unloaded {
+		s.unloaded[site] = true
+	} else {
+		delete(s.unloaded, site)
 	}
 }
 
@@ -114,12 +125,17 @@ type staticSite struct {
 	// owner is the account the site belongs to. A record or rules file of
 	// another account is never taken as this one's rules in force.
 	owner string
-	// mode is the panel's client-side routing choice at the last pass.
-	mode   siteconfig.Mode
-	ticket uint64
+	// mode is the panel's client-side routing choice at the last pass;
+	// modeKnown is set once this process ran one.
+	mode      siteconfig.Mode
+	modeKnown bool
+	ticket    uint64
 	// read is set when live holds a successful read or a switch; a failed
 	// read clears it.
 	read bool
+	// reread is set when a switch failed in a way that leaves open which
+	// version is live: the next pass reads it whatever else it knows.
+	reread bool
 	// wanted is the release the panel named at the last read, or the one
 	// a switch made live. A pass that names another reads at once.
 	wanted  string
@@ -208,6 +224,7 @@ func (p *Provisioner) StaticStatus(domain string) StaticStatus {
 // LockConfigMutation.
 func (p *Provisioner) NginxReloaded() {
 	p.static.reloaded = true
+	clear(p.static.unloaded)
 	for _, d := range p.static.domains {
 		d.loaded = d.static
 	}
@@ -232,7 +249,7 @@ func (p *Provisioner) TLSVHostWritten(change *ConfigChange, tenant *provisioner.
 func (p *Provisioner) noteStaticSwitch(tenant, site string, live *LiveRelease) {
 	st := p.staticSiteOf(tenant, site)
 	st.ticket = p.nextStaticTicket()
-	st.read, st.live, st.refused, st.warning = true, live, "", ""
+	st.read, st.reread, st.live, st.refused, st.warning = true, false, live, "", ""
 	st.backoff, st.retryAt = 0, time.Time{}
 	if live != nil {
 		st.wanted = live.ID
@@ -370,7 +387,7 @@ func staticInputsValid(tenant *provisioner.TenantInfo, site string) bool {
 // missing rules file is no reason: it is written again from what is known.
 func (p *Provisioner) needsStaticRead(tenant string, want staticWant) bool {
 	st := p.static.sites[want.site]
-	if st == nil || st.owner != tenant || st.wanted != want.wanted {
+	if st == nil || st.owner != tenant || st.wanted != want.wanted || st.reread {
 		return true
 	}
 	if st.read && st.warning == "" {
@@ -405,7 +422,7 @@ func (p *Provisioner) writeStaticRules(change *ConfigChange, tenant *provisioner
 	readNow := make([]bool, len(wants))
 	for i, want := range wants {
 		st := p.staticSiteOf(tenant.Username, want.site)
-		st.mode = want.mode
+		st.mode, st.modeKnown = want.mode, true
 		read, ok := reads[want.site]
 		readNow[i] = ok && read.ticket > st.ticket
 		if readNow[i] {
@@ -443,7 +460,7 @@ func (p *Provisioner) applyStaticRead(tenant string, want staticWant, st *static
 	if st.wanted != want.wanted {
 		st.backoff, st.retryAt = 0, time.Time{}
 	}
-	st.ticket, st.wanted = read.ticket, want.wanted
+	st.ticket, st.wanted, st.reread = read.ticket, want.wanted, false
 	if read.err != nil {
 		st.read = false
 		slog.Warn("static site live version unreadable; its rules stay as they are",

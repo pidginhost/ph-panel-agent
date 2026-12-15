@@ -33,6 +33,10 @@ import (
 // between changes and never inside one; what it cannot handle stays
 // unproven for the next time, or until new rules of the site are accepted.
 
+// errRulesChanged fails a check that passed with other rules on disk than
+// the ones on trial.
+var errRulesChanged = errors.New("static rules changed during their check")
+
 // acceptedSuffix names the copies. No vhost includes them.
 const acceptedSuffix = ".accepted"
 
@@ -65,6 +69,7 @@ func (p *Provisioner) tryStaticRules(change *ConfigChange, st *staticSite, site 
 		return false, err
 	}
 	path, before, proven := p.staticRulesPath(site), st.inForce, p.staticRulesProven(site)
+	unloaded := p.static.unloaded[site]
 	accepted, acceptedFile, err := p.acceptedRules(st, site)
 	if err != nil {
 		return false, err
@@ -89,7 +94,11 @@ func (p *Provisioner) tryStaticRules(change *ConfigChange, st *staticSite, site 
 		}
 		withdraw := settle(func() error {
 			st.inForce = accepted
-			return p.putAcceptedRules(site, acceptedFile)
+			err := p.putAcceptedRules(site, acceptedFile)
+			if proven {
+				p.static.setUnloaded(site, unloaded)
+			}
+			return err
 		})
 		undo := withdraw
 		if proven {
@@ -97,7 +106,15 @@ func (p *Provisioner) tryStaticRules(change *ConfigChange, st *staticSite, site 
 		}
 		p.static.trials++
 		change.recordTrial(undo, withdraw,
-			settle(func() error { return p.acceptStaticRules(site, file) }),
+			settle(func() error {
+				if err := p.acceptStaticRules(site, file); err != nil {
+					return err
+				}
+				if changed {
+					p.static.setUnloaded(site, true)
+				}
+				return nil
+			}),
 			func() {
 				p.static.trials--
 				if settled {
@@ -136,7 +153,7 @@ func (p *Provisioner) acceptStaticRules(site string, file []byte) error {
 		}
 	}
 	if !present || !bytes.Equal(onDisk, file) {
-		return fmt.Errorf("static rules %s changed during their check", path)
+		return fmt.Errorf("%w: %s", errRulesChanged, path)
 	}
 	p.noteAcceptedRules(site, file)
 	return nil
@@ -189,8 +206,12 @@ func (p *Provisioner) installStaticRules(site string, file []byte) error {
 		return err
 	}
 	path := p.staticRulesPath(site)
-	if _, err := p.static.writeFile(path, file, 0o644); err != nil {
+	changed, err := p.static.writeFile(path, file, 0o644)
+	if err != nil {
 		return fmt.Errorf("write static rules %s: %w", path, err)
+	}
+	if changed {
+		p.static.setUnloaded(site, true)
 	}
 	return nil
 }
