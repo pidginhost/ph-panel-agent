@@ -311,6 +311,9 @@ func TestWorkerClientSiteChecksTheWorkersAnswer(t *testing.T) {
 		{"not JSON", extractRequest(), `garbage`, "decode"},
 		{"mistake and result", extractRequest(), `{"error":{"code":"bad_archive","message":"x"},"extracted":{"files":1}}`, "both"},
 		{"mistake and done", remove, `{"error":{"code":"bad_archive","message":"x"},"done":true}`, "both"},
+		{"node full", extractRequest(), `{"node_full":true}`, ""},
+		{"node full and done", remove, `{"node_full":true,"done":true}`, "both"},
+		{"node full and mistake", extractRequest(), `{"node_full":true,"error":{"code":"bad_archive","message":"x"}}`, "both"},
 		{"unknown code", extractRequest(), `{"error":{"code":"made_up","message":"x"}}`, `"made_up"`},
 		{"negative line", extractRequest(), `{"error":{"code":"config_invalid","message":"x","line":-1}}`, "line"},
 		{"empty message", extractRequest(), `{"error":{"code":"bad_archive","message":""}}`, "message"},
@@ -359,7 +362,7 @@ func TestWorkerClientSiteChecksTheWorkersAnswer(t *testing.T) {
 			if tc.failure == "" {
 				require.NoError(t, err)
 				require.NotNil(t, resp)
-				assert.True(t, resp.Error != nil || resp.Done)
+				assert.True(t, resp.Error != nil || resp.Done || resp.NodeFull)
 				return
 			}
 			require.Error(t, err)

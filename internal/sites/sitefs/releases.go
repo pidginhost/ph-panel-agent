@@ -269,7 +269,7 @@ var makeLink = (*os.Root).Symlink
 func (s *site) point(name, id string) error {
 	tmp := tmpPrefix + name
 	if err := makeLink(s.dir, "releases/"+id, tmp); err != nil {
-		if outOfSpace(err) {
+		if quotaFull(err) {
 			// A link takes a file of the quota too.
 			return refuse(CodeQuotaExceeded, "The account has no disk space or number of files left to switch versions; delete something and try again.")
 		}

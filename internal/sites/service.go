@@ -273,6 +273,8 @@ func (s *Service) run(ctx context.Context, home *files.TenantInfo, req sitefs.Re
 		return nil, err
 	case resp.Error != nil:
 		return nil, resp.Error
+	case resp.NodeFull:
+		return nil, errNodeFull
 	case !resp.Done:
 		return nil, fmt.Errorf("site operation %s did not finish", req.Op)
 	}
@@ -455,6 +457,10 @@ func (s *Service) lockBriefly(ctx context.Context, site string, wait time.Durati
 	return unlock, err
 }
 
+// errNodeFull says that the file system of the homes has no room left for
+// anybody, whatever the account's quota.
+var errNodeFull = errors.New("the node has no disk space left")
+
 // errSiteBusy says that another call works on the site.
 var errSiteBusy = errors.New("another call is at work on the site")
 
@@ -544,6 +550,9 @@ func (s *Service) failure(ctx context.Context, action string, err error) error {
 		return status.Errorf(codes.Aborted, "could not %s: %v", action, nginx.ErrActivationSuperseded)
 	}
 	s.log.Error("static sites: call failed", "action", action, "error", err)
+	if errors.Is(err, errNodeFull) {
+		return status.Errorf(codes.ResourceExhausted, "could not %s: %v", action, errNodeFull)
+	}
 	return status.Errorf(codes.Internal, "could not %s; the agent's log has the reason", action)
 }
 

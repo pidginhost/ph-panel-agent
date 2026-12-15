@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"reflect"
 	"time"
 
 	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
@@ -29,7 +30,8 @@ const maxSiteResponseBytes = 4 << 20
 // tenant. archive, when not nil, is handed to the worker as an open
 // descriptor: staged uploads are root-only and outside every home, so the
 // worker could not open them by name. A customer mistake comes back in
-// Response.Error with a nil error; an error is a failure worth a retry. A
+// Response.Error and a full disk of the node in Response.NodeFull, with a
+// nil error; an error is a failure worth a retry. A
 // prune that removed some versions but not all answers what it removed,
 // with what stopped the rest in Response.Unfinished, for the log.
 func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
@@ -127,12 +129,12 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 }
 
 // checkSiteResponse makes sure an answer holds either a mistake the panel
-// knows how to show or the result the operation promises, with names the
-// agent can use.
+// knows how to show, or that the node is full, or the result the operation
+// promises, with names the agent can use.
 func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if mistake := resp.Error; mistake != nil {
 		switch {
-		case resp.Done || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil ||
+		case resp.Done || resp.NodeFull || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil ||
 			resp.Removed != nil || resp.Unfinished != "":
 			return errors.New("its answer holds both a mistake and a result")
 		case !mistake.Code.Known():
@@ -141,6 +143,12 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 			return errors.New("its answer has a mistake without a message")
 		case mistake.Line < 0:
 			return fmt.Errorf("its answer has the line %d", mistake.Line)
+		}
+		return nil
+	}
+	if resp.NodeFull {
+		if !reflect.DeepEqual(resp, &sitefs.Response{NodeFull: true}) {
+			return errors.New("its answer holds both a full node and a result")
 		}
 		return nil
 	}

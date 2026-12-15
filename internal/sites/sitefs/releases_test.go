@@ -892,7 +892,7 @@ func TestExtractFreesKeptVersions(t *testing.T) {
 	})
 	t.Run("only live and previous left", func(t *testing.T) {
 		home, root := setup(t)
-		attempts := failing(t, home, syscall.ENOSPC, func([]string) bool { return true })
+		attempts := failing(t, home, syscall.EDQUOT, func([]string) bool { return true })
 		resp, err := Run(root, request, archive(t), deployTime)
 		require.NoError(t, err)
 		require.NotNil(t, resp.Error)
@@ -918,6 +918,16 @@ func TestExtractFreesKeptVersions(t *testing.T) {
 		assert.Len(t, left, 24-maxRoomRemovals)
 		assert.Contains(t, left, l)
 		assert.Contains(t, left, p)
+	})
+	// The customer's old versions do not pay for the node's full disk.
+	t.Run("a full node", func(t *testing.T) {
+		home, root := setup(t)
+		attempts := failing(t, home, syscall.ENOSPC, func([]string) bool { return true })
+		resp, err := Run(root, request, archive(t), deployTime)
+		require.NoError(t, err)
+		assert.Equal(t, &Response{NodeFull: true}, resp)
+		assert.Len(t, *attempts, 1)
+		assert.Equal(t, all, versionsIn(t, home))
 	})
 	t.Run("a failure that is not about space", func(t *testing.T) {
 		home, root := setup(t)
@@ -1125,7 +1135,7 @@ func TestRunPruneReportsWhatItRemoved(t *testing.T) {
 }
 
 // A full account cannot make a link either. That is the customer's to solve,
-// also when they go back to a version and upload nothing.
+// also when they go back to a version and upload nothing. A full node is not.
 func TestActivateWithoutRoomForALink(t *testing.T) {
 	for _, errno := range []syscall.Errno{syscall.EDQUOT, syscall.ENOSPC} {
 		for failing, want := range map[string]string{".tmp-previous": "", ".tmp-current": "releases/" + rid(1)} {
@@ -1144,9 +1154,13 @@ func TestActivateWithoutRoomForALink(t *testing.T) {
 
 				resp, err := Run(openHome(t, home), Request{Op: OpActivate, Domain: testDomain, ReleaseID: rid(2)}, nil, deployTime)
 				require.NoError(t, err)
-				require.NotNil(t, resp.Error)
-				assert.Equal(t, CodeQuotaExceeded, resp.Error.Code)
-				assert.False(t, resp.Done)
+				if errno == syscall.EDQUOT {
+					require.NotNil(t, resp.Error)
+					assert.Equal(t, CodeQuotaExceeded, resp.Error.Code)
+					assert.False(t, resp.Done)
+				} else {
+					assert.Equal(t, &Response{NodeFull: true}, resp)
+				}
 				assert.Equal(t, "releases/"+rid(1), linkOf(t, home, "current"))
 				assert.Equal(t, want, linkOf(t, home, "previous"))
 			})

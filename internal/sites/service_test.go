@@ -720,6 +720,35 @@ func TestDeployWithoutRoomForTheSwitch(t *testing.T) {
 	assert.Empty(t, n.asked(), "the links are as they were")
 }
 
+// A full disk of the node is not the customer's mistake: the same call goes
+// through once there is room, with the same upload.
+func TestDeployOnAFullNode(t *testing.T) {
+	for _, op := range []string{sitefs.OpExtract, sitefs.OpActivate} {
+		t.Run(op, func(t *testing.T) {
+			n := newNode(t)
+			n.deploy(releaseTwo, page(t, "two"))
+			req := n.request(releaseOne, page(t, "one"))
+			n.worker.set(func(_ context.Context, r sitefs.Request) error {
+				if r.Op == op {
+					return errNodeFull
+				}
+				return nil
+			}, nil)
+			_, err := n.client.Deploy(ctxOf(t), req)
+			require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+			assertLinks(t, n, releaseTwo, "")
+			assert.True(t, n.slotFound(alice, req.GetStagingId()), "the upload stays")
+
+			n.worker.set(nil, nil)
+			got, err := n.client.Deploy(ctxOf(t), req)
+			require.NoError(t, err)
+			require.Nil(t, got.GetError())
+			assert.True(t, got.GetRelease().GetLive())
+			assertLinks(t, n, releaseOne, releaseTwo)
+		})
+	}
+}
+
 func TestCallerThatGivesUp(t *testing.T) {
 	t.Run("and whose switch fails all the same", func(t *testing.T) {
 		n := newNode(t)

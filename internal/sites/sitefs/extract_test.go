@@ -492,7 +492,7 @@ func TestExtractRefusalKeepsOtherVersions(t *testing.T) {
 	}
 }
 
-func TestExtractQuotaIsRepeatable(t *testing.T) {
+func TestExtractWithoutSpaceIsRepeatable(t *testing.T) {
 	for _, errno := range []syscall.Errno{syscall.EDQUOT, syscall.ENOSPC} {
 		for _, f := range formats {
 			t.Run(errno.Error()+"/"+f.name, func(t *testing.T) {
@@ -509,9 +509,12 @@ func TestExtractQuotaIsRepeatable(t *testing.T) {
 				t.Cleanup(func() { copyBody = io.Copy })
 
 				_, err := extractInto(t, home, archive, Limits{})
-				var e *Error
-				require.ErrorAs(t, err, &e)
-				assert.Equal(t, CodeQuotaExceeded, e.Code)
+				if errno == syscall.EDQUOT {
+					requireCode(t, err, CodeQuotaExceeded)
+				} else {
+					requireFailure(t, err)
+					require.ErrorIs(t, err, syscall.ENOSPC)
+				}
 				assert.Empty(t, entries(t, home))
 
 				copyBody = io.Copy

@@ -62,6 +62,9 @@ func (w *fakeWorker) Site(ctx context.Context, t *files.TenantInfo, req sitefs.R
 		if errors.As(err, &mistake) {
 			return &sitefs.Response{Error: mistake}, nil
 		}
+		if errors.Is(err, errNodeFull) {
+			return &sitefs.Response{NodeFull: true}, nil
+		}
 		if err != nil {
 			return nil, err
 		}

@@ -61,7 +61,10 @@ type Request struct {
 // so an empty result, such as no live version or no versions, is told
 // apart from an answer that lost its result.
 type Response struct {
-	Error     *Error     `json:"error,omitempty"`
+	Error *Error `json:"error,omitempty"`
+	// NodeFull stands alone: the disk of the node is full, not the account.
+	// The operation may be repeated.
+	NodeFull  bool       `json:"node_full,omitempty"`
 	Done      bool       `json:"done,omitempty"`
 	Extracted *Extracted `json:"extracted,omitempty"`
 	Release   *Release   `json:"release,omitempty"`
@@ -168,8 +171,8 @@ func Extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 }
 
 // Run carries out one operation of the file worker. A customer mistake is
-// in Response.Error with a nil error; an error is a failure worth a retry.
-// archive is used by OpExtract only.
+// in Response.Error and a full disk of the node in Response.NodeFull, with a
+// nil error; an error is a failure worth a retry. archive is used by OpExtract only.
 func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response, error) {
 	resp := &Response{}
 	var err error
@@ -209,6 +212,9 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 	if errors.As(err, &mistake) {
 		return &Response{Error: mistake}, nil
 	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return &Response{NodeFull: true}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +227,7 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 // with versions, and each removal costs a whole extraction.
 const maxRoomRemovals = KeepOthers + 1
 
-// extractMakingRoom extracts, and while the account is out of space removes
+// extractMakingRoom extracts, and while the account's quota is full removes
 // the oldest kept version that is neither live nor previous and tries again
 // on the same archive, up to maxRoomRemovals times. Any other outcome is
 // returned as it is.
@@ -848,7 +854,7 @@ func (p *plan) keepSettings(releases *os.Root, id string, now time.Time) (bool, 
 }
 
 // discard removes what this extraction wrote and returns why it stopped.
-// Running out of space is the customer's quota_exceeded. If the removal
+// A full quota is the customer's quota_exceeded. If the removal
 // fails too, the result is a failure, so a retry cleans up.
 func discard(home, releases *os.Root, created []string, id string, keptConfig bool, cause error) error {
 	var errs []error
@@ -869,12 +875,14 @@ func discard(home, releases *os.Root, created []string, id string, keptConfig bo
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("extraction stopped (%v) and what it wrote could not be removed: %w", cause, err)
 	}
-	if outOfSpace(cause) {
-		return refuse(CodeQuotaExceeded, "The account has no disk space left for this version.")
+	if quotaFull(cause) {
+		return refuse(CodeQuotaExceeded, "The account has no disk space or number of files left for this version.")
 	}
 	return cause
 }
 
-func outOfSpace(err error) bool {
-	return errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.ENOSPC)
-}
+// quotaFull tells a full account from a full node, which is ENOSPC. The
+// quotas the agent sets, per user on ext4 and XFS and refquota on ZFS, all
+// answer EDQUOT, for space and for the number of files. A project quota an
+// operator put on XFS answers ENOSPC and counts as a full node.
+func quotaFull(err error) bool { return errors.Is(err, syscall.EDQUOT) }
