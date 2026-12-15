@@ -908,7 +908,11 @@ type Domain struct {
 	// current MNAME (the zone name for new zones). Applied only to
 	// agent-managed SOAs on primary zones; secondaries receive the SOA
 	// by transfer.
-	SoaMname      string `protobuf:"bytes,18,opt,name=soa_mname,json=soaMname,proto3" json:"soa_mname,omitempty"`
+	SoaMname string `protobuf:"bytes,18,opt,name=soa_mname,json=soaMname,proto3" json:"soa_mname,omitempty"`
+	// Present: this domain is a static site, served from the versions the
+	// SiteService deploys whatever the account's runtime. document_root must
+	// then be sites/<site>/current.
+	StaticSite    *StaticSite `protobuf:"bytes,19,opt,name=static_site,json=staticSite,proto3" json:"static_site,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1067,6 +1071,13 @@ func (x *Domain) GetSoaMname() string {
 		return x.SoaMname
 	}
 	return ""
+}
+
+func (x *Domain) GetStaticSite() *StaticSite {
+	if x != nil {
+		return x.StaticSite
+	}
+	return nil
 }
 
 type HotlinkProtection struct {
@@ -5213,6 +5224,72 @@ func (x *SetAppsResult) GetRemoved() []string {
 	return nil
 }
 
+// StaticSite marks a domain served as a static site.
+type StaticSite struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Client-side routing chosen in the panel: "on", "off" or "auto". A
+	// pidgin.toml in the live version overrides it.
+	SpaMode string `protobuf:"bytes,1,opt,name=spa_mode,json=spaMode,proto3" json:"spa_mode,omitempty"`
+	// The version the panel considers live.
+	ReleaseId string `protobuf:"bytes,2,opt,name=release_id,json=releaseId,proto3" json:"release_id,omitempty"`
+	// site is the folder under sites/: the domain itself, or the target of a
+	// parked domain.
+	Site          string `protobuf:"bytes,3,opt,name=site,proto3" json:"site,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StaticSite) Reset() {
+	*x = StaticSite{}
+	mi := &file_agent_v1_provisioning_proto_msgTypes[64]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StaticSite) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StaticSite) ProtoMessage() {}
+
+func (x *StaticSite) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_provisioning_proto_msgTypes[64]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StaticSite.ProtoReflect.Descriptor instead.
+func (*StaticSite) Descriptor() ([]byte, []int) {
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{64}
+}
+
+func (x *StaticSite) GetSpaMode() string {
+	if x != nil {
+		return x.SpaMode
+	}
+	return ""
+}
+
+func (x *StaticSite) GetReleaseId() string {
+	if x != nil {
+		return x.ReleaseId
+	}
+	return ""
+}
+
+func (x *StaticSite) GetSite() string {
+	if x != nil {
+		return x.Site
+	}
+	return ""
+}
+
 var File_agent_v1_provisioning_proto protoreflect.FileDescriptor
 
 const file_agent_v1_provisioning_proto_rawDesc = "" +
@@ -5278,7 +5355,7 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\x0esubject_prefix\x18\x02 \x01(\tR\rsubjectPrefix\x12\x1c\n" +
 	"\tallowlist\x18\x03 \x03(\tR\tallowlist\x12\x1c\n" +
 	"\tblocklist\x18\x04 \x03(\tR\tblocklist\x12'\n" +
-	"\x0fscore_threshold\x18\x05 \x01(\x01R\x0escoreThreshold\"\xe3\x06\n" +
+	"\x0fscore_threshold\x18\x05 \x01(\x01R\x0escoreThreshold\"\x9a\a\n" +
 	"\x06Domain\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12#\n" +
 	"\rdocument_root\x18\x02 \x01(\tR\fdocumentRoot\x12\x1f\n" +
@@ -5303,7 +5380,9 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\vphp_version\x18\x10 \x01(\tR\n" +
 	"phpVersion\x12\x19\n" +
 	"\bwaf_mode\x18\x11 \x01(\tR\awafMode\x12\x1b\n" +
-	"\tsoa_mname\x18\x12 \x01(\tR\bsoaMname\"\xd8\x01\n" +
+	"\tsoa_mname\x18\x12 \x01(\tR\bsoaMname\x125\n" +
+	"\vstatic_site\x18\x13 \x01(\v2\x14.agent.v1.StaticSiteR\n" +
+	"staticSite\"\xd8\x01\n" +
 	"\x11HotlinkProtection\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12#\n" +
 	"\rallowed_hosts\x18\x02 \x03(\tR\fallowedHosts\x121\n" +
@@ -5613,7 +5692,13 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12\x18\n" +
 	"\awritten\x18\x03 \x03(\tR\awritten\x12\x18\n" +
-	"\aremoved\x18\x04 \x03(\tR\aremoved*\xa4\x01\n" +
+	"\aremoved\x18\x04 \x03(\tR\aremoved\"Z\n" +
+	"\n" +
+	"StaticSite\x12\x19\n" +
+	"\bspa_mode\x18\x01 \x01(\tR\aspaMode\x12\x1d\n" +
+	"\n" +
+	"release_id\x18\x02 \x01(\tR\treleaseId\x12\x12\n" +
+	"\x04site\x18\x03 \x01(\tR\x04site*\xa4\x01\n" +
 	"\x12MailSpamFilterMode\x12%\n" +
 	"!MAIL_SPAM_FILTER_MODE_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eMAIL_SPAM_FILTER_MODE_STANDARD\x10\x01\x12 \n" +
@@ -5675,7 +5760,7 @@ func file_agent_v1_provisioning_proto_rawDescGZIP() []byte {
 }
 
 var file_agent_v1_provisioning_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_agent_v1_provisioning_proto_msgTypes = make([]protoimpl.MessageInfo, 68)
+var file_agent_v1_provisioning_proto_msgTypes = make([]protoimpl.MessageInfo, 69)
 var file_agent_v1_provisioning_proto_goTypes = []any{
 	(MailSpamFilterMode)(0),              // 0: agent.v1.MailSpamFilterMode
 	(MailRouting)(0),                     // 1: agent.v1.MailRouting
@@ -5746,11 +5831,12 @@ var file_agent_v1_provisioning_proto_goTypes = []any{
 	(*SetAppsRequest)(nil),               // 66: agent.v1.SetAppsRequest
 	(*AppManifest)(nil),                  // 67: agent.v1.AppManifest
 	(*SetAppsResult)(nil),                // 68: agent.v1.SetAppsResult
-	nil,                                  // 69: agent.v1.RuntimeConfig.EnvEntry
-	nil,                                  // 70: agent.v1.RuntimeConfig.SettingsEntry
-	nil,                                  // 71: agent.v1.RuntimeDef.PackagesEntry
-	nil,                                  // 72: agent.v1.RuntimeDef.EnvEntry
-	(*timestamppb.Timestamp)(nil),        // 73: google.protobuf.Timestamp
+	(*StaticSite)(nil),                   // 69: agent.v1.StaticSite
+	nil,                                  // 70: agent.v1.RuntimeConfig.EnvEntry
+	nil,                                  // 71: agent.v1.RuntimeConfig.SettingsEntry
+	nil,                                  // 72: agent.v1.RuntimeDef.PackagesEntry
+	nil,                                  // 73: agent.v1.RuntimeDef.EnvEntry
+	(*timestamppb.Timestamp)(nil),        // 74: google.protobuf.Timestamp
 }
 var file_agent_v1_provisioning_proto_depIdxs = []int32{
 	6,  // 0: agent.v1.DesiredState.tenants:type_name -> agent.v1.Tenant
@@ -5775,84 +5861,85 @@ var file_agent_v1_provisioning_proto_depIdxs = []int32{
 	11, // 19: agent.v1.Domain.hotlink_protection:type_name -> agent.v1.HotlinkProtection
 	12, // 20: agent.v1.Domain.ip_access_rules:type_name -> agent.v1.IPAccessRule
 	13, // 21: agent.v1.Domain.directory_index_rules:type_name -> agent.v1.DirectoryIndexRule
-	18, // 22: agent.v1.ProtectedDirectory.users:type_name -> agent.v1.ProtectedDirectoryUser
-	21, // 23: agent.v1.DatabaseUser.grants:type_name -> agent.v1.DatabaseGrant
-	24, // 24: agent.v1.EmailAccount.filters:type_name -> agent.v1.MailFilter
-	14, // 25: agent.v1.Subdomain.ssl:type_name -> agent.v1.SSLConfig
-	69, // 26: agent.v1.RuntimeConfig.env:type_name -> agent.v1.RuntimeConfig.EnvEntry
-	70, // 27: agent.v1.RuntimeConfig.settings:type_name -> agent.v1.RuntimeConfig.SettingsEntry
-	73, // 28: agent.v1.ProvisioningEvent.timestamp:type_name -> google.protobuf.Timestamp
-	31, // 29: agent.v1.SyncResult.results:type_name -> agent.v1.ProvisionerResult
-	73, // 30: agent.v1.SyncResult.timestamp:type_name -> google.protobuf.Timestamp
-	2,  // 31: agent.v1.ChangeRequest.type:type_name -> agent.v1.ChangeType
-	6,  // 32: agent.v1.ChangeRequest.tenant:type_name -> agent.v1.Tenant
-	10, // 33: agent.v1.ChangeRequest.domain:type_name -> agent.v1.Domain
-	20, // 34: agent.v1.ChangeRequest.database:type_name -> agent.v1.Database
-	23, // 35: agent.v1.ChangeRequest.email:type_name -> agent.v1.EmailAccount
-	25, // 36: agent.v1.ChangeRequest.subdomain:type_name -> agent.v1.Subdomain
-	26, // 37: agent.v1.ChangeRequest.forwarder:type_name -> agent.v1.EmailForwarder
-	27, // 38: agent.v1.ChangeRequest.cron_job:type_name -> agent.v1.CronJob
-	22, // 39: agent.v1.ChangeRequest.database_user:type_name -> agent.v1.DatabaseUser
-	45, // 40: agent.v1.ListResourcesResponse.resources:type_name -> agent.v1.ResourceRef
-	6,  // 41: agent.v1.GetResourceResponse.tenant:type_name -> agent.v1.Tenant
-	10, // 42: agent.v1.GetResourceResponse.domain:type_name -> agent.v1.Domain
-	20, // 43: agent.v1.GetResourceResponse.database:type_name -> agent.v1.Database
-	23, // 44: agent.v1.GetResourceResponse.email:type_name -> agent.v1.EmailAccount
-	25, // 45: agent.v1.GetResourceResponse.subdomain:type_name -> agent.v1.Subdomain
-	26, // 46: agent.v1.GetResourceResponse.forwarder:type_name -> agent.v1.EmailForwarder
-	27, // 47: agent.v1.GetResourceResponse.cron_job:type_name -> agent.v1.CronJob
-	22, // 48: agent.v1.GetResourceResponse.database_user:type_name -> agent.v1.DatabaseUser
-	71, // 49: agent.v1.RuntimeDef.packages:type_name -> agent.v1.RuntimeDef.PackagesEntry
-	72, // 50: agent.v1.RuntimeDef.env:type_name -> agent.v1.RuntimeDef.EnvEntry
-	42, // 51: agent.v1.RuntimeDef.health_check:type_name -> agent.v1.RuntimeHealthCheck
-	40, // 52: agent.v1.SetRuntimesRequest.runtimes:type_name -> agent.v1.RuntimeDef
-	58, // 53: agent.v1.ListBackupSnapshotsResponse.snapshots:type_name -> agent.v1.BackupSnapshot
-	73, // 54: agent.v1.BackupSnapshot.time:type_name -> google.protobuf.Timestamp
-	61, // 55: agent.v1.BrowseBackupSnapshotResponse.entries:type_name -> agent.v1.BackupEntry
-	73, // 56: agent.v1.BackupEntry.mtime:type_name -> google.protobuf.Timestamp
-	3,  // 57: agent.v1.RestoreBackupPathsRequest.restore_kind:type_name -> agent.v1.RestoreKind
-	4,  // 58: agent.v1.RestoreBackupPathsRequest.mode:type_name -> agent.v1.RestoreMode
-	67, // 59: agent.v1.SetAppsRequest.apps:type_name -> agent.v1.AppManifest
-	41, // 60: agent.v1.RuntimeDef.PackagesEntry.value:type_name -> agent.v1.RuntimePackages
-	5,  // 61: agent.v1.ProvisioningService.SyncState:input_type -> agent.v1.DesiredState
-	32, // 62: agent.v1.ProvisioningService.ApplyChange:input_type -> agent.v1.ChangeRequest
-	5,  // 63: agent.v1.ProvisioningService.SyncStateStream:input_type -> agent.v1.DesiredState
-	34, // 64: agent.v1.ProvisioningService.ListResources:input_type -> agent.v1.ListResourcesRequest
-	36, // 65: agent.v1.ProvisioningService.GetResource:input_type -> agent.v1.GetResourceRequest
-	38, // 66: agent.v1.ProvisioningService.SetFleetConfig:input_type -> agent.v1.FleetConfigRequest
-	43, // 67: agent.v1.ProvisioningService.SetRuntimes:input_type -> agent.v1.SetRuntimesRequest
-	46, // 68: agent.v1.ProvisioningService.SetBackupConfig:input_type -> agent.v1.SetBackupConfigRequest
-	48, // 69: agent.v1.ProvisioningService.InitRepo:input_type -> agent.v1.InitRepoRequest
-	50, // 70: agent.v1.ProvisioningService.BackupTenant:input_type -> agent.v1.BackupTenantRequest
-	52, // 71: agent.v1.ProvisioningService.RestoreTenant:input_type -> agent.v1.RestoreTenantRequest
-	54, // 72: agent.v1.ProvisioningService.ForgetBackup:input_type -> agent.v1.ForgetBackupRequest
-	56, // 73: agent.v1.ProvisioningService.ListBackupSnapshots:input_type -> agent.v1.ListBackupSnapshotsRequest
-	59, // 74: agent.v1.ProvisioningService.BrowseBackupSnapshot:input_type -> agent.v1.BrowseBackupSnapshotRequest
-	62, // 75: agent.v1.ProvisioningService.RestoreBackupPaths:input_type -> agent.v1.RestoreBackupPathsRequest
-	64, // 76: agent.v1.ProvisioningService.StreamBackupArchive:input_type -> agent.v1.StreamBackupArchiveRequest
-	66, // 77: agent.v1.ProvisioningService.SetApps:input_type -> agent.v1.SetAppsRequest
-	30, // 78: agent.v1.ProvisioningService.SyncState:output_type -> agent.v1.SyncResult
-	33, // 79: agent.v1.ProvisioningService.ApplyChange:output_type -> agent.v1.ChangeResult
-	29, // 80: agent.v1.ProvisioningService.SyncStateStream:output_type -> agent.v1.ProvisioningEvent
-	35, // 81: agent.v1.ProvisioningService.ListResources:output_type -> agent.v1.ListResourcesResponse
-	37, // 82: agent.v1.ProvisioningService.GetResource:output_type -> agent.v1.GetResourceResponse
-	39, // 83: agent.v1.ProvisioningService.SetFleetConfig:output_type -> agent.v1.FleetConfigResult
-	44, // 84: agent.v1.ProvisioningService.SetRuntimes:output_type -> agent.v1.SetRuntimesResult
-	47, // 85: agent.v1.ProvisioningService.SetBackupConfig:output_type -> agent.v1.SetBackupConfigResult
-	49, // 86: agent.v1.ProvisioningService.InitRepo:output_type -> agent.v1.InitRepoResult
-	51, // 87: agent.v1.ProvisioningService.BackupTenant:output_type -> agent.v1.BackupTenantResult
-	53, // 88: agent.v1.ProvisioningService.RestoreTenant:output_type -> agent.v1.RestoreTenantResult
-	55, // 89: agent.v1.ProvisioningService.ForgetBackup:output_type -> agent.v1.ForgetBackupResult
-	57, // 90: agent.v1.ProvisioningService.ListBackupSnapshots:output_type -> agent.v1.ListBackupSnapshotsResponse
-	60, // 91: agent.v1.ProvisioningService.BrowseBackupSnapshot:output_type -> agent.v1.BrowseBackupSnapshotResponse
-	63, // 92: agent.v1.ProvisioningService.RestoreBackupPaths:output_type -> agent.v1.RestoreBackupPathsResponse
-	65, // 93: agent.v1.ProvisioningService.StreamBackupArchive:output_type -> agent.v1.BackupArchiveChunk
-	68, // 94: agent.v1.ProvisioningService.SetApps:output_type -> agent.v1.SetAppsResult
-	78, // [78:95] is the sub-list for method output_type
-	61, // [61:78] is the sub-list for method input_type
-	61, // [61:61] is the sub-list for extension type_name
-	61, // [61:61] is the sub-list for extension extendee
-	0,  // [0:61] is the sub-list for field type_name
+	69, // 22: agent.v1.Domain.static_site:type_name -> agent.v1.StaticSite
+	18, // 23: agent.v1.ProtectedDirectory.users:type_name -> agent.v1.ProtectedDirectoryUser
+	21, // 24: agent.v1.DatabaseUser.grants:type_name -> agent.v1.DatabaseGrant
+	24, // 25: agent.v1.EmailAccount.filters:type_name -> agent.v1.MailFilter
+	14, // 26: agent.v1.Subdomain.ssl:type_name -> agent.v1.SSLConfig
+	70, // 27: agent.v1.RuntimeConfig.env:type_name -> agent.v1.RuntimeConfig.EnvEntry
+	71, // 28: agent.v1.RuntimeConfig.settings:type_name -> agent.v1.RuntimeConfig.SettingsEntry
+	74, // 29: agent.v1.ProvisioningEvent.timestamp:type_name -> google.protobuf.Timestamp
+	31, // 30: agent.v1.SyncResult.results:type_name -> agent.v1.ProvisionerResult
+	74, // 31: agent.v1.SyncResult.timestamp:type_name -> google.protobuf.Timestamp
+	2,  // 32: agent.v1.ChangeRequest.type:type_name -> agent.v1.ChangeType
+	6,  // 33: agent.v1.ChangeRequest.tenant:type_name -> agent.v1.Tenant
+	10, // 34: agent.v1.ChangeRequest.domain:type_name -> agent.v1.Domain
+	20, // 35: agent.v1.ChangeRequest.database:type_name -> agent.v1.Database
+	23, // 36: agent.v1.ChangeRequest.email:type_name -> agent.v1.EmailAccount
+	25, // 37: agent.v1.ChangeRequest.subdomain:type_name -> agent.v1.Subdomain
+	26, // 38: agent.v1.ChangeRequest.forwarder:type_name -> agent.v1.EmailForwarder
+	27, // 39: agent.v1.ChangeRequest.cron_job:type_name -> agent.v1.CronJob
+	22, // 40: agent.v1.ChangeRequest.database_user:type_name -> agent.v1.DatabaseUser
+	45, // 41: agent.v1.ListResourcesResponse.resources:type_name -> agent.v1.ResourceRef
+	6,  // 42: agent.v1.GetResourceResponse.tenant:type_name -> agent.v1.Tenant
+	10, // 43: agent.v1.GetResourceResponse.domain:type_name -> agent.v1.Domain
+	20, // 44: agent.v1.GetResourceResponse.database:type_name -> agent.v1.Database
+	23, // 45: agent.v1.GetResourceResponse.email:type_name -> agent.v1.EmailAccount
+	25, // 46: agent.v1.GetResourceResponse.subdomain:type_name -> agent.v1.Subdomain
+	26, // 47: agent.v1.GetResourceResponse.forwarder:type_name -> agent.v1.EmailForwarder
+	27, // 48: agent.v1.GetResourceResponse.cron_job:type_name -> agent.v1.CronJob
+	22, // 49: agent.v1.GetResourceResponse.database_user:type_name -> agent.v1.DatabaseUser
+	72, // 50: agent.v1.RuntimeDef.packages:type_name -> agent.v1.RuntimeDef.PackagesEntry
+	73, // 51: agent.v1.RuntimeDef.env:type_name -> agent.v1.RuntimeDef.EnvEntry
+	42, // 52: agent.v1.RuntimeDef.health_check:type_name -> agent.v1.RuntimeHealthCheck
+	40, // 53: agent.v1.SetRuntimesRequest.runtimes:type_name -> agent.v1.RuntimeDef
+	58, // 54: agent.v1.ListBackupSnapshotsResponse.snapshots:type_name -> agent.v1.BackupSnapshot
+	74, // 55: agent.v1.BackupSnapshot.time:type_name -> google.protobuf.Timestamp
+	61, // 56: agent.v1.BrowseBackupSnapshotResponse.entries:type_name -> agent.v1.BackupEntry
+	74, // 57: agent.v1.BackupEntry.mtime:type_name -> google.protobuf.Timestamp
+	3,  // 58: agent.v1.RestoreBackupPathsRequest.restore_kind:type_name -> agent.v1.RestoreKind
+	4,  // 59: agent.v1.RestoreBackupPathsRequest.mode:type_name -> agent.v1.RestoreMode
+	67, // 60: agent.v1.SetAppsRequest.apps:type_name -> agent.v1.AppManifest
+	41, // 61: agent.v1.RuntimeDef.PackagesEntry.value:type_name -> agent.v1.RuntimePackages
+	5,  // 62: agent.v1.ProvisioningService.SyncState:input_type -> agent.v1.DesiredState
+	32, // 63: agent.v1.ProvisioningService.ApplyChange:input_type -> agent.v1.ChangeRequest
+	5,  // 64: agent.v1.ProvisioningService.SyncStateStream:input_type -> agent.v1.DesiredState
+	34, // 65: agent.v1.ProvisioningService.ListResources:input_type -> agent.v1.ListResourcesRequest
+	36, // 66: agent.v1.ProvisioningService.GetResource:input_type -> agent.v1.GetResourceRequest
+	38, // 67: agent.v1.ProvisioningService.SetFleetConfig:input_type -> agent.v1.FleetConfigRequest
+	43, // 68: agent.v1.ProvisioningService.SetRuntimes:input_type -> agent.v1.SetRuntimesRequest
+	46, // 69: agent.v1.ProvisioningService.SetBackupConfig:input_type -> agent.v1.SetBackupConfigRequest
+	48, // 70: agent.v1.ProvisioningService.InitRepo:input_type -> agent.v1.InitRepoRequest
+	50, // 71: agent.v1.ProvisioningService.BackupTenant:input_type -> agent.v1.BackupTenantRequest
+	52, // 72: agent.v1.ProvisioningService.RestoreTenant:input_type -> agent.v1.RestoreTenantRequest
+	54, // 73: agent.v1.ProvisioningService.ForgetBackup:input_type -> agent.v1.ForgetBackupRequest
+	56, // 74: agent.v1.ProvisioningService.ListBackupSnapshots:input_type -> agent.v1.ListBackupSnapshotsRequest
+	59, // 75: agent.v1.ProvisioningService.BrowseBackupSnapshot:input_type -> agent.v1.BrowseBackupSnapshotRequest
+	62, // 76: agent.v1.ProvisioningService.RestoreBackupPaths:input_type -> agent.v1.RestoreBackupPathsRequest
+	64, // 77: agent.v1.ProvisioningService.StreamBackupArchive:input_type -> agent.v1.StreamBackupArchiveRequest
+	66, // 78: agent.v1.ProvisioningService.SetApps:input_type -> agent.v1.SetAppsRequest
+	30, // 79: agent.v1.ProvisioningService.SyncState:output_type -> agent.v1.SyncResult
+	33, // 80: agent.v1.ProvisioningService.ApplyChange:output_type -> agent.v1.ChangeResult
+	29, // 81: agent.v1.ProvisioningService.SyncStateStream:output_type -> agent.v1.ProvisioningEvent
+	35, // 82: agent.v1.ProvisioningService.ListResources:output_type -> agent.v1.ListResourcesResponse
+	37, // 83: agent.v1.ProvisioningService.GetResource:output_type -> agent.v1.GetResourceResponse
+	39, // 84: agent.v1.ProvisioningService.SetFleetConfig:output_type -> agent.v1.FleetConfigResult
+	44, // 85: agent.v1.ProvisioningService.SetRuntimes:output_type -> agent.v1.SetRuntimesResult
+	47, // 86: agent.v1.ProvisioningService.SetBackupConfig:output_type -> agent.v1.SetBackupConfigResult
+	49, // 87: agent.v1.ProvisioningService.InitRepo:output_type -> agent.v1.InitRepoResult
+	51, // 88: agent.v1.ProvisioningService.BackupTenant:output_type -> agent.v1.BackupTenantResult
+	53, // 89: agent.v1.ProvisioningService.RestoreTenant:output_type -> agent.v1.RestoreTenantResult
+	55, // 90: agent.v1.ProvisioningService.ForgetBackup:output_type -> agent.v1.ForgetBackupResult
+	57, // 91: agent.v1.ProvisioningService.ListBackupSnapshots:output_type -> agent.v1.ListBackupSnapshotsResponse
+	60, // 92: agent.v1.ProvisioningService.BrowseBackupSnapshot:output_type -> agent.v1.BrowseBackupSnapshotResponse
+	63, // 93: agent.v1.ProvisioningService.RestoreBackupPaths:output_type -> agent.v1.RestoreBackupPathsResponse
+	65, // 94: agent.v1.ProvisioningService.StreamBackupArchive:output_type -> agent.v1.BackupArchiveChunk
+	68, // 95: agent.v1.ProvisioningService.SetApps:output_type -> agent.v1.SetAppsResult
+	79, // [79:96] is the sub-list for method output_type
+	62, // [62:79] is the sub-list for method input_type
+	62, // [62:62] is the sub-list for extension type_name
+	62, // [62:62] is the sub-list for extension extendee
+	0,  // [0:62] is the sub-list for field type_name
 }
 
 func init() { file_agent_v1_provisioning_proto_init() }
@@ -5886,7 +5973,7 @@ func file_agent_v1_provisioning_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_v1_provisioning_proto_rawDesc), len(file_agent_v1_provisioning_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   68,
+			NumMessages:   69,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

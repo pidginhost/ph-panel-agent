@@ -3,11 +3,13 @@ package nginx
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +21,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pidginhost/ph-panel-agent/internal/acme/solver"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
 )
 
@@ -383,13 +387,19 @@ type rawHTTPClient struct {
 
 func (c *rawHTTPClient) get(t *testing.T, host, target string) (*http.Response, string) {
 	t.Helper()
+	return c.getWith(t, host, target, "")
+}
+
+// getWith sends extra, header lines each ending in CRLF, with the request.
+func (c *rawHTTPClient) getWith(t *testing.T, host, target, extra string) (*http.Response, string) {
+	t.Helper()
 	if c.conn == nil {
 		conn, err := net.DialTimeout("tcp", c.address, 2*time.Second)
 		require.NoError(t, err)
 		c.conn, c.reader = conn, bufio.NewReader(conn)
 	}
 	require.NoError(t, c.conn.SetDeadline(time.Now().Add(5*time.Second)))
-	_, err := fmt.Fprintf(c.conn, "GET %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, host)
+	_, err := fmt.Fprintf(c.conn, "GET %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", target, host, extra)
 	require.NoError(t, err)
 	resp, err := http.ReadResponse(c.reader, nil)
 	require.NoError(t, err)
@@ -407,4 +417,381 @@ func (c *rawHTTPClient) close() {
 		c.conn.Close()
 		c.conn = nil
 	}
+}
+
+// TestStaticSiteWithLiveNginx serves the rendered static vhost: versions
+// owned by the tenant behind the current and previous links, nginx running
+// as another user in the tenant's group, as in production.
+func TestStaticSiteWithLiveNginx(t *testing.T) {
+	nginxBin := os.Getenv("PHPANEL_TEST_NGINX")
+	if nginxBin == "" {
+		t.Skip("set PHPANEL_TEST_NGINX to an nginx binary to test serving as Linux root")
+	}
+	require.Zero(t, os.Geteuid(), "root is needed to prepare tenant owners and drop worker privileges")
+	const alice, worker = 1001, 65534
+
+	root := t.TempDir()
+	require.NoError(t, os.Chmod(filepath.Dir(root), 0o755))
+	require.NoError(t, os.Chmod(root, 0o755))
+	home := filepath.Join(root, "home", "alice")
+	require.NoError(t, os.MkdirAll(filepath.Dir(home), 0o755))
+	require.NoError(t, os.Mkdir(home, 0o750))
+	require.NoError(t, os.Chown(home, alice, alice))
+
+	// Everything below the home is the tenant's, as the file worker writes it.
+	put := func(path, body string) {
+		t.Helper()
+		rel, err := filepath.Rel(home, filepath.Dir(path))
+		require.NoError(t, err)
+		dir := home
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			dir = filepath.Join(dir, part)
+			if err := os.Mkdir(dir, 0o755); err == nil {
+				require.NoError(t, os.Chown(dir, alice, alice))
+			} else {
+				require.ErrorIs(t, err, os.ErrExist)
+			}
+		}
+		require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+		require.NoError(t, os.Chown(path, alice, alice))
+	}
+	link := func(site, name, release string) {
+		t.Helper()
+		path := filepath.Join(home, "sites", site, name)
+		require.NoError(t, os.Symlink("releases/"+release, path))
+		require.NoError(t, os.Lchown(path, alice, alice))
+	}
+	pages := func(prefix string) map[string]string {
+		return map[string]string{
+			prefix + "about.html":      "about page",
+			prefix + "docs/index.html": "docs index",
+			prefix + "blog/a.png":      "png",
+			prefix + "x.php":           "<?php echo 'source';",
+			prefix + ".env":            "SECRET=1",
+		}
+	}
+	css := strings.Repeat("body { color: red; }\n", 100)
+	site := func(name string, extra map[string]string) {
+		t.Helper()
+		files := pages("")
+		for k, v := range pages("private/") {
+			files[k] = v
+		}
+		files["index.html"] = "index new"
+		files["assets/app-BBBBBBBB.js"] = "new app"
+		files["assets/style.css"] = css
+		files[".well-known/security.txt"] = "contact"
+		files[".well-known/acme-challenge/tok"] = "from the version"
+		for k, v := range extra {
+			files[k] = v
+		}
+		for rel, body := range files {
+			put(filepath.Join(home, "sites", name, "releases", "new", rel), body)
+		}
+		put(filepath.Join(home, "sites", name, "releases", "old", "index.html"), "index old")
+		put(filepath.Join(home, "sites", name, "releases", "old", "assets", "app-AAAAAAAA.js"), "old app")
+		link(name, "current", "new")
+		link(name, "previous", "old")
+	}
+	site("off.test", map[string]string{"404.html": "version 404"})
+	site("on.test", nil)
+	site("auth.test", nil)
+	site("pages.test", map[string]string{"nf.html": "rules 404", "404.html": "version 404"})
+	site("panel.test", map[string]string{"404.html": "version 404"})
+
+	staticDir := filepath.Join(root, "static")
+	require.NoError(t, os.Mkdir(staticDir, 0o755))
+	rules := map[string]string{
+		"off.test": `
+[[redirects]]
+from = "/go/*"
+to = "/about"
+
+[[headers]]
+for = "/*"
+values = { X-Site = "off" }
+
+[[headers]]
+for = "/docs/*"
+values = { X-Docs = "1" }
+`,
+		"on.test":    "spa = true\n",
+		"auth.test":  "spa = true\n",
+		"pages.test": "not_found = \"nf.html\"\n",
+		"panel.test": "",
+	}
+	for name, toml := range rules {
+		data, err := renderStaticRules(parsedRules(t, toml))
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(staticDir, name+".conf"), data, 0o644))
+	}
+
+	// Challenges are written by root into the agent's directory.
+	acmeBase := filepath.Join(root, "acme")
+	for domain, token := range map[string]string{"off.test": "tok", "parked.test": "ptok"} {
+		dir := filepath.Join(acmeBase, domain, ".well-known", "acme-challenge")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, token), []byte("agent "+domain), 0o644))
+	}
+
+	users := []provisioner.ProtectedDirectoryUserInfo{{Username: "ann", PasswordHash: "{PLAIN}secret"}}
+	panel404 := []provisioner.ErrorPageInfo{{StatusCode: 404, Content: "panel 404"}}
+	static := func(name, site string) provisioner.DomainInfo {
+		return provisioner.DomainInfo{
+			Name: name, DocumentRoot: provisioner.StaticDocumentRoot(site),
+			StaticSite: &provisioner.StaticSiteInfo{Site: site},
+		}
+	}
+	domains := []provisioner.DomainInfo{
+		static("off.test", "off.test"),
+		static("on.test", "on.test"),
+		static("auth.test", "auth.test"),
+		static("pages.test", "pages.test"),
+		static("panel.test", "panel.test"),
+		static("parked.test", "off.test"),
+	}
+	domains[2].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/private", Users: users}, {Path: "/assets", Users: users}}
+	domains[3].ErrorPages = panel404
+	domains[4].ErrorPages = panel404
+	tenant := &provisioner.TenantInfo{
+		Username: "alice", HomeDir: home, Domains: domains,
+		Runtime: provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"},
+	}
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close())
+	logDir := filepath.Join(root, "domlogs", "alice")
+	require.NoError(t, os.MkdirAll(logDir, 0o755))
+	require.NoError(t, os.Chown(logDir, worker, worker))
+	dirs := VHostDirs{
+		ConfigDir: filepath.Join(root, "conf"), SocketDir: filepath.Join(root, "run"), CertDir: filepath.Join(root, "certs"),
+		ModsecDir: DefaultModsecDir, DomlogsDir: filepath.Dir(logDir), StaticDir: staticDir,
+	}
+	var vhosts strings.Builder
+	for _, domain := range domains {
+		protected, err := planProtectedDirectories(dirs.ConfigDir, tenant, domain)
+		require.NoError(t, err)
+		for _, file := range protected {
+			require.NoError(t, os.MkdirAll(filepath.Dir(file.UserFile), 0o755))
+			require.NoError(t, os.WriteFile(file.UserFile, file.body, 0o644))
+		}
+		pageDir, planned, err := planErrorPages(dirs.ConfigDir, tenant, domain)
+		require.NoError(t, err)
+		for _, page := range planned {
+			require.NoError(t, os.MkdirAll(pageDir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(pageDir, page.FileName), page.body, 0o644))
+		}
+		vhost, err := RenderVHostWithDirs(tenant, domain, dirs)
+		require.NoError(t, err)
+		vhost = strings.ReplaceAll(vhost, "listen 80;", "listen "+address+";")
+		vhost = strings.ReplaceAll(vhost, solver.StaticWebrootBase, acmeBase)
+		// The vhost logs errors only; the uninitialized variable warning
+		// would not be written at that level.
+		vhost = strings.ReplaceAll(vhost, "-error.log;", "-error.log info;")
+		vhosts.WriteString(vhost)
+	}
+	// A control server proves the level writes the warning this test looks
+	// for: $ph_h1 is declared by a rules file and never set here.
+	controlLog := filepath.Join(logDir, "control-error.log")
+	fmt.Fprintf(&vhosts, `
+server {
+    listen %s;
+    server_name control.test;
+    error_log %s info;
+    location / {
+        return 200 "x${ph_h1}x";
+    }
+}
+`, address, controlLog)
+
+	conf := fmt.Sprintf(`daemon off;
+master_process off;
+pid %[1]s/nginx.pid;
+error_log stderr;
+events {}
+http {
+    include /etc/nginx/mime.types;
+    access_log off;
+    log_format phpanel_usage '$bytes_sent';
+    limit_req_zone $binary_remote_addr zone=tenant_alice:1m rate=100000r/s;
+    limit_conn_zone $binary_remote_addr zone=addr:1m;
+    client_body_temp_path %[1]s/client;
+    proxy_temp_path %[1]s/proxy;
+    fastcgi_temp_path %[1]s/fastcgi;
+    uwsgi_temp_path %[1]s/uwsgi;
+    scgi_temp_path %[1]s/scgi;
+%[2]s
+%[3]s
+}
+`, logDir, staticSitesHTTPConfig, vhosts.String())
+	confPath := filepath.Join(root, "nginx.conf")
+	require.NoError(t, os.WriteFile(confPath, []byte(conf), 0o644))
+	credential := &syscall.Credential{Uid: worker, Gid: worker, Groups: []uint32{alice}}
+
+	// As the worker, so the log files it opens stay writable for it.
+	test := exec.CommandContext(t.Context(), nginxBin, "-t", "-e", "stderr", "-p", logDir+"/", "-c", confPath)
+	test.SysProcAttr = &syscall.SysProcAttr{Credential: credential}
+	out, err := test.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	assert.NotContains(t, string(out), "[warn]", "the configuration loads without warnings")
+	version, err := exec.CommandContext(t.Context(), nginxBin, "-v").CombinedOutput()
+	require.NoError(t, err)
+	t.Logf("%s", strings.TrimSpace(string(version)))
+
+	output, err := os.Create(filepath.Join(root, "nginx-output.log"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, output.Close()) })
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	cmd := exec.CommandContext(ctx, nginxBin, "-e", "stderr", "-p", logDir+"/", "-c", confPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: credential}
+	cmd.Stdout, cmd.Stderr = output, output
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		cancel()
+		err := cmd.Wait()
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			assert.NoError(t, err)
+		}
+		if t.Failed() {
+			data, readErr := os.ReadFile(output.Name())
+			assert.NoError(t, readErr)
+			t.Logf("nginx output: %s", data)
+		}
+	})
+	require.Eventually(t, func() bool {
+		conn, dialErr := net.DialTimeout("tcp", address, 100*time.Millisecond)
+		if dialErr != nil {
+			return false
+		}
+		return conn.Close() == nil
+	}, 30*time.Second, 20*time.Millisecond, "nginx must start with the rendered vhosts")
+
+	client := &rawHTTPClient{address: address}
+	t.Cleanup(client.close)
+	auth := "Authorization: Basic " + base64.StdEncoding.EncodeToString([]byte("ann:secret")) + "\r\n"
+	const immutable = "public, max-age=31536000, immutable"
+	type want struct {
+		status   int
+		location string // the path the redirect names
+		body     string
+		headers  map[string]string // "" means absent
+	}
+	check := func(t *testing.T, host, target, extra string, w want) {
+		t.Helper()
+		resp, body := client.getWith(t, host, target, extra)
+		assert.Equal(t, w.status, resp.StatusCode, "%s%s: %s", host, target, body)
+		if w.location != "" {
+			location, err := url.Parse(resp.Header.Get("Location"))
+			require.NoError(t, err)
+			assert.Equal(t, w.location, location.RequestURI(), "%s%s", host, target)
+		}
+		if w.body != "" {
+			assert.Equal(t, w.body, body, "%s%s", host, target)
+		}
+		for name, value := range w.headers {
+			if value == "" {
+				assert.Empty(t, resp.Header.Values(name), "%s%s: %s", host, target, name)
+			} else {
+				assert.Equal(t, []string{value}, resp.Header.Values(name), "%s%s: %s", host, target, name)
+			}
+		}
+	}
+
+	// The table of the design, without and with client-side routing, then
+	// with routing inside protected directories, with credentials.
+	type row struct {
+		target   string
+		off, on  want
+		inside   string // the same request below a protected directory
+		insideOK want
+	}
+	notFound := want{status: 404}
+	for _, r := range []row{
+		{"/about", want{status: 200, body: "about page"}, want{status: 200, body: "about page"}, "/private/about", want{status: 200, body: "about page"}},
+		{"/docs", want{status: 301, location: "/docs/"}, want{status: 301, location: "/docs/"}, "/private/docs", want{status: 301, location: "/private/docs/"}},
+		{"/docs/", want{status: 200, body: "docs index"}, want{status: 200, body: "docs index"}, "/private/docs/", want{status: 200, body: "docs index"}},
+		{"/blog", want{status: 404, body: "version 404"}, want{status: 200, body: "index new"}, "/private/blog", want{status: 200, body: "index new"}},
+		{"/clients/12", want{status: 404, body: "version 404"}, want{status: 200, body: "index new"}, "/private/clients/12", want{status: 200, body: "index new"}},
+		{"/missing.js", notFound, notFound, "/private/missing.js", notFound},
+		{"/assets/app-AAAAAAAA.js", want{status: 200, body: "old app", headers: map[string]string{"Cache-Control": immutable}},
+			want{status: 200, body: "old app", headers: map[string]string{"Cache-Control": immutable}},
+			"/assets/app-AAAAAAAA.js", want{status: 200, body: "old app", headers: map[string]string{"Cache-Control": immutable}}},
+		{"/assets/app-BBBBBBBB.js", want{status: 200, body: "new app", headers: map[string]string{"Cache-Control": immutable}},
+			want{status: 200, body: "new app", headers: map[string]string{"Cache-Control": immutable}},
+			"/assets/app-BBBBBBBB.js", want{status: 200, body: "new app", headers: map[string]string{"Cache-Control": immutable}}},
+		{"/assets/app-CCCCCCCC.js", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}},
+			want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}},
+			"/assets/app-CCCCCCCC.js", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"/x.php", notFound, notFound, "/private/x.php", notFound},
+		{"/X.PHP", notFound, notFound, "/private/x.php/y", notFound},
+		{"/.env", notFound, notFound, "/private/.env", notFound},
+	} {
+		t.Run("off.test"+r.target, func(t *testing.T) { check(t, "off.test", r.target, "", r.off) })
+		t.Run("on.test"+r.target, func(t *testing.T) { check(t, "on.test", r.target, "", r.on) })
+		t.Run("auth.test"+r.inside+" with credentials", func(t *testing.T) { check(t, "auth.test", r.inside, auth, r.insideOK) })
+	}
+	for _, target := range []string{"/private/", "/private/about", "/private/blog", "/private/clients/12", "/private/missing.js", "/assets/app-AAAAAAAA.js", "/assets/app-CCCCCCCC.js", "/assets/style.css"} {
+		t.Run("auth.test"+target+" without credentials", func(t *testing.T) {
+			check(t, "auth.test", target, "", want{status: 401})
+		})
+	}
+	// Refused names answer 404 before authentication, whether or not the
+	// file exists, so the answer tells nothing.
+	for _, target := range []string{"/private/x.php", "/private/none.php", "/private/.env", "/private/.none"} {
+		t.Run("auth.test"+target+" without credentials", func(t *testing.T) {
+			check(t, "auth.test", target, "", want{status: 404})
+		})
+	}
+
+	for _, tc := range []struct {
+		host, target, extra string
+		want                want
+	}{
+		// The folder's final slash comes before authentication: rewrite
+		// directives run before access checks in nginx.
+		{"auth.test", "/private/docs", "", want{status: 301, location: "/private/docs/"}},
+		{"off.test", "/docs?x=1", "", want{status: 301, location: "/docs/?x=1"}},
+		{"off.test", "/about", "", want{status: 200, headers: map[string]string{"Cache-Control": "no-cache", "X-Site": "off", "X-Docs": ""}}},
+		// $ph_uri keeps the original path on the 404 page: the geo default
+		// does not stop the vhost's set.
+		{"off.test", "/docs/none", "", want{status: 404, body: "version 404", headers: map[string]string{"X-Site": "off", "X-Docs": "1"}}},
+		{"off.test", "/go/x", "", want{status: 301, location: "/about", headers: map[string]string{"X-Site": "off"}}},
+		{"off.test", "/.well-known/security.txt", "", want{status: 200, body: "contact"}},
+		{"off.test", "/.well-known/acme-challenge/tok", "", want{status: 200, body: "agent off.test"}},
+		{"off.test", "/.well-known/acme-challenge/none", "", want{status: 404, body: "version 404"}},
+		{"off.test", "/assets/style.css", "Accept-Encoding: gzip\r\n", want{status: 200, headers: map[string]string{"Content-Encoding": "gzip", "Vary": "Accept-Encoding"}}},
+		// A parked domain serves its target with the target's rules, and
+		// its own challenges.
+		{"parked.test", "/about", "", want{status: 200, body: "about page", headers: map[string]string{"X-Site": "off"}}},
+		{"parked.test", "/.well-known/acme-challenge/ptok", "", want{status: 200, body: "agent parked.test"}},
+		{"parked.test", "/.well-known/acme-challenge/tok", "", want{status: 404}},
+		// not_found wins over the panel's page, which wins over 404.html.
+		{"pages.test", "/none", "", want{status: 404, body: "rules 404"}},
+		{"panel.test", "/none", "", want{status: 404, body: "panel 404"}},
+		{"on.test", "/", "", want{status: 200, body: "index new"}},
+	} {
+		t.Run(tc.host+tc.target, func(t *testing.T) { check(t, tc.host, tc.target, tc.extra, tc.want) })
+	}
+
+	t.Run("no uninitialized variable warnings", func(t *testing.T) {
+		resp, body := client.get(t, "control.test", "/")
+		require.Equal(t, 200, resp.StatusCode)
+		require.Equal(t, "xx", body)
+		require.Eventually(t, func() bool {
+			data, err := os.ReadFile(controlLog)
+			return err == nil && strings.Contains(string(data), `using uninitialized "ph_h1" variable`)
+		}, 5*time.Second, 20*time.Millisecond, "the control server logs the warning at this level")
+		logs, err := filepath.Glob(filepath.Join(logDir, "*.test-error.log"))
+		require.NoError(t, err)
+		require.NotEmpty(t, logs)
+		for _, path := range append(logs, output.Name()) {
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), "uninitialized", path)
+		}
+	})
 }

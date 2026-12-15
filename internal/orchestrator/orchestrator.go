@@ -600,6 +600,13 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 		di.PHPVersion = d.GetPhpVersion()
 		di.WAFMode = d.GetWafMode()
 		di.SOAMName = d.GetSoaMname()
+		if site := d.GetStaticSite(); site != nil {
+			di.StaticSite = &provisioner.StaticSiteInfo{
+				SPAMode:   site.GetSpaMode(),
+				ReleaseID: site.GetReleaseId(),
+				Site:      site.GetSite(),
+			}
+		}
 		for _, rule := range d.DirectoryIndexRules {
 			di.DirectoryIndexRules = append(di.DirectoryIndexRules, provisioner.DirectoryIndexRuleInfo{
 				Path: rule.Path,

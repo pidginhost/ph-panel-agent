@@ -343,8 +343,11 @@ func TestEnsureSharedHTTPConfigWritesStaticSitesFile(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(root, "conf.d", "phpanel-static-sites.conf"))
 	require.NoError(t, err)
 	assert.Equal(t, staticSitesHTTPConfig, string(data))
+	// A node-wide uninitialized_variable_warn would fail nginx -t where
+	// nginx.conf sets it already, and hide other sites' warnings.
+	assert.NotContains(t, string(data), "uninitialized_variable_warn")
 	for _, want := range []string{
-		"uninitialized_variable_warn off;",
+		"geo $ph_uri {\n    default \"\";\n}",
 		`geo $ph_dollar {`,
 		`map "$status:$ph_hashed" $ph_cc_auto {`,
 		`map $ph_cc_file $ph_cc {`,

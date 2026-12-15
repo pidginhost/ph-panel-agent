@@ -1,0 +1,279 @@
+package nginx
+
+import (
+	"bufio"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+)
+
+func staticDomain(name, site string) provisioner.DomainInfo {
+	return provisioner.DomainInfo{
+		Name:         name,
+		DocumentRoot: provisioner.StaticDocumentRoot(site),
+		StaticSite:   &provisioner.StaticSiteInfo{SPAMode: "auto", ReleaseID: "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11", Site: site},
+	}
+}
+
+func staticDirs(t *testing.T) VHostDirs {
+	t.Helper()
+	root := t.TempDir()
+	return VHostDirs{
+		ConfigDir:  filepath.Join(root, "conf"),
+		SocketDir:  "/run/phpanel",
+		CertDir:    filepath.Join(root, "certs"),
+		ModsecDir:  "/etc/nginx/modsec/phpanel",
+		DomlogsDir: "/var/log/phpanel/domlogs",
+	}
+}
+
+func TestStaticVHost(t *testing.T) {
+	dirs := staticDirs(t)
+	static := staticDomain("static.example", "static.example")
+	php := provisioner.DomainInfo{Name: "php.example", DocumentRoot: "public_html"}
+	tenant := goldenTenant("php", "8.4", static, php)
+
+	vhost, err := RenderVHostWithDirs(tenant, static, dirs)
+	require.NoError(t, err)
+	assert.Contains(t, vhost, "root /home/alice/sites/static.example/current;\n")
+	assert.NotContains(t, vhost, "fastcgi_pass")
+	assert.NotContains(t, vhost, "index.php")
+	assert.NotContains(t, vhost, "proxy_pass")
+	assert.Contains(t, vhost, "    include /etc/phpanel/static/static.example.conf;\n",
+		"the rules file is included from the default directory")
+	assert.Contains(t, vhost, "location ^~ /.well-known/acme-challenge/ {\n        auth_basic off;\n        root /var/lib/phpanel/static-acme/static.example;\n    }",
+		"challenges are served from the agent-owned directory, not through current")
+	assert.Contains(t, vhost, "location @ph_previous {")
+	assert.Contains(t, vhost, "root /home/alice/sites/static.example/previous;")
+	assert.NotContains(t, vhost, "location @ph_fallback", "the rules file defines the fallback")
+	// $ph_uri and $ph_hashed are set before the include: its ACME break
+	// would skip anything after it.
+	include := strings.Index(vhost, "include /etc/phpanel/static/")
+	for _, before := range []string{"set $ph_uri $uri;", "set $ph_hashed 1;", "add_header Cache-Control $ph_cc always;", "gzip_vary on;"} {
+		at := strings.Index(vhost, before)
+		require.NotEqual(t, -1, at, before)
+		assert.Less(t, at, include, before)
+	}
+
+	dirs.StaticDir = "/srv/static-rules"
+	vhost, err = RenderVHostWithDirs(tenant, static, dirs)
+	require.NoError(t, err)
+	assert.Contains(t, vhost, "    include /srv/static-rules/static.example.conf;\n")
+
+	alone := goldenTenant("php", "8.4", php)
+	want, err := RenderVHostWithDirs(alone, php, dirs)
+	require.NoError(t, err)
+	got, err := RenderVHostWithDirs(tenant, php, dirs)
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "a static domain changes nothing for its neighbour")
+	assert.Contains(t, got, "fastcgi_pass")
+}
+
+// TestStaticVHostGolden records the static vhost in full, in HTTP and TLS
+// form, with every site control.
+func TestStaticVHostGolden(t *testing.T) {
+	SetLegacyHTTP2(t, false)
+	dirs := staticDirs(t)
+	root := filepath.Dir(dirs.ConfigDir)
+	domain := goldenDomains()["controls"]
+	domain.Name = "static.example"
+	domain.DocumentRoot = provisioner.StaticDocumentRoot("static.example")
+	domain.StaticSite = &provisioner.StaticSiteInfo{SPAMode: "on", Site: "static.example"}
+	writeGoldenCert(t, dirs.CertDir, domain.Name)
+	rendered := map[string]string{}
+	for _, tls := range []bool{false, true} {
+		domain.SSLEnabled = tls
+		vhost, err := RenderVHostWithDirs(goldenTenant("php", "8.4", domain), domain, dirs)
+		require.NoError(t, err)
+		name := "controls-http.conf"
+		if tls {
+			name = "controls-tls.conf"
+		}
+		rendered[name] = strings.ReplaceAll(vhost, root, "/@tmp")
+	}
+	dir := filepath.Join("testdata", "static-vhosts")
+	if *updateGolden {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		for name, vhost := range rendered {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(vhost), 0o644))
+		}
+	}
+	for name, vhost := range rendered {
+		want, err := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, err, name)
+		assert.Equal(t, string(want), vhost, name)
+	}
+}
+
+// staticHandlerProblems lists what would bypass the static handlers: a
+// try_files that does not end in one of them, PHP, or a location that
+// stops inheriting the server's add_header or error_page lines.
+func staticHandlerProblems(vhost string) []string {
+	var problems []string
+	var blocks []string
+	scanner := bufio.NewScanner(strings.NewReader(vhost))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		inLocation := ""
+		for _, b := range blocks {
+			if strings.HasPrefix(b, "location ") {
+				inLocation = b
+			}
+		}
+		switch {
+		case strings.HasSuffix(line, "{"):
+			blocks = append(blocks, line)
+		case line == "}":
+			if len(blocks) > 0 {
+				blocks = blocks[:len(blocks)-1]
+			}
+		case strings.Contains(line, "index.php"), strings.Contains(line, "fastcgi"), strings.Contains(line, "proxy_pass"):
+			problems = append(problems, "backend: "+line)
+		case strings.HasPrefix(line, "try_files "):
+			if inLocation == "location @ph_previous {" {
+				if line != "try_files $uri =404;" {
+					problems = append(problems, "previous: "+line)
+				}
+				continue
+			}
+			if !strings.HasSuffix(line, " @ph_fallback;") && !strings.HasSuffix(line, " @ph_previous;") {
+				problems = append(problems, inLocation+" "+line)
+			}
+		case strings.HasPrefix(line, "add_header "), strings.HasPrefix(line, "error_page "):
+			if inLocation != "" {
+				problems = append(problems, inLocation+" "+line)
+			}
+		}
+	}
+	return problems
+}
+
+func TestStaticVHostWithEverySiteControl(t *testing.T) {
+	controls := goldenDomains()["controls"]
+	root := goldenDomains()["root"]
+	cases := map[string]func(*provisioner.DomainInfo){
+		"protected directory": func(d *provisioner.DomainInfo) { d.ProtectedDirs = controls.ProtectedDirs },
+		"root protection":     func(d *provisioner.DomainInfo) { d.ProtectedDirs = root.ProtectedDirs },
+		"ip rule":             func(d *provisioner.DomainInfo) { d.IPAccessRules = controls.IPAccessRules },
+		"hotlink":             func(d *provisioner.DomainInfo) { d.HotlinkProtection = controls.HotlinkProtection },
+		"panel redirect":      func(d *provisioner.DomainInfo) { d.Redirects = controls.Redirects },
+		"root redirect":       func(d *provisioner.DomainInfo) { d.Redirects = root.Redirects },
+		"listing":             func(d *provisioner.DomainInfo) { d.DirectoryIndexMode = "enabled" },
+		"listing rule": func(d *provisioner.DomainInfo) {
+			d.DirectoryIndexRules = controls.DirectoryIndexRules
+		},
+		"error page": func(d *provisioner.DomainInfo) { d.ErrorPages = controls.ErrorPages },
+		"waf":        func(d *provisioner.DomainInfo) { d.WAFMode = "on" },
+		"all": func(d *provisioner.DomainInfo) {
+			name, docRoot, static := d.Name, d.DocumentRoot, d.StaticSite
+			*d = controls
+			d.Name, d.DocumentRoot, d.StaticSite = name, docRoot, static
+		},
+	}
+	for name, apply := range cases {
+		for _, tls := range []bool{false, true} {
+			t.Run(name+map[bool]string{false: " http", true: " tls"}[tls], func(t *testing.T) {
+				dirs := staticDirs(t)
+				domain := staticDomain("static.example", "static.example")
+				apply(&domain)
+				domain.SSLEnabled = tls
+				if tls {
+					writeGoldenCert(t, dirs.CertDir, domain.Name)
+				}
+				for _, runtime := range []string{"php", "node", "static"} {
+					vhost, err := RenderVHostWithDirs(goldenTenant(runtime, "8.4", domain), domain, dirs)
+					require.NoError(t, err)
+					assert.Empty(t, staticHandlerProblems(vhost), "%s:\n%s", runtime, vhost)
+					assert.Equal(t, 1, strings.Count(vhost, "include /etc/phpanel/static/static.example.conf;"))
+					assert.Equal(t, tls, strings.Contains(vhost, "listen 443"))
+				}
+			})
+		}
+	}
+}
+
+func TestStaticVHostListing(t *testing.T) {
+	dirs := staticDirs(t)
+	domain := staticDomain("static.example", "static.example")
+	domain.DirectoryIndexRules = []provisioner.DirectoryIndexRuleInfo{{Path: "/files", Mode: "enabled"}, {Path: "/quiet", Mode: "disabled"}}
+	vhost, err := RenderVHostWithDirs(goldenTenant("php", "8.4", domain), domain, dirs)
+	require.NoError(t, err)
+	assert.Contains(t, vhost, "location /files/ {\n        autoindex on;\n        try_files $uri $uri.html $uri/ @ph_fallback;\n    }")
+	assert.Contains(t, vhost, "location /quiet/ {\n        autoindex off;\n        try_files $uri $uri.html $uri/index.html @ph_fallback;\n    }")
+	assert.Contains(t, vhost, "location / {\n        try_files $uri $uri.html $uri/index.html @ph_fallback;\n    }")
+
+	domain.DirectoryIndexMode = "enabled"
+	vhost, err = RenderVHostWithDirs(goldenTenant("php", "8.4", domain), domain, dirs)
+	require.NoError(t, err)
+	assert.Contains(t, vhost, "location / {\n        try_files $uri $uri.html $uri/ @ph_fallback;\n    }")
+}
+
+// TestStaticVHostErrorPageOrder: nginx uses the first error_page of a
+// status, so the rules file's not_found comes first, then the panel's
+// page, then 404.html of the version.
+func TestStaticVHostErrorPageOrder(t *testing.T) {
+	dirs := staticDirs(t)
+	domain := staticDomain("static.example", "static.example")
+	domain.ErrorPages = []provisioner.ErrorPageInfo{{StatusCode: 404, Content: "<p>missing</p>"}}
+	vhost, err := RenderVHostWithDirs(goldenTenant("php", "8.4", domain), domain, dirs)
+	require.NoError(t, err)
+	include := strings.Index(vhost, "include /etc/phpanel/static/static.example.conf;")
+	panel := strings.Index(vhost, "error_page 404 /__phpanel_errors/404.html;")
+	version := strings.Index(vhost, "error_page 404 /404.html;")
+	require.True(t, include >= 0 && panel >= 0 && version >= 0, vhost)
+	assert.Less(t, include, panel)
+	assert.Less(t, panel, version)
+}
+
+func TestStaticVHostRefusesOtherDocumentRoot(t *testing.T) {
+	dirs := staticDirs(t)
+	for name, domain := range map[string]provisioner.DomainInfo{
+		"default root":    {Name: "static.example", StaticSite: &provisioner.StaticSiteInfo{Site: "static.example"}},
+		"public_html":     {Name: "static.example", DocumentRoot: "public_html", StaticSite: &provisioner.StaticSiteInfo{Site: "static.example"}},
+		"other site":      {Name: "static.example", DocumentRoot: "sites/other.example/current", StaticSite: &provisioner.StaticSiteInfo{Site: "static.example"}},
+		"version folder":  {Name: "static.example", DocumentRoot: "sites/static.example/releases/x", StaticSite: &provisioner.StaticSiteInfo{Site: "static.example"}},
+		"empty site":      {Name: "static.example", DocumentRoot: "sites//current", StaticSite: &provisioner.StaticSiteInfo{}},
+		"traversal":       {Name: "static.example", DocumentRoot: "sites/../current", StaticSite: &provisioner.StaticSiteInfo{Site: ".."}},
+		"nested site":     {Name: "static.example", DocumentRoot: "sites/a/b/current", StaticSite: &provisioner.StaticSiteInfo{Site: "a/b"}},
+		"trailing dot":    {Name: "static.example", DocumentRoot: "sites/static.example./current", StaticSite: &provisioner.StaticSiteInfo{Site: "static.example."}},
+		"dotted name":     {Name: "static.example.", DocumentRoot: "sites/static.example/current", StaticSite: &provisioner.StaticSiteInfo{Site: "static.example"}},
+		"underscore":      {Name: "static.example", DocumentRoot: "sites/a_b/current", StaticSite: &provisioner.StaticSiteInfo{Site: "a_b"}},
+		"nginx syntax":    {Name: "static.example", DocumentRoot: "sites/a;b/current", StaticSite: &provisioner.StaticSiteInfo{Site: "a;b"}},
+		"too long a name": {Name: "static.example", DocumentRoot: "sites/" + strings.Repeat("a.", 125) + "ab/current", StaticSite: &provisioner.StaticSiteInfo{Site: strings.Repeat("a.", 125) + "ab"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tenant := goldenTenant("php", "8.4", domain)
+			_, err := RenderVHostWithDirs(tenant, domain, dirs)
+			require.Error(t, err)
+			require.Error(t, ValidateVHostInputs(tenant, domain), "SSL preflight refuses it too")
+		})
+	}
+
+	absolute := staticDomain("static.example", "static.example")
+	absolute.DocumentRoot = "/home/alice/sites/static.example/current"
+	_, err := RenderVHostWithDirs(goldenTenant("php", "8.4", absolute), absolute, dirs)
+	require.NoError(t, err, "the same directory written as an absolute path")
+}
+
+func TestParkedDomainSharesRules(t *testing.T) {
+	dirs := staticDirs(t)
+	target := staticDomain("static.example", "static.example")
+	parked := staticDomain("parked.example", "static.example")
+	tenant := goldenTenant("php", "8.4", target, parked)
+
+	vhost, err := RenderVHostWithDirs(tenant, parked, dirs)
+	require.NoError(t, err)
+	assert.Contains(t, vhost, "server_name parked.example;")
+	assert.Contains(t, vhost, "root /home/alice/sites/static.example/current;\n")
+	assert.Contains(t, vhost, "include /etc/phpanel/static/static.example.conf;")
+	assert.NotContains(t, vhost, "parked.example.conf")
+	assert.Contains(t, vhost, "root /home/alice/sites/static.example/previous;")
+	assert.Contains(t, vhost, "root /var/lib/phpanel/static-acme/parked.example;")
+	assert.NotContains(t, vhost, "static-acme/static.example")
+}

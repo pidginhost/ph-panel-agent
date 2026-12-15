@@ -333,12 +333,13 @@ func renderGeneratedFile(templateName string, tenant *provisioner.TenantInfo, ct
 // phpPoolDocRoot picks the pool's chdir/doc_root: the first domain (in
 // input order) served by this pool with a non-empty DocumentRoot, else
 // the tenant's default docroot. In single-pool mode "served by this
-// pool" is every domain — the historical behavior.
+// pool" is every domain — the historical behavior. A static site is served
+// by no pool, and its root changes with every version, so it is skipped.
 // The root lands in the pool's chdir and doc_root lines, so an unsafe one
 // fails the render.
 func phpPoolDocRoot(tenant *provisioner.TenantInfo, pool poolParams) (string, error) {
 	for _, domain := range tenant.Domains {
-		if domain.DocumentRoot == "" {
+		if domain.DocumentRoot == "" || domain.StaticSite != nil {
 			continue
 		}
 		if pool.Effective != "" {

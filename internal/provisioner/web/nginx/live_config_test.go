@@ -108,7 +108,7 @@ func TestRenderedSiteControlsPassLiveNginx(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tenant, domlogsDir := liveTenant(t, "alice")
 			tenant.Domains = []provisioner.DomainInfo{tt.domain}
-			vhost, err := renderVHostFull(tenant, tt.domain, "/run/phpanel", t.TempDir(), DefaultModsecDir, domlogsDir, nil, nil, "")
+			vhost, err := renderVHostFull(tenant, tt.domain, "/run/phpanel", t.TempDir(), DefaultModsecDir, domlogsDir, "", nil, nil, "")
 			require.NoError(t, err)
 			require.NoError(t, liveNginxCheck(t, []*provisioner.TenantInfo{tenant}, vhost))
 		})

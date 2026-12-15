@@ -532,6 +532,35 @@ func TestOrchestratorMapsDomainWAFMode(t *testing.T) {
 	assert.Empty(t, webProv.tenants[0].Domains[2].WAFMode)
 }
 
+func TestOrchestratorMapsStaticSite(t *testing.T) {
+	webProv := &recordingProvisioner{name: "web"}
+	reg := provisioner.NewRegistry()
+	reg.Register(webProv)
+	orch := orchestrator.New(reg, "/home", false, true, false)
+
+	_, err := orch.Sync(context.Background(), nil, &agentv1.DesiredState{
+		Tenants: []*agentv1.Tenant{{
+			Id:       "t1",
+			Username: "alice",
+			Status:   "active",
+			Domains: []*agentv1.Domain{
+				{Name: "static.com", DocumentRoot: "sites/static.com/current", StaticSite: &agentv1.StaticSite{
+					SpaMode: "on", ReleaseId: "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11", Site: "static.com",
+				}},
+				{Name: "php.com"},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, webProv.tenants, 1)
+	require.Len(t, webProv.tenants[0].Domains, 2)
+
+	assert.Equal(t, &provisioner.StaticSiteInfo{
+		SPAMode: "on", ReleaseID: "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11", Site: "static.com",
+	}, webProv.tenants[0].Domains[0].StaticSite)
+	assert.Nil(t, webProv.tenants[0].Domains[1].StaticSite)
+}
+
 func TestToTenantInfoMapsSOAMName(t *testing.T) {
 	dnsProv := &recordingProvisioner{name: "dns"}
 	reg := provisioner.NewRegistry()

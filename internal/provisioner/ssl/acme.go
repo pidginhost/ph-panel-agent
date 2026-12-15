@@ -813,13 +813,23 @@ func (h *ACMEHelper) withCertMutation(fn func() error) error {
 	return fn()
 }
 
+// staticWebroot is replaced by tests, which cannot write the agent's tree.
+var staticWebroot = solver.StaticWebroot
+
 // webroots maps each domain to the webroot its HTTP-01 challenge is served
 // from: the document root resolved inside the tenant home, anchored at that
-// home.
+// home, or for a static site the agent-owned directory its vhost serves
+// challenges from.
 func webroots(homeDir string, domains []provisioner.DomainInfo) (map[string]solver.Webroot, error) {
 	roots := make(map[string]solver.Webroot, len(domains))
 	for _, d := range domains {
-		root, err := solver.TenantWebroot(homeDir, d.DocumentRoot)
+		var root solver.Webroot
+		var err error
+		if d.StaticSite != nil {
+			root, err = staticWebroot(d.Name)
+		} else {
+			root, err = solver.TenantWebroot(homeDir, d.DocumentRoot)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("ACME webroot for %s: %w", d.Name, err)
 		}

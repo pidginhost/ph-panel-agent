@@ -17,13 +17,16 @@ const staticSitesHTTPFile = "phpanel-static-sites.conf"
 // rules files reuse the same names on every domain instead of adding a map
 // per domain.
 //
-// $ph_hashed and $ph_cc_file are declared here so the file loads on a node
-// without static sites; a static vhost and its rules file set them. A static
-// vhost tests $ph_uri before it sets it, hence the warning off.
+// $ph_uri, $ph_hashed and $ph_cc_file are declared here so the file loads on
+// a node without static sites; a static vhost and its rules file set them.
+// The default also keeps nginx from warning when a static vhost tests $ph_uri
+// before it sets it; a set still overrides it.
 // A content-hashed name is cached for a year only when it was found:
 // immutable on a 404 during a deploy would keep the error for a year.
 const staticSitesHTTPConfig = `# Managed by phpanel-agent. Included in nginx http {} context.
-uninitialized_variable_warn off;
+geo $ph_uri {
+    default "";
+}
 geo $ph_dollar {
     default "$";
 }
