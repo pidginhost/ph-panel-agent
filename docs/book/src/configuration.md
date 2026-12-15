@@ -453,6 +453,14 @@ must be different directories: each area's periodic sweep removes every slot
 directory it did not open itself, so the agent refuses to start with one
 directory for both.
 
+An upload below `static_staging_root` is at most 512 MiB and is removed when its
+deploy finishes or two hours after its last use. An upload that does not fit on
+the disk, with the node's reserve kept free, is refused. Uploads are not kept
+across an agent restart. Both areas are swept every 15 minutes. A sweep that
+fails is logged as `staging sweep failed` with the directory in `root`. Earlier
+releases logged `migration staging sweep failed`; adjust any log alert that
+matches the old text.
+
 `socket_dir` is the root of the tenant runtime sockets. Host bootstrap keeps it
 root-owned `0755`; each tenant's sockets live in a tenant-owned `0750`
 subdirectory named after the tenant, which is the only socket location mounted

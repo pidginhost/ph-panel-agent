@@ -34,13 +34,17 @@ currently serve, as stable lowercase tokens:
 |---|---|
 | `waf` | The web provisioner is nginx and host bootstrap has converged the ModSecurity tree, so per-domain WAF modes other than `off` will provision. |
 | `dns_cluster_v1` | The Knot DNS provisioner is configured, so the agent serves `ApplyDNSCluster`. It does not mean the node is ready for clustering; see [DNS cluster identity](#dns-cluster-identity). |
+| `static_sites_v1` | The node serves static sites and `SiteService`: the web provisioner is nginx 1.21.1 or newer on the Debian family. |
 | `runtime-<name>-<version>` | The runtime version supports this platform and its selected binary is executable, or the definition needs no process. Names are lowercased and version dots become underscores: `runtime-php-8_5`, `runtime-python-3_14`. |
 
 Capabilities are host state, not configuration, so they ride the heartbeat
 rather than enrollment: bootstrap installing packages, an operator removing
 the ModSecurity tree, or a distro that has no connector packages all change
 the answer without the agent restarting. Each token is re-probed on every
-beat with a cheap read-only check.
+beat with a cheap read-only check. `static_sites_v1` is the exception: the agent
+reads the nginx version once, when it starts. Restart the agent after an nginx
+upgrade that brings a node to 1.21.1 or newer. An nginx version that cannot be
+read counts as too old.
 
 Runtime tokens use the current loaded definitions, including versions the
 panel pushed with `SetRuntimes`. As in provisioning, the first definition for

@@ -174,6 +174,61 @@ Generates and manages nginx virtual host configurations:
 - **Fail-closed provision**: a failure to create the tenant log dir, to resolve the tenant group for it, or to add the web-server user to the tenant group fails the provision before any vhost is written; these failure modes previously produced a "successfully" provisioned tenant that served only 502/404.
 - **Upgrading from home-dir logs**: the first reconcile after the upgrade rewrites every vhost, reloads nginx, and replaces the logrotate policy, so nothing points nginx at `<home>/logs` afterwards. Files nginx wrote there before are left in place: the tenant owns that directory and nginx no longer opens anything in it. Visitor statistics, log tails, and error counts start from the new files; the month's bandwidth total carries over.
 
+### Static sites
+
+A domain with `static_site` set serves the live release of a static site,
+whatever the account's runtime. The releases come from
+[`SiteService`](grpc-services.md#siteservice) and live in the account's home:
+
+```text
+<home>/sites/<domain>/
+  releases/<release id>/    the published files
+  current                   link to the live release
+  previous                  link to the one before it
+```
+
+The node needs nginx 1.21.1 or newer on the Debian family. Older releases let
+control characters through in a requested address, which a redirect could send
+back. RHEL is not supported: the SELinux relabel refuses a document root behind a
+link. Subdomains cannot be static sites yet.
+
+- **Serving**: a page is found by its exact name, by its name plus `.html`, or as
+  a folder with an `index.html`. Names starting with a dot, other than
+  `.well-known`, and PHP files answer `404`. A missing script, style, image or
+  font is a `404`, never a page in its place. When its name holds a content hash,
+  nginx looks in the previous release as well, so a page loaded just before a
+  deploy still gets its files.
+- **Rules file**: the redirects, headers and client-side routing of the live
+  release are rendered to `/etc/phpanel/static/<domain>.conf`, which the vhost
+  includes. `<domain>.accepted` beside it is a copy of the rules nginx last
+  accepted. Both belong to the agent; do not edit them. A missing rules file is put
+  back before every `nginx -t` the agent runs.
+- **A release with bad rules does not go live**: its rules are checked with
+  `nginx -t` first. A refusal keeps the previous release and its rules.
+- **Reloads**: a release whose rules are the same as those in force goes live
+  without a reload. Changed rules need one. Sites that change together share it,
+  and groups of changes are at least five seconds apart.
+- **When new rules apply**: the new files are served at once, the new rules once
+  nginx has reloaded and started its new workers. That is normally well under a
+  second, but `Deploy` and `Activate` can return just before it. If the file
+  worker and the reload both hang until their timeouts, new files can be served
+  with the old rules for up to 85 seconds, and for up to a minute more while a
+  failed change is undone.
+- **Header paths**: an exact `for = "/page"` covers only that address, not
+  `/page.html`, `/page/` or `/page/index.html`. `for = "/page/*"` covers `/page`
+  and everything below it. Header names may hold only letters, digits and `-`, so
+  a name such as `X_Foo` is refused.
+- **Versions kept**: the live release and the five most recent others, the
+  previous one always among them. Older ones are removed after a deploy and once
+  an hour.
+- **Upgrade**: static sites share `conf.d/phpanel-static-sites.conf`. The first
+  web pass after the upgrade installs it on every nginx node, also without static
+  sites, and reloads nginx once.
+
+A host certificate or MTA-STS change also runs `nginx -t` before its reload. A
+node whose nginx config is invalid for another reason reports that error there,
+and nginx keeps its running config.
+
 On **suspend**: replaces the vhost with a suspension page (suspension vhosts write no per-tenant logs). On **deprovision**: removes the vhost, validates and reloads, then removes the tenant logrotate policy and domlogs directory without following symlinks.
 
 Error-page reconciliation also repairs an unexpected directory, symlink or FIFO at a managed page filename without following links or replacing unrelated current pages.

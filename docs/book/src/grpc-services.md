@@ -272,20 +272,99 @@ invalid ref forms.
 
 ### SiteService
 
-Stores, activates and removes the releases of static sites. A customer mistake
-is returned as a `SiteError` with gRPC status OK; everything worth a retry is a
-gRPC error. The contract is defined; the agent does not serve it yet.
+Stores, activates and removes the releases of static sites. A customer mistake,
+such as a damaged archive, is returned as a `SiteError` with gRPC status OK. Any
+other failure is a gRPC error. Offer static sites only on nodes that report the
+[`static_sites_v1`](control-channel.md#node-capabilities) capability. For how
+the sites are served, see [Static sites](provisioners.md#static-sites).
 
 | RPC | Type | Description |
 |-----|------|-------------|
 | `UploadArchive` | Client streaming | Receives an archive; an empty `staging_id` starts a slot, otherwise the upload continues at `offset` |
-| `GetUploadStatus` | Unary | Reports how many bytes a slot holds |
+| `GetUploadStatus` | Unary | Reports how many bytes a slot holds; `found=false` when the slot is gone |
 | `Deploy` | Unary | Unpacks an uploaded archive (checked against its SHA-256) into a release and makes it live |
 | `GetSite` | Unary | Returns the live release, whether the vhost is loaded, and the settings in force |
 | `ListReleases` | Unary | Lists the releases kept for a domain |
 | `Activate` | Unary | Makes an existing release live |
 | `DeleteRelease` | Unary | Removes a release that is not live |
 | `RemoveSite` | Unary | Removes every release of the site |
+
+**Upload.** An archive is a `.zip` or a `.tar.gz` of at most 512 MiB. Set
+`max_bytes` in the first message to the real size of the archive. Without it the
+node reserves room for 512 MiB and can refuse a small archive on a nearly full
+disk. Keep each message below gRPC's default limit of 4 MiB. After a cut
+connection, ask `GetUploadStatus` for the size and continue at that `offset`. A
+slot lives for two hours after its last use and does not survive an agent
+restart.
+
+**Deploy.** The order is: upload, `Deploy`, then set `static_site` on the domain
+in the desired state. The release then exists before nginx serves the domain.
+`release_id` is a lower-case UUID that the caller picks. `sha256` is checked
+against the whole upload. `max_extracted_bytes` and `max_entries` can only lower
+the node's limits of 2 GiB and 50,000 entries. Make the deploys of one site one
+after the other.
+
+**Archive limits.** Two limits differ between the formats:
+
+- A `.zip` whose list of files is larger than 16 MiB is refused, whatever its
+  number of entries. A `.tar.gz` has no such list.
+- In a `.tar.gz`, files that the deploy leaves out still count against the limit
+  on the extracted size, because the stream has to be read through them. In a
+  `.zip` they do not count.
+
+**Reading a site.** `GetSite` returns the live release and the settings in
+force, with `spa_source` naming who chose client-side routing: `file`, `panel`
+or `auto`. `vhost_loaded` is true once nginx was reloaded with the domain's
+current vhost. `warning` says why the rules of the live release are not in
+force. It can quote the customer's file.
+
+**Removing a site.** Take the static site off the domain first and let that
+change apply. While nginx may still serve the site, `RemoveSite` answers
+`FAILED_PRECONDITION`.
+
+Responses without an `error` field (`GetSite`, `ListReleases`, `RemoveSite`)
+report a customer mistake as `FAILED_PRECONDITION` with the same message.
+
+`SiteError` codes are final: the same call gives the same answer until the
+customer changes something. `message` is written for the customer and `line` is
+the line of `pidgin.toml`, or 0.
+
+| Code | Meaning |
+|------|---------|
+| `bad_archive` | The archive is damaged, of another format, or holds a name or link that is not allowed |
+| `checksum_mismatch` | The upload does not have the announced SHA-256 |
+| `missing_index` | The published folder has no `index.html` |
+| `limit_exceeded` | Too many entries, too large once extracted, or the list of files of a `.zip` is too large |
+| `quota_exceeded` | The account's disk quota is full |
+| `config_invalid` | A mistake in `pidgin.toml` |
+| `rules_rejected` | nginx refused the redirects or headers of `pidgin.toml` |
+| `release_missing` | The release does not exist |
+| `release_live` | The release is live, so it cannot be deleted |
+| `upload_lost` | The upload expired or went with an agent restart; upload again |
+| `path_conflict` | Something else is in the way of the site's folder, or another account has a static site for the domain |
+
+gRPC errors:
+
+| Status | Meaning | Repeat the same call? |
+|--------|---------|-----------------------|
+| `INVALID_ARGUMENT` | Malformed release id or checksum, no tenant id, no data, or an `offset` past the end of what the slot holds | No |
+| `NOT_FOUND` | Unknown account, domain or upload slot | No |
+| `PERMISSION_DENIED` | The upload belongs to another account | No |
+| `OUT_OF_RANGE` | The archive is larger than `max_bytes` or 512 MiB | No |
+| `FAILED_PRECONDITION` | The account is suspended, the domain is served from another domain's site, the site is still served, or the upload slot is in use by another call | Once the cause is gone |
+| `FAILED_PRECONDITION` from `UploadArchive` for an expired slot | The slot is over | No; start a new upload |
+| `ABORTED` | A later activation of the same site took its place; this release did not go live | No |
+| `RESOURCE_EXHAUSTED` | The node has no room for the upload | Later, or with the real `max_bytes` |
+| `UNAVAILABLE` | Another call is at work on the site, a removal needs more time, or the connection was cut | Yes; a cut upload continues at its offset |
+| `INTERNAL` | A failure on the node; the agent's log has the reason | Yes |
+| `CANCELLED`, `DEADLINE_EXCEEDED` | The caller gave up | Yes |
+
+`Deploy` can be repeated with the same `release_id`. A call that was cut off goes
+on from what is already done. For two hours a finished one returns the same
+answer again and changes nothing, so a new attempt after a `SiteError` needs a
+new `release_id`. A repeated deploy does not put its release over a later one:
+it succeeds with `release.live = false`. Read that field instead of assuming
+that success means live.
 
 ### DNSService
 

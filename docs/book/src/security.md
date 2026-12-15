@@ -259,6 +259,55 @@ are resolved in their original order, so `link/../file` climbs from the
 resolved link target and trailing directory components cannot name a file.
 Atomic replacement also closes its temporary descriptor if a callback panics.
 
+### Static site releases
+
+A static site is served from files the tenant owns, with rules the tenant wrote.
+Who may write where:
+
+| Path | Written by | Owner and mode |
+|---|---|---|
+| `<home>/sites/<domain>/` and its releases | The file worker, as the tenant | Tenant; folders `0755`, files `0644` |
+| `static_staging_root`, for uploads | The agent | Agent, `0700` |
+| `/etc/phpanel/static/`, the rules nginx includes | The agent | Agent |
+| `/var/lib/phpanel/static-acme/`, for certificate challenges | The agent | Agent; readable by nginx |
+
+The archive is untrusted. The agent receives it and checks its SHA-256 as root,
+but never unpacks it. The file worker does that after dropping to the tenant's
+UID and GID, so the kernel applies the tenant's quota and permissions. It gets
+the upload as an open file and never learns its path. Names that are absolute,
+climb out of the archive or hold control characters are refused, and so are links
+that lead out of it. The sizes an archive claims are not trusted; what is written
+is counted.
+
+The tenant can change its releases and their links over SFTP at any time. nginx
+therefore serves them under the same
+[symbolic link check](#symbolic-links-in-document-roots) as any other site, and
+the agent checks a release's settings again each time it renders them.
+
+**Text from `pidgin.toml` in the nginx config.** Redirects and headers end up in a
+config that nginx's root master reads, so no text is copied into it unescaped:
+
+- The file is parsed first. Unknown settings, control characters and headers the
+  server sets itself, such as `Content-Length` or `Set-Cookie`, are refused.
+- Header names may hold only letters, digits and `-`. Header values are printable
+  ASCII.
+- Values and redirect targets are written as quoted strings. Quotes and
+  backslashes are escaped, and `$` is written through a variable that holds a
+  plain `$`, so no text can end the string, add a directive or read an nginx
+  variable.
+- In the patterns that match an address, every byte that is not a letter, digit
+  or one of `-_~/` is escaped. A customer cannot supply a regular expression.
+- The part of an address that `:splat` carries over is copied as the client sent
+  it, still percent-encoded, so it cannot hold a line break. Leading slashes and
+  backslashes are dropped, so a redirect to `/:splat` cannot lead to another host.
+- The result must pass `nginx -t` before it is used.
+
+Known limitation: folder names below a password-protected path can be guessed.
+nginx answers the redirect that adds the final slash to a folder with an
+`index.html` before it asks for the password. An address without such a folder
+asks for the password, so the two differ. The site's own redirects are answered
+before the password as well. The files themselves stay protected.
+
 ### Root writes into tenant homes
 
 Several agent operations run as root and write inside a tenant home. The
@@ -669,7 +718,8 @@ Known limitation: RHEL web support is capability-gated (phase 2), and this
 check is strict. A tenant that serves its site through a link, even one it
 owns (for example `current -> releases/42`), must point the document root at
 the real directory on RHEL, or the web pass fails there. Debian-family hosts
-do not relabel and are not affected.
+do not relabel and are not affected. Static sites are always served through such
+a link, so they are not supported on RHEL.
 
 ### DAV file store
 
