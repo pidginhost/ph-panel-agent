@@ -84,11 +84,20 @@ type staticState struct {
 	// scanned is set once the vhosts on disk were read for the rules they
 	// include; from then on every write keeps domains up to date.
 	scanned bool
-	// recovered is set once the rules an earlier process left unchecked
-	// were replaced.
-	recovered bool
+	// listed is set once the rules files an earlier process left were
+	// noted in unproven. unproven are the sites whose rules file may hold
+	// rules nginx has not accepted, until they are replaced or accepted.
+	listed   bool
+	unproven map[string]bool
+	// uncopied are accepted rules files whose copy could not be written
+	// yet.
+	uncopied map[string][]byte
+	// trials counts the rules files on trial in an open change.
+	trials int
 
-	now         func() time.Time
+	now func() time.Time
+	// writeFile installs the rules files and their copies.
+	writeFile   func(path string, content []byte, mode fs.FileMode) (bool, error)
 	readTimeout time.Duration
 	passBudget  time.Duration
 }
@@ -96,7 +105,8 @@ type staticState struct {
 func newStaticState() staticState {
 	return staticState{
 		sites: map[string]*staticSite{}, domains: map[string]*staticVHost{}, inflight: map[string]int{},
-		now: time.Now, readTimeout: staticReadTimeout, passBudget: staticPassBudget,
+		unproven: map[string]bool{}, uncopied: map[string][]byte{},
+		now: time.Now, writeFile: provisioner.WriteFileIfChanged, readTimeout: staticReadTimeout, passBudget: staticPassBudget,
 	}
 }
 
@@ -496,7 +506,7 @@ func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, 
 	if err != nil {
 		return false, false, err
 	}
-	if present && owner == tenant && st.inForce.content == nil {
+	if present && owner == tenant && st.inForce.content == nil && p.staticRulesProven(site) {
 		st.warning = problem + staticKeptRules
 		return false, false, nil
 	}
@@ -687,8 +697,9 @@ func (p *Provisioner) removeUnusedStaticRules(change *ConfigChange, tenant strin
 		if err != nil {
 			return fmt.Errorf("remove static rules of %s: %w", site, err)
 		}
+		// nginx does not read the copy: one that stays does no harm.
 		if _, err := change.Remove(p.acceptedRulesPath(site)); err != nil {
-			return fmt.Errorf("remove accepted static rules of %s: %w", site, err)
+			slog.Warn("static site rules: removing the copy of the accepted ones failed", "site", site, "error", err)
 		}
 		if removed {
 			p.markReloadPending(true)

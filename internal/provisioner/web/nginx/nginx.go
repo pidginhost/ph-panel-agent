@@ -226,7 +226,7 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 	// A pass that stops before its check leaves the vhosts it wrote, but no
 	// rules nginx has not accepted.
 	defer func() {
-		if err := change.withdrawTrials(); err != nil {
+		if err := change.abandon(); err != nil {
 			retErr = errors.Join(retErr, err)
 		}
 		if pass == nil {

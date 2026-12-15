@@ -456,6 +456,34 @@ func TestTLSRewriteAfterAKilledAgent(t *testing.T) {
 	})
 }
 
+// TestTLSRewriteWhileAnotherRecoveryFails proves the recovery of another
+// site, which fails at every check, lets neither the web pass nor the TLS
+// rewrite record rules nginx refuses: after a restart the TLS rewrite still
+// finds only accepted ones.
+func TestTLSRewriteWhileAnotherRecoveryFails(t *testing.T) {
+	forEachStaticStart(t, func(t *testing.T, s *staticTLS, start func(), redirect bool) {
+		ctx := context.Background()
+		start()
+		require.NoError(t, os.MkdirAll(s.staticDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(s.staticDir, "other.example.conf"), []byte("# Account: bob\n"), 0o644))
+		require.NoError(t, os.Mkdir(filepath.Join(s.staticDir, "other.example.accepted"), 0o755))
+		s.restart()
+		for range 2 {
+			s.rewriteTLS()
+			_, err := s.tls.Provision(ctx, s.tenant)
+			require.NoError(t, err)
+			s.pass(t)
+			s.assertRulesAccepted(redirect)
+			assert.Contains(t, s.web.StaticStatus("site.example").Warning, "nginx refused the rules of the live version")
+			s.rewriteTLS()
+			_, err = s.tls.Provision(ctx, s.tenant)
+			require.NoError(t, err)
+			s.assertRulesAccepted(redirect)
+			s.restart()
+		}
+	})
+}
+
 // rewriteTLS makes the next SSL pass write the TLS vhost again: a new
 // custom certificate, or a new ACME issuance.
 func (s *staticTLS) rewriteTLS() {

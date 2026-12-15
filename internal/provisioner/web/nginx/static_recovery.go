@@ -190,7 +190,7 @@ func (r *staticRecovery) retry(ctx context.Context, site string, st *staticSite)
 	change, pendingBefore := p.newChange(), p.reloadPending
 	changed, rendered, err := p.writeSiteRules(change, r.tenant, site, st, true)
 	if err != nil {
-		return false, errors.Join(err, change.withdrawTrials())
+		return false, errors.Join(err, change.abandon())
 	}
 	if !changed {
 		if rendered {

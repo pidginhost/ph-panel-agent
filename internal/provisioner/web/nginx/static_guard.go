@@ -36,9 +36,17 @@ func (p *Provisioner) GuardStaticRules() func() {
 
 // ValidateNode runs nginx -t over the node's config once every guarded
 // static vhost's rules file is in place, and none is one a killed agent
-// left unchecked. The caller holds LockConfigMutation.
+// left unchecked. The caller holds LockConfigMutation and has no change
+// open; a ConfigChange checks itself.
 func ValidateNode(ctx context.Context, plat platform.Platform) error {
-	restoreStaticRules()
+	recoverGuardedRules()
+	return checkNode(ctx, plat)
+}
+
+// checkNode is ValidateNode inside a change: it puts missing rules files
+// back but replaces none.
+func checkNode(ctx context.Context, plat platform.Platform) error {
+	restoreGuardedRules()
 	return plat.ValidateServiceConfig(ctx, "nginx")
 }
 
@@ -46,7 +54,8 @@ func ValidateNode(ctx context.Context, plat platform.Platform) error {
 // static vhosts on disk are what nginx serves. The caller holds
 // LockConfigMutation.
 func ReloadNode(ctx context.Context, plat platform.Platform) error {
-	restoreStaticRules()
+	recoverGuardedRules()
+	restoreGuardedRules()
 	if err := plat.ServiceReload(ctx, "nginx"); err != nil {
 		return err
 	}
@@ -56,9 +65,14 @@ func ReloadNode(ctx context.Context, plat platform.Platform) error {
 	return nil
 }
 
-func restoreStaticRules() {
+func recoverGuardedRules() {
 	for p := range guardedStatic {
 		p.recoverStaticRules()
+	}
+}
+
+func restoreGuardedRules() {
+	for p := range guardedStatic {
 		p.restoreIncludedRules()
 	}
 }

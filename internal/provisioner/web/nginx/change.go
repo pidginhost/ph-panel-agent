@@ -26,12 +26,18 @@ type ConfigChange struct {
 
 type changeStep struct {
 	undo, redo func() error
-	// accepted is set for a file on trial only, see recordTrial.
-	accepted func()
+	// accept and end are set for a file on trial only, see recordTrial.
+	accept func() error
+	end    func()
 }
 
-// NewConfigChange starts recording one locked mutation.
-func NewConfigChange() *ConfigChange { return &ConfigChange{} }
+// NewConfigChange starts recording one locked mutation; the caller holds
+// LockConfigMutation. Static rules a killed agent left unchecked are
+// replaced now, before the change writes anything: its own check must not.
+func NewConfigChange() *ConfigChange {
+	recoverGuardedRules()
+	return &ConfigChange{}
+}
 
 // Record adds a mutation the caller made itself. undo restores the state
 // before it and redo applies it again.
@@ -42,14 +48,14 @@ func (c *ConfigChange) Record(undo, redo func() error) {
 }
 
 // recordTrial adds a file that may stay on disk only once nginx -t passed
-// with it in place. accepted runs then; undo restores the state before the
-// file, and withdraw replaces it with content known to be good. After a
-// failed check the file never comes back, where other files do: withdraw is
-// its redo, and runs as well when the check could not tell.
-func (c *ConfigChange) recordTrial(undo, withdraw func() error, accepted func()) {
-	if c != nil {
-		c.steps = append(c.steps, changeStep{undo: undo, redo: withdraw, accepted: accepted})
-	}
+// with it in place. accept runs then, and fails when the file is not what
+// is on disk; undo restores the state before the file, and withdraw
+// replaces it with content known to be good. After a failed check the file
+// never comes back, where other files do: withdraw is its redo, and runs as
+// well when the check could not tell. end runs once, last, however the
+// change ends.
+func (c *ConfigChange) recordTrial(undo, withdraw, accept func() error, end func()) {
+	c.steps = append(c.steps, changeStep{undo: undo, redo: withdraw, accept: accept, end: end})
 }
 
 // Unvalidated reports whether the change holds files nginx -t has not
@@ -103,29 +109,36 @@ func (c *ConfigChange) Remove(path string) (bool, error) {
 // independent fixes to several broken vhosts each land, where reverting
 // every one of them would keep the node invalid forever. An execution failure
 // cannot establish whether either config is invalid. Files on trial stay
-// only when the first check passed.
+// only when the first check passed. The change ends here in every case.
 func (c *ConfigChange) Validate(ctx context.Context, plat platform.Platform) error {
-	if plat == nil {
-		c.accept()
+	if !c.Unvalidated() {
+		if plat == nil {
+			return nil
+		}
+		if err := ValidateNode(ctx, plat); err != nil {
+			return fmt.Errorf("validate nginx config: %w", err)
+		}
 		return nil
 	}
-	err := ValidateNode(ctx, plat)
+	defer c.reset()
+	var err error
+	if plat != nil {
+		err = checkNode(ctx, plat)
+	}
 	if err == nil {
-		c.accept()
+		if err := c.accept(); err != nil {
+			return errors.Join(err, c.withdrawTrials())
+		}
 		return nil
 	}
 	err = fmt.Errorf("validate nginx config: %w", err)
-	if !c.Unvalidated() {
-		return err
-	}
 	if !errors.Is(err, platform.ErrServiceConfigRejected) {
 		return errors.Join(err, c.withdrawTrials())
 	}
-	defer c.reset()
 	if undoErr := c.apply(true); undoErr != nil {
 		return errors.Join(err, fmt.Errorf("restore previous nginx config: %w", undoErr), c.withdrawTrials())
 	}
-	recheckErr := ValidateNode(ctx, plat)
+	recheckErr := checkNode(ctx, plat)
 	if recheckErr == nil || !errors.Is(recheckErr, platform.ErrServiceConfigRejected) {
 		if recheckErr != nil {
 			err = errors.Join(err, fmt.Errorf("recheck previous nginx config: %w", recheckErr))
@@ -138,39 +151,42 @@ func (c *ConfigChange) Validate(ctx context.Context, plat platform.Platform) err
 	return errors.Join(err, fmt.Errorf("previous nginx config also fails validation: %w", recheckErr))
 }
 
-// accept ends the change once nginx -t passed with it in place.
-func (c *ConfigChange) accept() {
-	if c == nil {
-		return
-	}
-	for _, step := range c.steps {
-		if step.accepted != nil {
-			step.accepted()
-		}
-	}
-	c.reset()
-}
-
-// withdrawTrials replaces the files on trial and leaves the others. A
-// caller that gives a change up before Validate runs it; repeating it is
-// harmless.
-func (c *ConfigChange) withdrawTrials() error {
-	if c == nil {
-		return nil
-	}
+// accept keeps the files on trial, once nginx -t passed with them in place.
+func (c *ConfigChange) accept() error {
 	var errs []error
 	for _, step := range c.steps {
-		if step.accepted != nil {
+		if step.accept != nil {
+			errs = append(errs, step.accept())
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// withdrawTrials replaces the files on trial and leaves the others.
+func (c *ConfigChange) withdrawTrials() error {
+	var errs []error
+	for _, step := range c.steps {
+		if step.accept != nil {
 			errs = append(errs, step.redo())
 		}
 	}
 	return errors.Join(errs...)
 }
 
+// abandon ends a change its caller gives up before Validate: what it wrote
+// stays, except the files on trial. After Validate it does nothing.
+func (c *ConfigChange) abandon() error {
+	defer c.reset()
+	return c.withdrawTrials()
+}
+
 func (c *ConfigChange) reset() {
-	if c != nil {
-		c.steps = nil
+	for _, step := range c.steps {
+		if step.end != nil {
+			step.end()
+		}
 	}
+	c.steps = nil
 }
 
 // apply runs every undo in reverse order, or every redo in order, and keeps

@@ -1,10 +1,12 @@
 package nginx
 
 import (
+	"io/fs"
 	"sort"
 	"testing"
 	"time"
 
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
 )
 
@@ -64,4 +66,17 @@ func StaticSiteRecords(p *Provisioner) []string {
 	}
 	sort.Strings(sites)
 	return sites
+}
+
+// WrapStaticWrites runs before ahead of each write of a rules file or its
+// copy, and fails the write with its error.
+func WrapStaticWrites(p *Provisioner, before func(path string) error) {
+	unlock := LockConfigMutation()
+	defer unlock()
+	p.static.writeFile = func(path string, content []byte, mode fs.FileMode) (bool, error) {
+		if err := before(path); err != nil {
+			return false, err
+		}
+		return provisioner.WriteFileIfChanged(path, content, mode)
+	}
 }
