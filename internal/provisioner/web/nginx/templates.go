@@ -414,8 +414,13 @@ server {
 {{- if .IsStaticSite }}
 
 {{ .LocationIndent }}# A missing script, style, image or font is a 404, never a page in its
-{{ .LocationIndent }}# place, unless its hashed name is still in the previous version.
+{{ .LocationIndent }}# place, unless its hashed name is still in the previous version. So is a
+{{ .LocationIndent }}# hashed name of any other extension: a page in its place would be cached
+{{ .LocationIndent }}# for a year.
 {{ .LocationIndent }}location ~* \.(?:{{ staticAssetExtensions }})$ {
+{{ .LocationIndent }}    try_files $uri @ph_previous;
+{{ .LocationIndent }}}
+{{ .LocationIndent }}location ~ "{{ staticBroadHash }}" {
 {{ .LocationIndent }}    try_files $uri @ph_previous;
 {{ .LocationIndent }}}
 {{- end }}{{end}}{{define "staticServer"}}
@@ -492,20 +497,22 @@ const staticAssetExtensions = "js|mjs|css|map|json|wasm|" +
 	"aac|flac|m4a|mov|mp3|mp4|oga|ogg|ogv|wav|webm"
 
 // The content-hashed names of a static site, matched against the decoded
-// path. Broad: the framework build folders, or a name in assets/ ending in
-// -<8 characters>.<extension>. Strict, cached for a year: the same, but in
+// path. Broad: a file below the framework build folders, or a name in assets/
+// ending in -<8 characters>.<extension>. Strict, cached for a year: the same, but in
 // assets/ the eight characters hold an upper-case letter after the first
 // and a character that is not one, which a word such as -settings or
 // -Settings does not.
 const (
-	staticBroadHash  = `^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/|assets/(?:[^/]*/)*[^/]*-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)`
-	staticStrictHash = `^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/|assets/(?:[^/]*/)*[^/]*-(?=[A-Za-z0-9_-]{1,7}[A-Z])(?=[A-Za-z0-9_-]{0,7}[a-z0-9_-])[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)`
+	staticBroadHash  = `^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/.*[^/]\z|assets/(?:[^/]*/)*[^/]*-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)`
+	staticStrictHash = `^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/.*[^/]\z|assets/(?:[^/]*/)*[^/]*-(?=[A-Za-z0-9_-]{1,7}[A-Z])(?=[A-Za-z0-9_-]{0,7}[a-z0-9_-])[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)`
 )
 
 var (
 	staticAssetPath = regexp.MustCompile(`(?i)\.(?:` + staticAssetExtensions + `)$`)
 	staticPHPPath   = regexp.MustCompile(`(?i)\.php(?:$|/)`)
 	staticDotPath   = regexp.MustCompile(`/\.`)
+	// Every strict name is a broad one too.
+	staticHashedPath = regexp.MustCompile(staticBroadHash)
 )
 
 // staticExactHandler is what a static site does for an exact location,
@@ -522,7 +529,7 @@ func staticExactHandler(path string, hotlink *hotlinkData, dirTry string) string
 	switch {
 	case hidden || staticPHPPath.MatchString(path):
 		return "return 404;"
-	case staticAssetPath.MatchString(path) || hotlinkExtension(path, hotlink):
+	case staticAssetPath.MatchString(path) || staticHashedPath.MatchString(path) || hotlinkExtension(path, hotlink):
 		return "try_files $uri @ph_previous;"
 	default:
 		return "try_files $uri $ph_html " + dirTry + " @ph_fallback;"

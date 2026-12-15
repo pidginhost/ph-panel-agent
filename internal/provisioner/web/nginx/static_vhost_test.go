@@ -210,6 +210,36 @@ func TestStaticVHostWithEverySiteControl(t *testing.T) {
 	}
 }
 
+// TestStaticExactHandler: nginx matches an exact location before the regex
+// ones, so it must answer as they would.
+func TestStaticExactHandler(t *testing.T) {
+	const (
+		page = "try_files $uri $ph_html $uri/index.html @ph_fallback;"
+		file = "try_files $uri @ph_previous;"
+	)
+	for path, want := range map[string]string{
+		"/private":                          page,
+		"/manual.pdf":                       page,
+		"/assets":                           page,
+		"/assets/manual.pdf":                page,
+		"/_astro":                           page,
+		"/_astro/":                          page,
+		"/_next/data/abc/x.txt":             page,
+		"/app.js":                           file,
+		"/_astro/model.Aa1Bb2Cc.glb":        file,
+		"/_next/static/abc/x.txt":           file,
+		"/_nuxt/LICENSES":                   file,
+		"/_app/immutable/x.bin":             file,
+		"/assets/doc-Aa1Bb2Cc.pdf":          file,
+		"/assets/docs/site-settings.pdf":    file,
+		"/_astro/.env":                      "return 404;",
+		"/_astro/x.php":                     "return 404;",
+		"/.well-known/assets/x-Aa1Bb2Cc.md": page,
+	} {
+		assert.Equal(t, want, staticExactHandler(path, nil, "$uri/index.html"), path)
+	}
+}
+
 func TestStaticVHostListing(t *testing.T) {
 	dirs := staticDirs(t)
 	domain := staticDomain("static.example", "static.example")

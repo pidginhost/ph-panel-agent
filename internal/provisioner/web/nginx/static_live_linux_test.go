@@ -516,6 +516,11 @@ func TestStaticSiteWithLiveNginx(t *testing.T) {
 			"assets/page-ABCDEFGH.js":  "old page-ABCDEFGH",
 			"_astro/page.js":           "old astro",
 			"assets/style-ab12cd34.js": "old lower",
+			// No extension of a script, style, image or font.
+			"_astro/model.Aa1Bb2Cc.glb": "old model",
+			"_next/static/abc/x.txt":    "old text",
+			"assets/doc-Aa1Bb2Cc.pdf":   "old document",
+			"assets/key-Aa1Bb2Cc.bin":   "old key",
 		} {
 			put(filepath.Join(home, "sites", name, "releases", "old", rel), body)
 		}
@@ -529,7 +534,7 @@ func TestStaticSiteWithLiveNginx(t *testing.T) {
 	site("panel.test", map[string]string{"404.html": "version 404"})
 	site("bare.test", map[string]string{"index.html": ""})
 	site("barespa.test", map[string]string{"index.html": ""})
-	site("list.test", map[string]string{"index.html": ""})
+	site("list.test", map[string]string{"index.html": "", "_astro/list/a.js": "listed"})
 
 	staticDir := filepath.Join(root, "static")
 	require.NoError(t, os.Mkdir(staticDir, 0o755))
@@ -591,6 +596,7 @@ values = { X-Docs = "1" }
 	domains[6].DirectoryIndexRules = []provisioner.DirectoryIndexRuleInfo{{Path: "/bare", Mode: "enabled"}}
 	domains[8].DirectoryIndexMode = "enabled"
 	domains[0].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/private", Users: users}}
+	domains[1].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/assets/key-Aa1Bb2Cc.bin", Users: users}, {Path: "/assets/key-Zz1Bb2Cc.bin", Users: users}}
 	domains[2].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/private", Users: users}, {Path: "/assets", Users: users}}
 	domains[3].ErrorPages = panel404
 	domains[4].ErrorPages = panel404
@@ -870,6 +876,30 @@ http {
 		{"on.test", "/assets/index-ZzK3f9aQ.js", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
 		{"off.test", "/_astro/none.js", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
 		{"panel.test", "/none", "", want{status: 404, body: "panel 404"}},
+		// A hashed name is a file whatever its extension: never the router's
+		// page, which would be cached for a year in its place.
+		{"off.test", "/_astro/model.Aa1Bb2Cc.glb", "", want{status: 200, body: "old model", headers: map[string]string{"Cache-Control": immutable}}},
+		{"on.test", "/_astro/model.Aa1Bb2Cc.glb", "", want{status: 200, body: "old model", headers: map[string]string{"Cache-Control": immutable}}},
+		{"off.test", "/_next/static/abc/x.txt", "", want{status: 200, body: "old text", headers: map[string]string{"Cache-Control": immutable}}},
+		{"on.test", "/_next/static/abc/x.txt", "", want{status: 200, body: "old text", headers: map[string]string{"Cache-Control": immutable}}},
+		{"off.test", "/assets/doc-Aa1Bb2Cc.pdf", "", want{status: 200, body: "old document", headers: map[string]string{"Cache-Control": immutable}}},
+		{"on.test", "/assets/doc-Aa1Bb2Cc.pdf", "", want{status: 200, body: "old document", headers: map[string]string{"Cache-Control": immutable}}},
+		{"auth.test", "/assets/doc-Aa1Bb2Cc.pdf", auth, want{status: 200, body: "old document", headers: map[string]string{"Cache-Control": immutable}}},
+		{"auth.test", "/assets/doc-Aa1Bb2Cc.pdf", "", want{status: 401, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"off.test", "/_astro/model.Zz1Bb2Cc.glb", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"on.test", "/_astro/model.Zz1Bb2Cc.glb", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"off.test", "/_next/static/abc/z.txt", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"on.test", "/_next/static/abc/z.txt", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"off.test", "/assets/doc-Zz1Bb2Cc.pdf", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"on.test", "/assets/doc-Zz1Bb2Cc.pdf", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"auth.test", "/assets/doc-Zz1Bb2Cc.pdf", auth, want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		// The same in an exact location, which a protected path makes.
+		{"on.test", "/assets/key-Aa1Bb2Cc.bin", auth, want{status: 200, body: "old key", headers: map[string]string{"Cache-Control": immutable}}},
+		{"on.test", "/assets/key-Zz1Bb2Cc.bin", auth, want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		// An address ending in / names no file: a folder of the build is
+		// routed and listed like any other, and never kept for a year.
+		{"on.test", "/_astro/none/", "", want{status: 200, body: "index new", headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"list.test", "/_astro/list/", "", want{status: 200, contains: "Index of /_astro/list/", headers: map[string]string{"Cache-Control": "no-cache"}}},
 	} {
 		t.Run(tc.host+tc.target, func(t *testing.T) { check(t, tc.host, tc.target, tc.extra, tc.want) })
 	}

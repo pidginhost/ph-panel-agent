@@ -195,9 +195,12 @@ link. Subdomains cannot be static sites yet.
 - **Serving**: a page is found by its exact name, by its name plus `.html`, or as
   a folder with an `index.html`. Names starting with a dot, other than
   `.well-known`, and PHP files answer `404`. A missing script, style, image or
-  font is a `404`, never a page in its place. When its name holds a content hash,
-  nginx looks in the previous release as well, so a page loaded just before a
-  deploy still gets its files.
+  font is a `404`, never a page in its place, and so is any other file whose name
+  holds a content hash. For such a name nginx looks in the previous release
+  first, so a page loaded just before a deploy still gets its files. Every file
+  below `_astro/`, `_next/static/`, `_nuxt/` and `_app/immutable/` counts as
+  one, and below `assets/` a name that ends in `-` and eight characters before
+  its extension.
 - **Rules file**: the redirects, headers and client-side routing of the live
   release are rendered to `/etc/phpanel/static/<domain>.conf`, which the vhost
   includes. `<domain>.accepted` beside it is a copy of the rules nginx last
