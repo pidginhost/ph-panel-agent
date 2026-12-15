@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"slices"
@@ -113,7 +114,7 @@ func Extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 	if home == nil || archive == nil {
 		return nil, errors.New("extract needs a home and an archive")
 	}
-	if err := checkSite(domain, releaseID); err != nil {
+	if err := CheckSite(domain, releaseID); err != nil {
 		return nil, err
 	}
 	lim = lim.bounded()
@@ -136,10 +137,10 @@ func Extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 	return p.write(home, releasesDir, releaseID, now)
 }
 
-// checkSite refuses names that are not a domain and a release id. They come
+// CheckSite refuses names that are not a domain and a release id. They come
 // from the panel, not from the customer, so a bad one is a failure.
-func checkSite(domain, releaseID string) error {
-	if !validDomain(domain) {
+func CheckSite(domain, releaseID string) error {
+	if !ValidDomain(domain) {
 		return fmt.Errorf("site %q is not a domain name", domain)
 	}
 	if !ValidReleaseID(releaseID) {
@@ -148,7 +149,9 @@ func checkSite(domain, releaseID string) error {
 	return nil
 }
 
-func validDomain(name string) bool {
+// ValidDomain reports whether name is a domain name of ASCII letters,
+// digits and hyphens, in lower or upper case.
+func ValidDomain(name string) bool {
 	if name == "" || len(name) > 253 {
 		return false
 	}
@@ -335,7 +338,12 @@ func newPlan(src source, members []member, lim Limits) (*plan, error) {
 		case kindLink:
 			p.links = append(p.links, i)
 		case kindFile:
-			declared += m.size
+			// Sizes come from the archive: saturate rather than wrap.
+			if m.size > math.MaxUint64-declared {
+				declared = math.MaxUint64
+			} else {
+				declared += m.size
+			}
 		}
 		for d := path.Dir(rel); d != "."; d = path.Dir(d) {
 			dirs[d] = true

@@ -272,3 +272,69 @@ func TestWorkerClientSiteCancelledMidExtractRetries(t *testing.T) {
 	assert.Equal(t, 20_001, resp.Extracted.Files)
 	assert.Equal(t, []string{siteTestRelease}, dirNames(t, siteReleases(tenant)), "the retry removed the leftover")
 }
+
+// The worker runs as the tenant, so what it answers is checked like any
+// other input from the tenant.
+func TestWorkerClientSiteChecksTheWorkersAnswer(t *testing.T) {
+	worker, base := siteWorker(t)
+	tenant := siteTenant(t, base, "home")
+	archive := siteZip(t, siteFile{name: "index.html", body: "home"})
+	reply := filepath.Join(base, "reply")
+	t.Setenv("PHPANEL_FILE_WORKER_REPLY_FILE", reply)
+	result := `{"extracted":{"files":1,"bytes":4}}`
+	for _, tc := range []struct {
+		name, body string
+		// failure is part of the error; empty when the answer is accepted.
+		failure string
+	}{
+		{"result", result, ""},
+		{"customer mistake", `{"error":{"code":"config_invalid","message":"spa must be true or false.","line":2}}`, ""},
+		{"result with a long settings file", `{"extracted":{"files":1,"bytes":4}}` + strings.Repeat(" ", 1<<20), ""},
+		{"answer too long", result + strings.Repeat(" ", maxSiteResponseBytes), "more than 4 MiB"},
+		{"no result", `{}`, "neither"},
+		{"not JSON", `garbage`, "decode"},
+		{"mistake and result", `{"error":{"code":"bad_archive","message":"x"},"extracted":{"files":1}}`, "both"},
+		{"unknown code", `{"error":{"code":"made_up","message":"x"}}`, `"made_up"`},
+		{"negative line", `{"error":{"code":"config_invalid","message":"x","line":-1}}`, "line"},
+		{"empty message", `{"error":{"code":"bad_archive","message":""}}`, "message"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(reply, []byte(tc.body), 0o644))
+			resp, err := worker.Site(t.Context(), tenant, extractRequest(), archive)
+			if tc.failure == "" {
+				require.NoError(t, err)
+				require.NotNil(t, resp)
+				assert.True(t, resp.Error != nil || resp.Extracted != nil)
+				return
+			}
+			require.Error(t, err)
+			assert.Nil(t, resp)
+			assert.Contains(t, err.Error(), tc.failure)
+		})
+	}
+}
+
+func TestWorkerClientSiteChecksNamesBeforeStarting(t *testing.T) {
+	worker, base := siteWorker(t)
+	tenant := siteTenant(t, base, "home")
+	archive := siteZip(t, siteFile{name: "index.html", body: "home"})
+	pids := filepath.Join(base, "pids")
+	require.NoError(t, os.Mkdir(pids, 0o755))
+	require.NoError(t, os.Chmod(pids, 0o777))
+	pidFile := filepath.Join(pids, "worker.pid")
+	t.Setenv("PHPANEL_FILE_WORKER_PIDFILE", pidFile)
+
+	for _, req := range []sitefs.Request{
+		{Op: sitefs.OpExtract, Domain: "../..", ReleaseID: siteTestRelease},
+		{Op: sitefs.OpExtract, Domain: "example.com.", ReleaseID: siteTestRelease},
+		{Op: sitefs.OpExtract, Domain: siteTestDomain, ReleaseID: "../../x"},
+		{Op: sitefs.OpExtract, Domain: siteTestDomain, ReleaseID: strings.ToUpper(siteTestRelease)},
+	} {
+		_, err := worker.Site(t.Context(), tenant, req, archive)
+		require.Error(t, err, "%+v", req)
+		assert.NoFileExists(t, pidFile, "no worker starts for %+v", req)
+	}
+	_, err := worker.Site(t.Context(), tenant, extractRequest(), archive)
+	require.NoError(t, err)
+	assert.FileExists(t, pidFile, "a good request starts the worker")
+}

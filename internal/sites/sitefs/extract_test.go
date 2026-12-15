@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"archive/zip"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -237,6 +238,31 @@ func TestExtract(t *testing.T) {
 			},
 		},
 		{
+			name: "settings file of a folder that is left out comes first",
+			members: []entry{
+				file(".cache/pidgin.toml", "publish = \"nowhere\"\n"),
+				file("site/pidgin.toml", "spa = true\n"),
+				file("site/index.html", "home"),
+			},
+			want:   map[string]string{"index.html": "home"},
+			config: "spa = true\n",
+		},
+		{
+			name: "settings file under __MACOSX comes first",
+			members: []entry{
+				file("__MACOSX/pidgin.toml", "publish = \"nowhere\"\n"),
+				file("site/index.html", "home"),
+				file("site/pidgin.toml", "spa = true\n"),
+			},
+			want:   map[string]string{"index.html": "home"},
+			config: "spa = true\n",
+		},
+		{
+			name:    "thousands of folders with a pidgin.toml",
+			members: manyTomls(2000),
+			want:    manyTomlsTree(2000),
+		},
+		{
 			name:    "git's global header",
 			tarOnly: true,
 			members: []entry{
@@ -285,6 +311,23 @@ func TestExtract(t *testing.T) {
 			})
 		}
 	}
+}
+
+func manyTomls(n int) []entry {
+	members := []entry{file("index.html", "home")}
+	for i := range n {
+		members = append(members, file(fmt.Sprintf("d%04d/pidgin.toml", i), "spa = true\n"))
+	}
+	return members
+}
+
+func manyTomlsTree(n int) map[string]string {
+	want := map[string]string{"index.html": "home"}
+	for i := range n {
+		want[fmt.Sprintf("d%04d/", i)] = ""
+		want[fmt.Sprintf("d%04d/pidgin.toml", i)] = "spa = true\n"
+	}
+	return want
 }
 
 func TestExtractRefuses(t *testing.T) {
@@ -369,6 +412,15 @@ func TestExtractRefuses(t *testing.T) {
 				tarBlock("s.bin", '0', 5), tarData("hello"),
 				tarBlock("index.html", '0', 4), tarData("home"))
 		}, code: CodeBadArchive, message: "sparse"},
+		{name: "zip entries whose size wraps around", raw: wrappedZip, code: CodeBadArchive, message: `"a.bin"`},
+		{name: "zip sizes whose sum wraps around", raw: func(t testing.TB) []byte {
+			return rawZip(t, func(zw *zip.Writer) {
+				rawZipEntry(t, zw, "index.html", zip.Store, []byte("home"), 4)
+				rawZipEntry(t, zw, "a.bin", zip.Store, []byte("a"), 1<<63)
+				rawZipEntry(t, zw, "b.bin", zip.Store, []byte("b"), 1<<63)
+			})
+		}, code: CodeLimitExceeded},
+		{name: "two top folders with a pidgin.toml each", members: []entry{file("a/pidgin.toml", "spa = true\n"), file("a/index.html", "home"), file("b/pidgin.toml", "spa = false\n")}, code: CodeMissingIndex},
 		{name: "zip bomb", members: []entry{file("index.html", "home"), file("big.bin", big)}, lim: Limits{ExtractedBytes: 1 << 20}, code: CodeLimitExceeded, message: "1 MiB"},
 		{name: "50,001 entries", members: manyFiles(50_001), code: CodeLimitExceeded, message: "50,000 entries"},
 		{name: "skipped entries count", members: []entry{file("index.html", "home"), file(".a", ""), file(".b", ""), file(".c", "")}, lim: Limits{Entries: 3}, code: CodeLimitExceeded},

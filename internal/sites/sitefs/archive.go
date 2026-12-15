@@ -229,10 +229,15 @@ func scanZip(archive *os.File, size int64, lim Limits) (source, []member, error)
 			// Names, sizes and methods come from the list of files; the
 			// local header of an entry only says where its data starts. Two
 			// entries reading the same data would let a small archive
-			// unpack to far more than it holds, so they are refused.
+			// unpack to far more than it holds, so they are refused. A size
+			// that reaches past the end of the archive is refused first, so
+			// the end of the data cannot wrap around.
 			off, err := f.DataOffset()
-			if err != nil || off < 0 {
-				return nil, nil, damagedZip()
+			if err != nil || off < 0 || off > size {
+				return nil, nil, damagedAt(m.path)
+			}
+			if rest := uint64(size - off); f.CompressedSize64 > rest { // #nosec G115 -- 0 <= off <= size
+				return nil, nil, damagedAt(m.path)
 			}
 			spans = append(spans, span{uint64(off), uint64(off) + f.CompressedSize64, m.path})
 		}
@@ -245,7 +250,8 @@ func scanZip(archive *os.File, size int64, lim Limits) (source, []member, error)
 	}
 	slices.SortFunc(spans, func(a, b span) int { return compareUint(a.start, b.start) })
 	for i := 1; i < len(spans); i++ {
-		// Every entry has a local header of at least 30 bytes before its data.
+		// Every entry has a local header of at least 30 bytes before its
+		// data. Ends are within the archive, so the sum cannot wrap.
 		if spans[i].start < spans[i-1].end+30 {
 			return nil, nil, refuse(CodeBadArchive, "The .zip archive is damaged: %s and %s share their data.", quote(spans[i-1].path), quote(spans[i].path))
 		}
@@ -400,7 +406,12 @@ func scanTarGz(archive *os.File, lim Limits) (source, []member, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	nested := false
+	// Only pidgin.toml at the top, or in the one top folder that is not
+	// left out anyway, can become the settings file (see topFolder). Once a
+	// second such folder holds one, no top folder is removed and only the
+	// file at the top can matter. So at most two bodies are kept, whatever
+	// the order of the entries.
+	folder, folderEntry, twoFolders := "", 0, false
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -416,10 +427,23 @@ func scanTarGz(archive *os.File, lim Limits) (source, []member, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		// Only the first pidgin.toml one folder down can matter: a second
-		// one in another folder means two top folders, none removed.
-		if m.kind == kindFile && settingsCandidate(m.path) && (m.path == "pidgin.toml" || !nested) {
-			nested = nested || m.path != "pidgin.toml"
+		keep := false
+		if m.kind == kindFile && settingsCandidate(m.path) {
+			dir, _, _ := strings.Cut(m.path, "/")
+			switch {
+			case m.path == "pidgin.toml":
+				keep = true
+			case twoFolders || leftOutName(dir) || dir == folder:
+				// A second copy in the same folder is refused as a
+				// duplicate path later.
+			case folder == "":
+				folder, folderEntry, keep = dir, len(s.members), true
+			default:
+				twoFolders = true
+				delete(s.bodies, folderEntry)
+			}
+		}
+		if keep {
 			body, err := io.ReadAll(io.LimitReader(tr, maxSettingsBytes+1))
 			if err != nil {
 				return nil, nil, s.streamError(err)

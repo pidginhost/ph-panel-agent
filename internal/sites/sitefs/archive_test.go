@@ -235,6 +235,62 @@ func overlappingZip(t testing.TB) []byte {
 	return append(out, eocd...)
 }
 
+// twinLastRecord lists the data of the last entry of the zip a second
+// time, under name.
+func twinLastRecord(t testing.TB, data []byte, old, name string) []byte {
+	t.Helper()
+	require.Len(t, name, len(old))
+	end := bytes.LastIndex(data, []byte("PK\x05\x06"))
+	require.Positive(t, end)
+	size := binary.LittleEndian.Uint32(data[end+12:])
+	off := binary.LittleEndian.Uint32(data[end+16:])
+	central := data[off : off+size]
+	last := bytes.LastIndex(central, []byte("PK\x01\x02"))
+	require.GreaterOrEqual(t, last, 0)
+	twin := bytes.Replace(central[last:], []byte(old), []byte(name), 1)
+	out := append([]byte(nil), data[:off+size]...)
+	out = append(out, twin...)
+	eocd := append([]byte(nil), data[end:]...)
+	records := binary.LittleEndian.Uint16(eocd[10:]) + 1
+	binary.LittleEndian.PutUint16(eocd[8:], records)
+	binary.LittleEndian.PutUint16(eocd[10:], records)
+	binary.LittleEndian.PutUint32(eocd[12:], size+uint32(len(twin)))
+	return append(out, eocd...)
+}
+
+// wrappedZip holds two entries that read one 1 MiB stream: each claims a
+// compressed size that wraps around to zero when added to its offset.
+func wrappedZip(t testing.TB) []byte {
+	t.Helper()
+	body := make([]byte, 1<<20)
+	var comp bytes.Buffer
+	fw, err := flate.NewWriter(&comp, flate.BestCompression)
+	require.NoError(t, err)
+	_, err = fw.Write(body)
+	require.NoError(t, err)
+	require.NoError(t, fw.Close())
+	const placeholder = uint64(0x0123456789abcdef)
+	data := rawZip(t, func(zw *zip.Writer) {
+		rawZipEntry(t, zw, "index.html", zip.Store, []byte("home"), 4)
+		w, err := zw.CreateRaw(&zip.FileHeader{
+			Name: "a.bin", Method: zip.Deflate, CRC32: crc32.ChecksumIEEE(body),
+			CompressedSize64: placeholder, UncompressedSize64: uint64(len(body)),
+		})
+		require.NoError(t, err)
+		_, err = w.Write(comp.Bytes())
+		require.NoError(t, err)
+	})
+	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+	require.NoError(t, err)
+	off, err := zr.File[1].DataOffset()
+	require.NoError(t, err)
+	var from, to [8]byte
+	binary.LittleEndian.PutUint64(from[:], placeholder)
+	binary.LittleEndian.PutUint64(to[:], -uint64(off))
+	data = bytes.ReplaceAll(data, from[:], to[:])
+	return twinLastRecord(t, data, "a.bin", "b.bin")
+}
+
 // manyFiles returns index.html and n-1 more empty files.
 func manyFiles(n int) []entry {
 	members := []entry{file("index.html", "<h1>home</h1>")}
@@ -242,6 +298,20 @@ func manyFiles(n int) []entry {
 		members = append(members, file(fmt.Sprintf("f/%05d", i), ""))
 	}
 	return members
+}
+
+// The scan of a .tar.gz keeps at most two settings files, however many
+// folders hold one.
+func TestScanTarGzKeepsFewSettingsFiles(t *testing.T) {
+	members := []entry{file("index.html", "home")}
+	for i := range 3000 {
+		members = append(members, file(fmt.Sprintf("d%04d/pidgin.toml", i), strings.Repeat("#", 1000)))
+	}
+	src, _, err := open(archiveFile(t, tarGzOf(t, members...)), Limits{}.bounded())
+	require.NoError(t, err)
+	tarSrc, ok := src.(*tarSource)
+	require.True(t, ok)
+	require.LessOrEqual(t, len(tarSrc.bodies), 2)
 }
 
 func TestQuote(t *testing.T) {

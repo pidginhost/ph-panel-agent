@@ -24,7 +24,9 @@ import (
 // check that the process was reaped. PHPANEL_FILE_WORKER_STDERR_BYTES floods
 // stderr before the operation runs. PHPANEL_FILE_WORKER_READY names a FIFO
 // the worker announces itself on, and PHPANEL_FILE_WORKER_STALL keeps it from
-// ever starting the operation.
+// ever starting the operation. PHPANEL_FILE_WORKER_REPLY_FILE names a file the
+// worker writes to stdout instead of running the operation, to stand in for a
+// worker that answers anything at all.
 func TestMain(m *testing.M) {
 	if os.Getenv("PHPANEL_FILE_WORKER_TEST") != "1" {
 		os.Exit(m.Run())
@@ -72,6 +74,16 @@ func TestMain(m *testing.M) {
 	if os.Getenv("PHPANEL_FILE_WORKER_STALL") == "1" {
 		// A worker that never reads its input and never exits by itself.
 		time.Sleep(time.Hour)
+	}
+	if reply := os.Getenv("PHPANEL_FILE_WORKER_REPLY_FILE"); reply != "" {
+		body, err := os.ReadFile(reply)
+		if err != nil {
+			os.Exit(2)
+		}
+		if _, err := os.Stdout.Write(body); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(0)
 	}
 	if err := RunWorker(os.Stdin, os.Stdout, *op, *base, *path, *source, *dest, os.FileMode(*mode), "", "", *offset, *limit, hide); err != nil {
 		if _, writeErr := io.WriteString(os.Stderr, err.Error()+"\n"); writeErr != nil {

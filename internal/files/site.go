@@ -20,6 +20,11 @@ const siteArchiveFD = 3
 // maxSiteRequestBytes bounds the request a site worker reads.
 const maxSiteRequestBytes = 1 << 20
 
+// maxSiteResponseBytes bounds what the agent reads of a site worker's
+// answer. The largest answers carry a 64 KiB settings file, in base64, or
+// the list of kept versions; both are far below this.
+const maxSiteResponseBytes = 4 << 20
+
 // Site runs one operation on a static site in the tenant's home, as the
 // tenant. archive, when not nil, is handed to the worker as an open
 // descriptor: staged uploads are root-only and outside every home, so the
@@ -28,8 +33,17 @@ const maxSiteRequestBytes = 1 << 20
 func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
 	// The worker cannot tell an archive on descriptor 3 from a file its
 	// runtime opened there, so the archive is required here.
-	if req.Op == sitefs.OpExtract && archive == nil {
-		return nil, errors.New("site operation extract needs the archive")
+	if req.Op == sitefs.OpExtract {
+		if archive == nil {
+			return nil, errors.New("site operation extract needs the archive")
+		}
+		// The worker checks the names too; checking them here keeps a bad
+		// one from ever reaching a process that runs as the tenant.
+		if err := sitefs.CheckSite(req.Domain, req.ReleaseID); err != nil {
+			return nil, err
+		}
+	} else if !sitefs.ValidDomain(req.Domain) {
+		return nil, fmt.Errorf("site %q is not a domain name", req.Domain)
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -47,7 +61,15 @@ func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Reque
 	// part of a successful JSON response.
 	stderr := &stderrBuffer{}
 	cmd.Stderr = stderr
-	output, err := cmd.Output()
+	// The worker runs as the tenant: its answer is untrusted, and reading
+	// stops at a size no honest answer reaches.
+	stdout := &siteResponseBuffer{}
+	cmd.Stdout = stdout
+	err = cmd.Run()
+	if stdout.overflow {
+		return nil, workerFailure("site "+req.Op, stderr,
+			fmt.Errorf("its answer is more than %d MiB", maxSiteResponseBytes>>20))
+	}
 	if err != nil {
 		// A worker killed by the context exits with a signal; the caller
 		// needs to see that the call was cancelled.
@@ -57,11 +79,56 @@ func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Reque
 		return nil, workerFailure("site "+req.Op, stderr, err)
 	}
 	var resp sitefs.Response
-	if err := json.Unmarshal(output, &resp); err != nil {
-		return nil, fmt.Errorf("decode site worker output: %w", err)
+	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
+		return nil, workerFailure("site "+req.Op, stderr, fmt.Errorf("decode its answer: %w", err))
+	}
+	if err := checkSiteResponse(req.Op, &resp); err != nil {
+		return nil, workerFailure("site "+req.Op, stderr, err)
 	}
 	return &resp, nil
 }
+
+// checkSiteResponse makes sure an answer holds either a mistake the panel
+// knows how to show or the result the operation promises.
+func checkSiteResponse(op string, resp *sitefs.Response) error {
+	if mistake := resp.Error; mistake != nil {
+		switch {
+		case resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil:
+			return errors.New("its answer holds both a mistake and a result")
+		case !mistake.Code.Known():
+			return fmt.Errorf("its answer has the unknown code %q", mistake.Code)
+		case mistake.Message == "":
+			return errors.New("its answer has a mistake without a message")
+		case mistake.Line < 0:
+			return fmt.Errorf("its answer has the line %d", mistake.Line)
+		}
+		return nil
+	}
+	if op == sitefs.OpExtract && resp.Extracted == nil {
+		return errors.New("its answer holds neither a mistake nor the extracted version")
+	}
+	return nil
+}
+
+// siteResponseBuffer keeps a site worker's answer up to
+// maxSiteResponseBytes. A longer answer fails the write, which closes the
+// pipe so the worker cannot keep the agent reading. The buffer is a field,
+// not embedded: an embedded bytes.Buffer would lend its ReadFrom to
+// io.Copy, which would then read past the limit.
+type siteResponseBuffer struct {
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (b *siteResponseBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > maxSiteResponseBytes {
+		b.overflow = true
+		return 0, errors.New("site worker answer too long")
+	}
+	return b.buf.Write(p)
+}
+
+func (b *siteResponseBuffer) Bytes() []byte { return b.buf.Bytes() }
 
 // runSite is the worker side of Site. The tenant home is the only path it
 // names; everything below it is reached through the os.Root of the home.

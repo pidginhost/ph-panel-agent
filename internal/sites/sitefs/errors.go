@@ -28,6 +28,17 @@ const (
 	CodePathConflict     Code = "path_conflict"
 )
 
+// Known reports whether c is one of the codes above.
+func (c Code) Known() bool {
+	switch c {
+	case CodeBadArchive, CodeChecksumMismatch, CodeMissingIndex, CodeLimitExceeded,
+		CodeQuotaExceeded, CodeConfigInvalid, CodeRulesRejected, CodeReleaseMissing,
+		CodeReleaseLive, CodeUploadLost, CodePathConflict:
+		return true
+	}
+	return false
+}
+
 // Error is a mistake of the customer, with a message meant for them. Any
 // other error of this package is a failure worth a retry.
 type Error struct {
