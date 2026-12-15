@@ -8,6 +8,7 @@ import (
 	"flag"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -24,7 +25,9 @@ import (
 // check that the process was reaped. PHPANEL_FILE_WORKER_STDERR_BYTES floods
 // stderr before the operation runs. PHPANEL_FILE_WORKER_READY names a FIFO
 // the worker announces itself on, and PHPANEL_FILE_WORKER_STALL keeps it from
-// ever starting the operation. PHPANEL_FILE_WORKER_REPLY_FILE names a file the
+// ever starting the operation. PHPANEL_FILE_WORKER_ORPHAN_PIDFILE makes it
+// leave behind a child that holds its stdout and stderr, and record the
+// child's pid there. PHPANEL_FILE_WORKER_REPLY_FILE names a file the
 // worker writes to stdout instead of running the operation, to stand in for a
 // worker that answers anything at all.
 func TestMain(m *testing.M) {
@@ -64,6 +67,17 @@ func TestMain(m *testing.M) {
 	}
 	if _, err := io.WriteString(os.Stderr, "worker diagnostic\n"); err != nil {
 		os.Exit(2)
+	}
+	if orphan := os.Getenv("PHPANEL_FILE_WORKER_ORPHAN_PIDFILE"); orphan != "" {
+		// A child that outlives the worker and keeps its stdout and stderr.
+		child := exec.Command("sleep", "3600")
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			os.Exit(2)
+		}
+		if err := os.WriteFile(orphan, []byte(strconv.Itoa(child.Process.Pid)), 0o600); err != nil {
+			os.Exit(2)
+		}
 	}
 	if ready := os.Getenv("PHPANEL_FILE_WORKER_READY"); ready != "" {
 		// A FIFO: the open blocks until the test is listening.

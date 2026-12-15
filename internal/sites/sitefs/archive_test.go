@@ -11,8 +11,10 @@ import (
 	"hash/crc32"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -311,7 +313,29 @@ func TestScanTarGzKeepsFewSettingsFiles(t *testing.T) {
 	require.NoError(t, err)
 	tarSrc, ok := src.(*tarSource)
 	require.True(t, ok)
-	require.LessOrEqual(t, len(tarSrc.bodies), 2)
+	require.LessOrEqual(t, len(slices.Collect(maps.Keys(tarSrc.bodies))), 2, "bodies kept")
+}
+
+// Copies of pidgin.toml at the top are kept once: the second is refused as
+// a duplicate, and keeping each would let a small archive fill the memory
+// of the worker during the scan.
+func TestScanTarGzKeepsOneTopSettingsFile(t *testing.T) {
+	members := []entry{file("index.html", "home")}
+	for range 200 {
+		members = append(members, file("pidgin.toml", "#"+strings.Repeat(" ", 60_000)+"\n"))
+	}
+	data := tarGzOf(t, members...)
+	src, _, err := open(archiveFile(t, data), Limits{}.bounded())
+	require.NoError(t, err)
+	tarSrc, ok := src.(*tarSource)
+	require.True(t, ok)
+	require.Len(t, slices.Collect(maps.Keys(tarSrc.bodies)), 1, "bodies kept")
+
+	_, err = extractInto(t, t.TempDir(), archiveFile(t, data), Limits{})
+	var mistake *Error
+	require.ErrorAs(t, err, &mistake)
+	require.Equal(t, CodeBadArchive, mistake.Code)
+	require.Contains(t, mistake.Message, `"pidgin.toml" is in the archive twice`)
 }
 
 func TestQuote(t *testing.T) {

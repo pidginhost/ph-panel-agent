@@ -409,8 +409,10 @@ func scanTarGz(archive *os.File, lim Limits) (source, []member, error) {
 	// Only pidgin.toml at the top, or in the one top folder that is not
 	// left out anyway, can become the settings file (see topFolder). Once a
 	// second such folder holds one, no top folder is removed and only the
-	// file at the top can matter. So at most two bodies are kept, whatever
-	// the order of the entries.
+	// file at the top can matter. Each is kept once: a second copy of the
+	// same path is refused as a duplicate after the scan. So at most two
+	// bodies are kept, whatever the number and order of the entries.
+	keptTop := false
 	folder, folderEntry, twoFolders := "", 0, false
 	for {
 		hdr, err := tr.Next()
@@ -432,10 +434,10 @@ func scanTarGz(archive *os.File, lim Limits) (source, []member, error) {
 			dir, _, _ := strings.Cut(m.path, "/")
 			switch {
 			case m.path == "pidgin.toml":
-				keep = true
+				keep, keptTop = !keptTop, true
 			case twoFolders || leftOutName(dir) || dir == folder:
-				// A second copy in the same folder is refused as a
-				// duplicate path later.
+				// Nothing to keep; a second copy in the kept folder is
+				// refused as a duplicate path later.
 			case folder == "":
 				folder, folderEntry, keep = dir, len(s.members), true
 			default:

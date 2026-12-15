@@ -38,6 +38,17 @@ type WorkerClient struct {
 	cancelGrace time.Duration
 }
 
+// waitDelay is the exec.Cmd.WaitDelay of a worker: how long after its
+// context ends the worker gets before it is killed, and how long its pipes
+// may then stay open, held by a child it left behind, before they are
+// closed and the call returns.
+func (w *WorkerClient) waitDelay() time.Duration {
+	if w.cancelGrace > 0 {
+		return w.cancelGrace
+	}
+	return writeCancelGrace
+}
+
 type BrowseResult struct {
 	Entries []FileEntry `json:"entries"`
 	Total   int         `json:"total"`
@@ -176,10 +187,7 @@ func (w *WorkerClient) Write(ctx context.Context, tenant *TenantInfo, path strin
 	// without the end frame does.
 	closeInput := sync.OnceValue(stdin.Close)
 	cmd.Cancel = closeInput
-	cmd.WaitDelay = writeCancelGrace
-	if w.cancelGrace > 0 {
-		cmd.WaitDelay = w.cancelGrace
-	}
+	cmd.WaitDelay = w.waitDelay()
 	stderr := &stderrBuffer{}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {

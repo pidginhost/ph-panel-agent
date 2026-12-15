@@ -11,6 +11,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -337,4 +338,51 @@ func TestWorkerClientSiteChecksNamesBeforeStarting(t *testing.T) {
 	_, err := worker.Site(t.Context(), tenant, extractRequest(), archive)
 	require.NoError(t, err)
 	assert.FileExists(t, pidFile, "a good request starts the worker")
+}
+
+// A child the tenant's worker leaves behind can keep the worker's stdout and
+// stderr open after the worker is killed. The call must still return soon
+// after its context ends.
+func TestWorkerClientSiteBoundsAnOrphanAfterCancel(t *testing.T) {
+	env := newWorkerTestEnv(t)
+	env.worker.cancelGrace = 100 * time.Millisecond
+	t.Setenv("PHPANEL_FILE_WORKER_STALL", "1")
+	orphanFile := filepath.Join(filepath.Dir(env.pidFile), "orphan.pid")
+	t.Setenv("PHPANEL_FILE_WORKER_ORPHAN_PIDFILE", orphanFile)
+	t.Cleanup(func() {
+		raw, err := os.ReadFile(orphanFile)
+		if err != nil {
+			return
+		}
+		if pid, err := strconv.Atoi(string(raw)); err == nil {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	ready := env.readyFIFO(t)
+	info, err := env.service.resolve(env.tenantID)
+	require.NoError(t, err)
+	archive := siteZip(t, siteFile{name: "index.html", body: "home"})
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	pids := make(chan int, 1)
+	go func() {
+		// Cancel once the worker runs and its child exists.
+		pids <- ready()
+		cancel()
+	}()
+	err = withinHangBound(t, "site call with an orphan holding stdout", func() error {
+		_, siteErr := env.worker.Site(ctx, info, extractRequest(), archive)
+		return siteErr
+	})
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case pid := <-pids:
+		require.Positive(t, pid, "the worker did not announce itself")
+		requireReaped(t, pid)
+	case <-time.After(workerHangBound):
+		t.Fatal("the worker never started")
+	}
+	require.FileExists(t, orphanFile, "the worker left no child behind")
 }

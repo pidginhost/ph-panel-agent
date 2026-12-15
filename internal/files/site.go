@@ -53,6 +53,10 @@ func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Reque
 	if err != nil {
 		return nil, err
 	}
+	// The worker is killed when the context ends, but a child it left
+	// behind can hold its stdout and stderr open; WaitDelay closes them so
+	// the call still returns.
+	cmd.WaitDelay = w.waitDelay()
 	cmd.Stdin = bytes.NewReader(body)
 	if archive != nil {
 		cmd.ExtraFiles = []*os.File{archive}
