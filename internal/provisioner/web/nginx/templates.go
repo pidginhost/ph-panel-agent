@@ -287,7 +287,7 @@ server {
         auth_basic {{ authRealm .Realm }};
         auth_basic_user_file {{ .UserFile }};
 {{- if $.IsStaticSite }}
-        try_files $uri $uri.html {{ $.StaticDirTry }} @ph_fallback;
+        try_files $uri $ph_html {{ $.StaticDirTry }} @ph_fallback;
 {{- else if $.IsStatic }}
         try_files $uri $uri/ =404;
 {{- else if $.IsPHP }}
@@ -309,7 +309,7 @@ server {
     location {{ .PrefixPath }} {
         autoindex {{ .Autoindex }};
 {{- if $.IsStaticSite }}
-        try_files $uri $uri.html {{ if .Enabled }}$uri/{{ else }}$uri/index.html{{ end }} @ph_fallback;
+        try_files $uri $ph_html {{ if .Enabled }}$uri/{{ else }}$uri/index.html{{ end }} @ph_fallback;
 {{- else if .Enabled }}
         try_files $uri $uri/ =404;
 {{- else if $.IsStatic }}
@@ -328,7 +328,7 @@ server {
     }
 {{- else if .IsStaticSite }}
     location / {
-        try_files $uri $uri.html {{ .StaticDirTry }} @ph_fallback;
+        try_files $uri $ph_html {{ .StaticDirTry }} @ph_fallback;
     }
 {{- else if .IsStatic }}
     location / {
@@ -427,10 +427,23 @@ server {
     if ($ph_uri = "") {
         set $ph_uri $uri;
     }
-    # A content-hashed name has the same content in every version: cached
-    # for a year once found, and looked up in the previous version.
-    if ($ph_uri ~ "^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/|assets/(?:[^/]*/)*[^/]*-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)") {
+    # A content-hashed name has the same content in every version, so one
+    # the live version lacks is looked up in the previous version (2). Only
+    # a name that is surely a hash is cached for a year once found (1): in
+    # assets/, eight characters with an upper-case letter after the first
+    # and a character that is not one.
+    if ($ph_uri ~ "{{ staticBroadHash }}") {
+        set $ph_hashed 2;
+    }
+    if ($ph_uri ~ "{{ staticStrictHash }}") {
         set $ph_hashed 1;
+    }
+    # A page is also found by its name plus .html. An address ending in /
+    # has no name: its .html would be a dot file. Set on every pass, so a
+    # 404 page gets its own.
+    set $ph_html $uri.html;
+    if ($uri ~ "/$") {
+        set $ph_html $uri;
     }
     add_header Cache-Control $ph_cc always;
     gzip on;
@@ -438,9 +451,10 @@ server {
     gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/manifest+json application/xml application/rss+xml application/atom+xml application/wasm image/svg+xml;
     include {{ .StaticRulesFile }};
     # After the site's redirects, so they win. A folder with an index gets
-    # its final slash, or the page's relative links would break.
+    # its final slash, or the page's relative links would break; a dot
+    # folder other than .well-known does not, and answers 404.
     if (-f $document_root$uri/index.html) {
-        rewrite ^(.*[^/])$ $1/ permanent;
+        rewrite "^(?!.*/\.(?!well-known(?:/|$)))(.*[^/])$" $1/ permanent;
     }{{end}}
 {{define "fastcgi"}}
 {{ .LocationIndent }}    try_files $fastcgi_script_name =404;
@@ -477,6 +491,17 @@ const staticAssetExtensions = "js|mjs|css|map|json|wasm|" +
 	"eot|otf|ttf|woff2?|" +
 	"aac|flac|m4a|mov|mp3|mp4|oga|ogg|ogv|wav|webm"
 
+// The content-hashed names of a static site, matched against the decoded
+// path. Broad: the framework build folders, or a name in assets/ ending in
+// -<8 characters>.<extension>. Strict, cached for a year: the same, but in
+// assets/ the eight characters hold an upper-case letter after the first
+// and a character that is not one, which a word such as -settings or
+// -Settings does not.
+const (
+	staticBroadHash  = `^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/|assets/(?:[^/]*/)*[^/]*-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)`
+	staticStrictHash = `^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/|assets/(?:[^/]*/)*[^/]*-(?=[A-Za-z0-9_-]{1,7}[A-Z])(?=[A-Za-z0-9_-]{0,7}[a-z0-9_-])[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)`
+)
+
 var (
 	staticAssetPath = regexp.MustCompile(`(?i)\.(?:` + staticAssetExtensions + `)$`)
 	staticPHPPath   = regexp.MustCompile(`(?i)\.php(?:$|/)`)
@@ -500,7 +525,7 @@ func staticExactHandler(path string, hotlink *hotlinkData, dirTry string) string
 	case staticAssetPath.MatchString(path) || hotlinkExtension(path, hotlink):
 		return "try_files $uri @ph_previous;"
 	default:
-		return "try_files $uri $uri.html " + dirTry + " @ph_fallback;"
+		return "try_files $uri $ph_html " + dirTry + " @ph_fallback;"
 	}
 }
 
@@ -525,6 +550,8 @@ var tmpl = template.Must(template.New("vhost").Funcs(template.FuncMap{
 	"hashBucketSize":        func() string { return hashBucketSize },
 	"staticExact":           staticExactHandler,
 	"staticAssetExtensions": func() string { return staticAssetExtensions },
+	"staticBroadHash":       func() string { return staticBroadHash },
+	"staticStrictHash":      func() string { return staticStrictHash },
 }).Parse(vhostTemplate))
 
 func hasCertificate(certDir, domain string) bool {

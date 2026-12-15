@@ -55,11 +55,20 @@ func TestStaticVHost(t *testing.T) {
 	// $ph_uri and $ph_hashed are set before the include: its ACME break
 	// would skip anything after it.
 	include := strings.Index(vhost, "include /etc/phpanel/static/")
-	for _, before := range []string{"set $ph_uri $uri;", "set $ph_hashed 1;", "add_header Cache-Control $ph_cc always;", "gzip_vary on;"} {
+	for _, before := range []string{"set $ph_uri $uri;", "set $ph_hashed 1;", "set $ph_hashed 2;", "set $ph_html $uri.html;", "add_header Cache-Control $ph_cc always;", "gzip_vary on;"} {
 		at := strings.Index(vhost, before)
 		require.NotEqual(t, -1, at, before)
 		assert.Less(t, at, include, before)
 	}
+
+	// An address ending in / has no name to add .html to: its .html would
+	// be a dot file.
+	assert.Contains(t, vhost, "    set $ph_html $uri.html;\n    if ($uri ~ \"/$\") {\n        set $ph_html $uri;\n    }\n")
+	// Broad first, strict second: a strict name is broad as well.
+	assert.Less(t, strings.Index(vhost, "set $ph_hashed 2;"), strings.Index(vhost, "set $ph_hashed 1;"))
+	// The folder slash leaves dot paths other than .well-known alone, so
+	// they reach the dot location's 404.
+	assert.Contains(t, vhost, `rewrite "^(?!.*/\.(?!well-known(?:/|$)))(.*[^/])$" $1/ permanent;`)
 
 	dirs.StaticDir = "/srv/static-rules"
 	vhost, err = RenderVHostWithDirs(tenant, static, dirs)
@@ -136,6 +145,9 @@ func staticHandlerProblems(vhost string) []string {
 		case strings.Contains(line, "index.php"), strings.Contains(line, "fastcgi"), strings.Contains(line, "proxy_pass"):
 			problems = append(problems, "backend: "+line)
 		case strings.HasPrefix(line, "try_files "):
+			if strings.Contains(line, "$uri.html") {
+				problems = append(problems, "dot html: "+inLocation+" "+line)
+			}
 			if inLocation == "location @ph_previous {" {
 				if line != "try_files $uri =404;" {
 					problems = append(problems, "previous: "+line)
@@ -204,14 +216,14 @@ func TestStaticVHostListing(t *testing.T) {
 	domain.DirectoryIndexRules = []provisioner.DirectoryIndexRuleInfo{{Path: "/files", Mode: "enabled"}, {Path: "/quiet", Mode: "disabled"}}
 	vhost, err := RenderVHostWithDirs(goldenTenant("php", "8.4", domain), domain, dirs)
 	require.NoError(t, err)
-	assert.Contains(t, vhost, "location /files/ {\n        autoindex on;\n        try_files $uri $uri.html $uri/ @ph_fallback;\n    }")
-	assert.Contains(t, vhost, "location /quiet/ {\n        autoindex off;\n        try_files $uri $uri.html $uri/index.html @ph_fallback;\n    }")
-	assert.Contains(t, vhost, "location / {\n        try_files $uri $uri.html $uri/index.html @ph_fallback;\n    }")
+	assert.Contains(t, vhost, "location /files/ {\n        autoindex on;\n        try_files $uri $ph_html $uri/ @ph_fallback;\n    }")
+	assert.Contains(t, vhost, "location /quiet/ {\n        autoindex off;\n        try_files $uri $ph_html $uri/index.html @ph_fallback;\n    }")
+	assert.Contains(t, vhost, "location / {\n        try_files $uri $ph_html $uri/index.html @ph_fallback;\n    }")
 
 	domain.DirectoryIndexMode = "enabled"
 	vhost, err = RenderVHostWithDirs(goldenTenant("php", "8.4", domain), domain, dirs)
 	require.NoError(t, err)
-	assert.Contains(t, vhost, "location / {\n        try_files $uri $uri.html $uri/ @ph_fallback;\n    }")
+	assert.Contains(t, vhost, "location / {\n        try_files $uri $ph_html $uri/ @ph_fallback;\n    }")
 }
 
 // TestStaticVHostErrorPageOrder: nginx uses the first error_page of a

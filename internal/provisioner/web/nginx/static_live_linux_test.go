@@ -468,6 +468,12 @@ func TestStaticSiteWithLiveNginx(t *testing.T) {
 			prefix + "blog/a.png":      "png",
 			prefix + "x.php":           "<?php echo 'source';",
 			prefix + ".env":            "SECRET=1",
+			// A file named .html is a dot file: never a folder's page.
+			prefix + ".html":            "dot " + prefix,
+			prefix + "plain/index.html": "plain index",
+			prefix + "plain/.html":      "dot plain",
+			prefix + "bare/.html":       "dot bare",
+			prefix + ".git/index.html":  "git index",
 		}
 	}
 	css := strings.Repeat("body { color: red; }\n", 100)
@@ -478,18 +484,34 @@ func TestStaticSiteWithLiveNginx(t *testing.T) {
 			files[k] = v
 		}
 		files["index.html"] = "index new"
-		files["assets/app-BBBBBBBB.js"] = "new app"
+		files["assets/app-Bb2Cc3Dd.js"] = "new app"
 		files["assets/style.css"] = css
 		files[".well-known/security.txt"] = "contact"
 		files[".well-known/acme-challenge/tok"] = "from the version"
+		files[".well-known/info/index.html"] = "well-known index"
+		files["assets/index-BxK3f9aQ.js"] = "new strict"
 		for k, v := range extra {
-			files[k] = v
+			if v == "" {
+				delete(files, k)
+			} else {
+				files[k] = v
+			}
 		}
 		for rel, body := range files {
 			put(filepath.Join(home, "sites", name, "releases", "new", rel), body)
 		}
-		put(filepath.Join(home, "sites", name, "releases", "old", "index.html"), "index old")
-		put(filepath.Join(home, "sites", name, "releases", "old", "assets", "app-AAAAAAAA.js"), "old app")
+		// Only in the version before: found there through current's misses.
+		for rel, body := range map[string]string{
+			"index.html":               "index old",
+			"assets/app-Aa1Bb2Cc.js":   "old app",
+			"assets/site-settings.js":  "old site-settings",
+			"assets/user-Settings.js":  "old user-Settings",
+			"assets/page-ABCDEFGH.js":  "old page-ABCDEFGH",
+			"_astro/page.js":           "old astro",
+			"assets/style-ab12cd34.js": "old lower",
+		} {
+			put(filepath.Join(home, "sites", name, "releases", "old", rel), body)
+		}
 		link(name, "current", "new")
 		link(name, "previous", "old")
 	}
@@ -498,6 +520,9 @@ func TestStaticSiteWithLiveNginx(t *testing.T) {
 	site("auth.test", nil)
 	site("pages.test", map[string]string{"nf.html": "rules 404", "404.html": "version 404"})
 	site("panel.test", map[string]string{"404.html": "version 404"})
+	site("bare.test", map[string]string{"index.html": ""})
+	site("barespa.test", map[string]string{"index.html": ""})
+	site("list.test", map[string]string{"index.html": ""})
 
 	staticDir := filepath.Join(root, "static")
 	require.NoError(t, os.Mkdir(staticDir, 0o755))
@@ -515,10 +540,13 @@ values = { X-Site = "off" }
 for = "/docs/*"
 values = { X-Docs = "1" }
 `,
-		"on.test":    "spa = true\n",
-		"auth.test":  "spa = true\n",
-		"pages.test": "not_found = \"nf.html\"\n",
-		"panel.test": "",
+		"on.test":      "spa = true\n",
+		"auth.test":    "spa = true\n",
+		"pages.test":   "not_found = \"nf.html\"\n",
+		"panel.test":   "",
+		"bare.test":    "",
+		"barespa.test": "spa = true\n",
+		"list.test":    "",
 	}
 	for name, toml := range rules {
 		data, err := renderStaticRules(parsedRules(t, toml))
@@ -549,7 +577,13 @@ values = { X-Docs = "1" }
 		static("pages.test", "pages.test"),
 		static("panel.test", "panel.test"),
 		static("parked.test", "off.test"),
+		static("bare.test", "bare.test"),
+		static("barespa.test", "barespa.test"),
+		static("list.test", "list.test"),
 	}
+	domains[6].DirectoryIndexRules = []provisioner.DirectoryIndexRuleInfo{{Path: "/bare", Mode: "enabled"}}
+	domains[8].DirectoryIndexMode = "enabled"
+	domains[0].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/private", Users: users}}
 	domains[2].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/private", Users: users}, {Path: "/assets", Users: users}}
 	domains[3].ErrorPages = panel404
 	domains[4].ErrorPages = panel404
@@ -678,6 +712,8 @@ http {
 		status   int
 		location string // the path the redirect names
 		body     string
+		notBody  string
+		contains string
 		headers  map[string]string // "" means absent
 	}
 	check := func(t *testing.T, host, target, extra string, w want) {
@@ -691,6 +727,12 @@ http {
 		}
 		if w.body != "" {
 			assert.Equal(t, w.body, body, "%s%s", host, target)
+		}
+		if w.notBody != "" {
+			assert.NotContains(t, body, w.notBody, "%s%s", host, target)
+		}
+		if w.contains != "" {
+			assert.Contains(t, body, w.contains, "%s%s", host, target)
 		}
 		for name, value := range w.headers {
 			if value == "" {
@@ -717,24 +759,38 @@ http {
 		{"/blog", want{status: 404, body: "version 404"}, want{status: 200, body: "index new"}, "/private/blog", want{status: 200, body: "index new"}},
 		{"/clients/12", want{status: 404, body: "version 404"}, want{status: 200, body: "index new"}, "/private/clients/12", want{status: 200, body: "index new"}},
 		{"/missing.js", notFound, notFound, "/private/missing.js", notFound},
-		{"/assets/app-AAAAAAAA.js", want{status: 200, body: "old app", headers: map[string]string{"Cache-Control": immutable}},
+		{"/assets/app-Aa1Bb2Cc.js", want{status: 200, body: "old app", headers: map[string]string{"Cache-Control": immutable}},
 			want{status: 200, body: "old app", headers: map[string]string{"Cache-Control": immutable}},
-			"/assets/app-AAAAAAAA.js", want{status: 200, body: "old app", headers: map[string]string{"Cache-Control": immutable}}},
-		{"/assets/app-BBBBBBBB.js", want{status: 200, body: "new app", headers: map[string]string{"Cache-Control": immutable}},
+			"/assets/app-Aa1Bb2Cc.js", want{status: 200, body: "old app", headers: map[string]string{"Cache-Control": immutable}}},
+		{"/assets/app-Bb2Cc3Dd.js", want{status: 200, body: "new app", headers: map[string]string{"Cache-Control": immutable}},
 			want{status: 200, body: "new app", headers: map[string]string{"Cache-Control": immutable}},
-			"/assets/app-BBBBBBBB.js", want{status: 200, body: "new app", headers: map[string]string{"Cache-Control": immutable}}},
+			"/assets/app-Bb2Cc3Dd.js", want{status: 200, body: "new app", headers: map[string]string{"Cache-Control": immutable}}},
 		{"/assets/app-CCCCCCCC.js", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}},
 			want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}},
 			"/assets/app-CCCCCCCC.js", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
 		{"/x.php", notFound, notFound, "/private/x.php", notFound},
 		{"/X.PHP", notFound, notFound, "/private/x.php/y", notFound},
 		{"/.env", notFound, notFound, "/private/.env", notFound},
+		// An address ending in / never serves the folder's .html: the
+		// index next to it, or what the folder has without one.
+		{"/", want{status: 200, body: "index new"}, want{status: 200, body: "index new"},
+			"/private/", want{status: 200, body: "index new"}},
+		{"/plain/", want{status: 200, body: "plain index"}, want{status: 200, body: "plain index"},
+			"/private/plain/", want{status: 200, body: "plain index"}},
+		{"/bare/", want{status: 404, body: "version 404"}, want{status: 200, body: "index new"},
+			"/private/bare/", want{status: 200, body: "index new"}},
+		{"/.html", notFound, notFound, "/private/.html", notFound},
+		{"/plain/.html", notFound, notFound, "/private/plain/.html", notFound},
+		{"/bare/.html", notFound, notFound, "/private/bare/.html", notFound},
+		// A dot folder gets no final slash: it is a 404 like any dot path.
+		{"/.git", want{status: 404, notBody: "git"}, want{status: 404, notBody: "git"}, "/private/.git", want{status: 404, notBody: "git"}},
+		{"/.git/", notFound, notFound, "/private/.git/", notFound},
 	} {
 		t.Run("off.test"+r.target, func(t *testing.T) { check(t, "off.test", r.target, "", r.off) })
 		t.Run("on.test"+r.target, func(t *testing.T) { check(t, "on.test", r.target, "", r.on) })
 		t.Run("auth.test"+r.inside+" with credentials", func(t *testing.T) { check(t, "auth.test", r.inside, auth, r.insideOK) })
 	}
-	for _, target := range []string{"/private/", "/private/about", "/private/blog", "/private/clients/12", "/private/missing.js", "/assets/app-AAAAAAAA.js", "/assets/app-CCCCCCCC.js", "/assets/style.css"} {
+	for _, target := range []string{"/private/", "/private/about", "/private/blog", "/private/clients/12", "/private/missing.js", "/assets/app-Aa1Bb2Cc.js", "/assets/app-CCCCCCCC.js", "/assets/style.css"} {
 		t.Run("auth.test"+target+" without credentials", func(t *testing.T) {
 			check(t, "auth.test", target, "", want{status: 401})
 		})
@@ -771,8 +827,42 @@ http {
 		{"parked.test", "/.well-known/acme-challenge/tok", "", want{status: 404}},
 		// not_found wins over the panel's page, which wins over 404.html.
 		{"pages.test", "/none", "", want{status: 404, body: "rules 404"}},
+		// .well-known is the one dot folder that gets its final slash.
+		{"off.test", "/.well-known/info", "", want{status: 301, location: "/.well-known/info/"}},
+		{"off.test", "/.well-known/info/", "", want{status: 200, body: "well-known index"}},
+		// A site without index.html: the root's .html is never its page.
+		{"bare.test", "/", "", want{status: 404, notBody: "dot"}},
+		{"barespa.test", "/", "", want{status: 404, notBody: "dot"}},
+		{"barespa.test", "/plain/", "", want{status: 200, body: "plain index"}},
+		// Listing still lists a folder without an index, and its .html is
+		// neither the page nor in the list.
+		{"list.test", "/", "", want{status: 200, contains: "Index of /", notBody: "dot"}},
+		{"list.test", "/bare/", "", want{status: 200, contains: "Index of /bare/", notBody: "dot"}},
+		{"list.test", "/plain/", "", want{status: 200, body: "plain index"}},
+		{"bare.test", "/bare/", "", want{status: 200, contains: "Index of /bare/", notBody: "dot"}},
+		{"bare.test", "/plain/", "", want{status: 200, body: "plain index"}},
+		// A protected folder without client-side routing, with credentials.
+		{"off.test", "/private/", auth, want{status: 404, body: "version 404"}},
+		{"off.test", "/private/plain/", auth, want{status: 200, body: "plain index"}},
+		{"off.test", "/private/bare/", auth, want{status: 404, body: "version 404"}},
+		{"off.test", "/private/.html", auth, want{status: 404, body: "version 404"}},
+		{"off.test", "/private/.git", auth, want{status: 404, body: "version 404"}},
+		{"off.test", "/private/plain/", "", want{status: 401}},
+		{"off.test", "/private/docs/", "", want{status: 401}},
+		// Strict hashed names are cached for a year once found; a broad
+		// one only is found in the previous version but never immutable.
+		{"off.test", "/assets/index-BxK3f9aQ.js", "", want{status: 200, body: "new strict", headers: map[string]string{"Cache-Control": immutable}}},
+		{"on.test", "/assets/index-BxK3f9aQ.js", "", want{status: 200, body: "new strict", headers: map[string]string{"Cache-Control": immutable}}},
+		{"off.test", "/_astro/page.js", "", want{status: 200, body: "old astro", headers: map[string]string{"Cache-Control": immutable}}},
+		{"off.test", "/assets/site-settings.js", "", want{status: 200, body: "old site-settings", headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"off.test", "/assets/user-Settings.js", "", want{status: 200, body: "old user-Settings", headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"off.test", "/assets/page-ABCDEFGH.js", "", want{status: 200, body: "old page-ABCDEFGH", headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"off.test", "/assets/style-ab12cd34.js", "", want{status: 200, body: "old lower", headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"on.test", "/assets/site-settings.js", "", want{status: 200, body: "old site-settings", headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"off.test", "/assets/index-ZzK3f9aQ.js", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"on.test", "/assets/index-ZzK3f9aQ.js", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
+		{"off.test", "/_astro/none.js", "", want{status: 404, headers: map[string]string{"Cache-Control": "no-cache"}}},
 		{"panel.test", "/none", "", want{status: 404, body: "panel 404"}},
-		{"on.test", "/", "", want{status: 200, body: "index new"}},
 	} {
 		t.Run(tc.host+tc.target, func(t *testing.T) { check(t, tc.host, tc.target, tc.extra, tc.want) })
 	}
