@@ -163,32 +163,24 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	}
 
 	// nginx -t refusing the rules of a live version must not fail the
-	// pass: the pass runs again with those sites' rules in force, and only
-	// a refusal that holding them back does not cure is its error.
-	var holds []staticHold
-	var written []string
-	var pass *vhostPass
-	for {
-		var err error
-		pass, err = p.writeVHosts(ctx, tenant, reads, logDir)
-		if pass != nil {
-			written = append(written, pass.fromLive...)
-		}
-		if err == nil && pass.reloadErr == nil {
-			break
-		}
-		if err == nil && p.holdBackRefusedStaticRules(tenant.Username, pass.fromLive, pass.reloadErr, &holds) {
-			continue
-		}
-		undoStaticHolds(holds)
-		p.markStaticUnapplied(tenant.Username, written)
-		if err == nil {
-			return pass.result, fmt.Errorf("nginx reload: %w", pass.reloadErr)
-		}
+	// pass: staticRecovery checks it again with them held back.
+	recovery := &staticRecovery{p: p, tenant: tenant.Username}
+	pass, err := recovery.writeAndCheck(ctx, tenant, reads, logDir)
+	if err != nil {
 		if pass == nil {
 			return nil, err
 		}
 		return pass.result, err
+	}
+	if p.reloadPending {
+		if p.platform != nil {
+			if err := ReloadNode(ctx, p.platform); err != nil {
+				recovery.failed()
+				return pass.result, fmt.Errorf("nginx reload: %w", err)
+			}
+		}
+		p.reloadPending = false
+		p.NginxReloaded()
 	}
 	p.staticRulesAccepted(tenant.Username, pass.current)
 	result := pass.result
@@ -221,13 +213,15 @@ type vhostPass struct {
 	errorPageDirs map[string][]errorPageData
 	// fromLive and current are what writeStaticRules returned.
 	fromLive, current []string
-	// reloadErr is set when nginx -t or the reload failed; the change is
-	// then reverted when nginx refused it.
-	reloadErr error
+	// checked is set when nginx -t ran; checkErr is its failure, after
+	// which the change is reverted when nginx refused it.
+	checked  bool
+	checkErr error
 }
 
-// writeVHosts writes the tenant's nginx config in one change and loads it.
-// A failed check or reload is the pass's reloadErr, not its error.
+// writeVHosts writes the tenant's nginx config in one change and checks it
+// with nginx -t; the reload is the caller's. A failed check is the pass's
+// checkErr, not its error.
 func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.TenantInfo, reads map[string]staticRead, logDir string) (*vhostPass, error) {
 	change, pendingBefore := NewConfigChange(), p.reloadPending
 	result := &provisioner.Result{}
@@ -397,11 +391,8 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 	}
 
 	if p.reloadPending {
-		pass.reloadErr = p.validateAndReload(ctx, change, pendingBefore)
-		if pass.reloadErr == nil {
-			p.reloadPending = false
-			p.NginxReloaded()
-		}
+		pass.checked = true
+		pass.checkErr = p.validate(ctx, change, pendingBefore)
 	}
 	return pass, nil
 }
