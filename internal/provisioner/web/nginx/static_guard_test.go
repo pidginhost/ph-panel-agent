@@ -414,6 +414,41 @@ func TestStaticSiteInUse(t *testing.T) {
 		assert.False(t, used())
 	})
 
+	// Each refused pass moves the vhost on disk further from the one nginx
+	// runs: every site on the way counts until a pass succeeds.
+	t.Run("after two refused moves", func(t *testing.T) {
+		n := newStaticNode(t)
+		for _, site := range []string{"a.example", "b.example", "c.example"} {
+			n.releases.set(site, &nginx.LiveRelease{ID: releaseOne}, nil)
+		}
+		following := func(site string) *provisioner.TenantInfo {
+			return n.tenant(
+				staticSite("a.example", site, releaseOne, "auto"),
+				staticSite("b.example", "b.example", releaseOne, "auto"),
+				staticSite("c.example", "c.example", releaseOne, "auto"),
+			)
+		}
+		used := func() bool {
+			t.Helper()
+			used, err := n.p.StaticSiteInUse("a.example")
+			require.NoError(t, err)
+			return used
+		}
+		n.provision(following("a.example"))
+		n.guard()
+		n.set(func() { n.outside = true })
+		for _, site := range []string{"b.example", "c.example"} {
+			_, err := n.p.Provision(context.Background(), following(site))
+			require.Error(t, err)
+			require.Contains(t, n.vhost("a.example"), n.rulesPath(site))
+			assert.True(t, used(), "nginx still runs the first vhost, with %s on disk", site)
+		}
+		n.set(func() { n.outside = false })
+		n.provision(following("c.example"))
+		assert.False(t, used())
+		assert.NoFileExists(t, n.rulesPath("a.example"))
+	})
+
 	t.Run("after a pass that stopped before its check", func(t *testing.T) {
 		n, used := setup(t)
 		require.NoError(t, os.Remove(n.vhostPath("parked.example")))

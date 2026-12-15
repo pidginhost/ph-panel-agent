@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -178,9 +179,22 @@ type staticVHost struct {
 	site   string
 	static bool
 	loaded bool
-	// left is a site the vhost stopped including: its rules file may still
-	// have to go.
-	left string
+	// left are the sites the vhost stopped including since a pass of its
+	// account last succeeded: nginx may still run it with any of them, and
+	// their rules files may have to go. The slice is never changed in place,
+	// as an open change may hold the record before it.
+	left []string
+}
+
+func (d *staticVHost) equal(other *staticVHost) bool {
+	return d.tenant == other.tenant && d.site == other.site && d.static == other.static &&
+		d.loaded == other.loaded && slices.Equal(d.left, other.left)
+}
+
+// hasLeft reports whether the vhost stopped including site and nginx may not
+// know yet.
+func (d *staticVHost) hasLeft(site string) bool {
+	return slices.ContainsFunc(d.left, func(left string) bool { return strings.EqualFold(left, site) })
 }
 
 // WithStaticReleases sets the reader of live versions. Without one, every
@@ -233,7 +247,7 @@ func (p *Provisioner) StaticSiteInUse(site string) (bool, error) {
 	unlock := LockConfigMutation()
 	defer unlock()
 	for _, d := range p.static.domains {
-		if d.static && strings.EqualFold(d.site, site) || strings.EqualFold(d.left, site) {
+		if d.static && strings.EqualFold(d.site, site) || d.hasLeft(site) {
 			return true, nil
 		}
 	}
@@ -645,13 +659,13 @@ func (p *Provisioner) noteStaticVHost(change *ConfigChange, tenant, name, site s
 		next.loaded = !changed && p.static.reloaded
 	default:
 		next.left = old.left
-		if old.static && old.site != site {
-			next.left = old.site
+		if old.static && old.site != site && !old.hasLeft(old.site) {
+			next.left = append(slices.Clone(old.left), old.site)
 		}
 		if old.static && static && old.site == site {
 			next.loaded = old.loaded
 		}
-		if *old == next {
+		if old.equal(&next) {
 			return
 		}
 		value := *old
@@ -732,8 +746,11 @@ func (p *Provisioner) removeUnusedStaticRules(change *ConfigChange, tenant strin
 		sites[site] = true
 	}
 	for _, d := range p.static.domains {
-		if d.tenant == tenant && d.left != "" {
-			sites[d.left] = true
+		if d.tenant != tenant {
+			continue
+		}
+		for _, site := range d.left {
+			sites[site] = true
 		}
 	}
 	names := make([]string, 0, len(sites))
@@ -808,7 +825,7 @@ func (p *Provisioner) forgetStaticDomains(tenant string) {
 		if !d.static {
 			delete(p.static.domains, name)
 		} else {
-			d.left = ""
+			d.left = nil
 		}
 	}
 	named := map[string]bool{}
