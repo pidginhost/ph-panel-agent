@@ -181,8 +181,10 @@ func (r *staticRecovery) retryDue(ctx context.Context, tenant *provisioner.Tenan
 	return accepted, nil
 }
 
-// retry tries the rules of site's refused version and reports whether they
-// are new and nginx accepted them.
+// retry tries the rules of site's refused version and reports whether nginx
+// accepted them. Ones that are on disk already, as when the customer undid
+// the change, are in force: nothing is on trial once the pass's own check
+// passed, so nginx accepted them before and needs no new check.
 func (r *staticRecovery) retry(ctx context.Context, site string, st *staticSite) (bool, error) {
 	p := r.p
 	change, pendingBefore := p.newChange(), p.reloadPending
@@ -191,7 +193,10 @@ func (r *staticRecovery) retry(ctx context.Context, site string, st *staticSite)
 		return false, errors.Join(err, change.withdrawTrials())
 	}
 	if !changed {
-		return false, nil
+		if rendered {
+			p.staticRulesAccepted(r.tenant, []string{site})
+		}
+		return rendered, nil
 	}
 	p.markReloadPending(true)
 	r.written = append(r.written, site)

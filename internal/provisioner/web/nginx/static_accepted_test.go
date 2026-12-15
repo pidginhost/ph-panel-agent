@@ -156,42 +156,112 @@ func TestStaticRetryFailureKeepsTheWait(t *testing.T) {
 	n.provisionFails(tenant)
 }
 
-// TestStaticRetryFindsTheRulesInForce proves a retry whose rules are the
-// ones on disk, as when the customer undid the change in the live version,
-// keeps the warning and the growing wait.
+// TestStaticRetryFindsTheRulesInForce proves a held back version whose
+// rules are by now the accepted ones on disk, as when the customer undid the
+// change in the live version, is not held back any more: the retry clears
+// the warning and the wait without an nginx -t or a reload.
 func TestStaticRetryFindsTheRulesInForce(t *testing.T) {
+	n := newStaticNode(t)
+	tenant, kept := refusedSite(t, n)
+	n.advance(time.Minute)
+	n.provision(tenant)
+	require.Contains(t, n.status("site.example").Warning, refusedWarning, "refused again: the wait is two minutes")
+
+	undone := parseConfig(t, redirectConfig)
+	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseTwo, Config: undone}, nil)
+	n.advance(2 * time.Minute)
+	checks, reloads := n.counts()
+	n.provision(tenant)
+	checksAfter, reloadsAfter := n.counts()
+	assert.Equal(t, checks, checksAfter)
+	assert.Equal(t, reloads, reloadsAfter)
+	assert.Equal(t, kept, n.rules("site.example"))
+	assert.Equal(t, nginx.StaticStatus{Configured: true, Loaded: true, Effective: siteconfig.Resolve(undone, siteconfig.ModeAuto, 0)},
+		n.status("site.example"))
+
+	// Nothing is left to retry.
+	reads := n.releases.count("site.example")
+	n.advance(6 * time.Hour)
+	n.provision(tenant)
+	assert.Equal(t, reads, n.releases.count("site.example"))
+
+	// A later refusal of the same version starts again at one minute.
+	n.set(func() { n.reject = "try_files /index.html" })
+	tenant.Domains[0].StaticSite.SPAMode = "on"
+	n.provision(tenant)
+	require.Contains(t, n.status("site.example").Warning, refusedWarning)
+	checks, _ = n.counts()
+	n.advance(time.Minute)
+	n.provision(tenant)
+	checksAfter, _ = n.counts()
+	assert.Equal(t, 2, checksAfter-checks, "the retry and its recheck")
+}
+
+// TestStaticRetryWithTheRulesWithoutAFileInForce proves a held back version
+// is served by its own rules when those are the ones without a file, which
+// stand in for it, and only then.
+func TestStaticRetryWithTheRulesWithoutAFileInForce(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		live func(t *testing.T) *nginx.LiveRelease
+		name   string
+		now    func(t *testing.T) *nginx.LiveRelease
+		warned bool
 	}{
-		{"the same rules", func(t *testing.T) *nginx.LiveRelease {
-			return &nginx.LiveRelease{ID: releaseTwo, Config: parseConfig(t, redirectConfig)}
-		}},
-		{"a settings file that is invalid now", func(*testing.T) *nginx.LiveRelease {
-			return &nginx.LiveRelease{ID: releaseTwo, ConfigErr: errors.New("line 1")}
-		}},
+		{"the version has no settings any more", func(*testing.T) *nginx.LiveRelease {
+			return &nginx.LiveRelease{ID: releaseTwo}
+		}, false},
+		{"the version still has the refused rules", func(t *testing.T) *nginx.LiveRelease {
+			return &nginx.LiveRelease{ID: releaseTwo, Config: refusedRules(t)}
+		}, true},
+		{"the version has other rules, refused too", func(t *testing.T) *nginx.LiveRelease {
+			return &nginx.LiveRelease{ID: releaseTwo, Config: markedRules(t, "REJECTED-MARKER again")}
+		}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			n := newStaticNode(t)
-			tenant, kept := refusedSite(t, n)
-			n.releases.set("site.example", tc.live(t), nil)
+			n.set(func() { n.reject = "REJECTED-MARKER" })
+			n.releases.set("site.example", &nginx.LiveRelease{ID: releaseTwo, Config: refusedRules(t)}, nil)
+			tenant := n.tenant(staticSite("site.example", "site.example", releaseTwo, "auto"))
+			n.provision(tenant)
+			require.Equal(t, rulesWithoutFile(t), n.rules("site.example"))
+			require.Contains(t, n.status("site.example").Warning, refusedWarning)
 
-			wait := time.Minute
-			n.advance(wait)
-			for range 4 {
-				reads := n.releases.count("site.example")
-				n.provision(tenant)
-				assert.Equal(t, reads+1, n.releases.count("site.example"), "due after %s", wait)
-				assert.Contains(t, n.status("site.example").Warning, refusedWarning)
-				assert.Equal(t, kept, n.rules("site.example"))
-				wait *= 2
-				n.advance(wait - time.Second)
-				n.provision(tenant)
-				assert.Equal(t, reads+1, n.releases.count("site.example"), "not due before %s", wait)
-				assert.Contains(t, n.status("site.example").Warning, refusedWarning)
-				n.advance(time.Second)
+			n.releases.set("site.example", tc.now(t), nil)
+			n.advance(time.Minute)
+			n.provision(tenant)
+			assert.Equal(t, rulesWithoutFile(t), n.rules("site.example"))
+			status := n.status("site.example")
+			if tc.warned {
+				assert.Contains(t, status.Warning, refusedWarning)
+				assert.Contains(t, status.Warning, "the site is served without its rules")
+			} else {
+				assert.Empty(t, status.Warning)
 			}
 		})
+	}
+}
+
+// TestStaticRetryWithoutRulesKeepsTheWait proves a retry that finds no
+// rules to try, as when the settings file became invalid, keeps the warning
+// and the growing wait.
+func TestStaticRetryWithoutRulesKeepsTheWait(t *testing.T) {
+	n := newStaticNode(t)
+	tenant, kept := refusedSite(t, n)
+	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseTwo, ConfigErr: errors.New("line 1")}, nil)
+
+	wait := time.Minute
+	n.advance(wait)
+	for range 4 {
+		reads := n.releases.count("site.example")
+		n.provision(tenant)
+		assert.Equal(t, reads+1, n.releases.count("site.example"), "due after %s", wait)
+		assert.Contains(t, n.status("site.example").Warning, refusedWarning)
+		assert.Equal(t, kept, n.rules("site.example"))
+		wait *= 2
+		n.advance(wait - time.Second)
+		n.provision(tenant)
+		assert.Equal(t, reads+1, n.releases.count("site.example"), "not due before %s", wait)
+		assert.Contains(t, n.status("site.example").Warning, refusedWarning)
+		n.advance(time.Second)
 	}
 }
 
