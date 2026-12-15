@@ -57,7 +57,7 @@ func (c *ConfigChange) Record(undo, redo func() error) {
 // replaces it with content known to be good. After a failed check the file
 // never comes back, where other files do: withdraw is its redo, and runs as
 // well when the check could not tell. end runs once, last, however the
-// change ends.
+// change ends. c is never nil here: a trial needs the check that ends it.
 func (c *ConfigChange) recordTrial(undo, withdraw, accept func() error, end func()) {
 	c.steps = append(c.steps, changeStep{undo: undo, redo: withdraw, accept: accept, end: end})
 }
@@ -178,7 +178,8 @@ func (c *ConfigChange) withdrawTrials() error {
 }
 
 // abandon ends a change its caller gives up before Validate: what it wrote
-// stays, except the files on trial. After Validate it does nothing.
+// stays, except the files on trial. After Validate it does nothing. Like
+// recordTrial it needs a change, not nil.
 func (c *ConfigChange) abandon() error {
 	defer c.reset()
 	return c.withdrawTrials()

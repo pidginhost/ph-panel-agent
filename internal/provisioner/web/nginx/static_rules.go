@@ -267,7 +267,7 @@ func (p *Provisioner) StaticSiteInUse(site string) (bool, error) {
 	}
 	for _, entry := range entries {
 		name, ok := strings.CutSuffix(entry.Name(), ".conf")
-		if !ok || !entry.Type().IsRegular() {
+		if !ok || !entry.Type().IsRegular() || !validDomainName(name) {
 			continue
 		}
 		included, err := p.includedStaticSite(name)
@@ -723,7 +723,7 @@ func validDomainName(name string) bool { return validateWAFDomainName(name) == n
 // includedStaticSite returns the site whose rules the vhost of name on disk
 // includes, or "".
 func (p *Provisioner) includedStaticSite(name string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(p.configDir, name+".conf")) // #nosec G304 -- agent-written vhost, name checked by the caller's preflight
+	data, err := os.ReadFile(filepath.Join(p.configDir, name+".conf")) // #nosec G304 -- agent-written vhost, every caller checked that name is a domain name
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil
 	}

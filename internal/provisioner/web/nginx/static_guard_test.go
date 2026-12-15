@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -508,6 +510,17 @@ func TestStaticSiteInUse(t *testing.T) {
 			assert.False(t, used)
 		})
 	}
+
+	// An operator's file in the folder names no domain, so it is no vhost
+	// of the agent's, and one the agent cannot read stops no removal.
+	t.Run("beside a file that is no vhost", func(t *testing.T) {
+		n, _ := setup(t)
+		odd := filepath.Join(filepath.Dir(n.vhostPath("site.example")), "_map.conf")
+		require.NoError(t, os.WriteFile(odd, []byte("# "+strings.Repeat("x", 2<<20)+"\ninclude "+n.rulesPath("other.example")+";\n"), 0o644))
+		used, err := n.p.StaticSiteInUse("other.example")
+		require.NoError(t, err)
+		assert.False(t, used)
+	})
 
 	t.Run("after a pass that stopped before its check", func(t *testing.T) {
 		n, used := setup(t)
