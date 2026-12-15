@@ -77,9 +77,11 @@ func (p *Provisioner) restoreIncludedRules() {
 			p.static.scanned = true
 		}
 	}
+	// A vhost read from disk names no account: one this process wrote for
+	// the site does, and wins.
 	owners := map[string]string{}
 	for _, d := range p.static.domains {
-		if d.static {
+		if owner, seen := owners[d.site]; d.static && (!seen || owner == "") {
 			owners[d.site] = d.tenant
 		}
 	}

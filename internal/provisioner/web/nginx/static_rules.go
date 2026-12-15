@@ -115,9 +115,14 @@ type staticSite struct {
 	warning string
 	// refused is the live version whose rules nginx -t refused.
 	refused string
-	// A site with a warning is read again only from retryAt on.
+	// A site with a warning is read again, and a refused version tried
+	// again, only from retryAt on. Only rules nginx accepted, a new
+	// release, a switch or a restart start the wait over.
 	backoff time.Duration
 	retryAt time.Time
+	// unapplied is set when a pass wrote the live version's rules and then
+	// failed: the rules in force are older.
+	unapplied bool
 }
 
 // staticRules describes the rules file on disk as this process wrote it.
@@ -174,6 +179,12 @@ func (p *Provisioner) StaticStatus(domain string) StaticStatus {
 	status := StaticStatus{Configured: true, Loaded: d.loaded}
 	if site := p.static.sites[d.site]; site != nil && site.owner == d.tenant {
 		status.Effective, status.Warning = site.inForce.effective, site.warning
+		if status.Warning == "" && site.unapplied {
+			status.Warning = staticUnappliedWarning + staticKeptRules
+			if site.inForce.fallback {
+				status.Warning = staticUnappliedWarning + staticServedWithout
+			}
+		}
 	}
 	return status
 }
@@ -217,8 +228,11 @@ func (p *Provisioner) noteStaticSwitch(tenant, site string, live *LiveRelease) {
 const (
 	staticReadWarning    = "The live version could not be read"
 	staticRefusedWarning = "nginx refused the rules of the live version"
-	staticKeptRules      = "; the rules in force stay."
-	staticServedWithout  = "; the site is served without its rules."
+	// staticUnappliedWarning is shown for the live version's rules written
+	// by a pass that failed for another reason, which the pass reports.
+	staticUnappliedWarning = "The last pass could not apply the rules of the live version"
+	staticKeptRules        = "; the rules in force stay."
+	staticServedWithout    = "; the site is served without its rules."
 )
 
 // staticWant is one static site of a tenant as the panel wants it.
@@ -368,35 +382,35 @@ func (p *Provisioner) backOffStatic(st *staticSite) {
 // pass's reads; one older than what a switch recorded is dropped. A site
 // whose live version cannot be used keeps the rules on disk, or gets the
 // rules without a file when there are none, and a warning. It returns the
-// sites whose file now holds rules rendered from the live version.
-func (p *Provisioner) writeStaticRules(change *ConfigChange, tenant *provisioner.TenantInfo, reads map[string]staticRead, result *provisioner.Result) ([]string, error) {
-	var fromLive []string
-	for _, want := range staticWants(tenant) {
+// sites whose file now holds new rules rendered from the live version, and
+// those whose rules are what the panel and the live version ask for once
+// the pass is in force.
+func (p *Provisioner) writeStaticRules(change *ConfigChange, tenant *provisioner.TenantInfo, reads map[string]staticRead, result *provisioner.Result) (fromLive, current []string, err error) {
+	wants := staticWants(tenant)
+	sites := make([]*staticSite, len(wants))
+	readNow := make([]bool, len(wants))
+	for i, want := range wants {
 		st := p.staticSiteOf(tenant.Username, want.site)
 		st.mode = want.mode
-		read, readNow := reads[want.site]
-		readNow = readNow && read.ticket > st.ticket
-		if readNow {
-			if st.wanted != want.wanted {
-				st.backoff, st.retryAt = 0, time.Time{}
-			}
-			st.ticket, st.wanted = read.ticket, want.wanted
-			if read.err != nil {
-				st.read = false
-				slog.Warn("static site live version unreadable; its rules stay as they are",
-					"tenant", tenant.Username, "site", want.site, "error", read.err)
-			} else {
-				st.read, st.live, st.refused = true, read.live, ""
-			}
+		read, ok := reads[want.site]
+		readNow[i] = ok && read.ticket > st.ticket
+		if readNow[i] {
+			p.applyStaticRead(tenant.Username, want, st, read)
 		}
-		changed, rendered, err := p.writeSiteRules(change, tenant.Username, want.site, st)
+		sites[i] = st
+	}
+	retry := p.staticRetry(sites)
+	for i, want := range wants {
+		st := sites[i]
+		changed, rendered, err := p.writeSiteRules(change, tenant.Username, want.site, st, i == retry)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		switch {
 		case st.warning == "":
-			st.backoff, st.retryAt = 0, time.Time{}
-		case readNow && !read.skipped:
+			current = append(current, want.site)
+		case readNow[i] && !reads[want.site].skipped && !st.refusedLive():
+			// A refused version backs off when nginx refuses it again.
 			p.backOffStatic(st)
 		}
 		if rendered && changed {
@@ -408,12 +422,52 @@ func (p *Provisioner) writeStaticRules(change *ConfigChange, tenant *provisioner
 			result.Messages = append(result.Messages, "static site rules reconciled: "+want.site)
 		}
 	}
-	return fromLive, nil
+	return fromLive, current, nil
+}
+
+// applyStaticRead records what a read of this pass found.
+func (p *Provisioner) applyStaticRead(tenant string, want staticWant, st *staticSite, read staticRead) {
+	if st.wanted != want.wanted {
+		st.backoff, st.retryAt = 0, time.Time{}
+	}
+	st.ticket, st.wanted = read.ticket, want.wanted
+	if read.err != nil {
+		st.read = false
+		slog.Warn("static site live version unreadable; its rules stay as they are",
+			"tenant", tenant, "site", want.site, "error", read.err)
+		return
+	}
+	st.read, st.live = true, read.live
+	if read.live == nil || read.live.ID != st.refused {
+		st.refused = ""
+	}
+}
+
+// refusedLive reports whether nginx refused the rules of the live version.
+func (st *staticSite) refusedLive() bool {
+	return st.read && st.live != nil && st.refused != "" && st.live.ID == st.refused
+}
+
+// staticRetry picks the one site whose refused version is tried again in
+// this attempt, -1 for none: the due one waiting longest. One at a time,
+// a refusal that names no file still tells the sites apart.
+func (p *Provisioner) staticRetry(sites []*staticSite) int {
+	now, pick := p.static.now(), -1
+	for i, st := range sites {
+		if !st.refusedLive() || now.Before(st.retryAt) {
+			continue
+		}
+		if pick < 0 || st.retryAt.Before(sites[pick].retryAt) {
+			pick = i
+		}
+	}
+	return pick
 }
 
 // writeSiteRules writes site's rules for tenant in change; rendered tells
-// whether they come from the live version.
-func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, st *staticSite) (changed, rendered bool, err error) {
+// whether they come from the live version. A refused version is rendered
+// only when retry is set.
+func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, st *staticSite, retry bool) (changed, rendered bool, err error) {
 	path := p.staticRulesPath(site)
 	var problem string
 	htmlFiles := 0
@@ -429,7 +483,7 @@ func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, 
 		st.warning = ""
 		changed, err := p.writeStaticRulesFile(change, st, path, rules)
 		return changed, false, err
-	case st.refused != "" && st.live.ID == st.refused:
+	case st.refusedLive() && !retry:
 		problem, htmlFiles = staticRefusedWarning, st.live.HTMLFiles
 	case st.live.ConfigErr != nil:
 		problem, htmlFiles = staticConfigWarning(st.live.ConfigErr), st.live.HTMLFiles
@@ -476,23 +530,79 @@ func staticConfigWarning(err error) string {
 	return "The pidgin.toml of the live version is invalid (" + err.Error() + ")"
 }
 
-// noteRefusedStaticRules remembers, after nginx -t refused a pass and the
-// pass was reverted, which of the rules it rendered from a live version
-// nginx named: the next pass keeps the rules in force for them, with a
-// warning, instead of failing the same way.
-func (p *Provisioner) noteRefusedStaticRules(tenant string, fromLive []string, err error) {
+// staticHold is a site held back on suspicion after a refusal that named no
+// rules file, as it was before.
+type staticHold struct {
+	st               *staticSite
+	refused, warning string
+	backoff          time.Duration
+	retryAt          time.Time
+}
+
+// holdBackRefusedStaticRules marks, after nginx -t refused an attempt and
+// the attempt was reverted, the sites whose new rules from the live version
+// nginx named, or all of them when it named none, as refused: the next
+// attempt keeps their rules in force, and each is tried again once its
+// retry is due. It reports whether there is a next attempt. Sites held back
+// on suspicion are added to holds, to be put back if that does not help.
+func (p *Provisioner) holdBackRefusedStaticRules(tenant string, fromLive []string, err error, holds *[]staticHold) bool {
 	if !errors.Is(err, ErrConfigReverted) {
-		return
+		return false
 	}
+	var named []string
 	for _, site := range fromLive {
+		if strings.Contains(err.Error(), p.staticRulesPath(site)) {
+			named = append(named, site)
+		}
+	}
+	suspects := named
+	if len(named) == 0 {
+		suspects = fromLive
+	}
+	held := false
+	for _, site := range suspects {
 		st := p.static.sites[site]
-		if st == nil || st.owner != tenant || st.live == nil || !strings.Contains(err.Error(), p.staticRulesPath(site)) {
+		if st == nil || st.owner != tenant || st.live == nil {
 			continue
+		}
+		if len(named) == 0 {
+			*holds = append(*holds, staticHold{st: st, refused: st.refused, warning: st.warning, backoff: st.backoff, retryAt: st.retryAt})
 		}
 		st.refused, st.warning = st.live.ID, staticRefusedWarning+staticKeptRules
 		p.backOffStatic(st)
-		slog.Warn("nginx refused a static site's rules; its rules in force stay",
-			"tenant", tenant, "site", site, "release", st.live.ID, "error", err)
+		held = true
+		slog.Warn("nginx refused a pass with a static site's new rules; the pass runs again with its rules in force",
+			"tenant", tenant, "site", site, "release", st.live.ID, "named", len(named) > 0, "error", err)
+	}
+	return held
+}
+
+// undoStaticHolds puts back the sites held back on suspicion: the refusal
+// had another cause.
+func undoStaticHolds(holds []staticHold) {
+	for i := len(holds) - 1; i >= 0; i-- {
+		h := holds[i]
+		h.st.refused, h.st.warning, h.st.backoff, h.st.retryAt = h.refused, h.warning, h.backoff, h.retryAt
+	}
+}
+
+// markStaticUnapplied flags the sites whose new rules a failed pass wrote.
+func (p *Provisioner) markStaticUnapplied(tenant string, written []string) {
+	for _, site := range written {
+		if st := p.static.sites[site]; st != nil && st.owner == tenant && !st.refusedLive() {
+			st.unapplied = true
+		}
+	}
+}
+
+// staticRulesAccepted records that the rules of current are in force: nginx
+// accepted them, in this pass or before. Their wait starts over.
+func (p *Provisioner) staticRulesAccepted(tenant string, current []string) {
+	for _, site := range current {
+		if st := p.static.sites[site]; st != nil && st.owner == tenant {
+			st.refused, st.unapplied = "", false
+			st.backoff, st.retryAt = 0, time.Time{}
+		}
 	}
 }
 

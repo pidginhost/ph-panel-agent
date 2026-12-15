@@ -3,6 +3,7 @@ package nginx_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"testing"
 	"time"
@@ -322,4 +323,38 @@ func (d deadlineReleases) Live(ctx context.Context, t *provisioner.TenantInfo, s
 		*d.seen = time.Until(deadline)
 	}
 	return d.inner.Live(ctx, t, site, wanted)
+}
+
+// TestStaticRestoreKeepsTheKnownOwner proves a missing rules file is put
+// back for the account the process knows, when vhosts an earlier process
+// left on disk include the same site: the account's rules come back, not
+// the rules without a file of an unknown owner. Eight unknown vhosts face
+// one known in every check, so an owner picked in map order would be wrong
+// almost every time and the loop makes sure it is caught.
+func TestStaticRestoreKeepsTheKnownOwner(t *testing.T) {
+	n := newStaticNode(t)
+	n.guard()
+	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, redirectConfig)}, nil)
+	tenant := n.tenant(staticSite("site.example", "site.example", releaseOne, "auto"))
+	n.provision(tenant)
+	written := n.rules("site.example")
+
+	n.restart()
+	vhost := n.vhost("site.example")
+	for i := range 8 {
+		require.NoError(t, os.WriteFile(n.vhostPath(fmt.Sprintf("p%d.example", i)), []byte(vhost), 0o644))
+	}
+	n.provision(tenant)
+
+	for i := range 40 {
+		require.NoError(t, os.Remove(n.rulesPath("site.example")))
+		func() {
+			unlock := nginx.LockConfigMutation()
+			defer unlock()
+			require.NoError(t, nginx.ValidateNode(context.Background(), n.plat))
+		}()
+		require.Equal(t, "alice", n.owner("site.example"), "check %d", i)
+		require.Equal(t, written, n.rules("site.example"), "check %d", i)
+		require.Empty(t, n.status("site.example").Warning, "check %d", i)
+	}
 }

@@ -127,7 +127,6 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	unlock := LockConfigMutation()
 	defer unlock()
 	defer p.releaseStaticReads(reads)
-	change, pendingBefore := NewConfigChange(), p.reloadPending
 
 	if err := validateLogrotateTenant(tenant); err != nil {
 		return nil, err
@@ -140,7 +139,6 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	if err := p.preflightWAF(tenant); err != nil {
 		return nil, err
 	}
-	result := &provisioner.Result{}
 
 	// Every rendered vhost points access_log/error_log at this dir, so
 	// nginx would refuse to reload without it. Fail closed.
@@ -164,6 +162,75 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 		return nil, err
 	}
 
+	// nginx -t refusing the rules of a live version must not fail the
+	// pass: the pass runs again with those sites' rules in force, and only
+	// a refusal that holding them back does not cure is its error.
+	var holds []staticHold
+	var written []string
+	var pass *vhostPass
+	for {
+		var err error
+		pass, err = p.writeVHosts(ctx, tenant, reads, logDir)
+		if pass != nil {
+			written = append(written, pass.fromLive...)
+		}
+		if err == nil && pass.reloadErr == nil {
+			break
+		}
+		if err == nil && p.holdBackRefusedStaticRules(tenant.Username, pass.fromLive, pass.reloadErr, &holds) {
+			continue
+		}
+		undoStaticHolds(holds)
+		p.markStaticUnapplied(tenant.Username, written)
+		if err == nil {
+			return pass.result, fmt.Errorf("nginx reload: %w", pass.reloadErr)
+		}
+		if pass == nil {
+			return nil, err
+		}
+		return pass.result, err
+	}
+	p.staticRulesAccepted(tenant.Username, pass.current)
+	result := pass.result
+
+	// Remove stale htpasswd and error page files only once nginx validated
+	// the vhosts that stopped naming them: a reverted vhost still does.
+	// Challenge directories follow the same rule.
+	if err := p.removeStaticACMEDirs(notStaticDomains(tenant)); err != nil {
+		return result, err
+	}
+	if err := p.cleanupProtectedDirectoryFiles(tenant, pass.authFiles); err != nil {
+		return result, err
+	}
+	if err := p.cleanupErrorPageFiles(tenant, pass.errorPageDirs); err != nil {
+		return result, err
+	}
+
+	// Keep compatibility socket links: reload only signals nginx, and old
+	// workers can still dispatch through their previous backend paths. The
+	// runtime provisioner owns the aliases and removes them at pool teardown.
+
+	p.forgetStaticDomains(tenant.Username)
+	return result, nil
+}
+
+// vhostPass is one attempt at writing and loading a tenant's vhosts.
+type vhostPass struct {
+	result        *provisioner.Result
+	authFiles     map[string]struct{}
+	errorPageDirs map[string][]errorPageData
+	// fromLive and current are what writeStaticRules returned.
+	fromLive, current []string
+	// reloadErr is set when nginx -t or the reload failed; the change is
+	// then reverted when nginx refused it.
+	reloadErr error
+}
+
+// writeVHosts writes the tenant's nginx config in one change and loads it.
+// A failed check or reload is the pass's reloadErr, not its error.
+func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.TenantInfo, reads map[string]staticRead, logDir string) (*vhostPass, error) {
+	change, pendingBefore := NewConfigChange(), p.reloadPending
+	result := &provisioner.Result{}
 	sharedConfigChanged, err := EnsureSharedHTTPConfig(change, p.configDir)
 	if err != nil {
 		return nil, fmt.Errorf("ensure shared nginx config: %w", err)
@@ -182,7 +249,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	}
 	// A static vhost on disk without its rules file fails nginx -t for the
 	// whole node: every rules file goes in before the vhosts of the pass.
-	fromLive, err := p.writeStaticRules(change, tenant, reads, result)
+	fromLive, current, err := p.writeStaticRules(change, tenant, reads, result)
 	if err != nil {
 		return nil, err
 	}
@@ -324,38 +391,19 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 		result.Messages = append(result.Messages, "supporting nginx config reconciled")
 	}
 
+	pass := &vhostPass{result: result, authFiles: authFiles, errorPageDirs: errorPageDirs, fromLive: fromLive, current: current}
 	if err := p.applyRHELSELinuxContexts(ctx, tenant, logDir); err != nil {
-		return result, err
+		return pass, err
 	}
 
 	if p.reloadPending {
-		if err := p.validateAndReload(ctx, change, pendingBefore); err != nil {
-			p.noteRefusedStaticRules(tenant.Username, fromLive, err)
-			return result, fmt.Errorf("nginx reload: %w", err)
+		pass.reloadErr = p.validateAndReload(ctx, change, pendingBefore)
+		if pass.reloadErr == nil {
+			p.reloadPending = false
+			p.NginxReloaded()
 		}
-		p.reloadPending = false
-		p.NginxReloaded()
 	}
-
-	// Remove stale htpasswd and error page files only once nginx validated
-	// the vhosts that stopped naming them: a reverted vhost still does.
-	// Challenge directories follow the same rule.
-	if err := p.removeStaticACMEDirs(notStaticDomains(tenant)); err != nil {
-		return result, err
-	}
-	if err := p.cleanupProtectedDirectoryFiles(tenant, authFiles); err != nil {
-		return result, err
-	}
-	if err := p.cleanupErrorPageFiles(tenant, errorPageDirs); err != nil {
-		return result, err
-	}
-
-	// Keep compatibility socket links: reload only signals nginx, and old
-	// workers can still dispatch through their previous backend paths. The
-	// runtime provisioner owns the aliases and removes them at pool teardown.
-
-	p.forgetStaticDomains(tenant.Username)
-	return result, nil
+	return pass, nil
 }
 
 // removeDroppedVHosts removes, in change, the vhosts and WAF rules of the

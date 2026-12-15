@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log/slog"
 	"os"
@@ -25,8 +26,9 @@ import (
 )
 
 const (
-	releaseOne = "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11"
-	releaseTwo = "9a41c0de-1b2c-4d3e-8f4a-5b6c7d8e9f00"
+	releaseOne   = "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11"
+	releaseTwo   = "9a41c0de-1b2c-4d3e-8f4a-5b6c7d8e9f00"
+	releaseThree = "5d2e7f10-3a4b-4c5d-9e6f-7a8b9c0d1e2f"
 )
 
 // fakeReleases answers Live from a table and counts the reads per site.
@@ -82,8 +84,11 @@ type staticNode struct {
 	plat      platform.Platform
 	p         *nginx.Provisioner
 
-	mu          sync.Mutex
-	reject      string
+	mu     sync.Mutex
+	reject string
+	// anonymous makes a refused rules file's message name no file, as a
+	// refusal of the pass as a whole would.
+	anonymous   bool
 	failReload  bool
 	reloads     int
 	validations int
@@ -226,6 +231,9 @@ func (n *staticNode) checkConfig() string {
 			rules, err := os.ReadFile(include)
 			require.NoError(n.t, err)
 			if n.reject != "" && bytes.Contains(rules, []byte(n.reject)) {
+				if n.anonymous {
+					return "rejected an include"
+				}
 				return "rejected " + include
 			}
 		}
@@ -569,46 +577,212 @@ func (c *capturedLogs) assertNoMessageHolds(t *testing.T, text string) {
 	assert.True(t, seen, "the cause is logged as an attribute")
 }
 
-func TestStaticRulesRejectedByNginxComeBack(t *testing.T) {
+// refusedRules is a version whose rules the fake nginx refuses.
+func refusedRules(t *testing.T) *siteconfig.Config {
+	t.Helper()
+	return parseConfig(t, "[[headers]]\nfor = \"/*\"\nvalues = { X-Mark = \"REJECTED-MARKER\" }\n")
+}
+
+// TestStaticRulesRefusedByNginxNeverFailAPass proves a version whose rules
+// nginx refuses never fails the account's passes, at any interval: each pass
+// falls back to the rules in force and applies its other changes, Warning
+// says so, and the version is tried again after 1 minute, then twice as
+// long each time up to an hour. A new version that nginx accepts ends it.
+func TestStaticRulesRefusedByNginxNeverFailAPass(t *testing.T) {
+	for _, every := range []time.Duration{time.Minute, 30 * time.Minute} {
+		t.Run("one pass every "+every.String(), func(t *testing.T) {
+			n := newStaticNode(t)
+			n.releases.set("site.example", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, redirectConfig)}, nil)
+			tenant := n.tenant(staticSite("site.example", "site.example", releaseOne, "auto"))
+			n.provision(tenant)
+			rulesBefore, statusBefore := n.rules("site.example"), n.status("site.example")
+
+			n.set(func() { n.reject = "REJECTED-MARKER" })
+			n.releases.set("site.example", &nginx.LiveRelease{ID: releaseTwo, Config: refusedRules(t)}, nil)
+			tenant.Domains[0].StaticSite.ReleaseID = releaseTwo
+			reads, backoff, due := n.releases.count("site.example"), time.Duration(0), time.Duration(0)
+			for at, pass := time.Duration(0), 0; at <= 6*time.Hour; at, pass = at+every, pass+1 {
+				if at >= due {
+					reads++
+					backoff = min(max(2*backoff, time.Minute), time.Hour)
+					due = at + backoff
+				}
+				// Every pass carries another change of the account.
+				alias := fmt.Sprintf("www%d.site.example", pass)
+				tenant.Domains[0].Aliases = []string{alias}
+				n.provision(tenant)
+				require.Equal(t, reads, n.releases.count("site.example"), "reads at %s", at)
+				require.Contains(t, n.vhost("site.example"), alias, "the pass's other changes are applied")
+				require.Equal(t, rulesBefore, n.rules("site.example"), "the rules in force stay")
+				status := n.status("site.example")
+				require.Contains(t, status.Warning, "nginx refused the rules of the live version")
+				require.Equal(t, statusBefore.Effective, status.Effective)
+				require.True(t, status.Loaded)
+				n.advance(every)
+			}
+
+			// The first pass after a new version that nginx accepts applies it.
+			fixed := parseConfig(t, "spa = true\n")
+			n.releases.set("site.example", &nginx.LiveRelease{ID: releaseThree, Config: fixed}, nil)
+			tenant.Domains[0].StaticSite.ReleaseID = releaseThree
+			n.provision(tenant)
+			want := siteconfig.Resolve(fixed, siteconfig.ModeAuto, 0)
+			assert.Equal(t, renderRules(t, want), n.rules("site.example"))
+			assert.Equal(t, nginx.StaticStatus{Configured: true, Loaded: true, Effective: want}, n.status("site.example"))
+
+			// Accepted rules start the wait over: a later refusal retries
+			// after a minute again.
+			n.releases.set("site.example", &nginx.LiveRelease{ID: releaseTwo, Config: refusedRules(t)}, nil)
+			tenant.Domains[0].StaticSite.ReleaseID = releaseTwo
+			n.provision(tenant)
+			reads = n.releases.count("site.example")
+			n.advance(time.Minute)
+			n.provision(tenant)
+			assert.Equal(t, reads+1, n.releases.count("site.example"))
+		})
+	}
+
+	t.Run("a new site falls back to the rules without a file", func(t *testing.T) {
+		n := newStaticNode(t)
+		n.set(func() { n.reject = "REJECTED-MARKER" })
+		n.releases.set("new.example", &nginx.LiveRelease{ID: releaseOne, Config: refusedRules(t)}, nil)
+		n.provision(n.tenant(staticSite("new.example", "new.example", releaseOne, "auto")))
+		assert.Equal(t, renderRules(t, siteconfig.Resolve(nil, siteconfig.ModeAuto, 0)), n.rules("new.example"))
+		status := n.status("new.example")
+		assert.Contains(t, status.Warning, "nginx refused the rules of the live version")
+		assert.Contains(t, status.Warning, "the site is served without its rules")
+		assert.True(t, status.Loaded)
+	})
+}
+
+// TestStaticRulesRefusedForOneSiteOnly proves a refusal holds back only the
+// site whose rules nginx named: a healthy site changed in the same pass gets
+// its new rules at once, and one refused only once gets them at its retry,
+// within the hour, without anything else changing.
+func TestStaticRulesRefusedForOneSiteOnly(t *testing.T) {
 	n := newStaticNode(t)
-	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, redirectConfig)}, nil)
+	for _, site := range []string{"a.example", "b.example"} {
+		n.releases.set(site, &nginx.LiveRelease{ID: releaseOne}, nil)
+	}
+	tenant := n.tenant(
+		staticSite("a.example", "a.example", releaseOne, "auto"),
+		staticSite("b.example", "b.example", releaseOne, "auto"),
+	)
+	n.provision(tenant)
+	keptB := n.rules("b.example")
+
+	healthy := parseConfig(t, redirectConfig)
+	n.set(func() { n.reject = "REJECTED-MARKER" })
+	n.releases.set("a.example", &nginx.LiveRelease{ID: releaseTwo, Config: healthy}, nil)
+	n.releases.set("b.example", &nginx.LiveRelease{ID: releaseTwo, Config: refusedRules(t)}, nil)
+	for i := range tenant.Domains {
+		tenant.Domains[i].StaticSite.ReleaseID = releaseTwo
+	}
+	n.provision(tenant)
+	assert.Equal(t, renderRules(t, siteconfig.Resolve(healthy, siteconfig.ModeAuto, 0)), n.rules("a.example"))
+	assert.Empty(t, n.status("a.example").Warning)
+	assert.Equal(t, keptB, n.rules("b.example"))
+	assert.Contains(t, n.status("b.example").Warning, "nginx refused")
+
+	// A refusal of a healthy site's rules that does not last: it gets them
+	// at its retry, while every pass in between succeeds.
+	n.set(func() { n.reject = "spa-once" })
+	n.releases.set("a.example", &nginx.LiveRelease{ID: releaseThree, Config: parseConfig(t, "spa = true\n[[headers]]\nfor = \"/*\"\nvalues = { X-Once = \"spa-once\" }\n")}, nil)
+	tenant.Domains[0].StaticSite.ReleaseID = releaseThree
+	n.provision(tenant)
+	assert.Contains(t, n.status("a.example").Warning, "nginx refused")
+	n.set(func() { n.reject = "" })
+	for i := 0; i < 59 && n.status("a.example").Warning != ""; i++ {
+		n.advance(time.Minute)
+		n.provision(tenant)
+	}
+	assert.Contains(t, n.rules("a.example"), "X-Once")
+	assert.Empty(t, n.status("a.example").Warning)
+}
+
+// TestStaticRulesRefusalNamingNoFile proves a refusal that names no file
+// holds back every site whose new rules the pass carried, and that their
+// retries go one at a time: a healthy site refused together with a broken
+// one gets its rules within the hour, at one pass a minute or every half
+// hour, while the broken one keeps backing off.
+func TestStaticRulesRefusalNamingNoFile(t *testing.T) {
+	for _, every := range []time.Duration{time.Minute, 30 * time.Minute} {
+		t.Run("one pass every "+every.String(), func(t *testing.T) {
+			n := newStaticNode(t)
+			// The broken site comes first, so it is tried first.
+			for _, site := range []string{"a.example", "b.example"} {
+				n.releases.set(site, &nginx.LiveRelease{ID: releaseOne}, nil)
+			}
+			tenant := n.tenant(
+				staticSite("a.example", "a.example", releaseOne, "auto"),
+				staticSite("b.example", "b.example", releaseOne, "auto"),
+			)
+			n.provision(tenant)
+			keptA := n.rules("a.example")
+
+			healthy := parseConfig(t, redirectConfig)
+			n.set(func() { n.reject, n.anonymous = "REJECTED-MARKER", true })
+			n.releases.set("a.example", &nginx.LiveRelease{ID: releaseTwo, Config: refusedRules(t)}, nil)
+			n.releases.set("b.example", &nginx.LiveRelease{ID: releaseTwo, Config: healthy}, nil)
+			for i := range tenant.Domains {
+				tenant.Domains[i].StaticSite.ReleaseID = releaseTwo
+			}
+			n.provision(tenant)
+			assert.Contains(t, n.status("a.example").Warning, "nginx refused")
+			assert.Contains(t, n.status("b.example").Warning, "nginx refused")
+
+			start := n.now()
+			for n.status("b.example").Warning != "" {
+				require.LessOrEqual(t, n.now().Sub(start), time.Hour, "the healthy site waits at most an hour")
+				n.advance(every)
+				n.provision(tenant)
+			}
+			assert.Equal(t, renderRules(t, siteconfig.Resolve(healthy, siteconfig.ModeAuto, 0)), n.rules("b.example"))
+			assert.Equal(t, keptA, n.rules("a.example"))
+			assert.Contains(t, n.status("a.example").Warning, "nginx refused")
+
+			// The broken site's retries keep backing off: over six hours it
+			// is read at most once per retry of 1, 2, 4, ... 60 minutes.
+			reads := n.releases.count("a.example")
+			for range int(6 * time.Hour / every) {
+				n.advance(every)
+				n.provision(tenant)
+			}
+			assert.LessOrEqual(t, n.releases.count("a.example")-reads, 6+6)
+			assert.Equal(t, keptA, n.rules("a.example"))
+		})
+	}
+}
+
+// TestStaticRulesRefusalNotCausedByRules proves a refusal nginx does not
+// lay on a rules file of the pass is that pass's error, and leaves no site
+// marked: once it is fixed, the next pass applies the version at once.
+func TestStaticRulesRefusalNotCausedByRules(t *testing.T) {
+	n := newStaticNode(t)
+	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseOne}, nil)
 	tenant := n.tenant(staticSite("site.example", "site.example", releaseOne, "auto"))
 	n.provision(tenant)
-	rulesBefore, vhostBefore, statusBefore := n.rules("site.example"), n.vhost("site.example"), n.status("site.example")
 
-	// Both the rules and the vhost change in the pass nginx rejects.
-	n.set(func() { n.reject = "REJECTED-MARKER" })
-	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseTwo, Config: parseConfig(t, "[[headers]]\nfor = \"/*\"\nvalues = { X-Mark = \"REJECTED-MARKER\" }\n")}, nil)
+	n.set(func() { n.reject = "bad-alias" })
+	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseTwo, Config: parseConfig(t, redirectConfig)}, nil)
 	tenant.Domains[0].StaticSite.ReleaseID = releaseTwo
-	tenant.Domains[0].Aliases = []string{"www.site.example"}
+	tenant.Domains[0].Aliases = []string{"bad-alias.site.example"}
 	_, err := n.p.Provision(context.Background(), tenant)
 	require.ErrorIs(t, err, nginx.ErrConfigReverted)
-	assert.Equal(t, rulesBefore, n.rules("site.example"))
-	assert.Equal(t, vhostBefore, n.vhost("site.example"))
-	status := n.status("site.example")
-	assert.Equal(t, statusBefore.Effective, status.Effective, "the status describes what nginx kept")
-	assert.True(t, status.Loaded)
-	assert.Contains(t, status.Warning, "nginx refused the rules of the live version")
+	assert.NotContains(t, n.vhost("site.example"), "bad-alias")
+	warning := n.status("site.example").Warning
+	assert.NotContains(t, warning, "nginx refused")
+	assert.Contains(t, warning, "the rules in force stay", "the live version's rules are not in force")
 
-	// The next pass keeps the rules in force, without reading again, and
-	// succeeds; once the retry is due the version is tried again.
-	reads := n.releases.count("site.example")
+	tenant.Domains[0].Aliases = nil
 	n.provision(tenant)
-	assert.Equal(t, reads, n.releases.count("site.example"))
-	assert.Equal(t, rulesBefore, n.rules("site.example"))
-	assert.Contains(t, n.vhost("site.example"), "www.site.example")
-	assert.Contains(t, n.status("site.example").Warning, "the rules in force stay")
-	n.advance(time.Minute)
-	_, err = n.p.Provision(context.Background(), tenant)
-	require.ErrorIs(t, err, nginx.ErrConfigReverted)
-	assert.Equal(t, reads+1, n.releases.count("site.example"))
-	n.provision(tenant)
-	assert.Equal(t, rulesBefore, n.rules("site.example"))
+	assert.Contains(t, n.rules("site.example"), "return 301")
+	assert.Empty(t, n.status("site.example").Warning)
 
-	// A new static domain nginx rejects leaves neither file behind.
-	n.releases.set("new.example", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, "[[headers]]\nfor = \"/*\"\nvalues = { X-Mark = \"REJECTED-MARKER\" }\n")}, nil)
-	bob := n.tenant(staticSite("new.example", "new.example", releaseOne, "auto"))
-	bob.Username, bob.ID = "bob", "t2"
+	// A new static domain whose vhost nginx rejects leaves neither file.
+	bob := n.bob(staticSite("new.example", "new.example", releaseOne, "auto"))
+	bob.Domains[0].Aliases = []string{"bad-alias.new.example"}
+	n.releases.set("new.example", &nginx.LiveRelease{ID: releaseOne}, nil)
 	_, err = n.p.Provision(context.Background(), bob)
 	require.ErrorIs(t, err, nginx.ErrConfigReverted)
 	assert.NoFileExists(t, n.vhostPath("new.example"))
