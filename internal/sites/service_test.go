@@ -1,9 +1,11 @@
 package sites
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -596,6 +598,51 @@ func TestLimitsAreLoweredToTheBounds(t *testing.T) {
 
 // An archive past its limit never fits, and the panel must not repeat the
 // upload as it does on a node without room.
+// INTERNAL sends the reader to the agent's log, and a full disk needs an
+// operator, who must see what did not fit.
+func TestFailuresAreLogged(t *testing.T) {
+	logged := func(t *testing.T, do func(n *node)) string {
+		t.Helper()
+		n := newNode(t)
+		var out bytes.Buffer
+		n.stop()
+		n.logs = slog.NewTextHandler(&out, nil)
+		n.start()
+		do(n)
+		n.stop() // nothing writes to the log any more
+		return out.String()
+	}
+
+	out := logged(t, func(n *node) {
+		// Staging's errors carry their code already.
+		n.svc.staging.WithAvailable(func(string) (uint64, error) { return 0, status.Error(codes.Internal, "statfs: not a directory") })
+		_, err := n.send(alice, "", 0, 0, []byte("x"))
+		require.Equal(t, codes.Internal, status.Code(err), "%v", err)
+	})
+	assert.Contains(t, out, "level=ERROR")
+	assert.Contains(t, out, "store the upload")
+	assert.Contains(t, out, "not a directory")
+
+	out = logged(t, func(n *node) {
+		_, err := n.send(alice, "0123456789abcdef0123456789abcdef", 0, 0, []byte("x"))
+		require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+	})
+	assert.Empty(t, out, "an answer to the caller's own mistake is not a failure of the node")
+
+	out = logged(t, func(n *node) {
+		n.worker.set(func(_ context.Context, r sitefs.Request) error {
+			if r.Op == sitefs.OpActivate {
+				return errNodeFull
+			}
+			return nil
+		}, nil)
+		_, err := n.client.Deploy(ctxOf(t), n.request(releaseOne, page(t, "one")))
+		require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	})
+	assert.Contains(t, out, "no disk space left")
+	assert.Contains(t, out, "site operation activate")
+}
+
 func TestUploadLimits(t *testing.T) {
 	n := newNode(t)
 	room := uint64(1 << 40)

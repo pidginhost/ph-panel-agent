@@ -308,7 +308,7 @@ func (s *Service) run(ctx context.Context, home *files.TenantInfo, req sitefs.Re
 	case resp.Error != nil:
 		return nil, resp.Error
 	case resp.NodeFull:
-		return nil, errNodeFull
+		return nil, fmt.Errorf("site operation %s: %w", req.Op, errNodeFull)
 	case !resp.Done:
 		return nil, fmt.Errorf("site operation %s did not finish", req.Op)
 	}
@@ -573,7 +573,10 @@ func (s *Service) failure(ctx context.Context, action string, err error) error {
 	if errors.As(err, &mistake) {
 		return status.Error(codes.FailedPrecondition, mistake.Message)
 	}
-	if _, ok := status.FromError(err); ok {
+	if st, ok := status.FromError(err); ok {
+		if st.Code() == codes.Internal {
+			s.log.Error("static sites: call failed", "action", action, "error", err)
+		}
 		return err
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
