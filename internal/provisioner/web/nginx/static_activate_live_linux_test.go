@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
+	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
 )
 
 // TestActivateStaticWithLiveNginx activates versions against a real nginx
@@ -45,7 +46,7 @@ func TestActivateStaticWithLiveNginx(t *testing.T) {
 		return os.Rename(tmp, filepath.Join(siteDir(site), "current"))
 	}
 	activation := func(site string, live nginx.LiveRelease) nginx.StaticActivation {
-		return nginx.StaticActivation{Tenant: "alice", Site: site, Live: live, Move: func(context.Context) (func(context.Context) error, error) {
+		return nginx.StaticActivation{Tenant: "alice", Site: site, Live: live, Mode: siteconfig.ModeAuto, Move: func(context.Context) (func(context.Context) error, error) {
 			before, err := os.Readlink(filepath.Join(siteDir(site), "current"))
 			if err != nil {
 				return nil, err

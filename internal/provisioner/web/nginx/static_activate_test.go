@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -141,10 +143,11 @@ func (n *activationNode) keep(site string, live nginx.LiveRelease) {
 	n.versions[site+"/"+live.ID] = &live
 }
 
-// activation activates live for site of tenant.
+// activation activates live for site of tenant, with the panel's choice of
+// client-side routing left to the node.
 func (n *activationNode) activation(tenant, site string, live nginx.LiveRelease) nginx.StaticActivation {
 	n.keep(site, live)
-	return nginx.StaticActivation{Tenant: tenant, Site: site, Live: live, Move: func(context.Context) (func(context.Context) error, error) {
+	return nginx.StaticActivation{Tenant: tenant, Site: site, Live: live, Mode: siteconfig.ModeAuto, Move: func(context.Context) (func(context.Context) error, error) {
 		n.note("move " + site)
 		move, _ := n.hooks()
 		if err := move(site); err != nil {
@@ -959,37 +962,151 @@ func TestActivateStaticRulesNotLoaded(t *testing.T) {
 	})
 }
 
-// TestActivateStaticAfterRestart proves an activation before the account's
-// first pass does not guess the panel's client-side routing choice.
+// withMode is a with the panel's choice of client-side routing.
+func withMode(a nginx.StaticActivation, mode siteconfig.Mode) nginx.StaticActivation {
+	a.Mode = mode
+	return a
+}
+
+// TestActivateStaticAfterRestart proves an activation does not wait for the
+// account's first pass, which then finds nothing to do.
 func TestActivateStaticAfterRestart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newActivationNode(t)
 		tenant := n.serve("a.example")
 		tenant.Domains[0].StaticSite.SPAMode = "on"
 		n.provision(tenant)
+		n.keep("b.example", version(t, releaseOne, "one"))
+		n.link("b.example", releaseOne)
+		bobs := n.bob(staticSite("b.example", "b.example", releaseOne, "auto"))
+		n.provision(bobs)
 		n.restart()
 		n.events()
 
-		kept := n.rules("a.example")
-		err := n.p.ActivateStatic(t.Context(), n.activation("alice", "a.example", version(t, releaseTwo, "one of a.example")))
-		require.ErrorContains(t, err, "not set up")
-		assert.Empty(t, n.events())
-		assert.Equal(t, kept, n.rules("a.example"))
-		assert.Equal(t, releaseOne, n.live("a.example"))
-
-		// A version that decides for itself need not wait for the pass. Its
-		// rules are those on disk, but the killed process may not have done
-		// its reload.
-		own := version(t, releaseTwo, "one of a.example")
-		spa := true
-		own.Config.SPA = &spa
-		require.NoError(t, n.p.ActivateStatic(t.Context(), n.activation("alice", "a.example", own)))
+		two := version(t, releaseTwo, "two")
+		require.NoError(t, n.p.ActivateStatic(t.Context(), withMode(n.activation("alice", "a.example", two), siteconfig.ModeOn)))
 		assert.Equal(t, []string{"check", "move a.example", "reload"}, n.events())
-		assert.Equal(t, kept, n.rules("a.example"))
+		assert.Equal(t, renderRules(t, siteconfig.Resolve(two.Config, siteconfig.ModeOn, 2)), n.rules("a.example"))
+		require.NoError(t, n.p.ActivateStatic(t.Context(), n.activation("bob", "b.example", version(t, releaseTwo, "two"))),
+			"the vhosts of other sites stay without an account")
+		n.events()
+		n.assertAgrees(tenant)
+		n.assertAgrees(bobs)
+		assert.Empty(t, n.events())
+	})
+}
+
+// TestActivateStaticRefusedAfterRestart proves the rules without a file,
+// which stand in for ones that went missing, follow the panel's choice
+// before the account's first pass too.
+func TestActivateStaticRefusedAfterRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newActivationNode(t)
+		tenant := n.serve("a.example")
+		tenant.Domains[0].StaticSite.SPAMode = "on"
 		n.provision(tenant)
-		require.NoError(t, n.p.ActivateStatic(t.Context(), n.activation("alice", "a.example", version(t, releaseThree, "three"))))
+		n.restart()
+		require.NoError(t, os.Remove(n.rulesPath("a.example")))
+
+		a := withMode(n.activation("alice", "a.example", version(t, releaseTwo, rejectMark)), siteconfig.ModeOn)
+		require.ErrorIs(t, n.p.ActivateStatic(t.Context(), a), nginx.ErrRulesRejected)
+		assert.Equal(t, renderRules(t, siteconfig.Resolve(nil, siteconfig.ModeOn, 0)), n.rules("a.example"))
+		n.provision(tenant)
 		n.assertAgrees(tenant)
 	})
+}
+
+// TestActivateStaticMode proves the panel's choice given with an activation
+// replaces the last pass's, so the same settings need a reload, and the next
+// pass finds nothing to do.
+func TestActivateStaticMode(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newActivationNode(t)
+		tenant := n.serve("a.example")
+		a := withMode(n.activation("alice", "a.example", version(t, releaseTwo, "one of a.example")), siteconfig.ModeOn)
+		require.NoError(t, n.p.ActivateStatic(t.Context(), a))
+		assert.Equal(t, []string{"check", "move a.example", "reload"}, n.events())
+		assert.Equal(t, siteconfig.SourcePanel, n.status("a.example").Effective.SPASource)
+		tenant.Domains[0].StaticSite.SPAMode = "on"
+		n.assertAgrees(tenant)
+		assert.Empty(t, n.events())
+	})
+}
+
+// logHook calls do at the first record whose message holds message.
+type logHook struct {
+	slog.Handler
+	message string
+	do      func()
+	once    sync.Once
+}
+
+func (h *logHook) Handle(ctx context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, h.message) {
+		h.once.Do(h.do)
+	}
+	return h.Handler.Handle(ctx, r)
+}
+
+func onLog(t *testing.T, message string, do func()) {
+	t.Helper()
+	before := slog.Default()
+	slog.SetDefault(slog.New(&logHook{Handler: slog.NewTextHandler(io.Discard, nil), message: message, do: do}))
+	t.Cleanup(func() { slog.SetDefault(before) })
+}
+
+// TestActivateStaticNewerMode changes the panel's choice after a call for
+// a.example began with the older one.
+func TestActivateStaticNewerMode(t *testing.T) {
+	for name, change := range map[string]func(t *testing.T, n *activationNode, tenant *provisioner.TenantInfo) <-chan error{
+		"by a pass while the call waits for its turn": func(t *testing.T, n *activationNode, tenant *provisioner.TenantInfo) <-chan error {
+			a := n.start(t.Context(), n.activation("alice", "a.example", version(t, releaseTwo, "two")))
+			time.Sleep(time.Second)
+			n.provision(tenant)
+			return a
+		},
+		"by a pass while the call waits for the config lock": func(t *testing.T, n *activationNode, tenant *provisioner.TenantInfo) <-chan error {
+			// The call comes when the pass holds the lock and has yet to
+			// record the choice: it just met another site's failed read.
+			n.releases.set("y.example", nil, errors.New("unreadable"))
+			both := *tenant
+			both.Domains = append([]provisioner.DomainInfo{staticSite("y.example", "y.example", releaseOne, "auto")}, tenant.Domains...)
+			var a <-chan error
+			onLog(t, "static site live version unreadable", func() {
+				a = n.start(t.Context(), n.activation("alice", "a.example", version(t, releaseTwo, "two")))
+				for range 10000 {
+					runtime.Gosched()
+				}
+			})
+			n.provision(&both)
+			require.NotNil(t, a)
+			return a
+		},
+		"by a later call that gives up": func(t *testing.T, n *activationNode, _ *provisioner.TenantInfo) <-chan error {
+			a := n.start(t.Context(), n.activation("alice", "a.example", version(t, releaseTwo, "two")))
+			synctest.Wait()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			later := withMode(n.activation("alice", "a.example", version(t, releaseThree, "three")), siteconfig.ModeOn)
+			require.ErrorIs(t, n.p.ActivateStatic(ctx, later), context.DeadlineExceeded)
+			return a
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				n := newActivationNode(t)
+				tenant := n.serve("a.example", "z.example")
+				n.pace(tenant)
+				tenant.Domains[0].StaticSite.SPAMode = "on"
+				require.NoError(t, <-change(t, n, tenant))
+				assert.Equal(t, siteconfig.SourcePanel, n.status("a.example").Effective.SPASource)
+				assert.Contains(t, n.rules("a.example"), "two")
+				n.events()
+				n.assertAgrees(tenant)
+				assert.Empty(t, n.events())
+			})
+		})
+	}
 }
 
 // TestActivateStaticRefusesBeforeAnything lists the calls that never reach
@@ -1006,6 +1123,8 @@ func TestActivateStaticRefusesBeforeAnything(t *testing.T) {
 			"no switch":                    func(a *nginx.StaticActivation) { a.Move = nil },
 			"no account":                   func(a *nginx.StaticActivation) { a.Tenant = "" },
 			"an account with a line break": func(a *nginx.StaticActivation) { a.Tenant = "alice\nreturn 200;" },
+			"no routing choice":            func(a *nginx.StaticActivation) { a.Mode = "" },
+			"an unknown routing choice":    func(a *nginx.StaticActivation) { a.Mode = "On" },
 			"a site that is a path":        func(a *nginx.StaticActivation) { a.Site = "../a.example" },
 		} {
 			a := n.activation("alice", "a.example", version(t, releaseTwo, "two"))

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
@@ -71,8 +72,9 @@ type staticState struct {
 	releases StaticReleases
 	// tickets orders what is known about a live version: a read takes one
 	// before it starts, a switch after its links moved, and the higher
-	// ticket wins.
-	tickets uint64
+	// ticket wins. The same goes for the panel's mode, see modeTicket.
+	// It is the one field used without configMutationMu as well.
+	tickets atomic.Uint64
 	sites   map[string]*staticSite
 	domains map[string]*staticVHost
 	// inflight counts per site the reads begun and not yet applied: their
@@ -125,11 +127,14 @@ type staticSite struct {
 	// owner is the account the site belongs to. A record or rules file of
 	// another account is never taken as this one's rules in force.
 	owner string
-	// mode is the panel's client-side routing choice at the last pass;
-	// modeKnown is set once this process ran one.
-	mode      siteconfig.Mode
-	modeKnown bool
-	ticket    uint64
+	// mode is the panel's client-side routing choice, from the last pass or
+	// activation. modeTicket tells which is newer: a pass takes it when it
+	// records the mode, an activation when it is called. The desired state
+	// is stored only after the pass that applied it, so what a caller read
+	// before a pass recorded its mode is never newer than that.
+	mode       siteconfig.Mode
+	modeTicket uint64
+	ticket     uint64
 	// read is set when live holds a successful read or a switch; a failed
 	// read clears it.
 	read bool
@@ -397,8 +402,7 @@ func (p *Provisioner) needsStaticRead(tenant string, want staticWant) bool {
 }
 
 func (p *Provisioner) nextStaticTicket() uint64 {
-	p.static.tickets++
-	return p.static.tickets
+	return p.static.tickets.Add(1)
 }
 
 // backOffStatic puts off the next read of a site whose live version could
@@ -422,7 +426,7 @@ func (p *Provisioner) writeStaticRules(change *ConfigChange, tenant *provisioner
 	readNow := make([]bool, len(wants))
 	for i, want := range wants {
 		st := p.staticSiteOf(tenant.Username, want.site)
-		st.mode, st.modeKnown = want.mode, true
+		st.mode, st.modeTicket = want.mode, p.nextStaticTicket()
 		read, ok := reads[want.site]
 		readNow[i] = ok && read.ticket > st.ticket
 		if readNow[i] {

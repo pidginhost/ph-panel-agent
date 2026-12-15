@@ -47,6 +47,10 @@ type StaticActivation struct {
 	Site   string
 	// Live is the version being activated.
 	Live LiveRelease
+	// Mode is the panel's client-side routing choice: on, off or auto. Read
+	// it right before the call: it outranks every pass that wrote the
+	// site's rules before, and one that does so later outranks it.
+	Mode siteconfig.Mode
 	// Move switches the site's links to the version and returns how to put
 	// them back. It runs under the node-wide config lock: it must end when
 	// ctx does and must not call the provisioner. A Move that fails leaves
@@ -63,10 +67,11 @@ type StaticActivation struct {
 // this pace nor count for it.
 //
 // On an error the version is not live, and links, rules and what is known
-// of the site are as before, unless the error says they could not be put
-// back; the account's next pass then settles on the version it finds. A
-// call whose ctx ends while it waits leaves nothing behind and holds up
-// nobody; once its group has started, it returns the group's true result.
+// of the site's versions are as before, unless the error says they could
+// not be put back; the account's next pass then settles on the version it
+// finds. A call whose ctx ends while it waits leaves only a.Mode behind and
+// holds up nobody; once its group has started, it returns the group's true
+// result.
 func (p *Provisioner) ActivateStatic(ctx context.Context, a StaticActivation) error {
 	if err := p.activateStatic(ctx, a); err != nil {
 		return fmt.Errorf("activate version %q of static site %q: %w", a.Live.ID, a.Site, err)
@@ -85,11 +90,21 @@ func (p *Provisioner) activateStatic(ctx context.Context, a StaticActivation) er
 	if a.Live.ID == "" || a.Move == nil {
 		return errors.New("the activation names no version or no switch")
 	}
+	switch a.Mode {
+	case siteconfig.ModeAuto, siteconfig.ModeOn, siteconfig.ModeOff:
+	default:
+		return fmt.Errorf("the client-side routing choice %q is not on, off or auto", a.Mode)
+	}
 	if a.Live.ConfigErr != nil {
 		return fmt.Errorf("invalid settings: %w", a.Live.ConfigErr)
 	}
 
-	m := &staticMember{StaticActivation: a, ctx: ctx, lead: make(chan struct{}, 1), done: make(chan error, 1)}
+	// The ticket is taken before the wait for the config lock: a pass that
+	// holds the lock knows a newer choice.
+	m := &staticMember{
+		StaticActivation: a, ctx: ctx, modeTicket: p.nextStaticTicket(),
+		lead: make(chan struct{}, 1), done: make(chan error, 1),
+	}
 	if waits, err := p.startStaticActivation(m); !waits {
 		return err
 	}
@@ -140,6 +155,8 @@ func (p *Provisioner) startStaticActivation(m *staticMember) (waits bool, err er
 type staticMember struct {
 	StaticActivation
 	ctx context.Context
+	// modeTicket orders Mode among the passes and other calls.
+	modeTicket uint64
 	// lead tells the caller that it leads the waiting members; done holds
 	// the call's result. Each has room for one, so no sender ever waits.
 	lead chan struct{}
@@ -176,8 +193,8 @@ func (m *staticMember) answer(err error) {
 }
 
 // planStaticActivation refuses m or finds out what it takes as the node
-// stands now. It writes nothing of the version. The caller holds
-// LockConfigMutation.
+// stands now. It writes nothing of the version, and records only the site's
+// account and the panel's mode. The caller holds LockConfigMutation.
 func (p *Provisioner) planStaticActivation(m *staticMember) error {
 	m.staticPlan = staticPlan{}
 	p.recoverStaticRules()
@@ -185,20 +202,23 @@ func (p *Provisioner) planStaticActivation(m *staticMember) error {
 	if err != nil {
 		return err
 	}
-	var mode siteconfig.Mode
+	mode := m.Mode
 	st := p.static.sites[m.Site]
-	if st != nil {
+	newest := st == nil || st.modeTicket < m.modeTicket
+	if !newest {
 		mode = st.mode
-	}
-	if served && (st == nil || !st.modeKnown) && (m.Live.Config == nil || m.Live.Config.SPA == nil) {
-		// Rules with a guess would send visitors to the wrong page until
-		// the account's first pass, which is due right after a start.
-		return errors.New("the account is not set up yet since the agent started; try again later")
 	}
 	effective := siteconfig.Resolve(m.Live.Config, mode, m.Live.HTMLFiles)
 	content, err := renderStaticRules(effective)
 	if err != nil {
 		return fmt.Errorf("invalid settings: %w", err)
+	}
+	// As a pass does, whatever becomes of the version: the site's account
+	// and the panel's mode do not depend on it.
+	p.claimStaticVHosts(m.Tenant, m.Site)
+	if newest {
+		st = p.staticSiteOf(m.Tenant, m.Site)
+		st.mode, st.modeTicket = mode, m.modeTicket
 	}
 	m.served, m.rules = served, staticRules{content: content, effective: effective}
 	if served {
@@ -237,6 +257,17 @@ func (p *Provisioner) staticSiteServed(tenant, site string) (bool, error) {
 		return false, errors.New("the site belongs to another account")
 	}
 	return served, nil
+}
+
+// claimStaticVHosts names tenant, known to own site, as the account of the
+// vhosts that include its rules. One read from disk names none, and until
+// then the site's record does not count as its own.
+func (p *Provisioner) claimStaticVHosts(tenant, site string) {
+	for _, d := range p.static.domains {
+		if d.static && d.site == site {
+			d.tenant = tenant
+		}
+	}
 }
 
 // staticRulesLoaded reports whether site's rules file is file and nginx runs
