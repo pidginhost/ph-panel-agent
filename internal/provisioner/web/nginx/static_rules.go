@@ -238,11 +238,18 @@ func (p *Provisioner) StaticStatus(domain string) StaticStatus {
 	return status
 }
 
+// ErrSiteUseUnknown is returned for a site no vhost on disk includes while
+// nginx was not reloaded since the agent started.
+var ErrSiteUseUnknown = errors.New("nginx was not reloaded since the agent started, so it may run older vhosts")
+
 // StaticSiteInUse reports whether nginx may serve site: a vhost on disk
 // includes its rules, or one stopped to in a pass that has not succeeded, so
 // that nginx can still run it as it was. It reads the disk every time, as
 // the site's files go when the answer is no: this process may not have met a
-// vhost yet. On an error nobody knows.
+// vhost yet. On an error nobody knows. That is ErrSiteUseUnknown until the
+// first reload in this process: which sites a vhost left in a pass that did
+// not succeed is lost with the process that ran it. Any pass of any account
+// reloads then.
 func (p *Provisioner) StaticSiteInUse(site string) (bool, error) {
 	unlock := LockConfigMutation()
 	defer unlock()
@@ -267,6 +274,9 @@ func (p *Provisioner) StaticSiteInUse(site string) (bool, error) {
 		if included != "" && strings.EqualFold(included, site) {
 			return true, nil
 		}
+	}
+	if !p.static.reloaded {
+		return false, ErrSiteUseUnknown
 	}
 	return false, nil
 }

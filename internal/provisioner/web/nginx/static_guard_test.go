@@ -390,7 +390,7 @@ func TestStaticSiteInUse(t *testing.T) {
 		n.restart()
 		assert.True(t, used(), "a parked domain's vhost")
 		other, err := n.p.StaticSiteInUse("parked.example")
-		require.NoError(t, err)
+		require.ErrorIs(t, err, nginx.ErrSiteUseUnknown, "not a site of any vhost on disk")
 		assert.False(t, other)
 		require.NoError(t, os.Remove(n.vhostPath("parked.example")))
 		n.restart()
@@ -448,6 +448,66 @@ func TestStaticSiteInUse(t *testing.T) {
 		assert.False(t, used())
 		assert.NoFileExists(t, n.rulesPath("a.example"))
 	})
+
+	// The vhosts an earlier process left unapplied are known to nobody after a
+	// restart, until nginx runs what is on disk.
+	t.Run("after a restart that follows a pass nginx refused", func(t *testing.T) {
+		n, _ := setup(t)
+		require.NoError(t, os.Remove(n.vhostPath("parked.example")))
+		n.restart()
+		n.guard()
+		n.set(func() { n.outside = true })
+		_, err := n.p.Provision(context.Background(), plain(n))
+		require.Error(t, err)
+		require.NotContains(t, n.vhost("site.example"), n.rulesPath("site.example"))
+		n.restart()
+		_, err = n.p.StaticSiteInUse("site.example")
+		require.ErrorIs(t, err, nginx.ErrSiteUseUnknown)
+		_, err = n.p.Provision(context.Background(), plain(n))
+		require.Error(t, err)
+		_, err = n.p.StaticSiteInUse("site.example")
+		require.ErrorIs(t, err, nginx.ErrSiteUseUnknown, "a pass that failed tells nothing")
+		n.set(func() { n.outside = false })
+		n.provision(plain(n))
+		used, err := n.p.StaticSiteInUse("site.example")
+		require.NoError(t, err)
+		assert.False(t, used)
+	})
+
+	// Any reload will do: a node without a static site gets out of it too.
+	for name, reload := range map[string]func(t *testing.T, n *staticNode) error{
+		"a pass without static sites": func(_ *testing.T, n *staticNode) error {
+			_, err := n.p.Provision(context.Background(), plain(n))
+			return err
+		},
+		"a pass of an account without domains": func(_ *testing.T, n *staticNode) error {
+			_, err := n.p.Provision(context.Background(), n.tenant())
+			return err
+		},
+		"a suspension": func(_ *testing.T, n *staticNode) error {
+			_, err := n.p.Suspend(context.Background(), n.tenant())
+			return err
+		},
+		"a reload for the node's own certificate": func(_ *testing.T, n *staticNode) error {
+			unlock := nginx.LockConfigMutation()
+			defer unlock()
+			if err := nginx.ValidateNode(context.Background(), n.plat); err != nil {
+				return err
+			}
+			return nginx.ReloadNode(context.Background(), n.plat)
+		},
+	} {
+		t.Run("known after "+name, func(t *testing.T) {
+			n := newStaticNode(t)
+			n.guard()
+			_, err := n.p.StaticSiteInUse("site.example")
+			require.ErrorIs(t, err, nginx.ErrSiteUseUnknown)
+			require.NoError(t, reload(t, n))
+			used, err := n.p.StaticSiteInUse("site.example")
+			require.NoError(t, err)
+			assert.False(t, used)
+		})
+	}
 
 	t.Run("after a pass that stopped before its check", func(t *testing.T) {
 		n, used := setup(t)

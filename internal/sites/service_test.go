@@ -1140,6 +1140,10 @@ func TestRemoveSite(t *testing.T) {
 	err = remove()
 	require.Equal(t, codes.Internal, status.Code(err), "nobody knows whether a vhost serves it")
 	assert.NotContains(t, err.Error(), "secret.conf")
+	assert.Empty(t, n.asked())
+	n.web.setInUse(func(string) (bool, error) { return false, nginx.ErrSiteUseUnknown })
+	assert.Equal(t, codes.Unavailable, status.Code(remove()), "nginx was not reloaded since the agent started")
+	assert.Equal(t, []string{alice}, n.asked(), "the pass that settles it")
 	n.web.setInUse(nil)
 	assert.Equal(t, "one", n.live())
 

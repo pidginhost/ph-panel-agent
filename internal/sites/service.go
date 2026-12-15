@@ -417,7 +417,14 @@ func (s *Service) removeSite(ctx context.Context, req *agentv1.RemoveSiteRequest
 	// vhost: that of the domain, or of one that was parked on it.
 	used := t.served[t.site]
 	if !used {
-		if used, err = s.web.StaticSiteInUse(t.site); err != nil {
+		used, err = s.web.StaticSiteInUse(t.site)
+		if errors.Is(err, nginx.ErrSiteUseUnknown) {
+			// The first pass after a start may have failed, and the next one
+			// can be half an hour away.
+			s.reapply(t.tenantID)
+			return status.Error(codes.Unavailable, "nginx was not reloaded yet since the agent started; call again once the account was applied")
+		}
+		if err != nil {
 			return fmt.Errorf("look for vhosts of the site: %w", err)
 		}
 	}
