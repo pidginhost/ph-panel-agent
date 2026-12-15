@@ -1,0 +1,93 @@
+// Package sitefs keeps the versions of a static site in a tenant's home:
+// sites/<domain>/releases/<id>, beside the link to the live one. The file
+// worker runs it as the tenant, so the kernel applies the tenant's quota and
+// permissions; nothing here runs as root.
+package sitefs
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// Code names a mistake of the customer that a deploy reports to the panel.
+type Code string
+
+// Codes of customer mistakes, shared with the panel.
+const (
+	CodeBadArchive       Code = "bad_archive"
+	CodeChecksumMismatch Code = "checksum_mismatch"
+	CodeMissingIndex     Code = "missing_index"
+	CodeLimitExceeded    Code = "limit_exceeded"
+	CodeQuotaExceeded    Code = "quota_exceeded"
+	CodeConfigInvalid    Code = "config_invalid"
+	CodeRulesRejected    Code = "rules_rejected"
+	CodeReleaseMissing   Code = "release_missing"
+	CodeReleaseLive      Code = "release_live"
+	CodeUploadLost       Code = "upload_lost"
+	CodePathConflict     Code = "path_conflict"
+)
+
+// Error is a mistake of the customer, with a message meant for them. Any
+// other error of this package is a failure worth a retry.
+type Error struct {
+	Code    Code   `json:"code"`
+	Message string `json:"message"`
+	// Line is the line of pidgin.toml the mistake is on, 0 when none.
+	Line int `json:"line,omitempty"`
+}
+
+func (e *Error) Error() string {
+	if e.Line > 0 {
+		return fmt.Sprintf("%s: line %d: %s", e.Code, e.Line, e.Message)
+	}
+	return fmt.Sprintf("%s: %s", e.Code, e.Message)
+}
+
+func refuse(code Code, format string, args ...any) *Error {
+	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
+}
+
+// quoteLimit is how many characters of a name a message quotes.
+const quoteLimit = 64
+
+// quote shows a name from the archive in a message: quoted, with control
+// characters and invalid UTF-8 escaped, cut after quoteLimit characters,
+// never inside one.
+func quote(s string) string {
+	n := 0
+	for i := range s {
+		if n == quoteLimit {
+			q := strconv.Quote(s[:i])
+			return q[:len(q)-1] + `..."`
+		}
+		n++
+	}
+	return strconv.Quote(s)
+}
+
+// formatBytes writes a limit the way a customer reads it.
+func formatBytes(n uint64) string {
+	for _, u := range []struct {
+		size uint64
+		name string
+	}{{1 << 30, "GiB"}, {1 << 20, "MiB"}, {1 << 10, "KiB"}} {
+		if n >= u.size && n%u.size == 0 {
+			return formatCount(n/u.size) + " " + u.name
+		}
+	}
+	return formatCount(n) + " bytes"
+}
+
+// formatCount groups the digits of n by thousands.
+func formatCount(n uint64) string {
+	s := strconv.FormatUint(n, 10)
+	var b strings.Builder
+	for i, c := range s {
+		if i > 0 && (len(s)-i)%3 == 0 {
+			b.WriteByte(',')
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
+}

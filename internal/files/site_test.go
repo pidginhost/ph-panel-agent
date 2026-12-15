@@ -1,0 +1,274 @@
+package files
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/flate"
+	"context"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
+)
+
+const (
+	siteTestDomain  = "example.com"
+	siteTestRelease = "3f0c2b1a-9d4e-4c1f-8a2b-5e6f7a8b9c0d"
+)
+
+// siteWorker copies the test binary where a dropped worker can run it, as
+// TestWorkerClientExtractCpanelDocroot does, and returns it with a folder
+// for homes.
+func siteWorker(t *testing.T) (*WorkerClient, string) {
+	t.Helper()
+	t.Setenv("PHPANEL_FILE_WORKER_TEST", "1")
+	base, err := os.MkdirTemp("", "phpanel-site-worker-*")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(base)) })
+	require.NoError(t, os.Chmod(base, 0o755))
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	body, err := os.ReadFile(executable)
+	require.NoError(t, err)
+	worker := &WorkerClient{executable: filepath.Join(base, "worker")}
+	require.NoError(t, os.WriteFile(worker.executable, body, 0o755))
+	return worker, base
+}
+
+// siteTenant makes an empty home owned by the tenant the worker runs as.
+func siteTenant(t *testing.T, base, name string) *TenantInfo {
+	t.Helper()
+	home := filepath.Join(base, name)
+	require.NoError(t, os.Mkdir(home, 0o755))
+	tenant := &TenantInfo{HomeDir: home, UID: os.Geteuid(), GID: os.Getegid()}
+	if os.Geteuid() == 0 {
+		tenant.UID, tenant.GID = 65534, 65534
+		require.NoError(t, os.Chown(home, tenant.UID, tenant.GID))
+	}
+	return tenant
+}
+
+type siteFile struct{ name, body, link string }
+
+// siteZip writes a zip of files; a file with link set is a symbolic link.
+func siteZip(t *testing.T, files ...siteFile) *os.File {
+	t.Helper()
+	return siteArchive(t, func(zw *zip.Writer) {
+		for _, f := range files {
+			h := &zip.FileHeader{Name: f.name, Method: zip.Deflate}
+			body := f.body
+			if f.link != "" {
+				h.SetMode(fs.ModeSymlink | 0o777)
+				body = f.link
+			}
+			w, err := zw.CreateHeader(h)
+			require.NoError(t, err)
+			_, err = io.WriteString(w, body)
+			require.NoError(t, err)
+		}
+	})
+}
+
+// siteArchive stores the zip add writes in a file and opens it read-only,
+// as the agent opens a staged upload.
+func siteArchive(t *testing.T, add func(*zip.Writer)) *os.File {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	add(zw)
+	require.NoError(t, zw.Close())
+	p := filepath.Join(t.TempDir(), "upload")
+	require.NoError(t, os.WriteFile(p, buf.Bytes(), 0o600))
+	f, err := os.Open(p)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+func extractRequest() sitefs.Request {
+	return sitefs.Request{Op: sitefs.OpExtract, Domain: siteTestDomain, ReleaseID: siteTestRelease}
+}
+
+func siteReleases(tenant *TenantInfo) string {
+	return filepath.Join(tenant.HomeDir, "sites", siteTestDomain, "releases")
+}
+
+func dirNames(t *testing.T, dir string) []string {
+	t.Helper()
+	list, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	require.NoError(t, err)
+	var names []string
+	for _, e := range list {
+		names = append(names, e.Name())
+	}
+	return names
+}
+
+func TestWorkerClientSiteExtract(t *testing.T) {
+	worker, base := siteWorker(t)
+	tenant := siteTenant(t, base, "home")
+	archive := siteZip(t,
+		siteFile{name: "site/index.html", body: "<h1>home</h1>"},
+		siteFile{name: "site/pidgin.toml", body: "spa = true\n"},
+		siteFile{name: "site/.env", body: "SECRET=1"},
+		siteFile{name: "site/latest.html", link: "index.html"},
+	)
+
+	resp, err := worker.Site(t.Context(), tenant, extractRequest(), archive)
+	require.NoError(t, err)
+	assert.Nil(t, resp.Error)
+	assert.Equal(t, &sitefs.Extracted{Files: 1, Bytes: 13, Skipped: 1}, resp.Extracted)
+
+	version := filepath.Join(siteReleases(tenant), siteTestRelease)
+	body, err := os.ReadFile(filepath.Join(version, "index.html"))
+	require.NoError(t, err)
+	assert.Equal(t, "<h1>home</h1>", string(body))
+	config, err := os.ReadFile(filepath.Join(siteReleases(tenant), siteTestRelease+".toml"))
+	require.NoError(t, err)
+	assert.Equal(t, "spa = true\n", string(config))
+	target, err := os.Readlink(filepath.Join(version, "latest.html"))
+	require.NoError(t, err)
+	assert.Equal(t, "index.html", target)
+	for _, p := range []string{filepath.Join(tenant.HomeDir, "sites"), version, filepath.Join(version, "index.html")} {
+		info, err := os.Lstat(p)
+		require.NoError(t, err)
+		st, ok := info.Sys().(*syscall.Stat_t)
+		require.True(t, ok)
+		assert.Equal(t, tenant.UID, int(st.Uid), "%s is written as the tenant", p)
+	}
+
+	// The release id makes a repeated call return the same counts.
+	again, err := worker.Site(t.Context(), tenant, extractRequest(), siteZip(t, siteFile{name: "other.html"}))
+	require.NoError(t, err)
+	assert.Equal(t, &sitefs.Extracted{Files: 1, Bytes: 13}, again.Extracted)
+}
+
+// Hostile archives reach the real worker as the tenant and come back as
+// customer mistakes with exit status 0, leaving nothing in the home.
+func TestWorkerClientSiteRefusesHostileArchives(t *testing.T) {
+	worker, base := siteWorker(t)
+	many := func(t *testing.T) *os.File {
+		files := []siteFile{{name: "index.html", body: "home"}}
+		for i := 1; i <= sitefs.MaxEntries; i++ {
+			files = append(files, siteFile{name: fmt.Sprintf("f/%05d", i)})
+		}
+		return siteZip(t, files...)
+	}
+	lying := func(t *testing.T) *os.File {
+		return siteArchive(t, func(zw *zip.Writer) {
+			body := []byte(strings.Repeat("a", 1<<20))
+			var comp bytes.Buffer
+			fw, err := flate.NewWriter(&comp, flate.BestCompression)
+			require.NoError(t, err)
+			_, err = fw.Write(body)
+			require.NoError(t, err)
+			require.NoError(t, fw.Close())
+			w, err := zw.CreateRaw(&zip.FileHeader{
+				Name: "index.html", Method: zip.Deflate, CRC32: crc32.ChecksumIEEE(body),
+				CompressedSize64: uint64(comp.Len()), UncompressedSize64: 10,
+			})
+			require.NoError(t, err)
+			_, err = w.Write(comp.Bytes())
+			require.NoError(t, err)
+		})
+	}
+	for _, tc := range []struct {
+		name    string
+		archive func(*testing.T) *os.File
+		limits  sitefs.Limits
+		code    sitefs.Code
+	}{
+		{"traversal", func(t *testing.T) *os.File {
+			return siteZip(t, siteFile{name: "index.html", body: "home"}, siteFile{name: "../../escape.html", body: "x"})
+		}, sitefs.Limits{}, sitefs.CodeBadArchive},
+		{"link escape", func(t *testing.T) *os.File {
+			return siteZip(t, siteFile{name: "index.html", body: "home"}, siteFile{name: "a/up", link: ".."}, siteFile{name: "a/out", link: "up/.."})
+		}, sitefs.Limits{}, sitefs.CodeBadArchive},
+		{"zip bomb", func(t *testing.T) *os.File {
+			return siteZip(t, siteFile{name: "index.html", body: "home"}, siteFile{name: "big.bin", body: strings.Repeat("\x00", 4<<20)})
+		}, sitefs.Limits{ExtractedBytes: 1 << 20}, sitefs.CodeLimitExceeded},
+		{"50,001 entries", many, sitefs.Limits{}, sitefs.CodeLimitExceeded},
+		{"lying header", lying, sitefs.Limits{}, sitefs.CodeBadArchive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tenant := siteTenant(t, base, strings.ReplaceAll(tc.name, " ", "-"))
+			req := extractRequest()
+			req.Limits = tc.limits
+			resp, err := worker.Site(t.Context(), tenant, req, tc.archive(t))
+			require.NoError(t, err)
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, tc.code, resp.Error.Code, resp.Error.Message)
+			assert.Nil(t, resp.Extracted)
+			assert.Empty(t, dirNames(t, tenant.HomeDir))
+			assert.NoFileExists(t, filepath.Join(base, "escape.html"))
+		})
+	}
+}
+
+func TestWorkerClientSiteFailures(t *testing.T) {
+	worker, base := siteWorker(t)
+	tenant := siteTenant(t, base, "home")
+
+	_, err := worker.Site(t.Context(), tenant, sitefs.Request{Op: "format-disk", Domain: siteTestDomain}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unknown site operation "format-disk"`)
+	assert.Contains(t, err.Error(), "worker diagnostic")
+
+	_, err = worker.Site(t.Context(), tenant, extractRequest(), nil)
+	require.Error(t, err, "extract without an archive is a failure")
+	assert.Contains(t, err.Error(), "needs the archive")
+
+	req := extractRequest()
+	req.ReleaseID = "../../escape"
+	_, err = worker.Site(t.Context(), tenant, req, siteZip(t, siteFile{name: "index.html", body: "home"}))
+	require.Error(t, err, "a bad release id is a failure, not a customer mistake")
+	assert.Empty(t, dirNames(t, tenant.HomeDir))
+}
+
+func TestWorkerClientSiteCancelledMidExtractRetries(t *testing.T) {
+	worker, base := siteWorker(t)
+	tenant := siteTenant(t, base, "home")
+	files := []siteFile{{name: "index.html", body: "home"}}
+	for i := range 20_000 {
+		files = append(files, siteFile{name: fmt.Sprintf("assets/%05d.js", i), body: strings.Repeat("x", 512)})
+	}
+	archive := siteZip(t, files...)
+	tmp := filepath.Join(siteReleases(tenant), ".tmp-"+siteTestRelease)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, err := worker.Site(ctx, tenant, extractRequest(), archive)
+		done <- err
+	}()
+	deadline := time.Now().Add(time.Minute)
+	for len(dirNames(t, filepath.Join(tmp, "assets"))) == 0 {
+		require.True(t, time.Now().Before(deadline), "the worker never started writing")
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	err := <-done
+	require.ErrorIs(t, err, context.Canceled)
+	assert.DirExists(t, tmp, "a killed worker leaves its temporary version")
+	assert.NotContains(t, dirNames(t, siteReleases(tenant)), siteTestRelease)
+
+	resp, err := worker.Site(t.Context(), tenant, extractRequest(), archive)
+	require.NoError(t, err)
+	require.Nil(t, resp.Error)
+	assert.Equal(t, 20_001, resp.Extracted.Files)
+	assert.Equal(t, []string{siteTestRelease}, dirNames(t, siteReleases(tenant)), "the retry removed the leftover")
+}

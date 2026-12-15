@@ -569,6 +569,8 @@ func RunWorker(in io.Reader, out io.Writer, op, baseDir, path, source, destinati
 		return RestorePaths(baseDir, destination, in)
 	case "import-maildir":
 		return importMaildir(in)
+	case "site":
+		return runSite(in, out, baseDir)
 	case "extract-cpanel-docroot":
 		// The tenant home is the trust anchor: the provisioner creates it and
 		// the tenant cannot replace it, so it is the deepest point still safe
