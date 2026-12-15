@@ -338,6 +338,11 @@ func TestWorkerClientSiteChecksTheWorkersAnswer(t *testing.T) {
 		{"listed version with a bad id", list, `{"done":true,"releases":[` + release("x", "") + `]}`, `"x"`},
 
 		{"nothing pruned", prune, `{"done":true}`, ""},
+		{"pruned in part", prune, `{"done":true,"removed":["` + other + `"],"unfinished":"remove version x: permission denied"}`, ""},
+		{"unfinished without done", prune, `{"removed":["` + other + `"],"unfinished":"x"}`, "neither"},
+		{"unfinished too long", prune, `{"done":true,"unfinished":"` + strings.Repeat("x", sitefs.MaxUnfinishedBytes+1) + `"}`, "unfinished"},
+		{"mistake and unfinished", prune, `{"error":{"code":"path_conflict","message":"x"},"unfinished":"x"}`, "both"},
+		{"unfinished remove", remove, `{"done":true,"unfinished":"x"}`, "unfinished"},
 		{"pruned", prune, `{"done":true,"removed":["` + other + `"]}`, ""},
 		{"pruned a bad id", prune, `{"done":true,"removed":["../x"]}`, `"../x"`},
 
@@ -472,6 +477,41 @@ func TestWorkerClientSiteVersions(t *testing.T) {
 	assert.True(t, site(sitefs.Request{Op: sitefs.OpDeleteRelease, ReleaseID: other}).Done)
 	assert.True(t, site(sitefs.Request{Op: sitefs.OpRemove}).Done)
 	assert.Empty(t, dirNames(t, filepath.Join(tenant.HomeDir, "sites")))
+}
+
+// A prune that removed some versions and not others answers both, so the
+// panel learns which versions are gone.
+func TestWorkerClientSitePruneReportsWhatItRemoved(t *testing.T) {
+	worker, base := siteWorker(t)
+	tenant := siteTenant(t, base, "home")
+	var ids []string
+	for i := range 8 {
+		id := fmt.Sprintf("%08x-0000-4000-8000-000000000000", i+1)
+		ids = append(ids, id)
+		resp, err := worker.Site(t.Context(), tenant, sitefs.Request{Op: sitefs.OpExtract, Domain: siteTestDomain, ReleaseID: id},
+			siteZip(t, siteFile{name: "index.html", body: id}))
+		require.NoError(t, err)
+		require.Nil(t, resp.Error)
+		made := time.Now().Add(time.Duration(i-10) * time.Hour)
+		require.NoError(t, os.Chtimes(filepath.Join(siteReleases(tenant), id), made, made))
+	}
+	resp, err := worker.Site(t.Context(), tenant, sitefs.Request{Op: sitefs.OpActivate, Domain: siteTestDomain, ReleaseID: ids[7]}, nil)
+	require.NoError(t, err)
+	require.Nil(t, resp.Error)
+	// The oldest has a folder of the tenant's where its settings file goes.
+	mine := filepath.Join(siteReleases(tenant), ids[0]+".toml")
+	require.NoError(t, os.MkdirAll(filepath.Join(mine, "mine"), 0o755))
+	require.NoError(t, os.Lchown(mine, tenant.UID, tenant.GID))
+	require.NoError(t, os.Lchown(filepath.Join(mine, "mine"), tenant.UID, tenant.GID))
+
+	resp, err = worker.Site(t.Context(), tenant, sitefs.Request{Op: sitefs.OpPrune, Domain: siteTestDomain}, nil)
+	require.NoError(t, err)
+	require.Nil(t, resp.Error)
+	assert.True(t, resp.Done)
+	assert.Equal(t, []string{ids[1]}, resp.Removed)
+	assert.Contains(t, resp.Unfinished, "is not a file")
+	assert.DirExists(t, filepath.Join(siteReleases(tenant), ids[0]))
+	assert.NoDirExists(t, filepath.Join(siteReleases(tenant), ids[1]))
 }
 
 // A child the tenant's worker leaves behind can keep the worker's stdout and

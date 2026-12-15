@@ -69,7 +69,13 @@ type Response struct {
 	Links     *Links     `json:"links,omitempty"`
 	// Removed are the versions a prune removed.
 	Removed []string `json:"removed,omitempty"`
+	// Unfinished says what a prune could not remove, at most
+	// MaxUnfinishedBytes long; what it removed is in Removed all the same.
+	Unfinished string `json:"unfinished,omitempty"`
 }
+
+// MaxUnfinishedBytes bounds Response.Unfinished.
+const MaxUnfinishedBytes = 4096
 
 // Links names the versions behind the current and previous links.
 type Links struct {
@@ -185,6 +191,13 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 		resp.Releases, err = List(home, req.Domain)
 	case OpPrune:
 		resp.Removed, err = Prune(home, req.Domain, KeepOthers)
+		// Versions it removed are gone whatever stopped the rest; the
+		// panel must learn of them.
+		var stopped *pruneStopped
+		if errors.As(err, &stopped) {
+			resp.Unfinished = cut(err.Error(), MaxUnfinishedBytes)
+			err = nil
+		}
 	case OpDeleteRelease:
 		err = DeleteRelease(home, req.Domain, req.ReleaseID)
 	case OpRemove:
@@ -203,10 +216,15 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 	return resp, nil
 }
 
+// maxRoomRemovals bounds how many versions one extraction removes to make
+// room: the others a site keeps, and one more. A tenant can fill the folder
+// with versions, and each removal costs a whole extraction.
+const maxRoomRemovals = KeepOthers + 1
+
 // extractMakingRoom extracts, and while the account is out of space removes
 // the oldest kept version that is neither live nor previous and tries again
-// on the same archive. The versions it may remove are listed once, so it
-// ends; any other outcome is returned as it is.
+// on the same archive, up to maxRoomRemovals times. Any other outcome is
+// returned as it is.
 func extractMakingRoom(home *os.Root, archive *os.File, req Request, now time.Time) (*Extracted, error) {
 	var room []string
 	listed := false
@@ -222,6 +240,7 @@ func extractMakingRoom(home *os.Root, archive *os.File, req Request, now time.Ti
 			if room, listErr = removable(home, req.Domain); listErr != nil {
 				return nil, listErr
 			}
+			room = room[:min(len(room), maxRoomRemovals)]
 		}
 		if len(room) == 0 {
 			return nil, err

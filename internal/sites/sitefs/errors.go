@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Code names a mistake of the customer that a deploy reports to the panel.
@@ -75,6 +76,20 @@ func quote(s string) string {
 		n++
 	}
 	return strconv.Quote(s)
+}
+
+// cut shortens s to at most n bytes, never inside a character, marking
+// that something was left out.
+func cut(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	const more = "..."
+	end := n - len(more)
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + more
 }
 
 // formatBytes writes a limit the way a customer reads it.

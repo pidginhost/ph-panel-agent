@@ -29,7 +29,9 @@ const maxSiteResponseBytes = 4 << 20
 // tenant. archive, when not nil, is handed to the worker as an open
 // descriptor: staged uploads are root-only and outside every home, so the
 // worker could not open them by name. A customer mistake comes back in
-// Response.Error with a nil error; an error is a failure worth a retry.
+// Response.Error with a nil error; an error is a failure worth a retry. A
+// prune that removed some versions but not all answers what it removed,
+// with what stopped the rest in Response.Unfinished, for the log.
 func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
 	// The worker checks the names too; checking them here keeps a bad one
 	// from ever reaching a process that runs as the tenant.
@@ -130,7 +132,8 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if mistake := resp.Error; mistake != nil {
 		switch {
-		case resp.Done || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil || resp.Removed != nil:
+		case resp.Done || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil ||
+			resp.Removed != nil || resp.Unfinished != "":
 			return errors.New("its answer holds both a mistake and a result")
 		case !mistake.Code.Known():
 			return fmt.Errorf("its answer has the unknown code %q", mistake.Code)
@@ -143,6 +146,13 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	}
 	if !resp.Done {
 		return errors.New("its answer holds neither a mistake nor a finished operation")
+	}
+	// Only a prune reports what it could not do beside what it did.
+	switch {
+	case resp.Unfinished != "" && req.Op != sitefs.OpPrune:
+		return errors.New("its answer says the operation is unfinished")
+	case len(resp.Unfinished) > sitefs.MaxUnfinishedBytes:
+		return fmt.Errorf("its answer has an unfinished note of %d bytes", len(resp.Unfinished))
 	}
 	switch req.Op {
 	case sitefs.OpExtract:

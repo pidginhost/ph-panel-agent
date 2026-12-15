@@ -29,10 +29,11 @@ const (
 	// maxListed bounds a list of versions. The tenant can fill the folder,
 	// and each listed version is counted.
 	maxListed = 50
-	// maxScanned bounds how many names of the folder of versions one call
-	// reads.
-	maxScanned = MaxEntries
 )
+
+// maxScanned bounds how many names of the folder of versions one call
+// reads. Tests lower it.
+var maxScanned = MaxEntries
 
 // site is the folder of one site in a home, opened folder by folder. A
 // link or file in place of a folder is the tenant's doing and refused, so
@@ -160,6 +161,39 @@ func notALink(name string) error {
 	return refuse(CodePathConflict, "%s in the home is not a link; move it away and try again.", quote(name))
 }
 
+func notAFile(name string) error {
+	return refuse(CodePathConflict, "%s in the home is not a file; move it away and try again.", quote(name))
+}
+
+// settingsConflict refuses a folder in place of the settings file of
+// version id: it holds what the tenant put there, which is not ours to
+// remove.
+func (s *site) settingsConflict(id string) error {
+	shown := s.path + "/releases/" + id + ".toml"
+	info, err := s.releases.Lstat(id + ".toml")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", shown, err)
+	}
+	if info.IsDir() {
+		return notAFile(shown)
+	}
+	return nil
+}
+
+// removeSettings removes the settings file of version id.
+func (s *site) removeSettings(id string) error {
+	if err := s.settingsConflict(id); err != nil {
+		return err
+	}
+	if err := s.releases.Remove(id + ".toml"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove settings file of %s: %w", id, err)
+	}
+	return nil
+}
+
 func releaseMissing(id string) error {
 	return refuse(CodeReleaseMissing, "The version %s is not kept on the server.", quote(id))
 }
@@ -239,8 +273,12 @@ func (s *site) point(name, id string) error {
 // replaced, then current is replaced by a rename, so the site is never
 // without current. It returns the links as they were, for SetLinks to put
 // back. The live version again changes nothing. A run killed between the
-// two steps leaves previous and current on the old version, still served;
-// a retry or SetLinks completes or undoes it.
+// two steps leaves previous and current both on the old version, still
+// served, and loses the links it would have returned. A retry completes
+// the switch and returns the old version as both links, so undoing that
+// retry keeps the site on the old version but cannot bring back the
+// previous of before the first run. SetLinks with links the caller kept
+// puts them back exactly.
 func Activate(home *os.Root, domain, releaseID string) (before Links, err error) {
 	if err := CheckSite(domain, releaseID); err != nil {
 		return Links{}, err
@@ -400,7 +438,6 @@ func (s *site) release(id string, full bool) (*Release, error) {
 func (s *site) settings(id string) ([]byte, error) {
 	name := id + ".toml"
 	shown := s.path + "/releases/" + name
-	notAFile := refuse(CodePathConflict, "%s in the home is not a file; move it away and try again.", quote(shown))
 	info, err := s.releases.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -409,7 +446,7 @@ func (s *site) settings(id string) ([]byte, error) {
 		return nil, fmt.Errorf("inspect %s: %w", shown, err)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, notAFile
+		return nil, notAFile(shown)
 	}
 	// Without blocking: a pipe swapped in meanwhile must not hang the
 	// worker.
@@ -425,7 +462,7 @@ func (s *site) settings(id string) ([]byte, error) {
 		if err != nil {
 			return nil, fmt.Errorf("inspect %s: %w", shown, err)
 		}
-		return nil, notAFile
+		return nil, notAFile(shown)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxSettingsBytes+1))
 	if err != nil {
@@ -650,8 +687,9 @@ func List(home *os.Root, domain string) ([]Release, error) {
 // among them and then the newest, and removes the rest, oldest first, each
 // with its settings file. It also removes leftovers of killed runs older
 // than an hour: temporary versions and settings files, and settings files
-// whose version is gone. It goes on past a failed removal and returns the
-// ids it removed.
+// whose version is gone, never those of the live version or previous. It
+// goes on past a failed removal and returns the ids it removed, also with
+// the error that says what it could not remove.
 func Prune(home *os.Root, domain string, keepOthers int) ([]string, error) {
 	if keepOthers < 0 {
 		return nil, fmt.Errorf("cannot keep %d versions", keepOthers)
@@ -690,11 +728,23 @@ func Prune(home *os.Root, domain string, keepOthers int) ([]string, error) {
 		removed = append(removed, id)
 	}
 
-	versions := map[string]bool{}
-	for _, v := range c.versions {
-		versions[v.name] = true
+	errs = append(errs, s.sweep(c, time.Now().Add(-leftoverAge))...)
+	if len(errs) > 0 {
+		return removed, &pruneStopped{errs: errs}
 	}
-	cutoff := time.Now().Add(-leftoverAge)
+	return removed, nil
+}
+
+// pruneStopped holds what a prune could not remove once it had started
+// removing; what it removed stays removed.
+type pruneStopped struct{ errs []error }
+
+func (p *pruneStopped) Error() string   { return errors.Join(p.errs...).Error() }
+func (p *pruneStopped) Unwrap() []error { return p.errs }
+
+// sweep removes leftovers of killed runs made before cutoff.
+func (s *site) sweep(c *contents, cutoff time.Time) []error {
+	var errs []error
 	for _, k := range c.leftovers {
 		if k.made.Before(cutoff) {
 			if err := s.releases.RemoveAll(k.name); err != nil {
@@ -704,16 +754,24 @@ func Prune(home *os.Root, domain string, keepOthers int) ([]string, error) {
 	}
 	for _, k := range c.settings {
 		id, _ := settingsID(k.name)
-		if !versions[id] && k.made.Before(cutoff) {
-			if err := s.releases.Remove(k.name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("remove leftover %s: %w", k.name, err))
-			}
+		if !k.made.Before(cutoff) || s.current.present && id == s.current.id || s.previous.present && id == s.previous.id {
+			continue
+		}
+		// The scan is bounded: it may have seen this file and not its
+		// version, so the folder itself decides.
+		_, err := s.releases.Lstat(id)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("inspect %s: %w", id, err))
+			continue
+		}
+		if err := s.removeSettings(id); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	if err := errors.Join(errs...); err != nil {
-		return removed, fmt.Errorf("prune %s: %w", s.path, err)
-	}
-	return removed, nil
+	return errs
 }
 
 // removeVersion removes version id and its settings file. The version is
@@ -721,6 +779,9 @@ func Prune(home *os.Root, domain string, keepOthers int) ([]string, error) {
 // leaves a leftover the next prune removes, never a version with files
 // missing.
 func (s *site) removeVersion(id string) error {
+	if err := s.settingsConflict(id); err != nil {
+		return err
+	}
 	tmp := tmpPrefix + id
 	if err := s.releases.RemoveAll(tmp); err != nil {
 		return fmt.Errorf("remove leftover %s: %w", tmp, err)
@@ -728,8 +789,8 @@ func (s *site) removeVersion(id string) error {
 	if err := s.releases.Rename(id, tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("set version %s aside: %w", id, err)
 	}
-	if err := s.releases.Remove(id + ".toml"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("remove settings file of %s: %w", id, err)
+	if err := s.removeSettings(id); err != nil {
+		return err
 	}
 	if err := s.releases.RemoveAll(tmp); err != nil {
 		return fmt.Errorf("remove version %s: %w", id, err)
@@ -790,6 +851,11 @@ func DeleteRelease(home *os.Root, domain, releaseID string) error {
 	if err != nil {
 		return err
 	}
+	if s.releases != nil {
+		if err := s.settingsConflict(releaseID); err != nil {
+			return err
+		}
+	}
 	if s.previous.present && s.previous.id == releaseID {
 		if err := s.dir.Remove(linkPrevious); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("remove %s/previous: %w", s.path, err)
@@ -799,16 +865,17 @@ func DeleteRelease(home *os.Root, domain, releaseID string) error {
 	case exists:
 		return s.removeVersion(releaseID)
 	case s.releases != nil:
-		if err := s.releases.Remove(releaseID + ".toml"); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove settings file of %s: %w", releaseID, err)
-		}
+		return s.removeSettings(releaseID)
 	}
 	return nil
 }
 
-// Remove removes the site: its links, versions, settings files and
-// leftovers, then its folders if that left them empty. What the customer
-// put there is theirs and stays, with the folders that hold it.
+// Remove removes the site: its versions, settings files and leftovers,
+// then its links, then its folders if that left them empty. What the
+// customer put there is theirs and stays, with the folders that hold it.
+// It serves turning the feature off with the versions deleted; deleting a
+// domain with its files goes through the directory wipe the panel already
+// has. The first batch of names is checked before anything is removed.
 func Remove(home *os.Root, domain string) error {
 	s, err := openSite(home, domain)
 	if err != nil {
@@ -818,17 +885,17 @@ func Remove(home *os.Root, domain string) error {
 	if s.dir == nil {
 		return nil
 	}
-	for _, name := range []string{linkCurrent, linkPrevious} {
-		if err := s.dir.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove %s/%s: %w", s.path, name, err)
-		}
-	}
 	if s.releases != nil {
 		if err := s.emptyReleases(); err != nil {
 			return err
 		}
 		if err := removeIfEmpty(s.dir, "releases"); err != nil {
 			return fmt.Errorf("remove %s/releases: %w", s.path, err)
+		}
+	}
+	for _, name := range []string{linkCurrent, linkPrevious} {
+		if err := s.dir.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove %s/%s: %w", s.path, name, err)
 		}
 	}
 	for _, name := range tempLinks {
@@ -855,14 +922,21 @@ func (s *site) emptyReleases() error {
 		if len(c.versions)+len(c.settings)+len(c.leftovers) == 0 {
 			return nil
 		}
+		for _, k := range c.settings {
+			id, _ := settingsID(k.name)
+			if err := s.settingsConflict(id); err != nil {
+				return err
+			}
+		}
 		for _, v := range c.versions {
 			if err := s.removeVersion(v.name); err != nil {
 				return err
 			}
 		}
 		for _, k := range c.settings {
-			if err := s.releases.Remove(k.name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("remove %s: %w", k.name, err)
+			id, _ := settingsID(k.name)
+			if err := s.removeSettings(id); err != nil {
+				return err
 			}
 		}
 		for _, k := range c.leftovers {

@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -887,6 +888,23 @@ func TestExtractFreesKeptVersions(t *testing.T) {
 		assert.Equal(t, [][]string{all, {o2, l, p}, {l, p}}, *attempts)
 		assert.ElementsMatch(t, []string{l, l + ".toml", p, p + ".toml"}, entries(t, releasesDir(home)))
 	})
+	t.Run("many versions to remove", func(t *testing.T) {
+		home, root := setup(t)
+		// Folders the tenant made by hand, all older than live and previous.
+		for i := 100; i < 120; i++ {
+			addVersion(t, home, rid(i), deployTime.Add(-time.Duration(i)*time.Hour), "")
+		}
+		attempts := failing(t, home, syscall.EDQUOT, func([]string) bool { return true })
+		resp, err := Run(root, request, archive(t), deployTime)
+		require.NoError(t, err)
+		require.NotNil(t, resp.Error)
+		assert.Equal(t, CodeQuotaExceeded, resp.Error.Code)
+		assert.Equal(t, maxRoomRemovals+1, len(*attempts), "one extraction, then one more per version removed")
+		left := versionsIn(t, home)
+		assert.Len(t, left, 24-maxRoomRemovals)
+		assert.Contains(t, left, l)
+		assert.Contains(t, left, p)
+	})
 	t.Run("a failure that is not about space", func(t *testing.T) {
 		home, root := setup(t)
 		attempts := failing(t, home, syscall.EIO, func([]string) bool { return true })
@@ -957,4 +975,137 @@ func TestRun(t *testing.T) {
 		_, err := Run(root, req, nil, deployTime)
 		requireFailure(t, err)
 	}
+}
+
+// The sweep of settings files whose version is gone looks at the folder
+// itself and never at the settings of the live version or previous: a
+// bounded scan may see a settings file without its version.
+func TestPruneKeepsSettingsOfKeptVersions(t *testing.T) {
+	setup := func(t *testing.T) string {
+		home := t.TempDir()
+		old := time.Now().Add(-2 * time.Hour)
+		for i := 1; i <= 3; i++ {
+			addVersion(t, home, rid(i), old, "spa = true\n")
+			require.NoError(t, os.Chtimes(filepath.Join(releasesDir(home), rid(i)+".toml"), old, old))
+		}
+		setLink(t, home, "current", "releases/"+rid(3))
+		setLink(t, home, "previous", "releases/"+rid(2))
+		// A settings file whose version is gone, and one whose live
+		// version is gone too.
+		for _, id := range []string{rid(8), rid(9)} {
+			require.NoError(t, os.WriteFile(filepath.Join(releasesDir(home), id+".toml"), nil, 0o644))
+			require.NoError(t, os.Chtimes(filepath.Join(releasesDir(home), id+".toml"), old, old))
+		}
+		return home
+	}
+
+	t.Run("sweep sees settings without their folders", func(t *testing.T) {
+		home := setup(t)
+		require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
+		setLink(t, home, "current", "releases/"+rid(9))
+		s, err := openSite(openHome(t, home), testDomain)
+		require.NoError(t, err)
+		defer s.close()
+		c := &contents{}
+		for _, id := range []string{rid(1), rid(2), rid(3), rid(8), rid(9)} {
+			c.settings = append(c.settings, kept{name: id + ".toml", made: time.Now().Add(-2 * time.Hour)})
+		}
+		assert.Empty(t, s.sweep(c, time.Now().Add(-leftoverAge)))
+		assert.ElementsMatch(t, []string{
+			rid(1), rid(1) + ".toml", rid(2), rid(2) + ".toml", rid(3), rid(3) + ".toml", rid(9) + ".toml",
+		}, entries(t, releasesDir(home)), "only the settings file of nothing is gone")
+	})
+	t.Run("every scan limit", func(t *testing.T) {
+		for limit := 1; limit <= 9; limit++ {
+			home := setup(t)
+			maxScanned = limit
+			_, err := Prune(openHome(t, home), testDomain, KeepOthers)
+			maxScanned = MaxEntries
+			require.NoError(t, err)
+			for i := 1; i <= 3; i++ {
+				assert.FileExists(t, filepath.Join(releasesDir(home), rid(i)+".toml"), "limit %d", limit)
+			}
+		}
+	})
+}
+
+// A folder named like a settings file is the tenant's: it is refused like a
+// settings file that is not a file, and a prune goes on with the others.
+func TestSettingsFolderIsAConflict(t *testing.T) {
+	setup := func(t *testing.T) (string, *os.Root) {
+		home := t.TempDir()
+		for i := 1; i <= 10; i++ {
+			addVersion(t, home, rid(i), deployTime.Add(time.Duration(i)*time.Hour), "")
+		}
+		require.NoError(t, os.MkdirAll(filepath.Join(releasesDir(home), rid(1)+".toml", "mine"), 0o755))
+		setLink(t, home, "current", "releases/"+rid(10))
+		return home, openHome(t, home)
+	}
+	conflict := func(t *testing.T, err error) {
+		t.Helper()
+		requireCode(t, err, CodePathConflict)
+		assert.Contains(t, err.Error(), "is not a file")
+	}
+
+	t.Run("delete", func(t *testing.T) {
+		home, root := setup(t)
+		before := snapshot(t, home)
+		conflict(t, DeleteRelease(root, testDomain, rid(1)))
+		assert.Equal(t, before, snapshot(t, home))
+	})
+	t.Run("remove", func(t *testing.T) {
+		home, root := setup(t)
+		before := snapshot(t, home)
+		conflict(t, Remove(root, testDomain))
+		assert.Equal(t, before, snapshot(t, home))
+	})
+	t.Run("prune", func(t *testing.T) {
+		home, root := setup(t)
+		removed, err := Prune(root, testDomain, KeepOthers)
+		conflict(t, err)
+		assert.Equal(t, []string{rid(2), rid(3), rid(4)}, removed, "the others go")
+		assert.DirExists(t, filepath.Join(releasesDir(home), rid(1)), "the version stays whole")
+		assert.DirExists(t, filepath.Join(releasesDir(home), rid(1)+".toml", "mine"))
+	})
+}
+
+// A prune that could not remove everything still tells what it removed.
+func TestRunPruneReportsWhatItRemoved(t *testing.T) {
+	home := t.TempDir()
+	root := openHome(t, home)
+	for i := 1; i <= 80; i++ {
+		addVersion(t, home, rid(i), deployTime.Add(time.Duration(i)*time.Hour), "")
+		if i%2 == 1 && i < 70 {
+			require.NoError(t, os.MkdirAll(filepath.Join(releasesDir(home), rid(i)+".toml", "mine"), 0o755))
+		}
+	}
+	setLink(t, home, "current", "releases/"+rid(80))
+
+	resp, err := Run(root, Request{Op: OpPrune, Domain: testDomain}, nil, deployTime)
+	require.NoError(t, err)
+	assert.Nil(t, resp.Error)
+	assert.True(t, resp.Done)
+	assert.Len(t, resp.Removed, 74-35, "every version without a conflict, but the newest five")
+	assert.Contains(t, resp.Unfinished, "is not a file")
+	assert.LessOrEqual(t, len(resp.Unfinished), MaxUnfinishedBytes, "35 conflicts are cut short")
+	assert.True(t, utf8.ValidString(resp.Unfinished))
+	for _, id := range resp.Removed {
+		assert.NoDirExists(t, filepath.Join(releasesDir(home), id))
+	}
+
+	// Nothing left to do: a plain answer.
+	resp, err = Run(root, Request{Op: OpPrune, Domain: testDomain}, nil, deployTime)
+	require.NoError(t, err)
+	assert.Empty(t, resp.Removed)
+	assert.Contains(t, resp.Unfinished, "is not a file", "the conflicts are still there")
+
+	// A site the prune cannot even open is a plain mistake.
+	require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
+	require.NoError(t, os.Mkdir(filepath.Join(siteDir(home), "current"), 0o755))
+	resp, err = Run(root, Request{Op: OpPrune, Domain: testDomain}, nil, deployTime)
+	require.NoError(t, err)
+	require.NotNil(t, resp.Error)
+	assert.Equal(t, CodePathConflict, resp.Error.Code)
+	assert.False(t, resp.Done)
+	assert.Empty(t, resp.Unfinished)
 }
