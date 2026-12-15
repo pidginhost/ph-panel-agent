@@ -108,6 +108,7 @@ func (r *Reconciler) Run(ctx context.Context) {
 		case <-ticker.C:
 			r.reconcile(ctx)
 		case tenantID := <-r.issueQueue.C():
+			r.issueQueue.Taken(tenantID)
 			r.reconcileQueued(ctx, tenantID)
 		}
 	}
