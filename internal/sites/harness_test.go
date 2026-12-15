@@ -230,7 +230,7 @@ func (w *fakeWeb) on(before func(context.Context, nginx.StaticActivation) error,
 type homes struct {
 	store *state.Store
 	base  string
-	uid   int // and the group
+	ids   map[string]int // by username, of the user and its group
 }
 
 func (h homes) Resolve(tenantID string) (*files.TenantInfo, error) {
@@ -240,7 +240,8 @@ func (h homes) Resolve(tenantID string) (*files.TenantInfo, error) {
 	}
 	for _, t := range ds.GetTenants() {
 		if t.GetId() == tenantID {
-			return &files.TenantInfo{HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: h.uid, GID: h.uid}, nil
+			id := h.ids[t.GetUsername()]
+			return &files.TenantInfo{HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: id, GID: id}, nil
 		}
 	}
 	return nil, errors.New("no such account")
@@ -254,10 +255,10 @@ type node struct {
 	worker *fakeWorker
 	web    *fakeWeb
 	nginx  WebServer // used in place of web when set
-	// process is used in place of worker when set, and uid is the system
-	// user of both accounts.
+	// process is used in place of worker when set, and ids are the system
+	// users of the accounts, each with a group of the same number.
 	process Worker
-	uid     int
+	ids     map[string]int
 	svc     *Service
 	client  agentv1.SiteServiceClient
 	stop    func()
@@ -279,7 +280,7 @@ func newNode(t *testing.T) *node {
 		t:      t,
 		root:   t.TempDir(),
 		worker: &fakeWorker{},
-		uid:    1001,
+		ids:    map[string]int{"alice": 1001, "bob": 1002},
 		web:    &fakeWeb{modes: map[string]siteconfig.Mode{}, status: map[string]nginx.StaticStatus{}},
 	}
 	store, err := state.Open(filepath.Join(n.root, "state.db"))
@@ -311,7 +312,7 @@ func (n *node) start() {
 	}
 	n.svc = NewService(Deps{
 		Store:       n.store,
-		Tenants:     homes{store: n.store, base: filepath.Join(n.root, "home"), uid: n.uid},
+		Tenants:     homes{store: n.store, base: filepath.Join(n.root, "home"), ids: n.ids},
 		Worker:      worker,
 		Web:         web,
 		StagingRoot: filepath.Join(n.root, "staging"),

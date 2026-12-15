@@ -12,8 +12,10 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -50,10 +52,47 @@ func TestMain(m *testing.M) {
 	os.Exit(0)
 }
 
-// liveTenantID is the system user and group of the accounts in the live
-// tests: nobody and nogroup on Debian. nginx runs as www-data in that group,
-// as on a node, where it is in the group of every account.
-const liveTenantID = 65534
+// liveIDs are the system users and groups the live tests create for the
+// accounts. nginx runs as www-data, which the provisioner puts in both groups.
+var liveIDs = map[string]int{"alice": 2101, "bob": 2102}
+
+// addAccounts creates the accounts' users as the agent does on a node, and
+// removes them when the test ends. It takes over nobody's: use a disposable
+// system.
+func addAccounts(t *testing.T) {
+	t.Helper()
+	for name, id := range liveIDs {
+		_, err := user.Lookup(name)
+		require.ErrorAs(t, err, new(user.UnknownUserError), "this system has a user %s already", name)
+		command(t, "useradd", "-U", "-M", "-u", strconv.Itoa(id), name)
+		t.Cleanup(func() {
+			command(t, "userdel", name)
+			// userdel leaves a group with other members, as www-data is.
+			if _, err := user.LookupGroup(name); err == nil {
+				command(t, "groupdel", name)
+			}
+		})
+	}
+}
+
+// runCommand gives the agent a real program of the system.
+func runCommand(name string, args ...string) (platform.CmdResult, error) {
+	var stdout, stderr strings.Builder
+	cmd := exec.Command(name, args...) // #nosec G204 -- called with the provisioner's arguments for the test accounts
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		err = nil
+	}
+	return platform.CmdResult{Stdout: stdout.String(), Stderr: stderr.String(), ExitCode: cmd.ProcessState.ExitCode()}, err
+}
+
+func command(t *testing.T, name string, args ...string) {
+	t.Helper()
+	out, err := exec.Command(name, args...).CombinedOutput() // #nosec G204 -- the test's own arguments
+	require.NoError(t, err, "%s %v: %s", name, args, out)
+}
 
 // liveNode is a node with nothing faked between a call of SiteService and a
 // visitor: the worker is a process that runs as the account, and nginx a
@@ -73,14 +112,15 @@ func newLiveNode(t *testing.T) *liveNode {
 	}
 	require.Zero(t, os.Geteuid(), "root is needed to listen on port 80 and to drop privileges")
 
+	addAccounts(t)
 	worker := liveWorker(t)
 	n := &liveNode{node: newNode(t)}
 	for _, dir := range []string{filepath.Dir(n.root), n.root} {
 		require.NoError(t, os.Chmod(dir, 0o755))
 	}
-	for _, user := range []string{"alice", "bob"} {
+	for user, id := range liveIDs {
 		// As useradd leaves a home: closed to everyone but the group.
-		require.NoError(t, os.Chown(n.home(user), liveTenantID, liveTenantID))
+		require.NoError(t, os.Chown(n.home(user), id, id))
 		require.NoError(t, os.Chmod(n.home(user), 0o750))
 	}
 	require.NoError(t, os.MkdirAll(filepath.Join(n.root, "nginx", "sites-enabled"), 0o755))
@@ -88,10 +128,9 @@ func newLiveNode(t *testing.T) *liveNode {
 
 	run := n.startNginx(nginxBin)
 	executor := platform.NewMockExecutor()
-	executor.Register("usermod", platform.CmdResult{}, nil)
-	executor.RegisterFunc("getent", func(args []string) (platform.CmdResult, error) {
-		return platform.CmdResult{Stdout: args[len(args)-1] + ":x:65534:"}, nil
-	})
+	for _, name := range []string{"usermod", "getent"} {
+		executor.RegisterFunc(name, func(args []string) (platform.CmdResult, error) { return runCommand(name, args...) })
+	}
 	executor.RegisterFunc("nginx", func([]string) (platform.CmdResult, error) { return run("-t", "-q") })
 	executor.RegisterFunc("systemctl", func([]string) (platform.CmdResult, error) {
 		n.reloads.Add(1)
@@ -104,7 +143,7 @@ func newLiveNode(t *testing.T) *liveNode {
 		WithStaticDir(filepath.Join(n.root, "static"))
 	t.Cleanup(n.p.GuardStaticRules())
 
-	n.nginx, n.process, n.uid = n.p, worker, liveTenantID
+	n.nginx, n.process, n.ids = n.p, worker, liveIDs
 	n.restart()
 	n.p.WithStaticReleases(n.svc.Releases())
 	return n
@@ -154,7 +193,7 @@ func (n *liveNode) startNginx(nginxBin string) (run func(args ...string) (platfo
 	takePort80(t, nginxBin)
 	prefix := filepath.Join(n.root, "nginx")
 	conf := filepath.Join(prefix, "nginx.conf")
-	require.NoError(t, os.WriteFile(conf, fmt.Appendf(nil, `user www-data nogroup;
+	require.NoError(t, os.WriteFile(conf, fmt.Appendf(nil, `user www-data;
 worker_processes 2;
 pid %[1]s/nginx.pid;
 error_log stderr notice;
@@ -238,7 +277,7 @@ func (n *liveNode) taken() int { return strings.Count(n.nginxLog(), "(SIGHUP) re
 func (n *liveNode) serve(tenantID, user string, sites ...string) {
 	n.t.Helper()
 	info := &provisioner.TenantInfo{
-		ID: tenantID, Username: user, HomeDir: n.home(user), UID: liveTenantID, GID: liveTenantID,
+		ID: tenantID, Username: user, HomeDir: n.home(user), UID: liveIDs[user], GID: liveIDs[user],
 		Runtime: provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"},
 	}
 	for _, site := range sites {
@@ -259,8 +298,15 @@ func (n *liveNode) serve(tenantID, user string, sites ...string) {
 // publish uploads archive and returns the call that deploys it to site.
 func (n *liveNode) publish(tenantID, site, releaseID string, archive []byte) func(context.Context) error {
 	n.t.Helper()
+	slot := n.upload(tenantID, archive)
+	for path, mode := range map[string]fs.FileMode{"": 0o700, slot: 0o700, filepath.Join(slot, "archive"): 0o600} {
+		info, err := os.Stat(filepath.Join(n.root, "staging", path))
+		require.NoError(n.t, err)
+		assert.Equal(n.t, mode, info.Mode().Perm(), "staging/%s", path)
+		assert.Equal(n.t, [2]int{0, 0}, ownerOf(info), "staging/%s", path)
+	}
 	req := &agentv1.DeploySiteRequest{
-		TenantId: tenantID, Domain: site, ReleaseId: releaseID, StagingId: n.upload(tenantID, archive), Sha256: sum(archive),
+		TenantId: tenantID, Domain: site, ReleaseId: releaseID, StagingId: slot, Sha256: sum(archive),
 	}
 	return func(ctx context.Context) error {
 		resp, err := n.client.Deploy(ctx, req)
@@ -421,7 +467,7 @@ func TestDeployUnderLoadWithLiveNginx(t *testing.T) {
 	t.Logf("%d deploys in %s: %d requests, %d failures, %d reloads; %d visitors' scripts came after a switch, and %d more on purpose",
 		deploys, took.Round(time.Millisecond), requests.Load(), failures.Load(), n.reloads.Load()-reloads, fromPrevious.Load(), deploys)
 	n.checkLogs()
-	n.checkOwnedByAccount("alice", "example.com")
+	n.checkOwnedByAccounts("alice")
 	versions, err := filepath.Glob(filepath.Join(n.siteDir(), "releases", "*-*-*-*-????????????"))
 	require.NoError(t, err)
 	assert.Len(t, versions, 6, "the live version and the five before it")
@@ -430,34 +476,45 @@ func TestDeployUnderLoadWithLiveNginx(t *testing.T) {
 	assert.Empty(t, left, "uploads that stayed")
 }
 
-// checkOwnedByAccount makes sure that nothing in a site was written as root,
-// and that nginx, in the account's group, can read all of it.
-func (n *liveNode) checkOwnedByAccount(user, site string) {
+// ownerOf returns the user and the group a file belongs to.
+func ownerOf(info fs.FileInfo) [2]int {
+	st := info.Sys().(*syscall.Stat_t)
+	return [2]int{int(st.Uid), int(st.Gid)}
+}
+
+// checkOwnedByAccounts makes sure that homes stayed closed to others, that
+// each site belongs to its own account and none of it to root, and that
+// nginx, in the account's group, can read all of it.
+func (n *liveNode) checkOwnedByAccounts(users ...string) {
 	n.t.Helper()
-	seen := 0
-	require.NoError(n.t, filepath.WalkDir(filepath.Join(n.home(user), "sites"), func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		seen++
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if assert.True(n.t, ok) {
-			assert.Equal(n.t, [2]uint32{liveTenantID, liveTenantID}, [2]uint32{st.Uid, st.Gid}, path)
-		}
-		switch {
-		case d.IsDir():
-			assert.Equal(n.t, fs.FileMode(0o755), info.Mode().Perm(), path)
-		case d.Type().IsRegular():
-			assert.Equal(n.t, fs.FileMode(0o644), info.Mode().Perm(), path)
-		}
-		assert.NotContains(n.t, d.Name(), ".tmp")
-		return nil
-	}))
-	assert.Greater(n.t, seen, 5, site)
+	for _, user := range users {
+		own := [2]int{liveIDs[user], liveIDs[user]}
+		info, err := os.Stat(n.home(user))
+		require.NoError(n.t, err)
+		assert.Equal(n.t, fs.FileMode(0o750), info.Mode().Perm(), n.home(user))
+		assert.Equal(n.t, own, ownerOf(info), n.home(user))
+		seen := 0
+		require.NoError(n.t, filepath.WalkDir(filepath.Join(n.home(user), "sites"), func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			seen++
+			assert.Equal(n.t, own, ownerOf(info), path)
+			switch {
+			case d.IsDir():
+				assert.Equal(n.t, fs.FileMode(0o755), info.Mode().Perm(), path)
+			case d.Type().IsRegular():
+				assert.Equal(n.t, fs.FileMode(0o644), info.Mode().Perm(), path)
+			}
+			assert.NotContains(n.t, d.Name(), ".tmp")
+			return nil
+		}))
+		assert.Greater(n.t, seen, 5, user)
+	}
 }
 
 // TestNeighbourUndisturbedByRuleChanges has visitors of one account's site
@@ -569,4 +626,5 @@ func TestNeighbourUndisturbedByRuleChanges(t *testing.T) {
 	assert.Eventually(t, func() bool { return rules(v, sites[0]) == "/v1" }, 10*time.Second, 50*time.Millisecond)
 	assert.Equal(t, made+1, n.reloads.Load()-reloads)
 	n.checkLogs()
+	n.checkOwnedByAccounts("alice", "bob")
 }
