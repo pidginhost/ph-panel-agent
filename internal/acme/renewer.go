@@ -186,10 +186,10 @@ func (r *Renewer) activateRenewals(ctx context.Context) error {
 	if pending == nil {
 		return nil
 	}
-	if err := r.cfg.Platform.ValidateServiceConfig(ctx, "nginx"); err != nil {
+	if err := nginx.ValidateNode(ctx, r.cfg.Platform); err != nil {
 		return fmt.Errorf("validate nginx after renewal: %w", err)
 	}
-	if err := r.cfg.Platform.ServiceReload(ctx, "nginx"); err != nil {
+	if err := nginx.ReloadNode(ctx, r.cfg.Platform); err != nil {
 		return fmt.Errorf("reload nginx after renewal: %w", err)
 	}
 	if err := store.Delete(renewalActivationBucket, "nginx"); err != nil {

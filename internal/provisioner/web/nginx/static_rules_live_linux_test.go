@@ -144,6 +144,15 @@ http {
 	result, err := run("-t", "-q")
 	require.NoError(t, err)
 	require.NotZero(t, result.ExitCode, "nginx -t fails for the whole node without the rules file")
+	// Any check through the node guard, as renewal and host services run
+	// it, puts the file back first.
+	n.guard()
+	unlock := nginx.LockConfigMutation()
+	err = nginx.ValidateNode(t.Context(), n.plat)
+	unlock()
+	require.NoError(t, err)
+	assert.FileExists(t, n.rulesPath("site.example"))
+	require.NoError(t, os.Remove(n.rulesPath("site.example")))
 	n.provision(tenant)
 	assert.FileExists(t, n.rulesPath("site.example"))
 	result, err = run("-t", "-q")

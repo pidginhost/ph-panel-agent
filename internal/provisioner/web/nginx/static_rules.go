@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync/atomic"
+	"time"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
@@ -40,9 +40,9 @@ type StaticReleases interface {
 // StaticStatus is what the node knows about one static domain.
 type StaticStatus struct {
 	// Configured is set while the domain's vhost on disk includes its
-	// site's rules. Loaded is set once a reload put that vhost into the
-	// running nginx, and cleared as soon as the vhost on disk stops being
-	// static, before any reload.
+	// site's rules. Loaded is set once a reload put that very vhost into
+	// the running nginx, and cleared as soon as the vhost on disk stops
+	// being static or moves to another site, before any reload.
 	Configured, Loaded bool
 	// Effective is what the rules file in force was written from; zero
 	// when it was written by an earlier agent process and could not be
@@ -53,39 +53,77 @@ type StaticStatus struct {
 	Warning string
 }
 
-// staticState is the web provisioner's memory of static sites. The maps are
-// guarded by configMutationMu; tickets is taken without it.
+const (
+	// staticReadTimeout bounds one read of a live version, and
+	// staticPassBudget all the reads of one pass.
+	staticReadTimeout = 30 * time.Second
+	staticPassBudget  = 2 * time.Minute
+	// A site whose live version cannot be used is read again after
+	// staticRetryFirst, then after twice as long each time, up to
+	// staticRetryMax.
+	staticRetryFirst = time.Minute
+	staticRetryMax   = time.Hour
+)
+
+// staticState is the web provisioner's memory of static sites, guarded by
+// configMutationMu.
 type staticState struct {
 	releases StaticReleases
 	// tickets orders what is known about a live version: a read takes one
 	// before it starts, a switch after its links moved, and the higher
 	// ticket wins.
-	tickets atomic.Uint64
+	tickets uint64
 	sites   map[string]*staticSite
 	domains map[string]*staticVHost
+	// inflight counts per site the reads begun and not yet applied: their
+	// site's record, and the switch ticket in it, must outlive them.
+	inflight map[string]int
 	// reloaded is set once nginx reloaded in this process: a vhost an
 	// earlier process left on disk is in the running nginx from then on.
 	reloaded bool
+	// scanned is set once the vhosts on disk were read for the rules they
+	// include; from then on every write keeps domains up to date.
+	scanned bool
+
+	now         func() time.Time
+	readTimeout time.Duration
+	passBudget  time.Duration
+}
+
+func newStaticState() staticState {
+	return staticState{
+		sites: map[string]*staticSite{}, domains: map[string]*staticVHost{}, inflight: map[string]int{},
+		now: time.Now, readTimeout: staticReadTimeout, passBudget: staticPassBudget,
+	}
 }
 
 type staticSite struct {
+	// owner is the account the site belongs to. A record or rules file of
+	// another account is never taken as this one's rules in force.
+	owner string
 	// mode is the panel's client-side routing choice at the last pass.
 	mode   siteconfig.Mode
 	ticket uint64
 	// read is set when live holds a successful read or a switch; a failed
-	// read clears it, so the next pass reads again.
+	// read clears it.
 	read bool
-	// wanted is the release the panel named when live was learnt. A pass
-	// that names another reads again.
+	// wanted is the release the panel named at the last read, or the one
+	// a switch made live. A pass that names another reads at once.
 	wanted  string
 	live    *LiveRelease
 	inForce staticRules
 	warning string
+	// refused is the live version whose rules nginx -t refused.
+	refused string
+	// A site with a warning is read again only from retryAt on.
+	backoff time.Duration
+	retryAt time.Time
 }
 
 // staticRules describes the rules file on disk as this process wrote it.
 type staticRules struct {
-	// content is nil when this process has not written the file.
+	// content is the rendered rules, nil when this process has not written
+	// the file.
 	content   []byte
 	effective siteconfig.Effective
 	// fallback is set for the rules without a file, written because the
@@ -95,11 +133,14 @@ type staticRules struct {
 
 type staticVHost struct {
 	tenant string
-	// site is the site whose rules the vhost includes, or included before
-	// it stopped being static: that file may still have to go.
+	// site is the site whose rules the vhost includes, "" when it is not
+	// static.
 	site   string
 	static bool
 	loaded bool
+	// left is a site the vhost stopped including: its rules file may still
+	// have to go.
+	left string
 }
 
 // WithStaticReleases sets the reader of live versions. Without one, every
@@ -131,7 +172,7 @@ func (p *Provisioner) StaticStatus(domain string) StaticStatus {
 		return StaticStatus{}
 	}
 	status := StaticStatus{Configured: true, Loaded: d.loaded}
-	if site := p.static.sites[d.site]; site != nil {
+	if site := p.static.sites[d.site]; site != nil && site.owner == d.tenant {
 		status.Effective, status.Warning = site.inForce.effective, site.warning
 	}
 	return status
@@ -147,60 +188,37 @@ func (p *Provisioner) NginxReloaded() {
 	}
 }
 
-// PrepareTLSVHost keeps a static domain's rules file in place before the
-// SSL provisioner writes its TLS vhost in change, and records whether that
-// vhost includes it. A missing file comes back as this process last wrote
-// it, or as the rules without a file; then the next web pass reads the live
-// version again. The caller holds LockConfigMutation and has rendered the
-// vhost, which checked the domain's names.
-func (p *Provisioner) PrepareTLSVHost(change *ConfigChange, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo) error {
-	if domain.StaticSite == nil {
-		p.noteStaticVHost(change, tenant.Username, domain.Name, "", false, false)
-		return nil
+// TLSVHostWritten records the TLS vhost the SSL provisioner wrote for
+// domain in change; changed tells whether the write changed the file. The
+// caller holds LockConfigMutation. A rules file the vhost includes and that
+// is missing is put back before nginx -t, by ValidateNode.
+func (p *Provisioner) TLSVHostWritten(change *ConfigChange, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, changed bool) {
+	site := ""
+	if domain.StaticSite != nil {
+		site = domain.StaticSite.Site
 	}
-	site := domain.StaticSite.Site
-	path := p.staticRulesPath(site)
-	present, err := regularFile(path)
-	if err != nil {
-		return err
-	}
-	if !present {
-		st := p.staticSiteState(site)
-		rules := st.inForce
-		if rules.content == nil || rules.fallback {
-			rules, err = fallbackRules(siteconfig.Mode(domain.StaticSite.SPAMode), 0)
-			if err != nil {
-				return fmt.Errorf("static site %s: %w", site, err)
-			}
-			st.read = false
-			st.warning = staticReadWarning + staticServedWithout
-		}
-		if _, err := p.writeStaticRulesFile(change, st, path, rules); err != nil {
-			return err
-		}
-	}
-	// The vhost may change, but not its kind: the web pass wrote it static.
-	p.noteStaticVHost(change, tenant.Username, domain.Name, site, true, false)
-	return nil
+	p.noteStaticVHost(change, tenant.Username, domain.Name, site, domain.StaticSite != nil, changed)
 }
 
 // noteStaticSwitch records, under the config lock, the version a switch
-// made live, once its links moved. It outranks every read that began
-// before, so a pass whose worker saw the old version does not bring back
-// its rules; a read that begins later outranks it.
-func (p *Provisioner) noteStaticSwitch(site string, live *LiveRelease) {
-	st := p.staticSiteState(site)
-	st.ticket = p.static.tickets.Add(1)
-	st.read, st.live = true, live
+// made live for tenant's site, once its links moved. It outranks every read
+// that began before, so a pass whose worker saw the old version does not
+// bring back its rules; a read that begins later outranks it.
+func (p *Provisioner) noteStaticSwitch(tenant, site string, live *LiveRelease) {
+	st := p.staticSiteOf(tenant, site)
+	st.ticket = p.nextStaticTicket()
+	st.read, st.live, st.refused, st.warning = true, live, "", ""
+	st.backoff, st.retryAt = 0, time.Time{}
 	if live != nil {
 		st.wanted = live.ID
 	}
 }
 
 const (
-	staticReadWarning   = "The live version could not be read"
-	staticKeptRules     = "; the rules in force stay."
-	staticServedWithout = "; the site is served without its rules."
+	staticReadWarning    = "The live version could not be read"
+	staticRefusedWarning = "nginx refused the rules of the live version"
+	staticKeptRules      = "; the rules in force stay."
+	staticServedWithout  = "; the site is served without its rules."
 )
 
 // staticWant is one static site of a tenant as the panel wants it.
@@ -235,16 +253,23 @@ type staticRead struct {
 	ticket uint64
 	live   *LiveRelease
 	err    error
+	// skipped is set for a read the pass had no time left for.
+	skipped bool
 }
 
-var errNoStaticReleases = errors.New("no reader of live versions")
+var (
+	errNoStaticReleases  = errors.New("no reader of live versions")
+	errStaticReadsBudget = errors.New("no time left in this pass")
+)
 
 // readStaticReleases reads the live version of each static site of tenant
 // that this pass must learn about: one not read since the agent started,
-// one whose last read failed, one the panel names another release for, and
-// one whose rules file is missing. It takes the config lock only to choose;
-// the reads run as the tenant without it. A failure is the read's result,
-// for the pass to report: one site never stops the pass.
+// one the panel names another release for, and one whose last read failed
+// or could not be used once its retry is due. It takes the config lock only
+// to choose; the reads run as the tenant without it, each within
+// readTimeout and all within passBudget. A failure is the read's result,
+// for the pass to report: one site never stops the pass. The caller
+// releases the reads with releaseStaticReads under the lock.
 func (p *Provisioner) readStaticReleases(ctx context.Context, tenant *provisioner.TenantInfo) map[string]staticRead {
 	if tenant == nil {
 		return nil
@@ -261,23 +286,45 @@ func (p *Provisioner) readStaticReleases(ctx context.Context, tenant *provisione
 		return nil
 	}
 	unlock := LockConfigMutation()
+	reads := map[string]staticRead{}
 	var need []staticWant
 	for _, want := range wants {
-		if p.needsStaticRead(want) {
+		if p.needsStaticRead(tenant.Username, want) {
+			reads[want.site] = staticRead{ticket: p.nextStaticTicket()}
+			p.static.inflight[want.site]++
 			need = append(need, want)
 		}
 	}
+	now, readTimeout, passBudget := p.static.now, p.static.readTimeout, p.static.passBudget
 	unlock()
 
-	reads := make(map[string]staticRead, len(need))
+	start := now()
 	for _, want := range need {
-		read := staticRead{ticket: p.static.tickets.Add(1), err: errNoStaticReleases}
-		if p.static.releases != nil {
-			read.live, read.err = p.static.releases.Live(ctx, tenant, want.site, want.wanted)
+		read := reads[want.site]
+		elapsed := now().Sub(start)
+		switch {
+		case p.static.releases == nil:
+			read.err = errNoStaticReleases
+		case elapsed >= passBudget:
+			read.err, read.skipped = errStaticReadsBudget, true
+		default:
+			readCtx, cancel := context.WithTimeout(ctx, min(readTimeout, passBudget-elapsed))
+			read.live, read.err = p.static.releases.Live(readCtx, tenant, want.site, want.wanted)
+			cancel()
 		}
 		reads[want.site] = read
 	}
 	return reads
+}
+
+// releaseStaticReads ends the reads of a pass, applied or not. The caller
+// holds LockConfigMutation.
+func (p *Provisioner) releaseStaticReads(reads map[string]staticRead) {
+	for site := range reads {
+		if p.static.inflight[site]--; p.static.inflight[site] <= 0 {
+			delete(p.static.inflight, site)
+		}
+	}
 }
 
 // staticInputsValid reports whether every static domain of site passes the
@@ -292,38 +339,68 @@ func staticInputsValid(tenant *provisioner.TenantInfo, site string) bool {
 }
 
 // needsStaticRead reports whether a pass must read site's live version. A
-// site with a warning is read on every pass, so a pidgin.toml the customer
-// fixed over SFTP takes effect at the next one.
-func (p *Provisioner) needsStaticRead(want staticWant) bool {
+// missing rules file is no reason: it is written again from what is known.
+func (p *Provisioner) needsStaticRead(tenant string, want staticWant) bool {
 	st := p.static.sites[want.site]
-	if st == nil || !st.read || st.wanted != want.wanted || st.warning != "" {
+	if st == nil || st.owner != tenant || st.wanted != want.wanted {
 		return true
 	}
-	present, err := regularFile(p.staticRulesPath(want.site))
-	return err != nil || !present
+	if st.read && st.warning == "" {
+		return false
+	}
+	return !p.static.now().Before(st.retryAt)
+}
+
+func (p *Provisioner) nextStaticTicket() uint64 {
+	p.static.tickets++
+	return p.static.tickets
+}
+
+// backOffStatic puts off the next read of a site whose live version could
+// not be used.
+func (p *Provisioner) backOffStatic(st *staticSite) {
+	st.backoff = min(max(2*st.backoff, staticRetryFirst), staticRetryMax)
+	st.retryAt = p.static.now().Add(st.backoff)
 }
 
 // writeStaticRules writes, in change, the rules file of every static site
 // of tenant, before any vhost that includes it is written. reads are this
 // pass's reads; one older than what a switch recorded is dropped. A site
 // whose live version cannot be used keeps the rules on disk, or gets the
-// rules without a file when there are none, and a warning.
-func (p *Provisioner) writeStaticRules(change *ConfigChange, tenant *provisioner.TenantInfo, reads map[string]staticRead, result *provisioner.Result) error {
+// rules without a file when there are none, and a warning. It returns the
+// sites whose file now holds rules rendered from the live version.
+func (p *Provisioner) writeStaticRules(change *ConfigChange, tenant *provisioner.TenantInfo, reads map[string]staticRead, result *provisioner.Result) ([]string, error) {
+	var fromLive []string
 	for _, want := range staticWants(tenant) {
-		st := p.staticSiteState(want.site)
+		st := p.staticSiteOf(tenant.Username, want.site)
 		st.mode = want.mode
-		if read, ok := reads[want.site]; ok && read.ticket > st.ticket {
+		read, readNow := reads[want.site]
+		readNow = readNow && read.ticket > st.ticket
+		if readNow {
+			if st.wanted != want.wanted {
+				st.backoff, st.retryAt = 0, time.Time{}
+			}
+			st.ticket, st.wanted = read.ticket, want.wanted
 			if read.err != nil {
 				st.read = false
 				slog.Warn("static site live version unreadable; its rules stay as they are",
 					"tenant", tenant.Username, "site", want.site, "error", read.err)
 			} else {
-				st.ticket, st.read, st.wanted, st.live = read.ticket, true, want.wanted, read.live
+				st.read, st.live, st.refused = true, read.live, ""
 			}
 		}
-		changed, err := p.writeSiteRules(change, tenant.Username, want.site, st)
+		changed, rendered, err := p.writeSiteRules(change, tenant.Username, want.site, st)
 		if err != nil {
-			return err
+			return nil, err
+		}
+		switch {
+		case st.warning == "":
+			st.backoff, st.retryAt = 0, time.Time{}
+		case readNow && !read.skipped:
+			p.backOffStatic(st)
+		}
+		if rendered && changed {
+			fromLive = append(fromLive, want.site)
 		}
 		p.markReloadPending(changed)
 		if changed {
@@ -331,10 +408,12 @@ func (p *Provisioner) writeStaticRules(change *ConfigChange, tenant *provisioner
 			result.Messages = append(result.Messages, "static site rules reconciled: "+want.site)
 		}
 	}
-	return nil
+	return fromLive, nil
 }
 
-func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, st *staticSite) (bool, error) {
+// writeSiteRules writes site's rules for tenant in change; rendered tells
+// whether they come from the live version.
+func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, st *staticSite) (changed, rendered bool, err error) {
 	path := p.staticRulesPath(site)
 	var problem string
 	htmlFiles := 0
@@ -344,11 +423,14 @@ func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, 
 	case st.live == nil:
 		rules, err := fallbackRules(st.mode, 0)
 		if err != nil {
-			return false, fmt.Errorf("static site %s: %w", site, err)
+			return false, false, fmt.Errorf("static site %s: %w", site, err)
 		}
 		rules.fallback = false
 		st.warning = ""
-		return p.writeStaticRulesFile(change, st, path, rules)
+		changed, err := p.writeStaticRulesFile(change, st, path, rules)
+		return changed, false, err
+	case st.refused != "" && st.live.ID == st.refused:
+		problem, htmlFiles = staticRefusedWarning, st.live.HTMLFiles
 	case st.live.ConfigErr != nil:
 		problem, htmlFiles = staticConfigWarning(st.live.ConfigErr), st.live.HTMLFiles
 		slog.Warn("static site settings invalid; its rules stay as they are",
@@ -358,7 +440,8 @@ func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, 
 		content, err := renderStaticRules(effective)
 		if err == nil {
 			st.warning = ""
-			return p.writeStaticRulesFile(change, st, path, staticRules{content: content, effective: effective})
+			changed, err := p.writeStaticRulesFile(change, st, path, staticRules{content: content, effective: effective})
+			return changed, true, err
 		}
 		problem, htmlFiles = staticConfigWarning(err), st.live.HTMLFiles
 		slog.Warn("static site settings refused; its rules stay as they are",
@@ -366,30 +449,51 @@ func (p *Provisioner) writeSiteRules(change *ConfigChange, tenant, site string, 
 	}
 
 	// The rules in force stay, unless they are the rules without a file,
-	// which follow the panel's mode.
-	present, err := regularFile(path)
+	// which follow the panel's mode, or another account's.
+	owner, present, err := staticRulesOwner(path)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	if present && (st.inForce.content == nil || !st.inForce.fallback) {
+	if present && owner == tenant && (st.inForce.content == nil || !st.inForce.fallback) {
 		st.warning = problem + staticKeptRules
-		return false, nil
+		return false, false, nil
 	}
 	rules := st.inForce
 	if rules.content == nil || rules.fallback {
 		rules, err = fallbackRules(st.mode, htmlFiles)
 		if err != nil {
-			return false, fmt.Errorf("static site %s: %w", site, err)
+			return false, false, fmt.Errorf("static site %s: %w", site, err)
 		}
 		st.warning = problem + staticServedWithout
 	} else {
 		st.warning = problem + staticKeptRules
 	}
-	return p.writeStaticRulesFile(change, st, path, rules)
+	changed, err = p.writeStaticRulesFile(change, st, path, rules)
+	return changed, false, err
 }
 
 func staticConfigWarning(err error) string {
 	return "The pidgin.toml of the live version is invalid (" + err.Error() + ")"
+}
+
+// noteRefusedStaticRules remembers, after nginx -t refused a pass and the
+// pass was reverted, which of the rules it rendered from a live version
+// nginx named: the next pass keeps the rules in force for them, with a
+// warning, instead of failing the same way.
+func (p *Provisioner) noteRefusedStaticRules(tenant string, fromLive []string, err error) {
+	if !errors.Is(err, ErrConfigReverted) {
+		return
+	}
+	for _, site := range fromLive {
+		st := p.static.sites[site]
+		if st == nil || st.owner != tenant || st.live == nil || !strings.Contains(err.Error(), p.staticRulesPath(site)) {
+			continue
+		}
+		st.refused, st.warning = st.live.ID, staticRefusedWarning+staticKeptRules
+		p.backOffStatic(st)
+		slog.Warn("nginx refused a static site's rules; its rules in force stay",
+			"tenant", tenant, "site", site, "release", st.live.ID, "error", err)
+	}
 }
 
 // fallbackRules are the rules without a settings file.
@@ -402,6 +506,36 @@ func fallbackRules(mode siteconfig.Mode, htmlFiles int) (staticRules, error) {
 	return staticRules{content: content, effective: effective, fallback: true}, nil
 }
 
+// staticOwnerLine opens every rules file: it names the account the file
+// belongs to, so an agent that restarted still knows.
+const staticOwnerLine = "# Account: "
+
+func staticRulesFile(owner string, rules []byte) []byte {
+	if owner == "" {
+		return rules
+	}
+	return append([]byte(staticOwnerLine+owner+"\n"), rules...)
+}
+
+// staticRulesOwner reports whether path is a regular file, without
+// following a link, and the account its first line names.
+func staticRulesOwner(path string) (owner string, present bool, err error) {
+	present, err = regularFile(path)
+	if err != nil || !present {
+		return "", present, err
+	}
+	data, err := os.ReadFile(path) // #nosec G304 -- agent-owned rules file under the static dir
+	if err != nil {
+		return "", false, fmt.Errorf("read %s: %w", path, err)
+	}
+	first, _, _ := bytes.Cut(data, []byte("\n"))
+	owner, _ = strings.CutPrefix(string(first), staticOwnerLine)
+	if owner == string(first) {
+		owner = ""
+	}
+	return owner, true, nil
+}
+
 // writeStaticRulesFile writes rules to path in change and records them as
 // the site's rules in force; a reverted change puts the record back with
 // the file.
@@ -409,7 +543,7 @@ func (p *Provisioner) writeStaticRulesFile(change *ConfigChange, st *staticSite,
 	if err := os.MkdirAll(p.staticDir, 0o755); err != nil { // #nosec G301 -- nginx's master reads the rules files; they hold no secret
 		return false, fmt.Errorf("create static rules dir: %w", err)
 	}
-	changed, err := change.Write(path, rules.content, 0o644)
+	changed, err := change.Write(path, staticRulesFile(st.owner, rules.content), 0o644)
 	if err != nil {
 		return changed, fmt.Errorf("write static rules %s: %w", path, err)
 	}
@@ -425,9 +559,10 @@ func (p *Provisioner) writeStaticRulesFile(change *ConfigChange, st *staticSite,
 
 // noteStaticVHost records, in change, whether the vhost written for name
 // includes site's rules; changed tells whether the write changed the file.
-// A vhost that changes kind is not loaded until the next reload. One this
-// process meets for the first time, unchanged, an earlier process wrote:
-// it is loaded once this process reloaded.
+// A vhost is loaded only once a reload put it into nginx: one that changes
+// kind or site is not loaded until the next reload. One this process meets
+// for the first time, unchanged, an earlier process wrote: it is loaded once
+// this process reloaded.
 func (p *Provisioner) noteStaticVHost(change *ConfigChange, tenant, name, site string, static, changed bool) {
 	old := p.static.domains[name]
 	next := staticVHost{tenant: tenant, site: site, static: static}
@@ -438,10 +573,11 @@ func (p *Provisioner) noteStaticVHost(change *ConfigChange, tenant, name, site s
 	case old == nil:
 		next.loaded = !changed && p.static.reloaded
 	default:
-		if !static {
-			next.site = old.site
+		next.left = old.left
+		if old.static && old.site != site {
+			next.left = old.site
 		}
-		if old.static == static {
+		if old.static && static && old.site == site {
 			next.loaded = old.loaded
 		}
 		if *old == next {
@@ -512,17 +648,17 @@ func (p *Provisioner) includedStaticSite(name string) (string, error) {
 
 // removeUnusedStaticRules removes, in change, the rules file of each site
 // in candidates and of each site a vhost of tenant stopped including,
-// unless one of inUse. It runs after every vhost of the pass was written,
-// and nginx -t over the change proves no vhost on the node still includes
-// a removed file before anything reloads.
+// unless one of inUse or another account's. It runs after every vhost of
+// the pass was written, and nginx -t over the change proves no vhost on the
+// node still includes a removed file before anything reloads.
 func (p *Provisioner) removeUnusedStaticRules(change *ConfigChange, tenant string, candidates, inUse map[string]bool, result *provisioner.Result) error {
 	sites := map[string]bool{}
 	for site := range candidates {
 		sites[site] = true
 	}
 	for _, d := range p.static.domains {
-		if d.tenant == tenant && !d.static && d.site != "" {
-			sites[d.site] = true
+		if d.tenant == tenant && d.left != "" {
+			sites[d.left] = true
 		}
 	}
 	names := make([]string, 0, len(sites))
@@ -533,6 +669,13 @@ func (p *Provisioner) removeUnusedStaticRules(change *ConfigChange, tenant strin
 	}
 	sort.Strings(names)
 	for _, site := range names {
+		owner, _, err := staticRulesOwner(p.staticRulesPath(site))
+		if err != nil {
+			return err
+		}
+		if owner != "" && owner != tenant {
+			continue
+		}
 		removed, err := change.Remove(p.staticRulesPath(site))
 		if err != nil {
 			return fmt.Errorf("remove static rules of %s: %w", site, err)
@@ -541,7 +684,7 @@ func (p *Provisioner) removeUnusedStaticRules(change *ConfigChange, tenant strin
 			p.markReloadPending(true)
 			result.Changed++
 			result.Messages = append(result.Messages, "static site rules removed: "+site)
-			if st := p.static.sites[site]; st != nil {
+			if st := p.static.sites[site]; st != nil && st.owner == tenant {
 				before := st.inForce
 				st.inForce = staticRules{}
 				change.Record(func() error { st.inForce = before; return nil }, func() error { st.inForce = staticRules{}; return nil })
@@ -574,13 +717,19 @@ func staticInUse(tenant *provisioner.TenantInfo) map[string]bool {
 }
 
 // forgetStaticDomains drops, after a pass that succeeded and so removed
-// the rules they included, the tenant's domains that are not static, and
-// the sites no domain names. A switch recorded for a site with no static
-// vhost yet goes too: the next pass reads that site.
+// the rules they no longer include, the tenant's domains that are not
+// static and what its vhosts left, then the sites no domain names and no
+// read in flight needs. The memory stays bounded by the static vhosts and
+// the passes running.
 func (p *Provisioner) forgetStaticDomains(tenant string) {
 	for name, d := range p.static.domains {
-		if d.tenant == tenant && !d.static {
+		if d.tenant != tenant {
+			continue
+		}
+		if !d.static {
 			delete(p.static.domains, name)
+		} else {
+			d.left = ""
 		}
 	}
 	named := map[string]bool{}
@@ -588,7 +737,7 @@ func (p *Provisioner) forgetStaticDomains(tenant string) {
 		named[d.site] = true
 	}
 	for site := range p.static.sites {
-		if !named[site] {
+		if !named[site] && p.static.inflight[site] == 0 {
 			delete(p.static.sites, site)
 		}
 	}
@@ -614,10 +763,12 @@ func (p *Provisioner) removeStaticACMEDirs(names []string) error {
 	return errors.Join(errs...)
 }
 
-func (p *Provisioner) staticSiteState(site string) *staticSite {
+// staticSiteOf returns tenant's record of site. A record of another
+// account, or of none, is replaced: nothing of it is tenant's.
+func (p *Provisioner) staticSiteOf(tenant, site string) *staticSite {
 	st := p.static.sites[site]
-	if st == nil {
-		st = &staticSite{}
+	if st == nil || st.owner != tenant {
+		st = &staticSite{owner: tenant}
 		p.static.sites[site] = st
 	}
 	return st

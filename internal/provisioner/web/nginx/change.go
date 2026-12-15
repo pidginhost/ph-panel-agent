@@ -95,7 +95,7 @@ func (c *ConfigChange) Validate(ctx context.Context, plat platform.Platform) err
 		c.reset()
 		return nil
 	}
-	err := plat.ValidateServiceConfig(ctx, "nginx")
+	err := ValidateNode(ctx, plat)
 	if err == nil {
 		c.reset()
 		return nil
@@ -108,7 +108,7 @@ func (c *ConfigChange) Validate(ctx context.Context, plat platform.Platform) err
 	if undoErr := c.apply(true); undoErr != nil {
 		return errors.Join(err, fmt.Errorf("restore previous nginx config: %w", undoErr))
 	}
-	recheckErr := plat.ValidateServiceConfig(ctx, "nginx")
+	recheckErr := ValidateNode(ctx, plat)
 	if recheckErr == nil || !errors.Is(recheckErr, platform.ErrServiceConfigRejected) {
 		if recheckErr != nil {
 			err = errors.Join(err, fmt.Errorf("recheck previous nginx config: %w", recheckErr))

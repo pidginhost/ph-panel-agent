@@ -64,7 +64,7 @@ func NewProvisioner(configDir, socketDir, certDir string, plat platform.Platform
 		suspendedDir: defaultSuspendedDir, logrotateDir: defaultLogrotateDir,
 		modsecDir: DefaultModsecDir, domlogsDir: domlogs.DefaultBaseDir,
 		staticDir: DefaultStaticDir, staticACMEBase: solver.StaticWebrootBase,
-		static:   staticState{sites: map[string]*staticSite{}, domains: map[string]*staticVHost{}},
+		static:   newStaticState(),
 		platform: plat,
 		checkIDs: platform.CheckTenantIDs,
 		// Disk config can already be newer than nginx after an agent restart
@@ -126,6 +126,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	reads := p.readStaticReleases(ctx, tenant)
 	unlock := LockConfigMutation()
 	defer unlock()
+	defer p.releaseStaticReads(reads)
 	change, pendingBefore := NewConfigChange(), p.reloadPending
 
 	if err := validateLogrotateTenant(tenant); err != nil {
@@ -181,7 +182,8 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	}
 	// A static vhost on disk without its rules file fails nginx -t for the
 	// whole node: every rules file goes in before the vhosts of the pass.
-	if err := p.writeStaticRules(change, tenant, reads, result); err != nil {
+	fromLive, err := p.writeStaticRules(change, tenant, reads, result)
+	if err != nil {
 		return nil, err
 	}
 
@@ -328,6 +330,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 
 	if p.reloadPending {
 		if err := p.validateAndReload(ctx, change, pendingBefore); err != nil {
+			p.noteRefusedStaticRules(tenant.Username, fromLive, err)
 			return result, fmt.Errorf("nginx reload: %w", err)
 		}
 		p.reloadPending = false
@@ -951,7 +954,7 @@ func (p *Provisioner) validateAndReload(ctx context.Context, change *ConfigChang
 	if p.platform == nil {
 		return nil
 	}
-	if err := p.platform.ServiceReload(ctx, "nginx"); err != nil {
+	if err := ReloadNode(ctx, p.platform); err != nil {
 		return fmt.Errorf("nginx reload: %w", err)
 	}
 	return nil

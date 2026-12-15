@@ -777,11 +777,6 @@ func (h *ACMEHelper) rewriteVhost(change *nginx.ConfigChange, tenant *provisione
 	if err != nil {
 		return false, fmt.Errorf("render tls vhost %s: %w", d.Name, err)
 	}
-	if h.static != nil {
-		if err := h.static.PrepareTLSVHost(change, tenant, d); err != nil {
-			return false, fmt.Errorf("tls vhost %s: %w", d.Name, err)
-		}
-	}
 	swap, err := provisioner.PrepareCertPairConfig(filepath.Join(h.cfg.CertDir, d.Name))
 	if swap != nil {
 		change.Record(swap.Undo, swap.Redo)
@@ -793,6 +788,9 @@ func (h *ACMEHelper) rewriteVhost(change *nginx.ConfigChange, tenant *provisione
 	changed, err := change.Write(confPath, []byte(vhost), 0644)
 	if err != nil {
 		return changed || swap != nil, fmt.Errorf("write tls vhost %s: %w", d.Name, err)
+	}
+	if h.static != nil {
+		h.static.TLSVHostWritten(change, tenant, d, changed)
 	}
 	return changed || swap != nil, nil
 }

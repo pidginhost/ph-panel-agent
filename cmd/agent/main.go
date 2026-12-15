@@ -589,6 +589,9 @@ func run(configPath string) (err error) {
 		// platform detection is unavailable.
 		nginx.DetectHTTP2Syntax(ctx, platform.NewRealExecutor(), osStr)
 		webProv := nginx.NewProvisioner(nginxConfigDir, cfg.Tenants.SocketDir, cfg.SSL.CertDir, plat)
+		// Every nginx -t and reload on the node, whoever runs it, first
+		// puts back a static site's rules file that went missing.
+		webProv.GuardStaticRules()
 		reg.Register(webProv)
 
 		sslProv := ssl.NewProvisioner(cfg.SSL.CertDir, nginxConfigDir, cfg.Tenants.SocketDir, plat)

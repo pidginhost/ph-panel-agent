@@ -45,14 +45,14 @@ type Provisioner struct {
 }
 
 // StaticSites is the web provisioner's record of static sites. A TLS
-// rewrite renders with its rules directory, keeps a static site's rules file
-// in place before writing the vhost that includes it, and reports reloads,
-// so the web provisioner knows when nginx serves the site.
+// rewrite renders with its rules directory and reports the vhosts it writes
+// and the reloads it does, so the web provisioner knows which rules files
+// nginx -t must find and when nginx serves a site.
 type StaticSites interface {
 	StaticDir() string
-	// PrepareTLSVHost runs in change before the domain's TLS vhost is
+	// TLSVHostWritten runs in change once the domain's TLS vhost is
 	// written, under the nginx config lock.
-	PrepareTLSVHost(change *nginx.ConfigChange, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo) error
+	TLSVHostWritten(change *nginx.ConfigChange, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, changed bool)
 	// NginxReloaded runs after each reload, under the nginx config lock.
 	NginxReloaded()
 }
@@ -331,15 +331,13 @@ func (p *Provisioner) applyCustomCertificate(ctx context.Context, tenant *provis
 	if err != nil {
 		return fmt.Errorf("render tls vhost %s: %w", domain.Name, err)
 	}
-	if p.static != nil {
-		if err := p.static.PrepareTLSVHost(change, tenant, domain); err != nil {
-			return fmt.Errorf("tls vhost %s: %w", domain.Name, err)
-		}
-	}
 	confPath := filepath.Join(p.configDir, domain.Name+".conf")
 	vhostChanged, err := change.Write(confPath, []byte(vhost), 0644)
 	if err != nil {
 		return fmt.Errorf("write tls vhost %s: %w", confPath, err)
+	}
+	if p.static != nil {
+		p.static.TLSVHostWritten(change, tenant, domain, vhostChanged)
 	}
 	if vhostChanged {
 		p.markReloadDue()
@@ -498,7 +496,7 @@ func (p *Provisioner) validateAndReload(ctx context.Context, change *nginx.Confi
 		return err
 	}
 	if p.platform != nil {
-		if err := p.platform.ServiceReload(ctx, "nginx"); err != nil {
+		if err := nginx.ReloadNode(ctx, p.platform); err != nil {
 			return fmt.Errorf("reload nginx: %w", err)
 		}
 	}

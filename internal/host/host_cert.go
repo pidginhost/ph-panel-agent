@@ -212,7 +212,7 @@ func EnsureHostCert(ctx context.Context, cfg *config.Config, plat platform.Platf
 		return fmt.Errorf("host cert: write nginx config: %w", err)
 	}
 	if plat != nil {
-		if err := plat.ServiceReload(ctx, "nginx"); err != nil {
+		if err := reloadNginx(ctx, plat); err != nil {
 			return fmt.Errorf("host cert: reload nginx: %w", err)
 		}
 	}

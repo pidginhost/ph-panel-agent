@@ -1,7 +1,9 @@
 package nginx
 
 import (
+	"sort"
 	"testing"
+	"time"
 
 	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
 )
@@ -28,10 +30,38 @@ func RenderStaticRules(e siteconfig.Effective) ([]byte, error) { return renderSt
 // directory the test owns.
 func SetStaticACMEBase(p *Provisioner, dir string) { p.staticACMEBase = dir }
 
-// NoteStaticSwitch records a switch of site's live version, holding the
-// config lock, as an activation does once its links moved.
-func NoteStaticSwitch(p *Provisioner, site string, live *LiveRelease) {
+// NoteStaticSwitch records a switch of tenant's site's live version,
+// holding the config lock, as an activation does once its links moved.
+func NoteStaticSwitch(p *Provisioner, tenant, site string, live *LiveRelease) {
 	unlock := LockConfigMutation()
 	defer unlock()
-	p.noteStaticSwitch(site, live)
+	p.noteStaticSwitch(tenant, site, live)
+}
+
+// SetStaticClock sets the clock the retries of unusable live versions and
+// the time limit of a pass's reads follow.
+func SetStaticClock(p *Provisioner, now func() time.Time) {
+	unlock := LockConfigMutation()
+	defer unlock()
+	p.static.now = now
+}
+
+// SetStaticReadLimits sets how long one read of a live version, and all the
+// reads of a pass, may take.
+func SetStaticReadLimits(p *Provisioner, perRead, perPass time.Duration) {
+	unlock := LockConfigMutation()
+	defer unlock()
+	p.static.readTimeout, p.static.passBudget = perRead, perPass
+}
+
+// StaticSiteRecords lists the sites the provisioner keeps a record of.
+func StaticSiteRecords(p *Provisioner) []string {
+	unlock := LockConfigMutation()
+	defer unlock()
+	sites := make([]string, 0, len(p.static.sites))
+	for site := range p.static.sites {
+		sites = append(sites, site)
+	}
+	sort.Strings(sites)
+	return sites
 }

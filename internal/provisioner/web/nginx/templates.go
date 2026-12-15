@@ -739,6 +739,11 @@ func validateStaticDocumentRoot(tenant *provisioner.TenantInfo, domain provision
 	if strings.HasSuffix(domain.Name, ".") {
 		return fmt.Errorf("static site %s: write the domain without its final dot", domain.Name)
 	}
+	// The site is one of the account's own domains, served as that site: a
+	// rules file and its record belong to one account.
+	if !ownsStaticSite(tenant, site) {
+		return fmt.Errorf("static site of %s: %s is not a static site of this account", domain.Name, site)
+	}
 	want, err := provisioner.ResolveDocumentRoot(tenant.HomeDir, provisioner.StaticDocumentRoot(site))
 	if err != nil {
 		return fmt.Errorf("static site of %s: %w", domain.Name, err)
@@ -747,6 +752,17 @@ func validateStaticDocumentRoot(tenant *provisioner.TenantInfo, domain provision
 		return fmt.Errorf("static site of %s: document root %s is not %s", domain.Name, docRoot, want)
 	}
 	return nil
+}
+
+// ownsStaticSite reports whether site names a domain of tenant that is
+// itself that static site.
+func ownsStaticSite(tenant *provisioner.TenantInfo, site string) bool {
+	for _, domain := range tenant.Domains {
+		if domain.Name == site {
+			return domain.StaticSite != nil && domain.StaticSite.Site == site
+		}
+	}
+	return false
 }
 
 func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, socketDir, certDir, modsecDir, domlogsDir, staticDir string, protected []protectedDirectoryData, errorPages []errorPageData, errorPageDir string) (string, error) {

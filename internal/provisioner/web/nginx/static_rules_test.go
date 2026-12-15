@@ -91,6 +91,11 @@ type staticNode struct {
 	missing []string
 	// test and reload, when set, run a real nginx in place of the fake.
 	test, reload func() (platform.CmdResult, error)
+	// clock is the provisioner's time.
+	clock time.Time
+	// unguard undoes the node guard of the current provisioner, if set.
+	// Only the test's goroutine uses it.
+	unguard func()
 }
 
 func newStaticNode(t *testing.T) *staticNode {
@@ -104,6 +109,7 @@ func newStaticNode(t *testing.T) *staticNode {
 		acmeDir:   filepath.Join(root, "static-acme"),
 		home:      filepath.Join(root, "home", "alice"),
 		releases:  newFakeReleases(),
+		clock:     time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
 	}
 	for _, dir := range []string{n.configDir, n.acmeDir, n.home, filepath.Join(root, "logrotate")} {
 		require.NoError(t, os.MkdirAll(dir, 0o755))
@@ -144,7 +150,47 @@ func newStaticNode(t *testing.T) *staticNode {
 		defer n.mu.Unlock()
 		assert.Empty(t, n.missing, "nginx -t must never find a static vhost without its rules file")
 	})
+	t.Cleanup(func() {
+		if n.unguard != nil {
+			n.unguard()
+		}
+	})
 	return n
+}
+
+func (n *staticNode) now() time.Time {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.clock
+}
+
+func (n *staticNode) advance(d time.Duration) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.clock = n.clock.Add(d)
+}
+
+// guard makes every nginx -t and reload on the node put back the current
+// provisioner's missing rules files, as the agent does.
+func (n *staticNode) guard() {
+	if n.unguard != nil {
+		n.unguard()
+	}
+	n.unguard = n.p.GuardStaticRules()
+}
+
+// restart replaces the provisioner with a new process's, guarded when the
+// old one was.
+func (n *staticNode) restart() {
+	guarded := n.unguard != nil
+	if guarded {
+		n.unguard()
+		n.unguard = nil
+	}
+	n.p = n.newProvisioner()
+	if guarded {
+		n.guard()
+	}
 }
 
 // newProvisioner is the agent after a restart: same files, empty memory.
@@ -155,6 +201,7 @@ func (n *staticNode) newProvisioner() *nginx.Provisioner {
 		WithStaticDir(n.staticDir).
 		WithStaticReleases(n.releases)
 	nginx.SetStaticACMEBase(p, n.acmeDir)
+	nginx.SetStaticClock(p, n.now)
 	return p
 }
 
@@ -233,11 +280,29 @@ func (n *staticNode) vhostPath(domain string) string {
 	return filepath.Join(n.configDir, domain+".conf")
 }
 
+// rules returns site's rules file without the line naming its account.
 func (n *staticNode) rules(site string) string {
+	n.t.Helper()
+	_, rules := n.rulesFile(site)
+	return rules
+}
+
+// owner returns the account site's rules file names, "" for none.
+func (n *staticNode) owner(site string) string {
+	n.t.Helper()
+	owner, _ := n.rulesFile(site)
+	return owner
+}
+
+func (n *staticNode) rulesFile(site string) (owner, rules string) {
 	n.t.Helper()
 	data, err := os.ReadFile(n.rulesPath(site))
 	require.NoError(n.t, err)
-	return string(data)
+	first, rest, _ := strings.Cut(string(data), "\n")
+	if owner, ok := strings.CutPrefix(first, "# Account: "); ok {
+		return owner, rest
+	}
+	return "", string(data)
 }
 
 func (n *staticNode) vhost(domain string) string {
@@ -414,11 +479,15 @@ func TestStaticRulesKeptWhenTheLiveVersionCannotBeUsed(t *testing.T) {
 				logs.assertNoMessageHolds(t, "STOLEN")
 			}
 
-			// The next pass reads again; once the version can be used, its
-			// rules replace the kept ones and the warning goes.
+			// A pass reads again once the retry is due; once the version
+			// can be used, its rules replace the kept ones and the warning
+			// goes.
 			reads := n.releases.count("site.example")
 			fixed := parseConfig(t, "spa = true\n")
 			n.releases.set("site.example", &nginx.LiveRelease{ID: releaseTwo, Config: fixed}, nil)
+			n.provision(tenant)
+			assert.Equal(t, reads, n.releases.count("site.example"), "not before the retry is due")
+			n.advance(time.Minute)
 			n.provision(tenant)
 			assert.Equal(t, reads+1, n.releases.count("site.example"))
 			want := siteconfig.Resolve(fixed, siteconfig.ModeAuto, 0)
@@ -516,7 +585,25 @@ func TestStaticRulesRejectedByNginxComeBack(t *testing.T) {
 	require.ErrorIs(t, err, nginx.ErrConfigReverted)
 	assert.Equal(t, rulesBefore, n.rules("site.example"))
 	assert.Equal(t, vhostBefore, n.vhost("site.example"))
-	assert.Equal(t, statusBefore, n.status("site.example"), "the status describes what nginx kept")
+	status := n.status("site.example")
+	assert.Equal(t, statusBefore.Effective, status.Effective, "the status describes what nginx kept")
+	assert.True(t, status.Loaded)
+	assert.Contains(t, status.Warning, "nginx refused the rules of the live version")
+
+	// The next pass keeps the rules in force, without reading again, and
+	// succeeds; once the retry is due the version is tried again.
+	reads := n.releases.count("site.example")
+	n.provision(tenant)
+	assert.Equal(t, reads, n.releases.count("site.example"))
+	assert.Equal(t, rulesBefore, n.rules("site.example"))
+	assert.Contains(t, n.vhost("site.example"), "www.site.example")
+	assert.Contains(t, n.status("site.example").Warning, "the rules in force stay")
+	n.advance(time.Minute)
+	_, err = n.p.Provision(context.Background(), tenant)
+	require.ErrorIs(t, err, nginx.ErrConfigReverted)
+	assert.Equal(t, reads+1, n.releases.count("site.example"))
+	n.provision(tenant)
+	assert.Equal(t, rulesBefore, n.rules("site.example"))
 
 	// A new static domain nginx rejects leaves neither file behind.
 	n.releases.set("new.example", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, "[[headers]]\nfor = \"/*\"\nvalues = { X-Mark = \"REJECTED-MARKER\" }\n")}, nil)
@@ -555,7 +642,7 @@ func TestStaticRulesFollowTheVHosts(t *testing.T) {
 			assert.NoDirExists(t, filepath.Join(n.acmeDir, "plain.example"), "a domain that is not static has no challenge directory")
 			restartIf := func() {
 				if restart {
-					n.p = n.newProvisioner()
+					n.restart()
 				}
 			}
 
@@ -674,18 +761,23 @@ func TestStaticRulesRebuiltWhenMissing(t *testing.T) {
 
 	require.NoError(t, os.Remove(n.rulesPath("site.example")))
 	n.provision(tenant)
-	assert.Equal(t, 2, n.releases.count("site.example"), "a missing file is rebuilt from the live version")
-	assert.Equal(t, written, n.rules("site.example"))
+	assert.Equal(t, 1, n.releases.count("site.example"), "a missing file is no reason to read")
+	assert.Equal(t, written, n.rules("site.example"), "it is rebuilt from the live version known")
 
-	require.NoError(t, os.Remove(n.rulesPath("site.example")))
+	// A read that fails, then the file goes: the rules last written come
+	// back at once, without waiting for the retry.
 	n.releases.set("site.example", nil, errors.New("worker timed out"))
+	tenant.Domains[0].StaticSite.ReleaseID = releaseTwo
 	n.provision(tenant)
+	require.NoError(t, os.Remove(n.rulesPath("site.example")))
+	n.provision(tenant)
+	assert.Equal(t, 2, n.releases.count("site.example"))
 	assert.Equal(t, written, n.rules("site.example"), "the rules last written come back")
 	assert.Contains(t, n.status("site.example").Warning, "the rules in force stay")
 
 	// After a restart nothing is remembered: the rules without a file.
 	require.NoError(t, os.Remove(n.rulesPath("site.example")))
-	n.p = n.newProvisioner()
+	n.restart()
 	n.provision(tenant)
 	assert.Equal(t, renderRules(t, siteconfig.Resolve(nil, siteconfig.ModeAuto, 0)), n.rules("site.example"))
 	assert.Contains(t, n.status("site.example").Warning, "the site is served without its rules")
@@ -701,7 +793,7 @@ func TestStaticRulesAfterRestart(t *testing.T) {
 	tenant := n.tenant(staticSite("site.example", "site.example", releaseOne, "auto"))
 	n.provision(tenant)
 
-	n.p = n.newProvisioner()
+	n.restart()
 	assert.Equal(t, nginx.StaticStatus{}, n.status("site.example"), "nothing is known before the first pass")
 	_, reloads := n.counts()
 	result := n.provision(tenant)
@@ -785,7 +877,7 @@ func TestStaticRulesLastSwitchWins(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			nginx.NoteStaticSwitch(n.p, site, switched)
+			nginx.NoteStaticSwitch(n.p, "alice", site, switched)
 		}()
 		select {
 		case <-done:
@@ -807,7 +899,7 @@ func TestStaticRulesLastSwitchWins(t *testing.T) {
 	assert.Zero(t, result.Changed)
 
 	// A read that begins after a switch wins over it.
-	nginx.NoteStaticSwitch(n.p, "site.example", &nginx.LiveRelease{ID: releaseOne, Config: oldConfig})
+	nginx.NoteStaticSwitch(n.p, "alice", "site.example", &nginx.LiveRelease{ID: releaseOne, Config: oldConfig})
 	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseTwo, Config: newConfig}, nil)
 	tenant.Domains[0].StaticSite.ReleaseID = "c0ffee00-0000-4000-8000-000000000000"
 	n.provision(tenant)
@@ -832,16 +924,23 @@ func TestStaticRulesFollowADomainToAnotherSite(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(map[bool]string{false: "same process", true: "after a restart"}[restart], func(t *testing.T) {
 			n := newStaticNode(t)
-			n.provision(n.tenant(staticSite("www.example", "a.example", releaseOne, "auto")))
+			n.provision(n.tenant(
+				staticSite("a.example", "a.example", releaseOne, "auto"),
+				staticSite("www.example", "a.example", releaseOne, "auto"),
+			))
 			require.FileExists(t, n.rulesPath("a.example"))
 			if restart {
-				n.p = n.newProvisioner()
+				n.restart()
 			}
 
-			n.provision(n.tenant(
+			// The site leaves with its own domain; its last parked domain
+			// moves to another site.
+			tenant := n.tenant(
 				staticSite("b.example", "b.example", releaseOne, "auto"),
 				staticSite("www.example", "b.example", releaseOne, "auto"),
-			))
+			)
+			tenant.RemovedDomains = []provisioner.DomainInfo{{Name: "a.example"}}
+			n.provision(tenant)
 			assert.NoFileExists(t, n.rulesPath("a.example"))
 			assert.FileExists(t, n.rulesPath("b.example"))
 			assert.Contains(t, n.vhost("www.example"), "include "+n.rulesPath("b.example")+";")
