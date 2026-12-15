@@ -1109,7 +1109,7 @@ func TestRemoveSite(t *testing.T) {
 	assert.Equal(t, codes.FailedPrecondition, status.Code(remove()), "a vhost still serves it")
 	n.web.setInUse(func(string) (bool, error) { return false, errors.New("read secret.conf: input/output error") })
 	err = remove()
-	assert.Equal(t, codes.Internal, status.Code(err), "nobody knows whether a vhost serves it")
+	require.Equal(t, codes.Internal, status.Code(err), "nobody knows whether a vhost serves it")
 	assert.NotContains(t, err.Error(), "secret.conf")
 	n.web.setInUse(nil)
 	assert.Equal(t, "one", n.live())
