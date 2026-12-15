@@ -66,7 +66,15 @@ func EnsureSharedHTTPConfig(change *ConfigChange, configDir string) (bool, error
 	if err := os.MkdirAll(dir, 0755); err != nil { // #nosec G301 -- nginx conf.d must be readable by the nginx worker user
 		return false, fmt.Errorf("create conf.d: %w", err)
 	}
-	return change.Write(filepath.Join(dir, "phpanel-limit-conn.conf"), []byte(sharedTemplate), 0o644)
+	limitChanged, err := change.Write(filepath.Join(dir, "phpanel-limit-conn.conf"), []byte(sharedTemplate), 0o644)
+	if err != nil {
+		return false, err
+	}
+	staticChanged, err := change.Write(filepath.Join(dir, staticSitesHTTPFile), []byte(staticSitesHTTPConfig), 0o644)
+	if err != nil {
+		return false, err
+	}
+	return limitChanged || staticChanged, nil
 }
 
 func WriteTenantZoneConfig(change *ConfigChange, configDir string, tenant *provisioner.TenantInfo) (bool, error) {
