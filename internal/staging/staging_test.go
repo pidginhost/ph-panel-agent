@@ -3,6 +3,7 @@ package staging
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -799,6 +800,18 @@ func TestRefusalsAreDistinguishable(t *testing.T) {
 		return acquireErr
 	}
 	_, createErr := st.Create("", "", time.Hour)
+	_, noRoom := transferCeiling(0, 0, 1)
+	receive := func(chunks ...Chunk) error {
+		_, _, _, receiveErr := st.Receive(time.Hour, func() (Chunk, error) {
+			if len(chunks) == 0 {
+				return Chunk{}, io.EOF
+			}
+			next := chunks[0]
+			chunks = chunks[1:]
+			return next, nil
+		})
+		return receiveErr
+	}
 
 	for _, tc := range []struct {
 		name string
@@ -814,13 +827,16 @@ func TestRefusalsAreDistinguishable(t *testing.T) {
 		{"pending removal", acquire(removing.ID), ErrSlotRemoving, codes.FailedPrecondition, "pending removal"},
 		{"another tenant", st.DiscardFor(expired.ID, "tenant-2"), ErrWrongTenant, codes.PermissionDenied, "was not opened for tenant"},
 		{"no tenant", createErr, ErrNoTenant, codes.InvalidArgument, "needs a tenant id"},
+		{"no room", noRoom, ErrNoRoom, codes.ResourceExhausted, "does not fit"},
+		{"bad offset", receive(Chunk{TenantID: "tenant-1", Offset: 5, Data: []byte("x")}), ErrBadOffset, codes.InvalidArgument, "past the end"},
+		{"no chunks", receive(), ErrNoChunks, codes.InvalidArgument, "carried no chunks"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Error(t, tc.err)
 			assert.True(t, errors.Is(tc.err, tc.kind), "%v is not %v", tc.err, tc.kind)
 			assert.Equal(t, tc.code, status.Code(tc.err))
 			assert.Contains(t, tc.err.Error(), tc.text)
-			for _, other := range []error{ErrUnknownSlot, ErrSlotExpired, ErrSlotBusy, ErrSlotRemoving, ErrWrongTenant, ErrNoTenant} {
+			for _, other := range []error{ErrUnknownSlot, ErrSlotExpired, ErrSlotBusy, ErrSlotRemoving, ErrWrongTenant, ErrNoTenant, ErrNoRoom, ErrBadOffset, ErrNoChunks} {
 				if other != tc.kind {
 					assert.False(t, errors.Is(tc.err, other), "%v must not also be %v", tc.err, other)
 				}
