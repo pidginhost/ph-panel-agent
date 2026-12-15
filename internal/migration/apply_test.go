@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -1010,42 +1011,44 @@ func TestApplyDataRefusesAnExpiredSlot(t *testing.T) {
 // landing in the middle would delete the archive under it, and every remaining
 // resource would fail on a file that was there a moment ago.
 func TestApplyDataHoldsItsSlotAgainstTheSweeper(t *testing.T) {
-	root := t.TempDir()
-	home := t.TempDir()
-	st := NewStaging(root)
-	// Short enough that the slot lapses while the apply holds it, long enough
-	// that the apply takes it first.
-	slot, err := st.Create("tenant-1", "", time.Second)
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(slot.ArchivePath(), buildArchive(t, []tarEntry{
-		{"cpmove-bob/homedir/public_html/index.php", "<?php echo 1;"},
-		{"cpmove-bob/homedir/mail/example.com/info/cur/1.eml", "Subject: hi"},
-	}), 0o600))
+	// The time in here moves only when the importer sleeps past the slot's
+	// expiry, however long the machine takes for the rest.
+	synctest.Test(t, func(t *testing.T) {
+		root := t.TempDir()
+		home := t.TempDir()
+		st := NewStaging(root)
+		slot, err := st.Create("tenant-1", "", time.Hour)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(slot.ArchivePath(), buildArchive(t, []tarEntry{
+			{"cpmove-bob/homedir/public_html/index.php", "<?php echo 1;"},
+			{"cpmove-bob/homedir/mail/example.com/info/cur/1.eml", "Subject: hi"},
+		}), 0o600))
 
-	svc := NewService(Deps{
-		StagingRoot: root,
-		Staging:     st,
-		Tenants:     staticTenantLookup{tenant: Tenant{ID: "tenant-1", Home: home}},
-		Docroots:    localDocrootExtractor{},
-		// The mailbox phase runs last, so sweeping from inside it stands in
-		// for the hourly sweeper ticking part-way through a long apply.
-		Mailboxes: &sweepingMailboxImporter{t: t, staging: st, slot: slot},
+		svc := NewService(Deps{
+			StagingRoot: root,
+			Staging:     st,
+			Tenants:     staticTenantLookup{tenant: Tenant{ID: "tenant-1", Home: home}},
+			Docroots:    localDocrootExtractor{},
+			// The mailbox phase runs last, so sweeping from inside it stands in
+			// for the hourly sweeper ticking part-way through a long apply.
+			Mailboxes: &sweepingMailboxImporter{t: t, staging: st, slot: slot},
+		})
+
+		stream := &fakeApplyStream{ctx: context.Background()}
+		require.NoError(t, svc.ApplyData(&agentv1.ApplyDataRequest{
+			StagingId: slot.ID,
+			TenantId:  "tenant-1",
+			Docroots:  []*agentv1.Docroot{{ArchivePrefix: "homedir/public_html", DestRel: "public_html"}},
+			Mailboxes: []*agentv1.MailboxImport{{ArchivePrefix: "homedir/mail/example.com/info", Address: "info@example.com"}},
+		}, stream))
+
+		require.Len(t, stream.sent, 2)
+		for _, p := range stream.sent {
+			require.Equal(t, "ok", p.GetStatus(), "kind %s", p.GetKind())
+		}
+		_, err = os.Stat(slot.ArchivePath())
+		require.NoError(t, err, "the sweeper must not reclaim a slot an apply is holding")
 	})
-
-	stream := &fakeApplyStream{ctx: context.Background()}
-	require.NoError(t, svc.ApplyData(&agentv1.ApplyDataRequest{
-		StagingId: slot.ID,
-		TenantId:  "tenant-1",
-		Docroots:  []*agentv1.Docroot{{ArchivePrefix: "homedir/public_html", DestRel: "public_html"}},
-		Mailboxes: []*agentv1.MailboxImport{{ArchivePrefix: "homedir/mail/example.com/info", Address: "info@example.com"}},
-	}, stream))
-
-	require.Len(t, stream.sent, 2)
-	for _, p := range stream.sent {
-		require.Equal(t, "ok", p.GetStatus(), "kind %s", p.GetKind())
-	}
-	_, err = os.Stat(slot.ArchivePath())
-	require.NoError(t, err, "the sweeper must not reclaim a slot an apply is holding")
 }
 
 // sweepingMailboxImporter waits for the slot to expire and sweeps from inside
