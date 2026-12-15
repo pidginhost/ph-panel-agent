@@ -946,6 +946,7 @@ func TestParkedDomain(t *testing.T) {
 	c := calls(n, alice, "parked.example")
 	assert.Equal(t, codes.FailedPrecondition, status.Code(c["Deploy"]()))
 	assert.Equal(t, codes.FailedPrecondition, status.Code(c["Activate"]()))
+	assert.Equal(t, codes.FailedPrecondition, status.Code(c["DeleteRelease"]()), "its versions are another site's")
 	site, err := n.client.GetSite(ctxOf(t), &agentv1.GetSiteRequest{TenantId: alice, Domain: "parked.example"})
 	require.NoError(t, err)
 	assert.True(t, site.GetVhostLoaded())
@@ -1073,13 +1074,13 @@ func TestRemoveSite(t *testing.T) {
 	})
 	assert.Equal(t, codes.FailedPrecondition, status.Code(remove()), "a parked domain still serves it")
 	n.change(alice, func(a *agentv1.Tenant) { a.Domains = []*agentv1.Domain{domain("example.com")} })
-	n.web.setStatus("example.com", nginx.StaticStatus{Configured: true})
-	assert.Equal(t, codes.FailedPrecondition, status.Code(remove()), "its vhost still serves it")
-	n.web.setStatus("example.com", nginx.StaticStatus{})
-	n.change(alice, func(a *agentv1.Tenant) { a.Domains = append(a.Domains, domain("parked.example")) })
-	n.web.setStatus("parked.example", nginx.StaticStatus{Configured: true})
-	assert.Equal(t, codes.FailedPrecondition, status.Code(remove()), "the vhost of a domain that was parked still serves it")
-	n.web.setStatus("parked.example", nginx.StaticStatus{})
+	n.web.setInUse(func(site string) (bool, error) { return site == "example.com", nil })
+	assert.Equal(t, codes.FailedPrecondition, status.Code(remove()), "a vhost still serves it")
+	n.web.setInUse(func(string) (bool, error) { return false, errors.New("read secret.conf: input/output error") })
+	err = remove()
+	assert.Equal(t, codes.Internal, status.Code(err), "nobody knows whether a vhost serves it")
+	assert.NotContains(t, err.Error(), "secret.conf")
+	n.web.setInUse(nil)
 	assert.Equal(t, "one", n.live())
 
 	require.NoError(t, remove())
@@ -1089,6 +1090,61 @@ func TestRemoveSite(t *testing.T) {
 	again, err := n.client.Deploy(ctxOf(t), req)
 	require.NoError(t, err)
 	assert.Equal(t, "upload_lost", again.GetError().GetCode(), "an earlier result went with the site")
+}
+
+// The tenant decides how much there is to remove, and the removal holds the
+// account's lock: it ends in time also for a client that sets no deadline,
+// and the next call goes on.
+func TestRemoveSiteIsBounded(t *testing.T) {
+	n := newNode(t)
+	n.deploy(releaseOne, page(t, "one"))
+	n.deploy(releaseTwo, page(t, "two"))
+	var left time.Duration
+	n.worker.set(func(ctx context.Context, r sitefs.Request) error {
+		if r.Op == sitefs.OpRemove {
+			if deadline, ok := ctx.Deadline(); ok {
+				left = time.Until(deadline)
+			}
+			return errors.New("the worker was killed")
+		}
+		return nil
+	}, nil)
+	remove := func() error {
+		// No deadline of the client's.
+		_, err := n.client.RemoveSite(context.Background(), &agentv1.RemoveSiteRequest{TenantId: alice, Domain: "example.com"})
+		return err
+	}
+	require.Equal(t, codes.Internal, status.Code(remove()))
+	require.Positive(t, left, "the worker has a deadline")
+	assert.LessOrEqual(t, left, 2*time.Minute)
+
+	n.svc.removeLimit = 50 * time.Millisecond
+	n.worker.set(func(ctx context.Context, r sitefs.Request) error {
+		if r.Op != sitefs.OpRemove {
+			return nil
+		}
+		// Cut off with one version gone.
+		require.NoError(t, os.RemoveAll(filepath.Join(n.siteDir(), "releases", releaseOne)))
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("site worker: signal: killed: %w", ctx.Err())
+		case <-time.After(5 * time.Second):
+			return errors.New("nothing cut the worker off")
+		}
+	}, nil)
+	err := remove()
+	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+	assert.DirExists(t, n.siteDir())
+	unlock, err := n.store.TenantLocks().Lock(ctxOf(t), alice)
+	require.NoError(t, err, "the account is free")
+	unlock()
+	unlock, err = n.svc.sites.Lock(ctxOf(t), "example.com")
+	require.NoError(t, err, "the site is free")
+	unlock()
+
+	n.worker.set(nil, nil)
+	require.NoError(t, remove())
+	assert.NoDirExists(t, n.siteDir())
 }
 
 // The removal holds the account's lock, so it must not wait out a deploy.

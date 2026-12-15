@@ -35,6 +35,11 @@ const (
 // reads. Tests lower it.
 var maxScanned = MaxEntries
 
+// removeRounds bounds the scans of one removal. One and a last look are
+// enough unless the folder holds more names than a scan reads, or the tenant
+// keeps adding versions.
+const removeRounds = 5
+
 // site is the folder of one site in a home, opened folder by folder. A
 // link or file in place of a folder is the tenant's doing and refused, so
 // nothing outside the site is ever reached. Folders that do not exist are
@@ -919,9 +924,10 @@ func Remove(home *os.Root, domain string) error {
 }
 
 // emptyReleases removes every name of the folder of versions that is ours,
-// a batch of names at a time, until a scan finds none.
+// a batch of names at a time, until a scan finds none. It gives up after a
+// few rounds; the next removal goes on.
 func (s *site) emptyReleases() error {
-	for {
+	for range removeRounds {
 		c, err := s.scan()
 		if err != nil {
 			return err
@@ -952,6 +958,7 @@ func (s *site) emptyReleases() error {
 			}
 		}
 	}
+	return fmt.Errorf("%s/releases still holds versions after %d rounds", s.path, removeRounds)
 }
 
 // removeIfEmpty removes folder name of parent unless something is in it.

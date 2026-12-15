@@ -685,6 +685,20 @@ func TestRemove(t *testing.T) {
 		require.NoError(t, Remove(openHome(t, home), testDomain))
 		assert.Empty(t, entries(t, home))
 	})
+	// A tenant who keeps making versions keeps the run going.
+	t.Run("gives up after a few rounds, and the next run goes on", func(t *testing.T) {
+		home := t.TempDir()
+		for i := range removeRounds + 2 {
+			addVersion(t, home, rid(i+1), deployTime, "")
+		}
+		root := openHome(t, home)
+		maxScanned = 1
+		t.Cleanup(func() { maxScanned = MaxEntries })
+		requireFailure(t, Remove(root, testDomain))
+		assert.Len(t, entries(t, releasesDir(home)), 2)
+		require.NoError(t, Remove(root, testDomain))
+		assert.NoDirExists(t, siteDir(home))
+	})
 	t.Run("bad domain", func(t *testing.T) {
 		home, root := full(t)
 		before := snapshot(t, home)

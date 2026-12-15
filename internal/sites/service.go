@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,11 +38,12 @@ const (
 	// pruneInterval how often the leftovers of killed workers are.
 	sweepInterval = 15 * time.Minute
 	pruneInterval = time.Hour
-	// pruneTimeout bounds the prune of one site, and cleanupTimeout the
-	// removal of a version that did not go live, which goes on when its
-	// caller is gone.
+	// pruneTimeout bounds the prune of one site, cleanupTimeout the removal
+	// of a version that did not go live, which goes on when its caller is
+	// gone, and removeTimeout the removal of a whole site.
 	pruneTimeout   = 2 * time.Minute
 	cleanupTimeout = 30 * time.Second
+	removeTimeout  = 2 * time.Minute
 	// accountSiteWait is how long a caller that holds the account's lock
 	// waits for a site at work, and idleSiteWait how long the hourly prune
 	// does before it leaves the site to the next hour.
@@ -60,6 +60,9 @@ type Worker interface {
 type WebServer interface {
 	ActivateStatic(ctx context.Context, a nginx.StaticActivation) error
 	StaticStatus(domain string) nginx.StaticStatus
+	// StaticSiteInUse reports whether nginx may serve a site. An error
+	// means that nobody knows.
+	StaticSiteInUse(site string) (bool, error)
 }
 
 // Tenants finds the home and the system user of an account.
@@ -99,6 +102,8 @@ type Service struct {
 	results  *results
 	checks   chan modeCheck
 	linkWait time.Duration
+	// removeLimit bounds the worker of one removal.
+	removeLimit time.Duration
 }
 
 // NewService returns a service that still needs Run for its background work.
@@ -114,6 +119,8 @@ func NewService(d Deps) *Service {
 		results:  newResults(),
 		checks:   make(chan modeCheck, 64),
 		linkWait: accountSiteWait,
+
+		removeLimit: removeTimeout,
 	}
 }
 
@@ -155,10 +162,8 @@ type target struct {
 	// site the folder under sites/ that a deploy of it fills.
 	domain, site string
 	static       *agentv1.StaticSite
-	// served are the sites the account's domains are served from, and plain
-	// the domains that are not static.
+	// served are the sites the account's domains are served from.
 	served map[string]bool
-	plain  []string
 }
 
 // follows returns the site a parked domain is served from, or "".
@@ -193,11 +198,8 @@ func (s *Service) lookup(tenantID, domain string) (*target, error) {
 		}
 		var found *target
 		served := map[string]bool{}
-		var plain []string
 		for _, d := range t.GetDomains() {
-			if d.GetStaticSite() == nil {
-				plain = append(plain, d.GetName())
-			} else {
+			if d.GetStaticSite() != nil {
 				served[strings.ToLower(d.GetStaticSite().GetSite())] = true
 			}
 			if found == nil && strings.EqualFold(d.GetName(), domain) {
@@ -210,7 +212,7 @@ func (s *Service) lookup(tenantID, domain string) (*target, error) {
 		if found == nil {
 			return nil, status.Errorf(codes.NotFound, "the account has no domain %q on this node", domain)
 		}
-		found.served, found.plain = served, plain
+		found.served = served
 		return found, nil
 	}
 	return nil, status.Errorf(codes.NotFound, "no account %q on this node", tenantID)
@@ -234,10 +236,19 @@ func (s *Service) lockSite(ctx context.Context, tenantID, domain string) (*targe
 	return t, unlock, nil
 }
 
-// publishable refuses a domain no version can be made live on now.
-func (t *target) publishable() error {
+// ownSite refuses a parked domain: the versions it shows belong to the site
+// it is served from.
+func (t *target) ownSite() error {
 	if site := t.follows(); site != "" {
 		return status.Errorf(codes.FailedPrecondition, "%s is served from the site of %s", t.domain, site)
+	}
+	return nil
+}
+
+// publishable refuses a domain no version can be made live on now.
+func (t *target) publishable() error {
+	if err := t.ownSite(); err != nil {
+		return err
 	}
 	if t.suspended {
 		return status.Error(codes.FailedPrecondition, "the account is suspended")
@@ -367,6 +378,9 @@ func (s *Service) deleteRelease(ctx context.Context, req *agentv1.DeleteSiteRele
 		return err
 	}
 	defer unlock()
+	if err := t.ownSite(); err != nil {
+		return err
+	}
 	home, err := s.home(t)
 	if err != nil {
 		return err
@@ -398,8 +412,14 @@ func (s *Service) removeSite(ctx context.Context, req *agentv1.RemoveSiteRequest
 		return err
 	}
 	// A pass that failed halfway stores the new state and leaves an old
-	// vhost on disk: that of the domain, or of one that was parked on it.
-	if t.served[t.site] || slices.ContainsFunc(t.plain, func(d string) bool { return s.web.StaticStatus(d).Configured }) {
+	// vhost: that of the domain, or of one that was parked on it.
+	used := t.served[t.site]
+	if !used {
+		if used, err = s.web.StaticSiteInUse(t.site); err != nil {
+			return fmt.Errorf("look for vhosts of the site: %w", err)
+		}
+	}
+	if used {
 		return status.Errorf(codes.FailedPrecondition, "the site of %s is still served", t.domain)
 	}
 	unlock, err := s.lockBriefly(ctx, t.site, s.linkWait)
@@ -411,7 +431,15 @@ func (s *Service) removeSite(ctx context.Context, req *agentv1.RemoveSiteRequest
 	if err != nil {
 		return err
 	}
-	_, err = s.run(ctx, home, sitefs.Request{Op: sitefs.OpRemove, Domain: t.site}, nil)
+	// The tenant decides how much there is to remove, and nobody else gets
+	// the account's lock meanwhile.
+	runCtx, cancel := context.WithTimeout(ctx, s.removeLimit)
+	defer cancel()
+	_, err = s.run(runCtx, home, sitefs.Request{Op: sitefs.OpRemove, Domain: t.site}, nil)
+	if err != nil && runCtx.Err() != nil && ctx.Err() == nil {
+		s.log.Warn("static sites: a removal ran out of time", "tenant", t.tenantID, "site", t.site, "error", err)
+		return status.Error(codes.Unavailable, "removing the site takes longer than one call may; call again to go on")
+	}
 	return err
 }
 

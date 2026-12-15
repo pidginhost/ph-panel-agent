@@ -132,6 +132,8 @@ type fakeWeb struct {
 	modes  map[string]siteconfig.Mode
 	calls  []nginx.StaticActivation
 	status map[string]nginx.StaticStatus
+	// inUse answers StaticSiteInUse; nil means no.
+	inUse func(site string) (bool, error)
 	// before runs ahead of the switch; its error ends the activation.
 	before func(ctx context.Context, a nginx.StaticActivation) error
 	// reload runs after the switch; its error undoes it.
@@ -180,6 +182,21 @@ func (w *fakeWeb) StaticStatus(domain string) nginx.StaticStatus {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.status[domain]
+}
+
+func (w *fakeWeb) StaticSiteInUse(site string) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.inUse == nil {
+		return false, nil
+	}
+	return w.inUse(site)
+}
+
+func (w *fakeWeb) setInUse(f func(site string) (bool, error)) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.inUse = f
 }
 
 func (w *fakeWeb) setMode(site string, mode siteconfig.Mode) {

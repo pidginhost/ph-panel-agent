@@ -3,6 +3,7 @@ package sites
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
@@ -24,6 +27,7 @@ import (
 type webNode struct {
 	*node
 	p       *nginx.Provisioner
+	exec    *platform.MockExecutor
 	rules   string // folder of the rules files
 	gid     int
 	reloads atomic.Int32
@@ -45,6 +49,7 @@ func newWebNode(t *testing.T) *webNode {
 		require.NoError(t, os.MkdirAll(filepath.Join(n.root, dir), 0o755))
 	}
 	exec := platform.NewMockExecutor()
+	n.exec = exec
 	exec.Register("usermod", platform.CmdResult{}, nil)
 	exec.Register("getent", platform.CmdResult{Stdout: "alice:x:1001:"}, nil)
 	exec.RegisterFunc("nginx", func([]string) (platform.CmdResult, error) {
@@ -58,28 +63,44 @@ func newWebNode(t *testing.T) *webNode {
 		n.reloads.Add(1)
 		return platform.CmdResult{}, nil
 	})
+	n.newProcess()
+	return n
+}
+
+// newProcess is the agent after a restart: the same files, and neither the
+// service nor the provisioner remembers anything.
+func (n *webNode) newProcess() {
+	n.t.Helper()
 	n.p = nginx.NewProvisioner(filepath.Join(n.root, "nginx"), "/run/phpanel", filepath.Join(n.root, "certs"),
-		platform.NewDebianProvider("debian", "12", exec)).
+		platform.NewDebianProvider("debian", "12", n.exec)).
 		WithLogrotateDir(filepath.Join(n.root, "logrotate")).
 		WithDomlogsDir(filepath.Join(n.root, "domlogs")).
 		WithStaticDir(n.rules)
 	n.nginx = n.p
 	n.restart()
 	n.p.WithStaticReleases(n.svc.Releases())
-	return n
 }
 
 // pass provisions alice's example.com as a static site with the given
 // choice, as a pass that holds the account's lock does.
 func (n *webNode) pass(mode string) error {
+	return n.provision(staticDomain("example.com", mode))
+}
+
+func (n *webNode) provision(domains ...provisioner.DomainInfo) error {
 	_, err := n.p.Provision(context.Background(), &provisioner.TenantInfo{
 		ID: alice, Username: "alice", HomeDir: n.home("alice"), UID: 1001, GID: n.gid,
-		Domains: []provisioner.DomainInfo{{
-			Name: "example.com", DocumentRoot: provisioner.StaticDocumentRoot("example.com"),
-			StaticSite: &provisioner.StaticSiteInfo{Site: "example.com", SPAMode: mode},
-		}},
+		Runtime: provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"}, Domains: domains,
 	})
 	return err
+}
+
+// staticDomain is a domain served from the site of example.com.
+func staticDomain(name, mode string) provisioner.DomainInfo {
+	return provisioner.DomainInfo{
+		Name: name, DocumentRoot: provisioner.StaticDocumentRoot("example.com"),
+		StaticSite: &provisioner.StaticSiteInfo{Site: "example.com", SPAMode: mode},
+	}
 }
 
 func (n *webNode) site() *agentv1.GetSiteResponse {
@@ -173,4 +194,52 @@ func TestNewerModeWinsWithTheWebProvisioner(t *testing.T) {
 	assert.True(t, settings.GetSpa())
 	assert.Equal(t, "panel", settings.GetSpaSource())
 	assert.Equal(t, "two", n.live())
+}
+
+// The desired state stops serving a site before its vhosts do, when the pass
+// fails before the web stage. After a restart only the files on disk tell.
+func TestRemoveSiteWithAVHostLeftOnDisk(t *testing.T) {
+	plain := func(name string) provisioner.DomainInfo {
+		return provisioner.DomainInfo{Name: name, DocumentRoot: "public_html"}
+	}
+	for _, tt := range []struct {
+		name    string
+		domains []provisioner.DomainInfo
+		// drop is a vhost that went before the pass failed.
+		drop string
+	}{
+		{name: "its own", domains: []provisioner.DomainInfo{staticDomain("example.com", "auto")}},
+		{name: "of a parked domain the account has no more", drop: "example.com.conf",
+			domains: []provisioner.DomainInfo{staticDomain("example.com", "auto"), staticDomain("parked.example", "auto")}},
+	} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, restart %v", tt.name, restart), func(t *testing.T) {
+				n := newWebNode(t)
+				n.deploy(releaseOne, page(t, "one"))
+				require.NoError(t, n.provision(tt.domains...))
+				if tt.drop != "" {
+					require.NoError(t, os.Remove(filepath.Join(n.root, "nginx", tt.drop)))
+				}
+				if restart {
+					n.newProcess()
+				}
+				remove := func() error {
+					_, err := n.client.RemoveSite(ctxOf(t), &agentv1.RemoveSiteRequest{TenantId: alice, Domain: "example.com"})
+					return err
+				}
+				// The stored state has example.com alone, and not static.
+				err := remove()
+				require.Equal(t, codes.FailedPrecondition, status.Code(err), "%v", err)
+				require.Equal(t, "one", n.live())
+
+				for _, d := range tt.domains[1:] {
+					require.NoError(t, os.Remove(filepath.Join(n.root, "nginx", d.Name+".conf")))
+					n.newProcess()
+				}
+				require.NoError(t, n.provision(plain("example.com")))
+				require.NoError(t, remove())
+				assert.NoDirExists(t, n.siteDir())
+			})
+		}
+	}
 }
