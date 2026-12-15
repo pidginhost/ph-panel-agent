@@ -147,6 +147,8 @@ provisioners:
 tenants:
   home_base: "/home"
   socket_dir: "/run/phpanel"            # root-owned; tenant sockets live in <socket_dir>/<username>/
+  migration_staging_root: "/var/lib/phpanel-agent/migrations"    # staged account migration archives
+  static_staging_root: "/var/lib/phpanel-agent/static-uploads"   # static site deploy uploads; must differ from the migration root
   default_limits:
     cpu_cores: 1
     memory_mb: 512

@@ -23,6 +23,7 @@ import (
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/cpanelarchive"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/mail"
+	"github.com/pidginhost/ph-panel-agent/internal/staging"
 )
 
 // testLogger is where a failed resource's verbose error goes when the test is
@@ -1012,7 +1013,9 @@ func TestApplyDataHoldsItsSlotAgainstTheSweeper(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()
 	st := NewStaging(root)
-	slot, err := st.Create("tenant-1", "", time.Hour)
+	// Short enough that the slot lapses while the apply holds it, long enough
+	// that the apply takes it first.
+	slot, err := st.Create("tenant-1", "", time.Second)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(slot.ArchivePath(), buildArchive(t, []tarEntry{
 		{"cpmove-bob/homedir/public_html/index.php", "<?php echo 1;"},
@@ -1045,18 +1048,19 @@ func TestApplyDataHoldsItsSlotAgainstTheSweeper(t *testing.T) {
 	require.NoError(t, err, "the sweeper must not reclaim a slot an apply is holding")
 }
 
-// sweepingMailboxImporter expires the slot and sweeps from inside the apply.
+// sweepingMailboxImporter waits for the slot to expire and sweeps from inside
+// the apply.
 type sweepingMailboxImporter struct {
 	t       *testing.T
-	staging *Staging
-	slot    *Slot
+	staging *staging.Staging
+	slot    *staging.Slot
 }
 
 func (s *sweepingMailboxImporter) ImportMaildir(_ context.Context, _ Tenant, _ string, archive io.Reader) error {
 	if _, err := io.ReadAll(archive); err != nil {
 		return err
 	}
-	expireNow(s.slot)
+	time.Sleep(time.Until(s.slot.ExpiresAt()) + 10*time.Millisecond)
 	require.NoError(s.t, s.staging.Sweep())
 	return nil
 }

@@ -199,6 +199,8 @@ provisioners:
 tenants:
   home_base: "/home"                    # Base dir for tenant home directories
   socket_dir: "/run/phpanel"            # Root of per-tenant runtime socket dirs
+  migration_staging_root: "/var/lib/phpanel-agent/migrations"   # Staged account migration archives
+  static_staging_root: "/var/lib/phpanel-agent/static-uploads"  # Static site deploy uploads
   default_limits:
     cpu_cores: 1                        # CPU core limit per tenant
     memory_mb: 512                      # Memory limit (MB)
@@ -433,6 +435,8 @@ Default resource limits applied to tenants when not overridden by core:
 tenants:
   home_base: "/home"
   socket_dir: "/run/phpanel"
+  migration_staging_root: "/var/lib/phpanel-agent/migrations"
+  static_staging_root: "/var/lib/phpanel-agent/static-uploads"
   default_limits:
     cpu_cores: 1
     memory_mb: 512
@@ -441,6 +445,13 @@ tenants:
     io_read_mbps: 50
     io_write_mbps: 25
 ```
+
+`migration_staging_root` and `static_staging_root` hold archives the agent
+receives, in private `0700` slots outside every tenant home, until the
+migration or deploy that asked for them is done or the slot expires. The two
+must be different directories: each area's periodic sweep removes every slot
+directory it did not open itself, so the agent refuses to start with one
+directory for both.
 
 `socket_dir` is the root of the tenant runtime sockets. Host bootstrap keeps it
 root-owned `0755`; each tenant's sockets live in a tenant-owned `0750`

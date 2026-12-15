@@ -637,6 +637,11 @@ type TenantsConfig struct {
 	// from a source host or uploaded by the panel, until ApplyData
 	// consumes them and DiscardStaging (or expiry) cleans them up.
 	MigrationStagingRoot string `koanf:"migration_staging_root"`
+	// StaticStagingRoot holds static site archives uploaded for a deploy
+	// until the deploy has extracted them. It must differ from
+	// MigrationStagingRoot: each area's sweep removes the slots it did not
+	// open.
+	StaticStagingRoot string `koanf:"static_staging_root"`
 }
 
 type DefaultLimits struct {

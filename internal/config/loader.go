@@ -2,6 +2,8 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/knadh/koanf/parsers/yaml"
@@ -28,6 +30,12 @@ func Load(path string) (*Config, error) {
 	var cfg Config
 	if err := k.Unmarshal("", &cfg); err != nil {
 		return nil, err
+	}
+	// Each staging area's sweep removes every slot directory it did not open,
+	// so two areas in one directory would delete each other's archives.
+	if filepath.Clean(cfg.Tenants.StaticStagingRoot) == filepath.Clean(cfg.Tenants.MigrationStagingRoot) {
+		return nil, fmt.Errorf("tenants.static_staging_root %q must differ from tenants.migration_staging_root",
+			cfg.Tenants.StaticStagingRoot)
 	}
 	return &cfg, nil
 }
@@ -65,6 +73,7 @@ func load(path string) (*koanf.Koanf, error) {
 		"tenants.home_base":                              "/home",
 		"tenants.socket_dir":                             "/run/phpanel",
 		"tenants.migration_staging_root":                 "/var/lib/phpanel-agent/migrations",
+		"tenants.static_staging_root":                    "/var/lib/phpanel-agent/static-uploads",
 		"tenants.default_limits.cpu_cores":               1,
 		"tenants.default_limits.memory_mb":               512,
 		"tenants.default_limits.disk_gb":                 10,

@@ -1,10 +1,16 @@
-package migration
+// Package staging keeps archives a node receives in private, expiring slots
+// outside every tenant home until the service that asked for them is done.
+// Each service gets its own root, archive name and slot lifetime; the slot
+// rules, the free-space ceiling, chunked writes and the sweeper are shared.
+package staging
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,17 +20,43 @@ import (
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/types/known/timestamppb"
-
-	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 )
 
-const archiveFilename = "archive.tar.gz"
+// Refusals a caller tells apart with errors.Is. Every one also carries the
+// gRPC status the migration service has always answered with, so a service
+// may return it as it is or map it to its own codes.
+var (
+	ErrUnknownSlot  = errors.New("unknown staging slot")
+	ErrSlotExpired  = errors.New("staging slot expired")
+	ErrSlotBusy     = errors.New("staging slot in use by another call")
+	ErrSlotRemoving = errors.New("staging slot pending removal")
+	ErrWrongTenant  = errors.New("staging slot opened for another tenant")
+	ErrNoTenant     = errors.New("no tenant id")
+	ErrNoRoom       = errors.New("not enough staging space")
+	ErrBadOffset    = errors.New("chunk offset past the end of the archive")
+	ErrNoChunks     = errors.New("upload carried no chunks")
+)
+
+// refusal pairs a sentinel with the status its caller sees. The message is
+// the status's own, so the text on the wire stays what it was before the
+// sentinel existed.
+type refusal struct {
+	kind error
+	st   *status.Status
+}
+
+func (e *refusal) Error() string              { return e.st.Err().Error() }
+func (e *refusal) Unwrap() error              { return e.kind }
+func (e *refusal) GRPCStatus() *status.Status { return e.st }
+
+func refuse(kind error, code codes.Code, format string, args ...any) error {
+	return &refusal{kind: kind, st: status.Newf(code, format, args...)}
+}
 
 // slotIDPattern is exactly what Create mints. Sweep deletes what it does not
-// recognise, so it has to recognise nothing but a slot: a mistyped
-// migration_staging_root in the node's config would otherwise turn the hourly
-// sweep into a recursive delete of whatever directory the typo names.
+// recognise, so it has to recognise nothing but a slot: a mistyped staging
+// root in the node's config would otherwise turn the hourly sweep into a
+// recursive delete of whatever directory the typo names.
 var slotIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // stagingHeadroomBytes is the free space an incoming archive has to leave
@@ -33,8 +65,8 @@ var slotIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 // account being migrated.
 const stagingHeadroomBytes = 1 << 30
 
-// Slot is one job's staging area. It holds a whole cPanel account backup,
-// so it stays 0700 and outside every tenant home: a tenant must never be
+// Slot is one job's staging area. It can hold a whole account backup, so it
+// stays 0700 and outside every tenant home: a tenant must never be
 // able to read another account's data through their own file manager.
 type Slot struct {
 	ID       string
@@ -45,6 +77,8 @@ type Slot struct {
 	// holds. Empty for a slot the operator uploads into, which has no remote
 	// source.
 	SourceHost string
+
+	archive string
 
 	// ttl is re-applied whenever an RPC takes or releases the slot, so a job
 	// that is still being worked never loses its archive to the sweeper.
@@ -61,7 +95,9 @@ type Slot struct {
 	removing       bool // one remover owns the directory until its filesystem call returns
 }
 
-func (s *Slot) ArchivePath() string { return filepath.Join(s.Dir, archiveFilename) }
+// ArchivePath is where the slot's archive is written and read. The file may
+// not exist yet: a slot is opened before anything is staged into it.
+func (s *Slot) ArchivePath() string { return filepath.Join(s.Dir, s.archive) }
 
 // ExpiresAt is when the sweeper may reclaim this slot if no RPC touches it
 // again. It moves: every acquire and release pushes it out by the full TTL.
@@ -81,13 +117,13 @@ func (s *Slot) acquire(now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.discardPending {
-		return status.Errorf(codes.FailedPrecondition, "staging slot %s is pending removal", s.ID)
+		return refuse(ErrSlotRemoving, codes.FailedPrecondition, "staging slot %s is pending removal", s.ID)
 	}
 	if s.busy {
-		return status.Errorf(codes.FailedPrecondition, "staging slot %s is already in use by another call", s.ID)
+		return refuse(ErrSlotBusy, codes.FailedPrecondition, "staging slot %s is already in use by another call", s.ID)
 	}
 	if !now.Before(s.expiresAt) {
-		return status.Errorf(codes.FailedPrecondition, "staging slot %s expired", s.ID)
+		return refuse(ErrSlotExpired, codes.FailedPrecondition, "staging slot %s expired", s.ID)
 	}
 	s.busy = true
 	s.expiresAt = now.Add(s.ttl)
@@ -105,8 +141,19 @@ func (s *Slot) release() {
 	s.expiresAt = time.Now().Add(s.ttl)
 }
 
-func (s *Slot) Status() (*agentv1.GetStagingStatusResponse, error) {
-	resp := &agentv1.GetStagingStatusResponse{ExpiresAt: timestamppb.New(s.ExpiresAt())}
+// Status is what a caller may learn about a slot, or about the staging area
+// when no slot is named: then only FreeBytes is set.
+type Status struct {
+	ArchivePresent bool
+	ArchiveBytes   uint64
+	// FreeBytes is what a transfer may still add, net of the reserve.
+	FreeBytes uint64
+	ExpiresAt time.Time
+}
+
+// Status reports the slot's archive and the room left beside it.
+func (s *Slot) Status() (Status, error) {
+	resp := Status{ExpiresAt: s.ExpiresAt()}
 
 	switch info, err := os.Stat(s.ArchivePath()); {
 	case err == nil:
@@ -114,12 +161,12 @@ func (s *Slot) Status() (*agentv1.GetStagingStatusResponse, error) {
 		resp.ArchiveBytes = uint64(info.Size()) // #nosec G115 -- os.Stat never returns negative size
 	case os.IsNotExist(err):
 	default:
-		return nil, fmt.Errorf("stat archive: %w", err)
+		return Status{}, fmt.Errorf("stat archive: %w", err)
 	}
 
 	spare, err := spareBytes(s.Dir)
 	if err != nil {
-		return nil, err
+		return Status{}, err
 	}
 	resp.FreeBytes = spare
 	return resp, nil
@@ -154,11 +201,11 @@ func spare(free uint64) uint64 {
 	return free - stagingHeadroomBytes
 }
 
-// spareBytes reports the same number GetStagingStatus puts on the wire. It is
-// net of the reserve rather than raw Bavail because the panel sizes its fit
-// decision on that number: reporting free space the transfer checks will then
-// refuse is how an archive passes the validating phase and fails at
-// StageArchive, a reserve's worth of bytes later.
+// spareBytes reports the same number Status reports. It is net of the reserve
+// rather than raw Bavail because the panel sizes its fit decision on that
+// number: reporting free space the transfer checks will then refuse is how an
+// archive passes the validating phase and fails at the transfer, a reserve's
+// worth of bytes later.
 func spareBytes(dir string) (uint64, error) {
 	free, err := freeBytes(dir)
 	if err != nil {
@@ -177,7 +224,7 @@ func availableBytes(dir string) (uint64, error) {
 	}
 	available := spare(free)
 	if available == 0 {
-		return 0, status.Errorf(codes.ResourceExhausted,
+		return 0, refuse(ErrNoRoom, codes.ResourceExhausted,
 			"staging has %d bytes free, at or below the %d bytes this node keeps in reserve", free, stagingHeadroomBytes)
 	}
 	return available, nil
@@ -201,7 +248,7 @@ func transferCeiling(available, existing, requested uint64) (uint64, error) {
 		return room, nil
 	}
 	if requested > room {
-		return 0, status.Errorf(codes.ResourceExhausted,
+		return 0, refuse(ErrNoRoom, codes.ResourceExhausted,
 			"an archive of up to %d bytes does not fit in the %d bytes staging can spare", requested, room)
 	}
 	return requested, nil
@@ -220,8 +267,10 @@ func stagedArchiveSize(path string) (uint64, error) {
 	}
 }
 
+// Staging is one service's set of slots under its own root.
 type Staging struct {
-	root string
+	root    string
+	archive string
 
 	// available reports what one transfer may add to a filesystem. It is a
 	// field rather than a direct call to availableBytes so a test can constrain
@@ -236,13 +285,22 @@ type Staging struct {
 	slots map[string]*Slot
 }
 
-func NewStaging(root string) *Staging {
-	return &Staging{root: root, available: availableBytes, removeAll: os.RemoveAll, slots: make(map[string]*Slot)}
+// New manages the slots under root, each holding one archive named
+// archiveName. Two services must not share a root: each one's sweep removes
+// every slot directory its own map does not know.
+func New(root, archiveName string) *Staging {
+	return &Staging{
+		root:      root,
+		archive:   archiveName,
+		available: availableBytes,
+		removeAll: os.RemoveAll,
+		slots:     make(map[string]*Slot),
+	}
 }
 
-// Create opens a slot for one job. tenantID is required: ApplyData refuses a
+// Create opens a slot for one job. tenantID is required: a consumer refuses a
 // request whose tenant differs from the slot's, and an empty tenant would make
-// that guard match anything, letting one account's backup be applied to
+// that guard match anything, letting one account's archive be applied to
 // another.
 //
 // The lock spans the directory creation so Sweep can never observe a directory
@@ -250,7 +308,7 @@ func NewStaging(root string) *Staging {
 // agent process abandoned.
 func (s *Staging) Create(tenantID, sourceHost string, ttl time.Duration) (*Slot, error) {
 	if tenantID == "" {
-		return nil, status.Error(codes.InvalidArgument, "staging slot needs a tenant id")
+		return nil, refuse(ErrNoTenant, codes.InvalidArgument, "staging slot needs a tenant id")
 	}
 
 	raw := make([]byte, 16)
@@ -276,6 +334,7 @@ func (s *Staging) Create(tenantID, sourceHost string, ttl time.Duration) (*Slot,
 		TenantID:   tenantID,
 		Dir:        dir,
 		SourceHost: sourceHost,
+		archive:    s.archive,
 		ttl:        ttl,
 		expiresAt:  time.Now().Add(ttl),
 	}
@@ -295,10 +354,10 @@ func (s *Staging) Get(id string) (*Slot, error) {
 	slot.mu.Lock()
 	defer slot.mu.Unlock()
 	if slot.discardPending {
-		return nil, status.Errorf(codes.FailedPrecondition, "staging slot %s is pending removal", id)
+		return nil, refuse(ErrSlotRemoving, codes.FailedPrecondition, "staging slot %s is pending removal", id)
 	}
 	if !slot.busy && !time.Now().Before(slot.expiresAt) {
-		return nil, status.Errorf(codes.FailedPrecondition, "staging slot %s expired", id)
+		return nil, refuse(ErrSlotExpired, codes.FailedPrecondition, "staging slot %s expired", id)
 	}
 	return slot, nil
 }
@@ -341,7 +400,13 @@ func (s *Staging) lookup(id string) (*Slot, error) {
 // meets this routinely and has to be able to tell it apart from a transport
 // failure without matching on the message.
 func unknownSlotError(id string) error {
-	return status.Errorf(codes.NotFound, "unknown staging id %q", id)
+	return refuse(ErrUnknownSlot, codes.NotFound, "unknown staging id %q", id)
+}
+
+// wrongTenantError leaves the slot's own tenant out: the caller may not be
+// entitled to know whose slot this is.
+func wrongTenantError(id, tenantID string) error {
+	return refuse(ErrWrongTenant, codes.PermissionDenied, "staging slot %s was not opened for tenant %q", id, tenantID)
 }
 
 // Discard removes a private slot its caller opened for a failed transfer.
@@ -372,13 +437,17 @@ func (s *Staging) discard(id, tenantID string, guarded bool) error {
 	}
 	if guarded && slot.TenantID != tenantID {
 		s.mu.Unlock()
-		return status.Errorf(codes.PermissionDenied, "staging slot %s was not opened for tenant %q", id, tenantID)
+		return wrongTenantError(id, tenantID)
 	}
 	slot.mu.Lock()
 	if slot.removing || (guarded && slot.busy) {
+		kind := ErrSlotBusy
+		if slot.removing {
+			kind = ErrSlotRemoving
+		}
 		slot.mu.Unlock()
 		s.mu.Unlock()
-		return status.Errorf(codes.FailedPrecondition, "staging slot %s is in use by another call", id)
+		return refuse(kind, codes.FailedPrecondition, "staging slot %s is in use by another call", id)
 	}
 	slot.discardPending = true
 	slot.removing = true
@@ -409,7 +478,7 @@ func (s *Staging) removeSlot(slot *Slot) error {
 
 // ensureRoot creates the staging root if it is not there yet. A node that has
 // never staged anything has no root, and both the free-space report and the
-// pre-transfer headroom check statfs it: without this, the first migration a
+// pre-transfer headroom check statfs it: without this, the first transfer a
 // node ever runs fails on a missing directory. Create makes it as a side
 // effect of making a slot underneath it, which is why nothing needed this
 // before.
@@ -423,31 +492,37 @@ func (s *Staging) ensureRoot() error {
 // RootStatus reports the staging area itself rather than one slot. A job asks
 // how much room the node has before it commits to a multi-gigabyte transfer,
 // and at that point no slot exists to ask about.
-func (s *Staging) RootStatus() (*agentv1.GetStagingStatusResponse, error) {
+func (s *Staging) RootStatus() (Status, error) {
 	if err := s.ensureRoot(); err != nil {
-		return nil, err
+		return Status{}, err
 	}
 	spare, err := spareBytes(s.root)
 	if err != nil {
-		return nil, err
+		return Status{}, err
 	}
-	return &agentv1.GetStagingStatusResponse{FreeBytes: spare}, nil
+	return Status{FreeBytes: spare}, nil
 }
 
-// RootAvailableBytes is what one transfer may add to the staging filesystem,
+// rootAvailableBytes is what one transfer may add to the staging filesystem,
 // creating the root first so the check works on a node that has not staged
 // anything yet.
-func (s *Staging) RootAvailableBytes() (uint64, error) {
+func (s *Staging) rootAvailableBytes() (uint64, error) {
 	if err := s.ensureRoot(); err != nil {
 		return 0, err
 	}
 	return s.available(s.root)
 }
 
-// SlotAvailableBytes is what one transfer may add to the filesystem holding a
-// slot.
-func (s *Staging) SlotAvailableBytes(slot *Slot) (uint64, error) {
-	return s.available(slot.Dir)
+// RootCeiling bounds a transfer into a slot that does not exist yet, before
+// the caller opens one: a node with no room for the archive should not create
+// a directory and dial a source for it. requested is the archive's declared
+// size, zero when the caller does not know it.
+func (s *Staging) RootCeiling(requested uint64) (uint64, error) {
+	available, err := s.rootAvailableBytes()
+	if err != nil {
+		return 0, err
+	}
+	return transferCeiling(available, 0, requested)
 }
 
 // Sweep reclaims staging that no live job owns. Slots are deliberately not
@@ -509,4 +584,30 @@ func (s *Staging) Sweep() error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// RunSweeper reclaims expired and orphaned staging until ctx is cancelled. It
+// sweeps once on entry, because the slots an agent restart just dropped from
+// memory are exactly what the first pass is for; waiting a full interval would
+// leave another account's archive on the disk for that long. Sweep failures
+// are logged rather than fatal: failed removals stay tracked, cannot be
+// acquired again, and are retried on the next tick.
+func (s *Staging) RunSweeper(ctx context.Context, every time.Duration, log *slog.Logger) {
+	sweep := func() {
+		if err := s.Sweep(); err != nil {
+			log.Warn("staging sweep failed", "root", s.root, "error", err)
+		}
+	}
+	sweep()
+
+	ticker := time.NewTicker(every)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			sweep()
+		}
+	}
 }

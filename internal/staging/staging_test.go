@@ -1,7 +1,9 @@
-package migration
+package staging
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -14,12 +16,16 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 )
 
+// testArchiveName is what migration calls its archive. The staging code takes
+// the name from its caller, so a test that is not about the name uses this one.
+const testArchiveName = "archive.tar.gz"
+
+func newTestStaging(root string) *Staging { return New(root, testArchiveName) }
+
 func TestStagingCreateMakesPrivateDirectory(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
@@ -34,7 +40,7 @@ func TestStagingCreateMakesPrivateDirectory(t *testing.T) {
 }
 
 func TestStagingGetRejectsUnknownAndTraversalIDs(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 
 	for _, id := range []string{"", "nope", "../escape", "a/b"} {
 		_, err := st.Get(id)
@@ -44,26 +50,27 @@ func TestStagingGetRejectsUnknownAndTraversalIDs(t *testing.T) {
 }
 
 func TestStagingStatusReportsArchivePresence(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 
 	status, err := slot.Status()
 	require.NoError(t, err)
-	require.False(t, status.GetArchivePresent())
+	require.False(t, status.ArchivePresent)
 
 	require.NoError(t, os.WriteFile(slot.ArchivePath(), []byte("0123456789"), 0o600))
 
 	status, err = slot.Status()
 	require.NoError(t, err)
-	require.True(t, status.GetArchivePresent())
-	require.Equal(t, uint64(10), status.GetArchiveBytes())
-	require.Greater(t, status.GetFreeBytes(), uint64(0))
+	require.Equal(t, slot.ExpiresAt(), status.ExpiresAt)
+	require.True(t, status.ArchivePresent)
+	require.Equal(t, uint64(10), status.ArchiveBytes)
+	require.Greater(t, status.FreeBytes, uint64(0))
 }
 
 func TestStagingDiscardRemovesEverything(t *testing.T) {
 	root := t.TempDir()
-	st := NewStaging(root)
+	st := newTestStaging(root)
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(slot.ArchivePath(), []byte("x"), 0o600))
@@ -87,7 +94,7 @@ func TestStagingDiscardRemovesEverything(t *testing.T) {
 func TestStagingDiscardForReleasesASlot(t *testing.T) {
 	for _, expired := range []bool{false, true} {
 		root := t.TempDir()
-		st := NewStaging(root)
+		st := newTestStaging(root)
 		slot, err := st.Create("tenant-1", "", time.Hour)
 		require.NoError(t, err)
 		require.NoError(t, os.WriteFile(slot.ArchivePath(), []byte("x"), 0o600))
@@ -109,7 +116,7 @@ func TestStagingDiscardForReleasesASlot(t *testing.T) {
 // TestStagingDiscardForRefusesAnotherTenant: holding a slot id is not enough
 // to delete another account's staged backup.
 func TestStagingDiscardForRefusesAnotherTenant(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 
@@ -125,7 +132,7 @@ func TestStagingDiscardForRefusesAnotherTenant(t *testing.T) {
 // TestStagingDiscardForRefusesAHeldSlot: a call holding the slot has its
 // archive open, and deleting it would corrupt a running apply or upload.
 func TestStagingDiscardForRefusesAHeldSlot(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 	_, release, err := st.Acquire(slot.ID)
@@ -146,7 +153,7 @@ func TestStagingDiscardForDoesNotFollowLinks(t *testing.T) {
 	outside := t.TempDir()
 	keep := filepath.Join(outside, "keep")
 	require.NoError(t, os.WriteFile(keep, []byte("x"), 0o600))
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 	require.NoError(t, os.Symlink(outside, filepath.Join(slot.Dir, "link")))
@@ -174,7 +181,7 @@ func TestStagingFailedRemovalRemainsRetryable(t *testing.T) {
 				retryName = "sweep retry"
 			}
 			t.Run(tc.name+"/"+retryName, func(t *testing.T) {
-				st := NewStaging(t.TempDir())
+				st := newTestStaging(t.TempDir())
 				slot, err := st.Create("tenant-1", "", time.Hour)
 				require.NoError(t, err)
 				require.NoError(t, os.WriteFile(slot.ArchivePath(), []byte("archive"), 0o600))
@@ -190,13 +197,11 @@ func TestStagingFailedRemovalRemainsRetryable(t *testing.T) {
 					releaseHeld = sync.OnceFunc(release)
 					defer releaseHeld()
 				}
-				svc := NewService(Deps{Staging: st})
-				req := &agentv1.DiscardStagingRequest{StagingId: slot.ID, TenantId: "tenant-1"}
 
 				// Remove a real file before failing, as RemoveAll may do when
 				// another entry is immutable or the filesystem returns an error.
 				st.removeAll = func(dir string) error {
-					if removeErr := os.RemoveAll(filepath.Join(dir, archiveFilename)); removeErr != nil {
+					if removeErr := os.RemoveAll(filepath.Join(dir, testArchiveName)); removeErr != nil {
 						return removeErr
 					}
 					return &os.PathError{Op: "remove", Path: leftover, Err: os.ErrPermission}
@@ -208,9 +213,7 @@ func TestStagingFailedRemovalRemainsRetryable(t *testing.T) {
 				case tc.sweep:
 					err = st.Sweep()
 				default:
-					var resp *agentv1.DiscardStagingResponse
-					resp, err = svc.DiscardStaging(context.Background(), req)
-					assert.Nil(t, resp)
+					err = st.DiscardFor(slot.ID, "tenant-1")
 					assert.Equal(t, codes.Internal, status.Code(err))
 				}
 				require.Error(t, err)
@@ -225,8 +228,7 @@ func TestStagingFailedRemovalRemainsRetryable(t *testing.T) {
 				assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 				err = st.DiscardFor(slot.ID, "tenant-2")
 				assert.Equal(t, codes.PermissionDenied, status.Code(err), "failed cleanup retains ownership")
-				resp, err := svc.DiscardStaging(context.Background(), req)
-				assert.Nil(t, resp)
+				err = st.DiscardFor(slot.ID, "tenant-1")
 				assert.Equal(t, codes.Internal, status.Code(err), "a retry must attempt cleanup, not report NotFound")
 				require.Error(t, st.Sweep(), "the sweeper must retry pending cleanup even before expiry")
 
@@ -234,12 +236,10 @@ func TestStagingFailedRemovalRemainsRetryable(t *testing.T) {
 				if retryBySweep {
 					require.NoError(t, st.Sweep())
 				} else {
-					resp, err = svc.DiscardStaging(context.Background(), req)
-					require.NoError(t, err)
-					require.True(t, resp.GetSuccess())
+					require.NoError(t, st.DiscardFor(slot.ID, "tenant-1"))
 				}
 				require.NoDirExists(t, slot.Dir)
-				_, err = svc.DiscardStaging(context.Background(), req)
+				err = st.DiscardFor(slot.ID, "tenant-1")
 				assert.Equal(t, codes.NotFound, status.Code(err), "only completed cleanup forgets the slot")
 			})
 		}
@@ -253,7 +253,7 @@ func TestStagingRemovalExcludesConcurrentCalls(t *testing.T) {
 			name = "sweep"
 		}
 		t.Run(name, func(t *testing.T) {
-			st := NewStaging(t.TempDir())
+			st := newTestStaging(t.TempDir())
 			slot, err := st.Create("tenant-1", "", time.Hour)
 			require.NoError(t, err)
 			if bySweep {
@@ -322,7 +322,7 @@ func TestStagingRemovalExcludesConcurrentCalls(t *testing.T) {
 
 func TestStagingCreateRejectsEmptyTenant(t *testing.T) {
 	root := t.TempDir()
-	st := NewStaging(root)
+	st := newTestStaging(root)
 
 	_, err := st.Create("", "203.0.113.10", time.Hour)
 
@@ -335,7 +335,7 @@ func TestStagingCreateRejectsEmptyTenant(t *testing.T) {
 }
 
 func TestStagingCreateRecordsSourceHost(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 
 	slot, err := st.Create("tenant-1", "cpanel.example.test", time.Hour)
 	require.NoError(t, err)
@@ -345,7 +345,7 @@ func TestStagingCreateRecordsSourceHost(t *testing.T) {
 
 func TestStagingSweepRemovesExpiredSlotsAndKeepsLiveOnes(t *testing.T) {
 	root := t.TempDir()
-	st := NewStaging(root)
+	st := newTestStaging(root)
 
 	stale, err := st.Create("tenant-1", "cpanel.example.test", -time.Minute)
 	require.NoError(t, err)
@@ -375,9 +375,9 @@ func TestStagingSweepRemovesDirectoriesTheMapLost(t *testing.T) {
 	// directory the map does not know about is one an earlier process left.
 	orphan := filepath.Join(root, "0123456789abcdef0123456789abcdef")
 	require.NoError(t, os.MkdirAll(orphan, 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(orphan, archiveFilename), []byte("abandoned"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(orphan, testArchiveName), []byte("abandoned"), 0o600))
 
-	st := NewStaging(root)
+	st := newTestStaging(root)
 	live, err := st.Create("tenant-1", "cpanel.example.test", time.Hour)
 	require.NoError(t, err)
 
@@ -390,18 +390,18 @@ func TestStagingSweepRemovesDirectoriesTheMapLost(t *testing.T) {
 }
 
 func TestStagingSweepToleratesMissingRoot(t *testing.T) {
-	st := NewStaging(filepath.Join(t.TempDir(), "never-created"))
+	st := newTestStaging(filepath.Join(t.TempDir(), "never-created"))
 
 	require.NoError(t, st.Sweep(),
 		"a node that has never staged anything has no staging root, which is not a failure")
 }
 
-func TestRunStagingSweeperReclaimsBeforeTheFirstTick(t *testing.T) {
+func TestRunSweeperReclaimsBeforeTheFirstTick(t *testing.T) {
 	root := t.TempDir()
 	orphan := filepath.Join(root, "0123456789abcdef0123456789abcdef")
 	require.NoError(t, os.MkdirAll(orphan, 0o700))
 
-	svc := NewService(Deps{StagingRoot: root})
+	st := newTestStaging(root)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -410,7 +410,7 @@ func TestRunStagingSweeperReclaimsBeforeTheFirstTick(t *testing.T) {
 		defer close(done)
 		// An interval far longer than the test: only the sweep on entry can
 		// remove the orphan, which is what an agent restart depends on.
-		svc.RunStagingSweeper(ctx, time.Hour)
+		st.RunSweeper(ctx, time.Hour, slog.Default())
 	}()
 
 	require.Eventually(t, func() bool {
@@ -441,7 +441,7 @@ func expireNow(slot *Slot) {
 // that is no longer there, instead of the call saying plainly that the staged
 // archive is gone.
 func TestStagingGetRejectsAnExpiredSlot(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 	expireNow(slot)
@@ -461,7 +461,7 @@ func TestStagingGetRejectsAnExpiredSlot(t *testing.T) {
 // ordinary rather than exceptional. The sweep has to know the difference
 // between an abandoned slot and one a call still has open.
 func TestStagingSweepKeepsASlotAnRPCHolds(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 
@@ -493,7 +493,7 @@ func expireSoon(slot *Slot) {
 // when the slot was opened. Without that, a slot opened before an
 // operator-paced review lapses in the middle of the apply that follows it.
 func TestStagingAcquireRenewsTheSlot(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 
@@ -522,7 +522,7 @@ func TestStagingAcquireRenewsTheSlot(t *testing.T) {
 // whatever is reading. The second caller is refused rather than queued behind
 // a call that can run for hours.
 func TestStagingAcquireRefusesASecondConcurrentCall(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 
@@ -546,7 +546,7 @@ func TestStagingAcquireRefusesASecondConcurrentCall(t *testing.T) {
 
 // TestStagingSweepLeavesUnrecognisedEntriesAlone: the sweep runs as root on an
 // hourly timer and removes what it does not recognise. A mistyped
-// migration_staging_root would otherwise make it a recursive delete of whatever
+// staging root would otherwise make it a recursive delete of whatever
 // directory the typo named.
 func TestStagingSweepLeavesUnrecognisedEntriesAlone(t *testing.T) {
 	root := t.TempDir()
@@ -562,7 +562,7 @@ func TestStagingSweepLeavesUnrecognisedEntriesAlone(t *testing.T) {
 	stray := filepath.Join(root, "notes.txt")
 	require.NoError(t, os.WriteFile(stray, []byte("operator notes"), 0o600))
 
-	st := NewStaging(root)
+	st := newTestStaging(root)
 	require.NoError(t, st.Sweep())
 
 	for _, dir := range append(keep, stray) {
@@ -576,12 +576,12 @@ func TestStagingSweepLeavesUnrecognisedEntriesAlone(t *testing.T) {
 // point it has staged nothing, so there is no slot to ask about.
 func TestStagingRootStatusReportsFreeSpaceWithoutASlot(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "never-created")
-	st := NewStaging(root)
+	st := newTestStaging(root)
 
 	resp, err := st.RootStatus()
 	require.NoError(t, err)
-	require.False(t, resp.GetArchivePresent())
-	require.Greater(t, resp.GetFreeBytes(), uint64(0))
+	require.False(t, resp.ArchivePresent)
+	require.Greater(t, resp.FreeBytes, uint64(0))
 
 	info, err := os.Stat(root)
 	require.NoError(t, err)
@@ -685,29 +685,29 @@ func TestSpareLeavesTheHeadroomOutOfReportedFreeSpace(t *testing.T) {
 // Bavail while enforcing Bavail-minus-reserve is how an archive sized between
 // them passes validating and then fails at StageArchive.
 func TestStagingStatusReportsWhatATransferWillBeGranted(t *testing.T) {
-	st := NewStaging(t.TempDir())
+	st := newTestStaging(t.TempDir())
 
 	resp, err := st.RootStatus()
 	require.NoError(t, err)
-	granted, err := st.RootAvailableBytes()
+	granted, err := st.rootAvailableBytes()
 	require.NoError(t, err)
 
 	// Not exact equality: the two statfs calls are moments apart on a live
 	// filesystem. The reserve is a gigabyte, so any real drift is far below it.
-	require.InDelta(t, float64(granted), float64(resp.GetFreeBytes()), float64(64<<20),
+	require.InDelta(t, float64(granted), float64(resp.FreeBytes), float64(64<<20),
 		"the free space the panel sizes its decision on must be the space a transfer is actually granted")
 
 	slot, err := st.Create("tenant-1", "", time.Hour)
 	require.NoError(t, err)
 	slotResp, err := slot.Status()
 	require.NoError(t, err)
-	require.InDelta(t, float64(granted), float64(slotResp.GetFreeBytes()), float64(64<<20),
+	require.InDelta(t, float64(granted), float64(slotResp.FreeBytes), float64(64<<20),
 		"a slot reports the same spare space the staging area does")
 }
 
 func TestStagedArchiveSizeReportsAResumePoint(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, archiveFilename)
+	path := filepath.Join(dir, testArchiveName)
 
 	size, err := stagedArchiveSize(path)
 	require.NoError(t, err)
@@ -717,4 +717,114 @@ func TestStagedArchiveSizeReportsAResumePoint(t *testing.T) {
 	size, err = stagedArchiveSize(path)
 	require.NoError(t, err)
 	require.Equal(t, uint64(11), size)
+}
+
+// TestSlotArchivePathUsesTheCallersName: two services stage into the same
+// code with different archive names, and each must find its own file.
+func TestSlotArchivePathUsesTheCallersName(t *testing.T) {
+	st := New(t.TempDir(), "site.bin")
+	slot, err := st.Create("tenant-1", "", time.Hour)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(slot.Dir, "site.bin"), slot.ArchivePath())
+
+	require.NoError(t, os.WriteFile(slot.ArchivePath(), []byte("abc"), 0o600))
+	got, err := slot.Status()
+	require.NoError(t, err)
+	require.True(t, got.ArchivePresent)
+	require.Equal(t, uint64(3), got.ArchiveBytes)
+}
+
+// TestTwoRootsDoNotSweepEachOther: migration and static sites each keep their
+// own root. A sweep, which after a restart removes every slot directory its
+// map does not know, must only ever look inside its own root.
+func TestTwoRootsDoNotSweepEachOther(t *testing.T) {
+	base := t.TempDir()
+	migrations, sites := filepath.Join(base, "migrations"), filepath.Join(base, "static-uploads")
+	a := New(migrations, "archive.tar.gz")
+	b := New(sites, "upload.bin")
+
+	slotA, err := a.Create("tenant-1", "", time.Hour)
+	require.NoError(t, err)
+	slotB, err := b.Create("tenant-2", "", time.Hour)
+	require.NoError(t, err)
+	expiredB, err := b.Create("tenant-2", "", time.Hour)
+	require.NoError(t, err)
+	expireNow(expiredB)
+
+	// A fresh process for one root knows none of the slots on disk.
+	restartedA := New(migrations, "archive.tar.gz")
+	require.NoError(t, restartedA.Sweep())
+	require.NoDirExists(t, slotA.Dir, "a restart's orphans in its own root are reclaimed")
+	require.DirExists(t, slotB.Dir, "another root's live slot is not an orphan of this one")
+	require.DirExists(t, expiredB.Dir, "another root's expired slot is that root's to reclaim")
+
+	slotA, err = a.Create("tenant-1", "", time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, b.Sweep())
+	require.DirExists(t, slotA.Dir)
+	require.DirExists(t, slotB.Dir)
+	require.NoDirExists(t, expiredB.Dir)
+	_, err = b.Get(slotB.ID)
+	require.NoError(t, err)
+}
+
+// TestRefusalsAreDistinguishable: each service maps a refusal to what its own
+// caller understands, so a refusal has to say which one it is without anybody
+// matching on text. The gRPC code and message are what migration has always
+// put on the wire.
+func TestRefusalsAreDistinguishable(t *testing.T) {
+	st := newTestStaging(t.TempDir())
+
+	expired, err := st.Create("tenant-1", "", time.Hour)
+	require.NoError(t, err)
+	expireNow(expired)
+
+	held, err := st.Create("tenant-1", "", time.Hour)
+	require.NoError(t, err)
+	_, release, err := st.Acquire(held.ID)
+	require.NoError(t, err)
+	defer release()
+
+	removing, err := st.Create("tenant-1", "", time.Hour)
+	require.NoError(t, err)
+	st.removeAll = func(string) error { return os.ErrPermission }
+	require.Error(t, st.DiscardFor(removing.ID, "tenant-1"))
+	st.removeAll = os.RemoveAll
+
+	acquire := func(id string) error {
+		_, rel, acquireErr := st.Acquire(id)
+		if rel != nil {
+			rel()
+		}
+		return acquireErr
+	}
+	_, createErr := st.Create("", "", time.Hour)
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		kind error
+		code codes.Code
+		text string
+	}{
+		{"unknown", acquire("0123456789abcdef0123456789abcdef"), ErrUnknownSlot, codes.NotFound, "unknown staging id"},
+		{"expired", acquire(expired.ID), ErrSlotExpired, codes.FailedPrecondition, "expired"},
+		{"held", acquire(held.ID), ErrSlotBusy, codes.FailedPrecondition, "already in use by another call"},
+		{"discard held", st.DiscardFor(held.ID, "tenant-1"), ErrSlotBusy, codes.FailedPrecondition, "in use by another call"},
+		{"pending removal", acquire(removing.ID), ErrSlotRemoving, codes.FailedPrecondition, "pending removal"},
+		{"another tenant", st.DiscardFor(expired.ID, "tenant-2"), ErrWrongTenant, codes.PermissionDenied, "was not opened for tenant"},
+		{"no tenant", createErr, ErrNoTenant, codes.InvalidArgument, "needs a tenant id"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Error(t, tc.err)
+			assert.True(t, errors.Is(tc.err, tc.kind), "%v is not %v", tc.err, tc.kind)
+			assert.Equal(t, tc.code, status.Code(tc.err))
+			assert.Contains(t, tc.err.Error(), tc.text)
+			for _, other := range []error{ErrUnknownSlot, ErrSlotExpired, ErrSlotBusy, ErrSlotRemoving, ErrWrongTenant, ErrNoTenant} {
+				if other != tc.kind {
+					assert.False(t, errors.Is(tc.err, other), "%v must not also be %v", tc.err, other)
+				}
+			}
+		})
+	}
 }

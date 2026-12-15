@@ -2,6 +2,7 @@ package migration
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"os"
@@ -17,67 +18,21 @@ import (
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 )
 
-// testUploadCeiling is well above anything these tests write, so a test that
-// is not about the ceiling is not constrained by it.
-const testUploadCeiling = 1 << 20
-
-func TestWriteArchiveChunkAppendsSequentially(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "archive.tar.gz")
-
-	n, err := writeArchiveChunk(path, 0, []byte("hello "), testUploadCeiling)
-	require.NoError(t, err)
-	require.Equal(t, uint64(6), n)
-
-	n, err = writeArchiveChunk(path, 6, []byte("world"), testUploadCeiling)
-	require.NoError(t, err)
-	require.Equal(t, uint64(11), n)
-
-	got, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, "hello world", string(got))
-}
-
-func TestWriteArchiveChunkIsIdempotentOnRepeatedOffset(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "archive.tar.gz")
-
-	_, err := writeArchiveChunk(path, 0, []byte("hello "), testUploadCeiling)
-	require.NoError(t, err)
-	_, err = writeArchiveChunk(path, 6, []byte("world"), testUploadCeiling)
-	require.NoError(t, err)
-
-	// A resumed upload replays the last chunk. Rewriting the same bytes at
-	// the same offset must not append a duplicate.
-	n, err := writeArchiveChunk(path, 6, []byte("world"), testUploadCeiling)
-	require.NoError(t, err)
-	require.Equal(t, uint64(11), n)
-
-	got, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, "hello world", string(got))
-}
-
-func TestWriteArchiveChunkRejectsGap(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "archive.tar.gz")
-
-	_, err := writeArchiveChunk(path, 0, []byte("hello"), testUploadCeiling)
-	require.NoError(t, err)
-
-	// Offset 99 would leave a hole of undefined bytes in the middle of a
-	// tarball; refuse rather than produce a silently corrupt archive.
-	_, err = writeArchiveChunk(path, 99, []byte("world"), testUploadCeiling)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "offset")
-}
-
 // fakeUploadServer is a test double for agentv1.MigrationService_UploadArchiveServer.
 type fakeUploadServer struct {
 	chunks   []*agentv1.UploadArchiveRequest
 	recvIdx  int
 	response *agentv1.UploadArchiveResponse
+	// recvErr ends the stream in place of EOF; sendErr fails the response.
+	recvErr error
+	sendErr error
 }
 
 func (f *fakeUploadServer) Recv() (*agentv1.UploadArchiveRequest, error) {
 	if f.recvIdx >= len(f.chunks) {
+		if f.recvErr != nil {
+			return nil, f.recvErr
+		}
 		return nil, io.EOF
 	}
 	req := f.chunks[f.recvIdx]
@@ -86,6 +41,9 @@ func (f *fakeUploadServer) Recv() (*agentv1.UploadArchiveRequest, error) {
 }
 
 func (f *fakeUploadServer) SendAndClose(resp *agentv1.UploadArchiveResponse) error {
+	if f.sendErr != nil {
+		return f.sendErr
+	}
 	f.response = resp
 	return nil
 }
@@ -144,41 +102,6 @@ func TestUploadArchiveMultiChunkStream(t *testing.T) {
 	require.Equal(t, "hello world", string(got))
 }
 
-func TestUploadArchiveResumedStreamIsIdempotent(t *testing.T) {
-	root := t.TempDir()
-	st := NewStaging(root)
-	slot, err := st.Create("tenant-1", "", time.Hour)
-	require.NoError(t, err)
-
-	svc := NewService(Deps{StagingRoot: root, Logger: slog.Default(), Staging: st})
-
-	// Initial stream: two chunks.
-	stream := &fakeUploadServer{
-		chunks: []*agentv1.UploadArchiveRequest{
-			{StagingId: slot.ID, TenantId: "tenant-1", Offset: 0, Data: []byte("hello ")},
-			{StagingId: slot.ID, TenantId: "tenant-1", Offset: 6, Data: []byte("world")},
-		},
-	}
-	err = svc.UploadArchive(stream)
-	require.NoError(t, err)
-	require.Equal(t, uint64(11), stream.response.BytesWritten)
-
-	// Resumed stream: replay last chunk at same offset.
-	stream2 := &fakeUploadServer{
-		chunks: []*agentv1.UploadArchiveRequest{
-			{StagingId: slot.ID, TenantId: "tenant-1", Offset: 6, Data: []byte("world")},
-		},
-	}
-	err = svc.UploadArchive(stream2)
-	require.NoError(t, err)
-	require.Equal(t, uint64(11), stream2.response.BytesWritten)
-
-	// Verify archive content is not duplicated.
-	got, err := os.ReadFile(slot.ArchivePath())
-	require.NoError(t, err)
-	require.Equal(t, "hello world", string(got))
-}
-
 func TestUploadArchiveEmptyStreamReturnsError(t *testing.T) {
 	root := t.TempDir()
 	svc := NewService(Deps{StagingRoot: root, Logger: slog.Default()})
@@ -188,26 +111,6 @@ func TestUploadArchiveEmptyStreamReturnsError(t *testing.T) {
 	err := svc.UploadArchive(stream)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "upload stream carried no chunks")
-}
-
-func TestUploadArchiveGappedOffsetReturnsError(t *testing.T) {
-	root := t.TempDir()
-	st := NewStaging(root)
-	slot, err := st.Create("tenant-1", "", time.Hour)
-	require.NoError(t, err)
-
-	svc := NewService(Deps{StagingRoot: root, Logger: slog.Default(), Staging: st})
-
-	stream := &fakeUploadServer{
-		chunks: []*agentv1.UploadArchiveRequest{
-			{StagingId: slot.ID, TenantId: "tenant-1", Offset: 0, Data: []byte("hello")},
-			{StagingId: slot.ID, TenantId: "tenant-1", Offset: 99, Data: []byte("world")},
-		},
-	}
-
-	err = svc.UploadArchive(stream)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "offset")
 }
 
 func TestUploadArchiveOpensASlotWhenTheStreamNamesNone(t *testing.T) {
@@ -256,23 +159,6 @@ func TestUploadArchiveEchoesTheStagingIdTheCallerNamed(t *testing.T) {
 
 	require.NoError(t, svc.UploadArchive(stream))
 	require.Equal(t, slot.ID, stream.response.GetStagingId())
-}
-
-func TestUploadArchiveRejectsAnUnidentifiedStream(t *testing.T) {
-	root := t.TempDir()
-	svc := NewService(Deps{StagingRoot: root, Logger: slog.Default()})
-
-	stream := &fakeUploadServer{
-		chunks: []*agentv1.UploadArchiveRequest{{Offset: 0, Data: []byte("hello")}},
-	}
-
-	err := svc.UploadArchive(stream)
-	require.Error(t, err, "an empty tenant would make ApplyData's slot/tenant guard vacuous for upload jobs")
-	require.Contains(t, err.Error(), "tenant")
-
-	entries, err := os.ReadDir(root)
-	require.NoError(t, err)
-	require.Empty(t, entries, "a rejected stream must leave no slot behind")
 }
 
 func TestUploadArchiveDiscardsASlotItOpenedWhenTheStreamFails(t *testing.T) {
@@ -345,132 +231,6 @@ func TestUploadArchiveRefusesASlotOpenedForAnotherTenant(t *testing.T) {
 	require.True(t, os.IsNotExist(statErr), "nothing may be written into another tenant's slot")
 }
 
-// TestUploadArchiveRefusesAStreamPastItsCeiling: offset and length both come
-// from the caller, so without a ceiling one upload can write as far past the
-// end of the archive as it likes and fill the node's staging filesystem.
-func TestUploadArchiveRefusesAStreamPastItsCeiling(t *testing.T) {
-	root := t.TempDir()
-	st := NewStaging(root)
-	slot, err := st.Create("tenant-1", "", time.Hour)
-	require.NoError(t, err)
-	svc := NewService(Deps{StagingRoot: root, Logger: slog.Default(), Staging: st})
-
-	stream := &fakeUploadServer{
-		chunks: []*agentv1.UploadArchiveRequest{
-			{StagingId: slot.ID, TenantId: "tenant-1", MaxBytes: 8, Offset: 0, Data: []byte("hello ")},
-			{StagingId: slot.ID, TenantId: "tenant-1", MaxBytes: 8, Offset: 6, Data: []byte("world")},
-		},
-	}
-
-	err = svc.UploadArchive(stream)
-	require.Error(t, err)
-	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-
-	// The chunk that would have passed the ceiling is refused whole rather
-	// than truncated: a short tarball is silent corruption.
-	got, err := os.ReadFile(slot.ArchivePath())
-	require.NoError(t, err)
-	require.Equal(t, "hello ", string(got))
-}
-
-func TestWriteArchiveChunkRefusesAChunkPastTheCeiling(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "archive.tar.gz")
-
-	_, err := writeArchiveChunk(path, 0, []byte("hello "), 8)
-	require.NoError(t, err)
-
-	_, err = writeArchiveChunk(path, 6, []byte("world"), 8)
-	require.Error(t, err)
-	require.Equal(t, codes.ResourceExhausted, status.Code(err))
-
-	got, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, "hello ", string(got), "a refused chunk must not be partly written")
-}
-
-// TestUploadArchiveResumesAgainstAConstrainedCeiling drives the resume path
-// end to end with an explicit total max_bytes and a partial archive already on
-// disk, which is the shape the ceiling regression broke. It pins the wiring
-// that TestTransferCeilingCreditsWhatIsAlreadyStaged pins the arithmetic of:
-// the size already staged has to be read off the disk and credited, and
-// max_bytes has to stay a total rather than quietly becoming a remainder.
-func TestUploadArchiveResumesAgainstAConstrainedCeiling(t *testing.T) {
-	// Five bytes of room left on the filesystem, which is the shape that
-	// matters: the archive being resumed is larger than what is still free,
-	// because its own staged bytes are what filled the difference. A test
-	// machine's real disk never binds, so the free-space term is injected
-	// rather than measured.
-	newConstrained := func(t *testing.T, root string) (*Staging, *Slot) {
-		t.Helper()
-		st := NewStaging(root)
-		st.available = func(string) (uint64, error) { return 5, nil }
-		slot, err := st.Create("tenant-1", "", time.Hour)
-		require.NoError(t, err)
-		// A dropped stream left the first six bytes staged.
-		require.NoError(t, os.WriteFile(slot.ArchivePath(), []byte("hello "), 0o600))
-		return st, slot
-	}
-
-	for _, tc := range []struct {
-		name     string
-		maxBytes uint64
-	}{
-		// max_bytes is the finished archive's size, not what is left to send:
-		// 11 total, of which 6 are already on disk and only 5 still fit.
-		{name: "declared total", maxBytes: 11},
-		{name: "no declared ceiling", maxBytes: 0},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			st, slot := newConstrained(t, root)
-			svc := NewService(Deps{StagingRoot: root, Logger: slog.Default(), Staging: st})
-
-			stream := &fakeUploadServer{
-				chunks: []*agentv1.UploadArchiveRequest{
-					{StagingId: slot.ID, TenantId: "tenant-1", MaxBytes: tc.maxBytes, Offset: 6, Data: []byte("world")},
-				},
-			}
-
-			require.NoError(t, svc.UploadArchive(stream),
-				"a resume must not be refused for the space its own staged bytes already occupy")
-			require.Equal(t, uint64(11), stream.response.GetBytesWritten())
-
-			got, err := os.ReadFile(slot.ArchivePath())
-			require.NoError(t, err)
-			require.Equal(t, "hello world", string(got))
-		})
-	}
-
-	t.Run("a declared total is still a total", func(t *testing.T) {
-		root := t.TempDir()
-		st, slot := newConstrained(t, root)
-		svc := NewService(Deps{StagingRoot: root, Logger: slog.Default(), Staging: st})
-
-		over := &fakeUploadServer{
-			chunks: []*agentv1.UploadArchiveRequest{
-				{StagingId: slot.ID, TenantId: "tenant-1", MaxBytes: 8, Offset: 6, Data: []byte("world")},
-			},
-		}
-		err := svc.UploadArchive(over)
-		require.Error(t, err, "crediting the staged bytes must not stop max_bytes bounding the finished archive")
-		require.Equal(t, codes.ResourceExhausted, status.Code(err))
-	})
-}
-
-// TestWriteArchiveChunkCodesANodeIOFailure: an I/O failure on this node is not
-// something the caller can fix by retrying against a different slot, and
-// arriving as codes.Unknown would have the runner treat it as retryable.
-func TestWriteArchiveChunkCodesANodeIOFailure(t *testing.T) {
-	// A directory where the archive should be: open fails, whatever the caller
-	// sent.
-	dir := filepath.Join(t.TempDir(), archiveFilename)
-	require.NoError(t, os.MkdirAll(dir, 0o700))
-
-	_, err := writeArchiveChunk(dir, 0, []byte("hello"), testUploadCeiling)
-	require.Error(t, err)
-	require.Equal(t, codes.Internal, status.Code(err))
-}
-
 // TestUploadArchiveCodesItsRefusals: plan 2's job runner has to tell a slot
 // that is gone from one that is not its own from a transport failure, and an
 // agent restart drops every slot on purpose, so the first of those is routine.
@@ -500,4 +260,65 @@ func TestUploadArchiveCodesItsRefusals(t *testing.T) {
 			require.Equal(t, tc.want, status.Code(err))
 		})
 	}
+}
+
+// TestUploadArchiveDiscardsASlotItOpenedWhenTheResponseFails: the id of a slot
+// the stream opened only ever leaves in the response, so a response that
+// cannot be sent leaves the slot with no way to reach it.
+func TestUploadArchiveDiscardsASlotItOpenedWhenTheResponseFails(t *testing.T) {
+	root := t.TempDir()
+	svc := NewService(Deps{StagingRoot: root, Logger: slog.Default()})
+
+	stream := &fakeUploadServer{
+		chunks:  []*agentv1.UploadArchiveRequest{{TenantId: "tenant-9", Offset: 0, Data: []byte("hello")}},
+		sendErr: errors.New("client went away"),
+	}
+
+	err := svc.UploadArchive(stream)
+	require.Error(t, err)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// TestUploadArchiveCodesABrokenStream: a transport failure is Unavailable, so
+// the runner retries it rather than reading it as a refusal.
+func TestUploadArchiveCodesABrokenStream(t *testing.T) {
+	root := t.TempDir()
+	svc := NewService(Deps{StagingRoot: root, Logger: slog.Default()})
+
+	stream := &fakeUploadServer{
+		chunks:  []*agentv1.UploadArchiveRequest{{TenantId: "tenant-9", Offset: 0, Data: []byte("hello")}},
+		recvErr: errors.New("connection reset"),
+	}
+
+	err := svc.UploadArchive(stream)
+	require.Error(t, err)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Contains(t, err.Error(), "receive upload chunk")
+
+	entries, err := os.ReadDir(root)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+// TestUploadArchiveOpensASlotForTheMigrationWindow: an upload-source job waits
+// on an operator-paced review like any other, so its slot gets the same
+// lifetime as a fetched one.
+func TestUploadArchiveOpensASlotForTheMigrationWindow(t *testing.T) {
+	root := t.TempDir()
+	svc := NewService(Deps{StagingRoot: root, Logger: slog.Default()})
+	stream := &fakeUploadServer{
+		chunks: []*agentv1.UploadArchiveRequest{{TenantId: "tenant-9", Offset: 0, Data: []byte("hello")}},
+	}
+
+	before := time.Now()
+	require.NoError(t, svc.UploadArchive(stream))
+
+	slot, err := svc.staging.Get(stream.response.GetStagingId())
+	require.NoError(t, err)
+	require.WithinDuration(t, before.Add(stagingTTL), slot.ExpiresAt(), time.Minute)
+	require.Equal(t, filepath.Join(slot.Dir, "archive.tar.gz"), slot.ArchivePath())
 }

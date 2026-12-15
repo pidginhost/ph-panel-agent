@@ -16,9 +16,12 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/staging"
 )
 
 const (
+	// archiveFilename is what a migration slot calls its cPanel backup.
+	archiveFilename = "archive.tar.gz"
 	// stagingTTL bounds how long a staged archive survives without the panel
 	// finishing its job. A cPanel import runs for hours and can wait on an
 	// operator reviewing the plan in between, so the window is generous; the
@@ -36,7 +39,7 @@ const (
 type Deps struct {
 	StagingRoot string
 	Logger      *slog.Logger
-	Staging     *Staging // optional: for testing; if nil, a new one is created
+	Staging     *staging.Staging // optional: for testing; if nil, a new one is created
 
 	// Fetcher pulls the source archive into a slot. Optional: a nil fetcher
 	// gets the FTPS transport, which is the only one a cPanel API token can
@@ -58,11 +61,16 @@ type Deps struct {
 	Mailboxes MailboxImporter
 }
 
+// NewStaging opens migration's staging area at root.
+func NewStaging(root string) *staging.Staging {
+	return staging.New(root, archiveFilename)
+}
+
 type Service struct {
 	agentv1.UnimplementedMigrationServiceServer
 
 	logger    *slog.Logger
-	staging   *Staging
+	staging   *staging.Staging
 	fetcher   ArchiveFetcher
 	tenants   TenantLookup
 	docroots  DocrootExtractor
@@ -75,9 +83,9 @@ func NewService(deps Deps) *Service {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	staging := deps.Staging
-	if staging == nil {
-		staging = NewStaging(deps.StagingRoot)
+	st := deps.Staging
+	if st == nil {
+		st = NewStaging(deps.StagingRoot)
 	}
 	fetcher := deps.Fetcher
 	if fetcher == nil {
@@ -85,7 +93,7 @@ func NewService(deps Deps) *Service {
 	}
 	return &Service{
 		logger:    logger,
-		staging:   staging,
+		staging:   st,
 		fetcher:   fetcher,
 		tenants:   deps.Tenants,
 		docroots:  deps.Docroots,
@@ -109,11 +117,7 @@ func (s *Service) StageArchive(ctx context.Context, req *agentv1.StageArchiveReq
 	// should not create a directory and dial a source for it. A staged fetch
 	// opens its archive O_EXCL, so it always starts from an empty slot and
 	// there is nothing already on disk to credit back.
-	available, err := s.staging.RootAvailableBytes()
-	if err != nil {
-		return nil, err
-	}
-	ceiling, err := transferCeiling(available, 0, req.GetMaxBytes())
+	ceiling, err := s.staging.RootCeiling(req.GetMaxBytes())
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +167,7 @@ func (s *Service) StageArchive(ctx context.Context, req *agentv1.StageArchiveReq
 // when it stops sending, and staging shares a filesystem with the rest of the
 // node, so an unbounded copy hands a hostile or merely oversized source the
 // ability to take every tenant on the node down with one migration.
-func (s *Service) fetchInto(ctx context.Context, slot *Slot, req *agentv1.StageArchiveRequest, ceiling uint64) (int64, error) {
+func (s *Service) fetchInto(ctx context.Context, slot *staging.Slot, req *agentv1.StageArchiveRequest, ceiling uint64) (int64, error) {
 	f, err := os.OpenFile(slot.ArchivePath(), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) // #nosec G304 -- path is the agent-owned staging archive, never caller-supplied
 	if err != nil {
 		return 0, status.Errorf(codes.Internal, "create staged archive: %v", err)
@@ -203,30 +207,11 @@ func (s *Service) fetchInto(ctx context.Context, slot *Slot, req *agentv1.StageA
 	return written, nil
 }
 
-// RunStagingSweeper reclaims expired and orphaned staging until ctx is
-// cancelled. It sweeps once on entry, because the slots an agent restart just
-// dropped from memory are exactly what the first pass is for; waiting a full
-// interval would leave another account's backup on the disk for that long.
-// Sweep failures are logged rather than fatal: failed removals stay tracked,
-// cannot be acquired again, and are retried on the next tick.
+// RunStagingSweeper reclaims expired and orphaned migration staging until ctx
+// is cancelled, sweeping once on entry for the slots an agent restart just
+// dropped.
 func (s *Service) RunStagingSweeper(ctx context.Context, interval time.Duration) {
-	sweep := func() {
-		if err := s.staging.Sweep(); err != nil {
-			s.logger.Warn("migration staging sweep failed", "error", err)
-		}
-	}
-	sweep()
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			sweep()
-		}
-	}
+	s.staging.RunSweeper(ctx, interval, s.logger)
 }
 
 // GetStagingStatus reports one slot, or the staging area itself when the
@@ -237,17 +222,26 @@ func (s *Service) RunStagingSweeper(ctx context.Context, interval time.Duration)
 // while a fetch or an upload is running.
 func (s *Service) GetStagingStatus(_ context.Context, req *agentv1.GetStagingStatusRequest) (*agentv1.GetStagingStatusResponse, error) {
 	if req.GetStagingId() == "" {
-		return s.staging.RootStatus()
+		root, err := s.staging.RootStatus()
+		if err != nil {
+			return nil, err
+		}
+		return &agentv1.GetStagingStatusResponse{FreeBytes: root.FreeBytes}, nil
 	}
 	slot, err := s.staging.Get(req.GetStagingId())
 	if err != nil {
 		return nil, err
 	}
-	resp, err := slot.Status()
+	st, err := slot.Status()
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "staging status: %v", err)
 	}
-	return resp, nil
+	return &agentv1.GetStagingStatusResponse{
+		ArchivePresent: st.ArchivePresent,
+		ArchiveBytes:   st.ArchiveBytes,
+		FreeBytes:      st.FreeBytes,
+		ExpiresAt:      timestamppb.New(st.ExpiresAt),
+	}, nil
 }
 
 // DiscardStaging returns a slot's disk once the panel's job is done with the
