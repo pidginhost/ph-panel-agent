@@ -216,9 +216,14 @@ link. Subdomains cannot be static sites yet.
   second, but `Deploy` and `Activate` can return just before it. If the file
   worker and the reload both hang until their timeouts, new files can be served
   with the old rules for about 85 seconds, and for about a minute more while a
-  failed change is undone. A file worker that timed out can take up to 10 seconds
-  more to end, each time. If the agent is killed between the switch and the
+  failed change is undone. A file worker that timed out can take a second more to
+  end, each time. If the agent is killed between the switch and the
   reload, the old rules stay until the account is applied after its restart.
+- **A switch that hangs**: while the links of a site move, no other domain's
+  config changes on the node. A switch therefore gets 3 seconds, or 10 when its
+  rules changed too, and its undo as long again. After one that ran out of time
+  the account's activations are refused for a minute, and for twice as long each
+  time it happens again, up to an hour. The agent's log names the account.
 - **`pidgin.toml` edited over SFTP**: an edit of a release's settings on the node
   takes effect when that release is activated again or the agent restarts. The
   regular passes do not look for it. They read the settings again only while the

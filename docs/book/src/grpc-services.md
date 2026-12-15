@@ -375,7 +375,7 @@ gRPC errors:
 | `ABORTED` | A later activation of the same site took its place; this release did not go live. A safeguard: the calls for one site run one after the other, so it is not expected | No |
 | `RESOURCE_EXHAUSTED` from `UploadArchive` | The node has no room for the upload | Later, or with the real `max_bytes` |
 | `RESOURCE_EXHAUSTED` from other calls | The node's disk is full, whatever the account's quota. The live release stays, and the upload is kept for its two hours | Later |
-| `UNAVAILABLE` | Another call is at work on the site, a removal needs more time, nginx was not reloaded since the agent started, or the connection was cut | Yes; for a cut upload see **Upload** above |
+| `UNAVAILABLE` | Another call is at work on the site, a removal needs more time, the account has to wait after a [switch that hung](provisioners.md#static-sites), nginx was not reloaded since the agent started, or the connection was cut | Yes; for a cut upload see **Upload** above |
 | `INTERNAL` | A failure on the node; the agent's log has the reason | Yes |
 | `CANCELLED`, `DEADLINE_EXCEEDED` | The caller gave up | Yes |
 

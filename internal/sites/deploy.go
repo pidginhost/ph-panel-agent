@@ -325,7 +325,8 @@ func (s *Service) activate(ctx context.Context, home *files.TenantInfo, t *targe
 			s.log.Warn("static sites: nginx refused a version's rules", "tenant", t.tenantID, "site", t.site, "release", version.ID, "error", err)
 		}
 		gaveUp := ctx.Err() != nil && errors.Is(err, ctx.Err())
-		if unsure || mistake == nil && !gaveUp {
+		untried := gaveUp || errors.Is(err, nginx.ErrSwitchesPaused)
+		if unsure || mistake == nil && !untried {
 			// Links or rules may not be as before; a pass settles them.
 			s.reapply(t.tenantID)
 		}

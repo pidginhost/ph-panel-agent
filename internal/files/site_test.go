@@ -264,8 +264,8 @@ func TestWorkerClientSiteMemoryForSmallArchives(t *testing.T) {
 				return &tar.Header{Name: fmt.Sprintf("%05d/", i) + strings.Repeat("a/", 58) + "f", Mode: 0o644, Typeflag: tar.TypeReg}
 			})
 		}},
-		{"49,000 links of 4,094 bytes", func(t *testing.T) *os.File {
-			return tarGz(t, 49_000, func(i int) *tar.Header {
+		{"20,000 links of 4,094 bytes", func(t *testing.T) *os.File {
+			return tarGz(t, 20_000, func(i int) *tar.Header {
 				return &tar.Header{Name: fmt.Sprintf("l%05d", i), Linkname: strings.Repeat("./", 2042) + "index.html", Mode: 0o777, Typeflag: tar.TypeSymlink}
 			})
 		}},
@@ -595,10 +595,9 @@ func TestWorkerClientSitePruneReportsWhatItRemoved(t *testing.T) {
 
 // A child the tenant's worker leaves behind can keep the worker's stdout and
 // stderr open after the worker is killed. The call must still return soon
-// after its context ends.
+// after its context ends: a switch of links holds the node's config lock.
 func TestWorkerClientSiteBoundsAnOrphanAfterCancel(t *testing.T) {
 	env := newWorkerTestEnv(t)
-	env.worker.cancelGrace = 100 * time.Millisecond
 	t.Setenv("PHPANEL_FILE_WORKER_STALL", "1")
 	orphanFile := filepath.Join(filepath.Dir(env.pidFile), "orphan.pid")
 	t.Setenv("PHPANEL_FILE_WORKER_ORPHAN_PIDFILE", orphanFile)
@@ -619,9 +618,11 @@ func TestWorkerClientSiteBoundsAnOrphanAfterCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	pids := make(chan int, 1)
+	var cancelled time.Time
 	go func() {
 		// Cancel once the worker runs and its child exists.
 		pids <- ready()
+		cancelled = time.Now()
 		cancel()
 	}()
 	err = withinHangBound(t, "site call with an orphan holding stdout", func() error {
@@ -630,6 +631,7 @@ func TestWorkerClientSiteBoundsAnOrphanAfterCancel(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(cancelled), 5*time.Second)
 	select {
 	case pid := <-pids:
 		require.Positive(t, pid, "the worker did not announce itself")

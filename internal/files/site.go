@@ -26,6 +26,9 @@ const maxSiteRequestBytes = 1 << 20
 // the list of kept versions; both are far below this.
 const maxSiteResponseBytes = 4 << 20
 
+// siteWaitDelay is how long the pipes of a killed site worker may stay open.
+const siteWaitDelay = time.Second
+
 // Site runs one operation on a static site in the tenant's home, as the
 // tenant. archive, when not nil, is handed to the worker as an open
 // descriptor: staged uploads are root-only and outside every home, so the
@@ -50,8 +53,9 @@ func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Reque
 	}
 	// The worker is killed when the context ends, but a child it left
 	// behind can hold its stdout and stderr open; WaitDelay closes them so
-	// the call still returns.
-	cmd.WaitDelay = w.waitDelay()
+	// the call still returns. Nothing is left to wait for by then, and a
+	// switch of links holds the node's config lock meanwhile.
+	cmd.WaitDelay = siteWaitDelay
 	cmd.Stdin = bytes.NewReader(body)
 	if archive != nil {
 		cmd.ExtraFiles = []*os.File{archive}

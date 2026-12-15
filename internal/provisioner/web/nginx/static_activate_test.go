@@ -1420,6 +1420,94 @@ func TestActivateStaticSlowSwitches(t *testing.T) {
 	}
 }
 
+// stuck is an activation whose switch and undo end only with their ctx, as
+// when a process of the tenant keeps stopping the worker.
+func (n *activationNode) stuck(tenant, site string, live nginx.LiveRelease) nginx.StaticActivation {
+	a := n.activation(tenant, site, live)
+	hang := func(event string) func(context.Context) error {
+		return func(ctx context.Context) error {
+			n.note(event + " " + site)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	}
+	a.Move = func(ctx context.Context) (func(context.Context) error, error) {
+		return hang("undo"), hang("move")(ctx)
+	}
+	return a
+}
+
+// TestActivateStaticStuckSwitch: a customer can make its own worker hang,
+// and everyone else's domains wait for the config lock meanwhile. So one
+// call holds it for seconds only, and the next ones are refused for a while.
+func TestActivateStaticStuckSwitch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newActivationNode(t)
+		nginx.SetStaticClock(n.p, time.Now)
+		tenant := n.serve("a.example", "z.example")
+		same := version(t, releaseTwo, "one of a.example")
+		took := func(a nginx.StaticActivation, want time.Duration, wantErr error) {
+			t.Helper()
+			start := time.Now()
+			err := n.p.ActivateStatic(t.Context(), a)
+			require.ErrorIs(t, err, wantErr)
+			assert.Equal(t, want, time.Since(start))
+		}
+		const lock = 6 * time.Second
+		hang, good := n.stuck("alice", "a.example", same), n.activation("alice", "a.example", same)
+
+		took(hang, lock, context.DeadlineExceeded)
+		assert.Equal(t, []string{"move a.example", "undo a.example"}, n.events())
+		took(good, 0, nginx.ErrSwitchesPaused)
+		took(n.activation("alice", "z.example", version(t, releaseTwo, "other")), 0, nginx.ErrSwitchesPaused)
+		assert.Empty(t, n.events(), "any site of the account, with nothing tried")
+		require.NoError(t, n.p.ActivateStatic(t.Context(), n.activation("bob", "bob.example", same)), "other accounts go on")
+
+		// The pause doubles, also when switches in between went well.
+		time.Sleep(time.Minute)
+		took(good, 0, nil)
+		took(hang, lock, context.DeadlineExceeded)
+		// It began with the switch, three seconds before the undo ended.
+		time.Sleep(2*time.Minute - 4*time.Second)
+		took(good, 0, nginx.ErrSwitchesPaused)
+		time.Sleep(time.Second)
+		for range 8 {
+			took(hang, lock, context.DeadlineExceeded)
+			time.Sleep(time.Hour)
+		}
+		took(good, 0, nil)
+
+		// An hour without trouble starts it over.
+		time.Sleep(time.Hour)
+		took(hang, lock, context.DeadlineExceeded)
+		time.Sleep(time.Minute)
+		took(good, 0, nil)
+		n.provision(tenant)
+		n.assertAgrees(tenant)
+	})
+}
+
+// TestActivateStaticStuckSwitchInAGroup: one whose rules change as well gets
+// the longer time of a group, and pauses the account all the same, also for
+// its calls that wait already.
+func TestActivateStaticStuckSwitchInAGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newActivationNode(t)
+		tenant := n.serve("a.example", "b.example", "z.example")
+		n.pace(tenant)
+		start := time.Now()
+		hang := n.start(t.Context(), n.stuck("alice", "a.example", version(t, releaseTwo, "two")))
+		synctest.Wait()
+		waits := n.start(t.Context(), n.activation("alice", "b.example", version(t, releaseTwo, "two")))
+		require.ErrorIs(t, <-hang, context.DeadlineExceeded)
+		assert.Equal(t, 25*time.Second, time.Since(start), "five seconds of pace, ten each for the switch and its undo")
+		require.ErrorIs(t, <-waits, nginx.ErrSwitchesPaused)
+		assert.Equal(t, 1, count(n.events(), "move"))
+		n.provision(tenant)
+		n.assertAgrees(tenant)
+	})
+}
+
 // TestActivateStaticPostponedGivesUp has more switches than fit into a
 // group, and one caller that gives up at any moment: while it waits, in a
 // group's hold before or after its member was postponed, or between two

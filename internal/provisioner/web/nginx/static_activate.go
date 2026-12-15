@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"runtime/debug"
 	"slices"
@@ -26,9 +27,13 @@ var (
 	// ErrSiteOfOtherAccount is returned when the site belongs to another
 	// account. Another try does not help.
 	ErrSiteOfOtherAccount = errors.New("the site belongs to another account")
+	// ErrSwitchesPaused is returned while an account must wait because a
+	// switch of its links ran out of time. Nothing was tried.
+	ErrSwitchesPaused = errors.New("switching versions took too long; the account has to wait a few minutes")
 
 	errRulesNotWritten     = errors.New("the site rules could not be written")
 	errActivationAbandoned = errors.New("the activation was stopped by an internal error")
+	errMoveTimeout         = errors.New("the switch ran out of time")
 )
 
 // What one group of activations may spend under the config lock: at most
@@ -50,6 +55,12 @@ const (
 	staticCheckTimeout  = 2 * time.Minute
 	staticReloadTimeout = time.Minute
 	staticMoveTimeout   = 10 * time.Second
+	// staticLinkTimeout is the time of a switch, and of its undo, that needs
+	// no reload. Normally it takes milliseconds. Nothing paces such calls,
+	// and the tenant can stop its own worker, so one call and then
+	// staticPause bound how long it keeps the config lock from everyone
+	// else.
+	staticLinkTimeout = 3 * time.Second
 	// staticUndoBudget bounds all the undos of a group.
 	staticUndoBudget = time.Minute
 )
@@ -58,9 +69,10 @@ const (
 //
 // Move runs under the node-wide config lock, like the undo it returns: while
 // it runs, no other account's domain, certificate or site changes. Both must
-// return as soon as their ctx ends, which is within ten seconds and not when
-// the caller's does. Neither may call the provisioner, or wait for a lock
-// that a caller of ActivateStatic holds.
+// return as soon as their ctx ends, which is within ten seconds, or three
+// when only links move, and not when the caller's does. One that needs longer
+// has the account's next activations refused for a while. Neither may call
+// the provisioner, or wait for a lock that a caller of ActivateStatic holds.
 type StaticActivation struct {
 	// Tenant is the account the site belongs to.
 	Tenant string
@@ -198,6 +210,14 @@ type staticPlan struct {
 	undo                 func(context.Context) error
 }
 
+// moveTimeout is the time m's switch gets, and its undo again.
+func (m *staticMember) moveTimeout() time.Duration {
+	if m.reload {
+		return staticMoveTimeout
+	}
+	return staticLinkTimeout
+}
+
 func (m *staticMember) answer(err error) {
 	m.over = true
 	m.done <- err
@@ -208,6 +228,9 @@ func (m *staticMember) answer(err error) {
 // account and the panel's mode. The caller holds LockConfigMutation.
 func (p *Provisioner) planStaticActivation(m *staticMember) error {
 	m.staticPlan = staticPlan{}
+	if p.static.now().Before(p.static.pauses[m.Tenant].until) {
+		return ErrSwitchesPaused
+	}
 	p.recoverStaticRules()
 	served, err := p.staticSiteServed(m.Tenant, m.Site)
 	if err != nil {
@@ -308,7 +331,7 @@ func (p *Provisioner) switchStatic(m *staticMember) error {
 	m.before = *st
 	// Not the caller's ctx: a switch cut in half is worse than a late one.
 	ctx := context.WithoutCancel(m.ctx)
-	err := runStaticMove(ctx, func(ctx context.Context) (err error) {
+	err := p.runStaticMove(ctx, m, func(ctx context.Context) (err error) {
 		m.undo, err = m.Move(ctx)
 		return err
 	})
@@ -332,7 +355,7 @@ func (p *Provisioner) switchStatic(m *staticMember) error {
 func (p *Provisioner) undoStaticSwitch(ctx context.Context, m *staticMember, unsure bool) error {
 	var err error
 	if m.undo != nil {
-		if err = runStaticMove(ctx, m.undo); err != nil {
+		if err = p.runStaticMove(ctx, m, m.undo); err != nil {
 			unsure = true
 			err = fmt.Errorf("put the links back: %w", err)
 			slog.Error("static site: putting the links back failed",
@@ -348,18 +371,46 @@ func (p *Provisioner) undoStaticSwitch(ctx context.Context, m *staticMember, uns
 	return err
 }
 
-// runStaticMove gives one switch or undo its time. A panic in it is that
-// member's failure, not the group's.
-func runStaticMove(ctx context.Context, move func(context.Context) error) (err error) {
-	ctx, cancel := context.WithTimeout(ctx, staticMoveTimeout)
+// runStaticMove gives one switch or undo of m its time, and has the account
+// wait when that was not enough. A panic in it is that member's failure, not
+// the group's.
+func (p *Provisioner) runStaticMove(ctx context.Context, m *staticMember, move func(context.Context) error) (err error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, m.moveTimeout(), errMoveTimeout)
 	defer cancel()
 	defer func() {
 		// The value may hold anything, so it is not shown.
 		if recover() != nil {
 			err = errors.New("the switch panicked")
 		}
+		if err != nil && errors.Is(context.Cause(ctx), errMoveTimeout) && !p.static.now().Before(p.static.pauses[m.Tenant].until) {
+			pause := p.static.pause(m.Tenant)
+			slog.Warn("static site: a switch ran out of time; the account's switches are refused for a while",
+				"tenant", m.Tenant, "site", m.Site, "release", m.Live.ID, "pause", pause, "error", err)
+		}
 	}()
 	return move(ctx)
+}
+
+// staticPause refuses the switches of an account until a time, see
+// staticLinkTimeout.
+type staticPause struct {
+	length time.Duration
+	until  time.Time
+}
+
+// pause has tenant's switches wait: a minute, and twice as long each time,
+// up to an hour. An hour after a pause ended it starts over; a switch that
+// goes well does not, or one between two that hang would keep it short.
+func (st *staticState) pause(tenant string) time.Duration {
+	now := st.now()
+	// Accounts come and go; only the recent ones are kept.
+	maps.DeleteFunc(st.pauses, func(_ string, p staticPause) bool { return now.Sub(p.until) >= staticRetryMax })
+	length := staticRetryFirst
+	if last, ok := st.pauses[tenant]; ok {
+		length = min(2*last.length, staticRetryMax)
+	}
+	st.pauses[tenant] = staticPause{length: length, until: now.Add(length)}
+	return length
 }
 
 // staticGroup is one hold of the config lock for the members that waited.

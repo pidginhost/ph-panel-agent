@@ -553,6 +553,9 @@ func (s *Service) failure(ctx context.Context, action string, err error) error {
 	if errors.Is(err, errSiteBusy) {
 		return status.Errorf(codes.Unavailable, "could not %s: %v", action, errSiteBusy)
 	}
+	if errors.Is(err, nginx.ErrSwitchesPaused) {
+		return status.Errorf(codes.Unavailable, "could not %s: %v", action, nginx.ErrSwitchesPaused)
+	}
 	if errors.Is(err, nginx.ErrActivationSuperseded) {
 		return status.Errorf(codes.Aborted, "could not %s: %v", action, nginx.ErrActivationSuperseded)
 	}

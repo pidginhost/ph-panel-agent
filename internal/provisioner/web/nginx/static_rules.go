@@ -100,6 +100,8 @@ type staticState struct {
 	// unloaded are the sites whose accepted rules on disk may not be those
 	// nginx runs: they changed since its last reload.
 	unloaded map[string]bool
+	// pauses are the accounts whose switches ran out of time.
+	pauses map[string]staticPause
 
 	now func() time.Time
 	// writeFile installs the rules files and their copies.
@@ -112,7 +114,8 @@ func newStaticState() staticState {
 	return staticState{
 		sites: map[string]*staticSite{}, domains: map[string]*staticVHost{}, inflight: map[string]int{},
 		unproven: map[string]bool{}, uncopied: map[string][]byte{}, unloaded: map[string]bool{},
-		now: time.Now, writeFile: provisioner.WriteFileIfChanged, readTimeout: staticReadTimeout, passBudget: staticPassBudget,
+		pauses: map[string]staticPause{},
+		now:    time.Now, writeFile: provisioner.WriteFileIfChanged, readTimeout: staticReadTimeout, passBudget: staticPassBudget,
 	}
 }
 

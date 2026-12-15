@@ -426,6 +426,7 @@ func TestDeployFailuresKeepTheUpload(t *testing.T) {
 		{name: "switch whose answer is lost", after: failOp(sitefs.OpActivate), code: codes.Internal},
 		{name: "reload", reload: func(nginx.StaticActivation) error { return boom }, code: codes.Internal},
 		{name: "superseded", activate: func(context.Context, nginx.StaticActivation) error { return nginx.ErrActivationSuperseded }, code: codes.Aborted},
+		{name: "paused", activate: func(context.Context, nginx.StaticActivation) error { return nginx.ErrSwitchesPaused }, code: codes.Unavailable},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			n := newNode(t)
@@ -438,6 +439,10 @@ func TestDeployFailuresKeepTheUpload(t *testing.T) {
 			_, err := n.client.Deploy(ctxOf(t), req)
 			require.Equal(t, tt.code, status.Code(err), "%v", err)
 			assert.NotContains(t, err.Error(), "secret.conf")
+			if tt.name == "paused" {
+				assert.Contains(t, err.Error(), "wait a few minutes")
+				assert.Empty(t, n.asked(), "nothing was tried, so nothing is to settle")
+			}
 			assert.True(t, n.slotFound(alice, req.GetStagingId()))
 			assert.Equal(t, "two", n.live())
 			n.worker.set(nil, nil)
