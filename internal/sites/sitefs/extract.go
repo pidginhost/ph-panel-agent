@@ -24,9 +24,26 @@ const (
 	MaxExtractedBytes uint64 = 2 << 30
 )
 
-// OpExtract is the worker operation that extracts an archive into a new
-// version.
-const OpExtract = "extract"
+// Operations of the file worker on a site.
+const (
+	// OpExtract extracts the archive into a new version.
+	OpExtract = "extract"
+	// OpInspect describes a version, the live one without a release id.
+	OpInspect = "inspect"
+	// OpActivate makes a version live and answers the links before.
+	OpActivate = "activate"
+	// OpSetLinks puts the links back as Request.Links names them.
+	OpSetLinks = "set-links"
+	// OpList lists the kept versions.
+	OpList = "list"
+	// OpPrune keeps KeepOthers versions besides the live one and removes
+	// leftovers of killed runs.
+	OpPrune = "prune"
+	// OpDeleteRelease removes a version that is not live.
+	OpDeleteRelease = "delete-release"
+	// OpRemove removes the site.
+	OpRemove = "remove"
+)
 
 // Request is one operation the file worker runs for a site. It reads the
 // request as JSON on stdin and, when the operation needs one, the archive
@@ -40,13 +57,18 @@ type Request struct {
 }
 
 // Response is the worker's answer. A customer mistake is in Error; a
-// failure is the worker's exit status.
+// failure is the worker's exit status. Done says the operation finished,
+// so an empty result, such as no live version or no versions, is told
+// apart from an answer that lost its result.
 type Response struct {
 	Error     *Error     `json:"error,omitempty"`
+	Done      bool       `json:"done,omitempty"`
 	Extracted *Extracted `json:"extracted,omitempty"`
 	Release   *Release   `json:"release,omitempty"`
 	Releases  []Release  `json:"releases,omitempty"`
 	Links     *Links     `json:"links,omitempty"`
+	// Removed are the versions a prune removed.
+	Removed []string `json:"removed,omitempty"`
 }
 
 // Links names the versions behind the current and previous links.
@@ -61,10 +83,12 @@ type Release struct {
 	CreatedAt time.Time `json:"created_at"`
 	Files     int       `json:"files"`
 	Bytes     uint64    `json:"bytes"`
-	Config    []byte    `json:"config,omitempty"`
-	HTMLFiles int       `json:"html_files,omitempty"`
-	Live      bool      `json:"live,omitempty"`
-	Previous  bool      `json:"previous,omitempty"`
+	// Config is the kept settings file, nil when there is none. An empty
+	// file is not nil, so the tag has no omitempty.
+	Config    []byte `json:"config"`
+	HTMLFiles int    `json:"html_files,omitempty"`
+	Live      bool   `json:"live,omitempty"`
+	Previous  bool   `json:"previous,omitempty"`
 }
 
 // Limits of one extraction. Zero, or more than the upper bound, means the
@@ -137,6 +161,78 @@ func Extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 	return p.write(home, releasesDir, releaseID, now)
 }
 
+// Run carries out one operation of the file worker. A customer mistake is
+// in Response.Error with a nil error; an error is a failure worth a retry.
+// archive is used by OpExtract only.
+func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response, error) {
+	resp := &Response{}
+	var err error
+	switch req.Op {
+	case OpExtract:
+		resp.Extracted, err = extractMakingRoom(home, archive, req, now)
+	case OpInspect:
+		resp.Release, err = Inspect(home, req.Domain, req.ReleaseID)
+	case OpActivate:
+		var before Links
+		before, err = Activate(home, req.Domain, req.ReleaseID)
+		resp.Links = &before
+	case OpSetLinks:
+		if req.Links == nil {
+			return nil, errors.New("set-links needs the links")
+		}
+		err = SetLinks(home, req.Domain, *req.Links)
+	case OpList:
+		resp.Releases, err = List(home, req.Domain)
+	case OpPrune:
+		resp.Removed, err = Prune(home, req.Domain, KeepOthers)
+	case OpDeleteRelease:
+		err = DeleteRelease(home, req.Domain, req.ReleaseID)
+	case OpRemove:
+		err = Remove(home, req.Domain)
+	default:
+		return nil, fmt.Errorf("unknown site operation %q", req.Op)
+	}
+	var mistake *Error
+	if errors.As(err, &mistake) {
+		return &Response{Error: mistake}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	resp.Done = true
+	return resp, nil
+}
+
+// extractMakingRoom extracts, and while the account is out of space removes
+// the oldest kept version that is neither live nor previous and tries again
+// on the same archive. The versions it may remove are listed once, so it
+// ends; any other outcome is returned as it is.
+func extractMakingRoom(home *os.Root, archive *os.File, req Request, now time.Time) (*Extracted, error) {
+	var room []string
+	listed := false
+	for {
+		x, err := Extract(home, archive, req.Domain, req.ReleaseID, req.Limits, now)
+		var mistake *Error
+		if !errors.As(err, &mistake) || mistake.Code != CodeQuotaExceeded {
+			return x, err
+		}
+		if !listed {
+			listed = true
+			var listErr error
+			if room, listErr = removable(home, req.Domain); listErr != nil {
+				return nil, listErr
+			}
+		}
+		if len(room) == 0 {
+			return nil, err
+		}
+		if err := removeKept(home, req.Domain, room[0]); err != nil {
+			return nil, err
+		}
+		room = room[1:]
+	}
+}
+
 // CheckSite refuses names that are not a domain and a release id. They come
 // from the panel, not from the customer, so a bad one is a failure.
 func CheckSite(domain, releaseID string) error {
@@ -197,7 +293,7 @@ func siteFolders(releasesDir string) []string {
 }
 
 func pathConflict(name string) error {
-	return refuse(CodePathConflict, "%s in the home is a file or a link, not a folder; move it away and deploy again.", quote(name))
+	return refuse(CodePathConflict, "%s in the home is a file or a link, not a folder; move it away and try again.", quote(name))
 }
 
 // versionExists checks the folders on the way to the version and reports
@@ -219,29 +315,18 @@ func versionExists(home *os.Root, releasesDir, id string) (bool, error) {
 	return true, nil
 }
 
+// countVersion counts a version already in place, up to the entry limit.
 func countVersion(home *os.Root, dir string) (*Extracted, error) {
 	v, err := home.OpenRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("open %s: %w", dir, err)
 	}
 	defer v.Close() //nolint:errcheck // read-only
-	x := &Extracted{}
-	err = fs.WalkDir(v.FS(), ".", func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		x.Files++
-		x.Bytes += uint64(info.Size()) // #nosec G115 -- a file size is never negative
-		return nil
-	})
+	t, err := countTree(v)
 	if err != nil {
 		return nil, fmt.Errorf("count %s: %w", dir, err)
 	}
-	return x, nil
+	return &Extracted{Files: t.files, Bytes: t.bytes}, nil
 }
 
 // implicitDir marks a folder the archive holds only as part of other paths.

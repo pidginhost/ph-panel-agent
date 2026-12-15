@@ -31,19 +31,10 @@ const maxSiteResponseBytes = 4 << 20
 // worker could not open them by name. A customer mistake comes back in
 // Response.Error with a nil error; an error is a failure worth a retry.
 func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
-	// The worker cannot tell an archive on descriptor 3 from a file its
-	// runtime opened there, so the archive is required here.
-	if req.Op == sitefs.OpExtract {
-		if archive == nil {
-			return nil, errors.New("site operation extract needs the archive")
-		}
-		// The worker checks the names too; checking them here keeps a bad
-		// one from ever reaching a process that runs as the tenant.
-		if err := sitefs.CheckSite(req.Domain, req.ReleaseID); err != nil {
-			return nil, err
-		}
-	} else if !sitefs.ValidDomain(req.Domain) {
-		return nil, fmt.Errorf("site %q is not a domain name", req.Domain)
+	// The worker checks the names too; checking them here keeps a bad one
+	// from ever reaching a process that runs as the tenant.
+	if err := checkSiteRequest(req, archive); err != nil {
+		return nil, err
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -86,18 +77,60 @@ func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Reque
 	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
 		return nil, workerFailure("site "+req.Op, stderr, fmt.Errorf("decode its answer: %w", err))
 	}
-	if err := checkSiteResponse(req.Op, &resp); err != nil {
+	if err := checkSiteResponse(req, &resp); err != nil {
 		return nil, workerFailure("site "+req.Op, stderr, err)
 	}
 	return &resp, nil
 }
 
+// checkSiteRequest refuses names that are not a domain and release ids,
+// before any worker starts.
+func checkSiteRequest(req sitefs.Request, archive *os.File) error {
+	if !sitefs.ValidDomain(req.Domain) {
+		return fmt.Errorf("site %q is not a domain name", req.Domain)
+	}
+	var ids []string
+	switch req.Op {
+	case sitefs.OpExtract:
+		// The worker cannot tell an archive on descriptor 3 from a file
+		// its runtime opened there, so the archive is required here.
+		if archive == nil {
+			return errors.New("site operation extract needs the archive")
+		}
+		ids = []string{req.ReleaseID}
+	case sitefs.OpActivate, sitefs.OpDeleteRelease:
+		ids = []string{req.ReleaseID}
+	case sitefs.OpInspect:
+		// Without a release id it describes the live version.
+		if req.ReleaseID != "" {
+			ids = []string{req.ReleaseID}
+		}
+	case sitefs.OpSetLinks:
+		if req.Links == nil {
+			return errors.New("site operation set-links needs the links")
+		}
+		// An empty id removes that link.
+		for _, id := range []string{req.Links.Current, req.Links.Previous} {
+			if id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	for _, id := range ids {
+		if !sitefs.ValidReleaseID(id) {
+			return fmt.Errorf("release id %q is not a lower-case UUID", id)
+		}
+	}
+	return nil
+}
+
 // checkSiteResponse makes sure an answer holds either a mistake the panel
-// knows how to show or the result the operation promises.
-func checkSiteResponse(op string, resp *sitefs.Response) error {
+// knows how to show or the result the operation promises, with names the
+// agent can use.
+func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if mistake := resp.Error; mistake != nil {
 		switch {
-		case resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil:
+		case resp.Done || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil || resp.Removed != nil:
 			return errors.New("its answer holds both a mistake and a result")
 		case !mistake.Code.Known():
 			return fmt.Errorf("its answer has the unknown code %q", mistake.Code)
@@ -108,8 +141,72 @@ func checkSiteResponse(op string, resp *sitefs.Response) error {
 		}
 		return nil
 	}
-	if op == sitefs.OpExtract && resp.Extracted == nil {
-		return errors.New("its answer holds neither a mistake nor the extracted version")
+	if !resp.Done {
+		return errors.New("its answer holds neither a mistake nor a finished operation")
+	}
+	switch req.Op {
+	case sitefs.OpExtract:
+		if resp.Extracted == nil {
+			return errors.New("its answer has no extracted version")
+		}
+	case sitefs.OpInspect:
+		return checkInspected(req.ReleaseID, resp.Release)
+	case sitefs.OpActivate:
+		if resp.Links == nil {
+			return errors.New("its answer has no links")
+		}
+		for _, id := range []string{resp.Links.Current, resp.Links.Previous} {
+			if id != "" && !sitefs.ValidReleaseID(id) {
+				return fmt.Errorf("its answer has a link to %q", id)
+			}
+		}
+	case sitefs.OpList:
+		seen := make(map[string]bool, len(resp.Releases))
+		for i := range resp.Releases {
+			r := &resp.Releases[i]
+			if err := checkRelease(r); err != nil {
+				return err
+			}
+			if seen[r.ID] {
+				return fmt.Errorf("its answer lists version %q twice", r.ID)
+			}
+			seen[r.ID] = true
+		}
+	case sitefs.OpPrune:
+		for _, id := range resp.Removed {
+			if !sitefs.ValidReleaseID(id) {
+				return fmt.Errorf("its answer has removed %q", id)
+			}
+		}
+	}
+	return nil
+}
+
+// checkInspected checks the version an inspect answered: the one asked
+// for, or the live one, which may be none.
+func checkInspected(asked string, r *sitefs.Release) error {
+	switch {
+	case r == nil && asked != "":
+		return errors.New("its answer has no version")
+	case r == nil:
+		return nil
+	case asked != "" && r.ID != asked:
+		return fmt.Errorf("its answer describes version %q", r.ID)
+	case asked == "" && !r.Live:
+		return fmt.Errorf("its answer describes version %q, which is not live", r.ID)
+	}
+	return checkRelease(r)
+}
+
+func checkRelease(r *sitefs.Release) error {
+	switch {
+	case !sitefs.ValidReleaseID(r.ID):
+		return fmt.Errorf("its answer has the version %q", r.ID)
+	case r.Files < 0 || r.Files > sitefs.MaxEntries:
+		return fmt.Errorf("its answer has %d files in version %q", r.Files, r.ID)
+	case r.HTMLFiles < 0 || r.HTMLFiles > 2:
+		// The count stops at 2.
+		return fmt.Errorf("its answer has %d HTML files in version %q", r.HTMLFiles, r.ID)
 	}
 	return nil
 }
@@ -149,21 +246,14 @@ func runSite(in io.Reader, out io.Writer, baseDir string) error {
 	}
 	defer home.Close() //nolint:errcheck // nothing is written through the home handle itself
 
-	var resp sitefs.Response
-	switch req.Op {
-	case sitefs.OpExtract:
+	var archive *os.File
+	if req.Op == sitefs.OpExtract {
 		// Site always hands an archive for this operation.
-		archive := os.NewFile(siteArchiveFD, "archive")
+		archive = os.NewFile(siteArchiveFD, "archive")
 		defer archive.Close() //nolint:errcheck // read-only
-		resp.Extracted, err = sitefs.Extract(home, archive, req.Domain, req.ReleaseID, req.Limits, time.Now())
-	default:
-		return fmt.Errorf("unknown site operation %q", req.Op)
 	}
-	var mistake *sitefs.Error
-	switch {
-	case errors.As(err, &mistake):
-		resp.Error = mistake
-	case err != nil:
+	resp, err := sitefs.Run(home, req, archive, time.Now())
+	if err != nil {
 		return err
 	}
 	return json.NewEncoder(out).Encode(resp)

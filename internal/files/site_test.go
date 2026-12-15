@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/flate"
 	"context"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
@@ -282,30 +283,78 @@ func TestWorkerClientSiteChecksTheWorkersAnswer(t *testing.T) {
 	archive := siteZip(t, siteFile{name: "index.html", body: "home"})
 	reply := filepath.Join(base, "reply")
 	t.Setenv("PHPANEL_FILE_WORKER_REPLY_FILE", reply)
-	result := `{"extracted":{"files":1,"bytes":4}}`
+	other := "9a41aaaa-0000-4000-8000-000000000000"
+	release := func(id string, extra string) string {
+		return `{"id":"` + id + `","created_at":"2026-12-15T10:30:00Z","files":1,"bytes":4` + extra + `}`
+	}
+	extracted := `{"done":true,"extracted":{"files":1,"bytes":4}}`
+	inspect := sitefs.Request{Op: sitefs.OpInspect, Domain: siteTestDomain}
+	inspectOne := sitefs.Request{Op: sitefs.OpInspect, Domain: siteTestDomain, ReleaseID: siteTestRelease}
+	activate := sitefs.Request{Op: sitefs.OpActivate, Domain: siteTestDomain, ReleaseID: siteTestRelease}
+	list := sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain}
+	prune := sitefs.Request{Op: sitefs.OpPrune, Domain: siteTestDomain}
+	remove := sitefs.Request{Op: sitefs.OpRemove, Domain: siteTestDomain}
 	for _, tc := range []struct {
-		name, body string
+		name string
+		req  sitefs.Request
+		body string
 		// failure is part of the error; empty when the answer is accepted.
 		failure string
 	}{
-		{"result", result, ""},
-		{"customer mistake", `{"error":{"code":"config_invalid","message":"spa must be true or false.","line":2}}`, ""},
-		{"result with a long settings file", `{"extracted":{"files":1,"bytes":4}}` + strings.Repeat(" ", 1<<20), ""},
-		{"answer too long", result + strings.Repeat(" ", maxSiteResponseBytes), "more than 4 MiB"},
-		{"no result", `{}`, "neither"},
-		{"not JSON", `garbage`, "decode"},
-		{"mistake and result", `{"error":{"code":"bad_archive","message":"x"},"extracted":{"files":1}}`, "both"},
-		{"unknown code", `{"error":{"code":"made_up","message":"x"}}`, `"made_up"`},
-		{"negative line", `{"error":{"code":"config_invalid","message":"x","line":-1}}`, "line"},
-		{"empty message", `{"error":{"code":"bad_archive","message":""}}`, "message"},
+		{"result", extractRequest(), extracted, ""},
+		{"customer mistake", extractRequest(), `{"error":{"code":"config_invalid","message":"spa must be true or false.","line":2}}`, ""},
+		{"result with a long settings file", extractRequest(), extracted + strings.Repeat(" ", 1<<20), ""},
+		{"answer too long", extractRequest(), extracted + strings.Repeat(" ", maxSiteResponseBytes), "more than 4 MiB"},
+		{"no result", extractRequest(), `{}`, "neither"},
+		{"result but not done", extractRequest(), `{"extracted":{"files":1,"bytes":4}}`, "neither"},
+		{"done without the extracted version", extractRequest(), `{"done":true}`, "extracted"},
+		{"not JSON", extractRequest(), `garbage`, "decode"},
+		{"mistake and result", extractRequest(), `{"error":{"code":"bad_archive","message":"x"},"extracted":{"files":1}}`, "both"},
+		{"mistake and done", remove, `{"error":{"code":"bad_archive","message":"x"},"done":true}`, "both"},
+		{"unknown code", extractRequest(), `{"error":{"code":"made_up","message":"x"}}`, `"made_up"`},
+		{"negative line", extractRequest(), `{"error":{"code":"config_invalid","message":"x","line":-1}}`, "line"},
+		{"empty message", extractRequest(), `{"error":{"code":"bad_archive","message":""}}`, "message"},
+
+		{"no live version", inspect, `{"done":true}`, ""},
+		{"live version", inspect, `{"done":true,"release":` + release(siteTestRelease, `,"html_files":1,"live":true,"config":"c3BhID0gdHJ1ZQo="`) + `}`, ""},
+		{"inspect answer lost", inspect, `{}`, "neither"},
+		{"live version that is not live", inspect, `{"done":true,"release":` + release(siteTestRelease, "") + `}`, "not live"},
+		{"version asked for", inspectOne, `{"done":true,"release":` + release(siteTestRelease, "") + `}`, ""},
+		{"version not answered", inspectOne, `{"done":true}`, "no version"},
+		{"another version", inspectOne, `{"done":true,"release":` + release(other, "") + `}`, other},
+		{"version with a bad id", inspect, `{"done":true,"release":` + release("../../etc", `,"live":true`) + `}`, "../../etc"},
+		{"too many files", inspectOne, `{"done":true,"release":{"id":"` + siteTestRelease + `","files":50001}}`, "50001"},
+		{"html count past its bound", inspectOne, `{"done":true,"release":` + release(siteTestRelease, `,"html_files":3`) + `}`, "HTML"},
+
+		{"links before", activate, `{"done":true,"links":{"current":"` + other + `"}}`, ""},
+		{"first activation", activate, `{"done":true,"links":{}}`, ""},
+		{"activation without links", activate, `{"done":true}`, "links"},
+		{"link with a bad id", activate, `{"done":true,"links":{"previous":"releases"}}`, `"releases"`},
+
+		{"no versions", list, `{"done":true}`, ""},
+		{"versions", list, `{"done":true,"releases":[` + release(siteTestRelease, `,"live":true`) + `,` + release(other, "") + `]}`, ""},
+		{"list answer lost", list, `{}`, "neither"},
+		{"version twice", list, `{"done":true,"releases":[` + release(other, "") + `,` + release(other, "") + `]}`, "twice"},
+		{"listed version with a bad id", list, `{"done":true,"releases":[` + release("x", "") + `]}`, `"x"`},
+
+		{"nothing pruned", prune, `{"done":true}`, ""},
+		{"pruned", prune, `{"done":true,"removed":["` + other + `"]}`, ""},
+		{"pruned a bad id", prune, `{"done":true,"removed":["../x"]}`, `"../x"`},
+
+		{"removed", remove, `{"done":true}`, ""},
+		{"remove answer lost", remove, `{}`, "neither"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, os.WriteFile(reply, []byte(tc.body), 0o644))
-			resp, err := worker.Site(t.Context(), tenant, extractRequest(), archive)
+			var in *os.File
+			if tc.req.Op == sitefs.OpExtract {
+				in = archive
+			}
+			resp, err := worker.Site(t.Context(), tenant, tc.req, in)
 			if tc.failure == "" {
 				require.NoError(t, err)
 				require.NotNil(t, resp)
-				assert.True(t, resp.Error != nil || resp.Extracted != nil)
+				assert.True(t, resp.Error != nil || resp.Done)
 				return
 			}
 			require.Error(t, err)
@@ -325,12 +374,26 @@ func TestWorkerClientSiteChecksNamesBeforeStarting(t *testing.T) {
 	pidFile := filepath.Join(pids, "worker.pid")
 	t.Setenv("PHPANEL_FILE_WORKER_PIDFILE", pidFile)
 
-	for _, req := range []sitefs.Request{
-		{Op: sitefs.OpExtract, Domain: "../..", ReleaseID: siteTestRelease},
-		{Op: sitefs.OpExtract, Domain: "example.com.", ReleaseID: siteTestRelease},
+	bad := []sitefs.Request{
 		{Op: sitefs.OpExtract, Domain: siteTestDomain, ReleaseID: "../../x"},
 		{Op: sitefs.OpExtract, Domain: siteTestDomain, ReleaseID: strings.ToUpper(siteTestRelease)},
-	} {
+		{Op: sitefs.OpExtract, Domain: siteTestDomain},
+		{Op: sitefs.OpInspect, Domain: siteTestDomain, ReleaseID: "../../x"},
+		{Op: sitefs.OpActivate, Domain: siteTestDomain},
+		{Op: sitefs.OpActivate, Domain: siteTestDomain, ReleaseID: "../../x"},
+		{Op: sitefs.OpDeleteRelease, Domain: siteTestDomain},
+		{Op: sitefs.OpDeleteRelease, Domain: siteTestDomain, ReleaseID: "releases"},
+		{Op: sitefs.OpSetLinks, Domain: siteTestDomain},
+		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{Current: "../../x"}},
+		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{Previous: strings.ToUpper(siteTestRelease)}},
+	}
+	for _, op := range []string{sitefs.OpExtract, sitefs.OpInspect, sitefs.OpActivate, sitefs.OpSetLinks,
+		sitefs.OpList, sitefs.OpPrune, sitefs.OpDeleteRelease, sitefs.OpRemove} {
+		for _, domain := range []string{"../..", "example.com.", "", "sites/example.com"} {
+			bad = append(bad, sitefs.Request{Op: op, Domain: domain, ReleaseID: siteTestRelease, Links: &sitefs.Links{}})
+		}
+	}
+	for _, req := range bad {
 		_, err := worker.Site(t.Context(), tenant, req, archive)
 		require.Error(t, err, "%+v", req)
 		assert.NoFileExists(t, pidFile, "no worker starts for %+v", req)
@@ -338,6 +401,77 @@ func TestWorkerClientSiteChecksNamesBeforeStarting(t *testing.T) {
 	_, err := worker.Site(t.Context(), tenant, extractRequest(), archive)
 	require.NoError(t, err)
 	assert.FileExists(t, pidFile, "a good request starts the worker")
+}
+
+// Versions are switched, listed, pruned and removed by the real worker, as
+// the tenant: the links it makes belong to the tenant, as nginx requires.
+func TestWorkerClientSiteVersions(t *testing.T) {
+	worker, base := siteWorker(t)
+	tenant := siteTenant(t, base, "home")
+	other := "9a41aaaa-0000-4000-8000-000000000000"
+	site := func(req sitefs.Request) *sitefs.Response {
+		t.Helper()
+		req.Domain = siteTestDomain
+		var archive *os.File
+		if req.Op == sitefs.OpExtract {
+			archive = siteZip(t, siteFile{name: "index.html", body: req.ReleaseID}, siteFile{name: "pidgin.toml", body: "spa = true\n"})
+		}
+		resp, err := worker.Site(t.Context(), tenant, req, archive)
+		require.NoError(t, err, req.Op)
+		return resp
+	}
+	link := func(name string) string {
+		target, err := os.Readlink(filepath.Join(tenant.HomeDir, "sites", siteTestDomain, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			return ""
+		}
+		require.NoError(t, err)
+		return target
+	}
+
+	assert.Nil(t, site(sitefs.Request{Op: sitefs.OpInspect}).Release, "no live version yet")
+	for _, id := range []string{siteTestRelease, other} {
+		require.Nil(t, site(sitefs.Request{Op: sitefs.OpExtract, ReleaseID: id}).Error)
+	}
+	assert.Equal(t, &sitefs.Links{}, site(sitefs.Request{Op: sitefs.OpActivate, ReleaseID: siteTestRelease}).Links)
+	before := site(sitefs.Request{Op: sitefs.OpActivate, ReleaseID: other}).Links
+	assert.Equal(t, &sitefs.Links{Current: siteTestRelease}, before)
+	for _, name := range []string{"current", "previous"} {
+		info, err := os.Lstat(filepath.Join(tenant.HomeDir, "sites", siteTestDomain, name))
+		require.NoError(t, err)
+		st, ok := info.Sys().(*syscall.Stat_t)
+		require.True(t, ok)
+		assert.Equal(t, tenant.UID, int(st.Uid), "%s belongs to the tenant", name)
+	}
+	body, err := os.ReadFile(filepath.Join(tenant.HomeDir, "sites", siteTestDomain, "current", "index.html"))
+	require.NoError(t, err)
+	assert.Equal(t, other, string(body))
+
+	live := site(sitefs.Request{Op: sitefs.OpInspect}).Release
+	require.NotNil(t, live)
+	assert.Equal(t, other, live.ID)
+	assert.Equal(t, "spa = true\n", string(live.Config))
+	assert.Equal(t, 1, live.HTMLFiles)
+	list := site(sitefs.Request{Op: sitefs.OpList}).Releases
+	require.Len(t, list, 2)
+	assert.True(t, list[0].Live || list[1].Live)
+
+	resp := site(sitefs.Request{Op: sitefs.OpDeleteRelease, ReleaseID: other})
+	require.NotNil(t, resp.Error)
+	assert.Equal(t, sitefs.CodeReleaseLive, resp.Error.Code)
+	resp = site(sitefs.Request{Op: sitefs.OpActivate, ReleaseID: "00000000-0000-4000-8000-000000000000"})
+	require.NotNil(t, resp.Error)
+	assert.Equal(t, sitefs.CodeReleaseMissing, resp.Error.Code)
+
+	// The undo of the last activation.
+	assert.True(t, site(sitefs.Request{Op: sitefs.OpSetLinks, Links: before}).Done)
+	assert.Equal(t, "releases/"+siteTestRelease, link("current"))
+	assert.Empty(t, link("previous"))
+
+	assert.Empty(t, site(sitefs.Request{Op: sitefs.OpPrune}).Removed)
+	assert.True(t, site(sitefs.Request{Op: sitefs.OpDeleteRelease, ReleaseID: other}).Done)
+	assert.True(t, site(sitefs.Request{Op: sitefs.OpRemove}).Done)
+	assert.Empty(t, dirNames(t, filepath.Join(tenant.HomeDir, "sites")))
 }
 
 // A child the tenant's worker leaves behind can keep the worker's stdout and
