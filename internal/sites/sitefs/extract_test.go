@@ -587,6 +587,47 @@ func TestExtractWithoutSpaceIsRepeatable(t *testing.T) {
 	}
 }
 
+// A deploy that does not fit must not fill the disk first: every account
+// of the node writes to it.
+func TestRunExtractOnAFullNode(t *testing.T) {
+	const kept = "0b9e2f64-1d3c-4f5a-8b7c-6d5e4f3a2b1c"
+	for _, f := range formats {
+		t.Run(f.name, func(t *testing.T) {
+			// Three files of one block each, two of them with their folder.
+			archive := archiveFile(t, f.build(t, file("pidgin.toml", "spa = true\n"), file("index.html", "home"), file("a/b.html", "b"), file(".env", strings.Repeat("x", 1<<20))))
+			home := t.TempDir()
+			_, err := extractInto(t, home, archiveFile(t, f.build(t, file("index.html", "old"))), Limits{})
+			require.NoError(t, err)
+			require.NoError(t, os.Rename(filepath.Join(releasesDir(home), testRelease), filepath.Join(releasesDir(home), kept)))
+			root, err := os.OpenRoot(home)
+			require.NoError(t, err)
+			defer root.Close() //nolint:errcheck // read-only
+			copied := false
+			copyBody = func(dst io.Writer, src io.Reader) (int64, error) {
+				copied = true
+				return io.Copy(dst, src)
+			}
+			t.Cleanup(func() { copyBody = io.Copy })
+			run := func(spare uint64) *Response {
+				resp, err := Run(root, Request{Op: OpExtract, Domain: testDomain, ReleaseID: testRelease, Spare: &spare}, archive, deployTime)
+				require.NoError(t, err)
+				return resp
+			}
+
+			const need = 4 * 4096
+			for _, spare := range []uint64{0, 1, need - 1} {
+				assert.Equal(t, &Response{NodeFull: true}, run(spare), spare)
+			}
+			assert.False(t, copied, "nothing is written")
+			assert.Equal(t, []string{kept}, entries(t, releasesDir(home)), "nor removed")
+
+			assert.True(t, run(need).Done)
+			assert.Equal(t, "home", tree(t, filepath.Join(releasesDir(home), testRelease))["index.html"])
+			assert.True(t, run(0).Done, "a version that is there needs no room")
+		})
+	}
+}
+
 func TestExtractExistingVersion(t *testing.T) {
 	home := t.TempDir()
 	first, err := extractInto(t, home, archiveFile(t, zipOf(t, file("index.html", "home"), file("a/b.html", "bb"), file(".env", "x"))), Limits{})

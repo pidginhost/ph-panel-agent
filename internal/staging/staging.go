@@ -164,7 +164,7 @@ func (s *Slot) Status() (Status, error) {
 		return Status{}, fmt.Errorf("stat archive: %w", err)
 	}
 
-	spare, err := spareBytes(s.Dir)
+	spare, err := SpareBytes(s.Dir)
 	if err != nil {
 		return Status{}, err
 	}
@@ -201,12 +201,12 @@ func spare(free uint64) uint64 {
 	return free - stagingHeadroomBytes
 }
 
-// spareBytes reports the same number Status reports. It is net of the reserve
+// SpareBytes reports the same number Status reports. It is net of the reserve
 // rather than raw Bavail because the panel sizes its fit decision on that
 // number: reporting free space the transfer checks will then refuse is how an
 // archive passes the validating phase and fails at the transfer, a reserve's
 // worth of bytes later.
-func spareBytes(dir string) (uint64, error) {
+func SpareBytes(dir string) (uint64, error) {
 	free, err := freeBytes(dir)
 	if err != nil {
 		return 0, status.Errorf(codes.Internal, "%v", err)
@@ -214,7 +214,7 @@ func spareBytes(dir string) (uint64, error) {
 	return spare(free), nil
 }
 
-// availableBytes is spareBytes for a caller that cannot proceed with nothing:
+// availableBytes is SpareBytes for a caller that cannot proceed with nothing:
 // a filesystem already at or below the reserve is refused rather than reported
 // as zero room.
 func availableBytes(dir string) (uint64, error) {
@@ -503,7 +503,7 @@ func (s *Staging) RootStatus() (Status, error) {
 	if err := s.ensureRoot(); err != nil {
 		return Status{}, err
 	}
-	spare, err := spareBytes(s.root)
+	spare, err := SpareBytes(s.root)
 	if err != nil {
 		return Status{}, err
 	}

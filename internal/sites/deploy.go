@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -172,6 +173,11 @@ func (s *Service) unpack(ctx context.Context, home *files.TenantInfo, t *target,
 		return nil, fmt.Errorf("open the upload: %w", err)
 	}
 	defer archive.Close() //nolint:errcheck // read-only
+	done, err := s.extractionTurn(ctx, t.tenantID)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	// The worker gets this very descriptor, so it reads what was checked.
 	hash := sha256.New()
 	if _, err := io.Copy(hash, &contextReader{ctx, archive}); err != nil {
@@ -180,13 +186,26 @@ func (s *Service) unpack(ctx context.Context, home *files.TenantInfo, t *target,
 	if !bytes.Equal(hash.Sum(nil), req.GetSha256()) {
 		return nil, &sitefs.Error{Code: sitefs.CodeChecksumMismatch, Message: "The uploaded archive is not the one that was announced: its SHA-256 differs. Upload it again."}
 	}
-	resp, err := s.run(ctx, home, sitefs.Request{
-		Op: sitefs.OpExtract, Domain: t.site, ReleaseID: req.GetReleaseId(),
+	// Of the folder of the homes: below a home the disk may report the
+	// account's share.
+	spare, err := s.spare(filepath.Dir(home.HomeDir))
+	if err != nil {
+		return nil, fmt.Errorf("look for room on the disk: %w", err)
+	}
+	// The tenant can stop its own worker, and others wait for the place.
+	runCtx, cancel := context.WithTimeout(ctx, s.extractLimit)
+	defer cancel()
+	resp, err := s.run(runCtx, home, sitefs.Request{
+		Op: sitefs.OpExtract, Domain: t.site, ReleaseID: req.GetReleaseId(), Spare: &spare,
 		Limits: sitefs.Limits{
 			ExtractedBytes: lowered(req.GetMaxExtractedBytes(), sitefs.MaxExtractedBytes),
 			Entries:        int(lowered(uint64(req.GetMaxEntries()), sitefs.MaxEntries)), // #nosec G115 -- at most MaxEntries
 		},
 	}, archive)
+	if err != nil && runCtx.Err() != nil && ctx.Err() == nil {
+		s.log.Warn("static sites: an extraction ran out of time", "tenant", t.tenantID, "site", t.site, "release", req.GetReleaseId(), "error", err)
+		return nil, status.Error(codes.Unavailable, "unpacking the archive took too long; call again to start over")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -194,6 +213,30 @@ func (s *Service) unpack(ctx context.Context, home *files.TenantInfo, t *target,
 		return nil, errors.New("the extraction did not say what it wrote")
 	}
 	return resp.Extracted, nil
+}
+
+// extractionTurn waits until the node has a place for one more extraction
+// and none of the account runs. done gives the place back.
+func (s *Service) extractionTurn(ctx context.Context, tenantID string) (done func(), err error) {
+	waitCtx, cancel := context.WithTimeout(ctx, s.extractWait)
+	defer cancel()
+	unlock, err := s.unpacking.Lock(waitCtx, tenantID)
+	if err == nil {
+		select {
+		case s.extractions <- struct{}{}:
+			return func() {
+				<-s.extractions
+				unlock()
+			}, nil
+		case <-waitCtx.Done():
+			unlock()
+			err = waitCtx.Err()
+		}
+	}
+	if ctx.Err() == nil {
+		return nil, status.Error(codes.Unavailable, "the node is busy unpacking other archives; call again later")
+	}
+	return nil, err
 }
 
 // lowered returns the asked limit, or the bound when it is higher or not

@@ -311,6 +311,13 @@ against the whole upload. `max_extracted_bytes` and `max_entries` can only lower
 the node's limits of 2 GiB and 50,000 entries. Make the deploys of one site one
 after the other.
 
+A node unpacks two to four archives at a time, depending on its processors, and
+one per account. Other deploys wait for their turn for up to two minutes, as far
+as their deadline allows, and then answer `UNAVAILABLE`. So does one whose
+archive took more than 15 minutes to unpack. Before it writes anything, the node
+checks that the version fits on the disk of the homes with 1 GiB kept free. If
+not, the answer is `RESOURCE_EXHAUSTED`, as for a full disk.
+
 **Archive limits.** A path may have 1,024 bytes and 64 names, folders included.
 Every folder counts as an entry, also one the archive names only as part of other
 paths. The targets of all links together may take 4 MiB.
@@ -374,8 +381,8 @@ gRPC errors:
 | `FAILED_PRECONDITION` from `UploadArchive` for an expired slot | The slot is over | No; start a new upload |
 | `ABORTED` | A later activation of the same site took its place; this release did not go live. A safeguard: the calls for one site run one after the other, so it is not expected | No |
 | `RESOURCE_EXHAUSTED` from `UploadArchive` | The node has no room for the upload | Later, or with the real `max_bytes` |
-| `RESOURCE_EXHAUSTED` from other calls | The node's disk is full, whatever the account's quota. The live release stays, and the upload is kept for its two hours | Later |
-| `UNAVAILABLE` | Another call is at work on the site, a removal needs more time, the account has to wait after a [switch that hung](provisioners.md#static-sites), nginx was not reloaded since the agent started, or the connection was cut | Yes; for a cut upload see **Upload** above |
+| `RESOURCE_EXHAUSTED` from other calls | The node's disk is full, or the version does not fit with the reserve kept free, whatever the account's quota. The live release stays, and the upload is kept for its two hours | Later |
+| `UNAVAILABLE` | Another call is at work on the site, the node is busy unpacking other archives, unpacking took too long, a removal needs more time, the account has to wait after a [switch that hung](provisioners.md#static-sites), nginx was not reloaded since the agent started, or the connection was cut | Yes; for a cut upload see **Upload** above |
 | `INTERNAL` | A failure on the node; the agent's log has the reason | Yes |
 | `CANCELLED`, `DEADLINE_EXCEEDED` | The caller gave up | Yes |
 

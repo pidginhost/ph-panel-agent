@@ -240,11 +240,15 @@ func (h homes) Resolve(tenantID string) (*files.TenantInfo, error) {
 	}
 	for _, t := range ds.GetTenants() {
 		if t.GetId() == tenantID {
-			id := h.ids[t.GetUsername()]
-			return &files.TenantInfo{HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: id, GID: id}, nil
+			return h.Info(t)
 		}
 	}
 	return nil, errors.New("no such account")
+}
+
+func (h homes) Info(t *agentv1.Tenant) (*files.TenantInfo, error) {
+	id := h.ids[t.GetUsername()]
+	return &files.TenantInfo{HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: id, GID: id}, nil
 }
 
 // node is an agent with two accounts, reached over gRPC.
@@ -255,6 +259,7 @@ type node struct {
 	worker *fakeWorker
 	web    *fakeWeb
 	nginx  WebServer // used in place of web when set
+	logs   slog.Handler
 	// process is used in place of worker when set, and ids are the system
 	// users of the accounts, each with a group of the same number.
 	process Worker
@@ -280,6 +285,7 @@ func newNode(t *testing.T) *node {
 		t:      t,
 		root:   t.TempDir(),
 		worker: &fakeWorker{},
+		logs:   slog.DiscardHandler,
 		ids:    map[string]int{"alice": 1001, "bob": 1002},
 		web:    &fakeWeb{modes: map[string]siteconfig.Mode{}, status: map[string]nginx.StaticStatus{}},
 	}
@@ -325,8 +331,10 @@ func (n *node) start() {
 				onPass(tenantID)
 			}
 		},
-		Logger: slog.New(slog.DiscardHandler),
+		Logger: slog.New(n.logs),
 	})
+	// The disk of a test machine is not the test's subject.
+	n.svc.spare = func(string) (uint64, error) { return 1 << 40, nil }
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
 	agentv1.RegisterSiteServiceServer(srv, n.svc)

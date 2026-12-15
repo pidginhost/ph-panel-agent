@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -631,7 +632,7 @@ func TestUploadLimits(t *testing.T) {
 
 func TestDeploysOfOneSiteTakeTurns(t *testing.T) {
 	n := newNode(t)
-	n.change(alice, func(a *agentv1.Tenant) { a.Domains = append(a.Domains, domain("third.example")) })
+	n.svc.extractions = make(chan struct{}, 2)
 	var running, most atomic.Int32
 	entered := make(chan string, 8)
 	release := make(chan struct{})
@@ -661,13 +662,16 @@ func TestDeploysOfOneSiteTakeTurns(t *testing.T) {
 		}()
 	}
 	first, second := n.request(releaseOne, page(t, "one")), n.request(releaseTwo, page(t, "two"))
-	other := n.request(releaseThree, page(t, "three"))
-	other.Domain = "second.example"
+	// Of another account: one account unpacks one archive at a time.
+	third := page(t, "three")
+	up, err := n.send(bob, "", 0, 0, third)
+	require.NoError(t, err)
+	other := &agentv1.DeploySiteRequest{TenantId: bob, Domain: "bob.example", ReleaseId: releaseThree, StagingId: up.GetStagingId(), Sha256: sum(third)}
 	run(first)
 	require.Equal(t, "example.com", <-entered)
 	run(second)
 	run(other)
-	require.Equal(t, "second.example", <-entered, "another site does not wait")
+	require.Equal(t, "bob.example", <-entered, "another account's site does not wait")
 	select {
 	case d := <-entered:
 		t.Fatalf("a second deploy of %s started", d)
@@ -752,6 +756,137 @@ func TestDeployOnAFullNode(t *testing.T) {
 			assertLinks(t, n, releaseOne, releaseTwo)
 		})
 	}
+}
+
+// The room is checked before anything is written, with the reserve uploads
+// keep free, and on the folder of the homes: a home may report the account's
+// share.
+func TestDeployWithoutRoomOnTheNode(t *testing.T) {
+	n := newNode(t)
+	n.deploy(releaseTwo, page(t, "two"))
+	var asked []string
+	spare := uint64(1)
+	n.svc.spare = func(dir string) (uint64, error) {
+		asked = append(asked, dir)
+		return spare, nil
+	}
+	n.worker.set(nil, nil)
+	req := n.request(releaseOne, page(t, "one"))
+	_, err := n.client.Deploy(ctxOf(t), req)
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	assert.Equal(t, []string{filepath.Join(n.root, "home")}, asked)
+	assert.Equal(t, "two", n.live())
+	assert.False(t, n.kept(releaseOne))
+	assert.True(t, n.slotFound(alice, req.GetStagingId()), "the upload stays")
+
+	spare = 1 << 30
+	got, err := n.client.Deploy(ctxOf(t), req)
+	require.NoError(t, err)
+	assert.True(t, got.GetRelease().GetLive())
+}
+
+// holdExtractions makes every extraction wait for release, and reports each
+// that starts by its site.
+func holdExtractions(n *node) (started chan string, release func()) {
+	started = make(chan string, 64)
+	gate := make(chan struct{})
+	n.worker.set(func(ctx context.Context, r sitefs.Request) error {
+		if r.Op != sitefs.OpExtract {
+			return nil
+		}
+		started <- r.Domain
+		select {
+		case <-gate:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}, nil)
+	return started, sync.OnceFunc(func() { close(gate) })
+}
+
+// Each extraction reads a whole archive and writes up to 2 GiB, so a node
+// runs a few at a time, and one account one.
+func TestExtractionsTakeTurns(t *testing.T) {
+	n := newNode(t)
+	n.save(
+		&agentv1.Tenant{Id: alice, Username: "alice", Status: "active", Domains: []*agentv1.Domain{domain("example.com"), domain("second.example")}},
+		&agentv1.Tenant{Id: bob, Username: "bob", Status: "active", Domains: []*agentv1.Domain{domain("bob.example")}},
+		&agentv1.Tenant{Id: "tenant-carol", Username: "carol", Status: "active", Domains: []*agentv1.Domain{domain("carol.example")}},
+	)
+	require.NoError(t, os.MkdirAll(n.home("carol"), 0o755))
+	n.svc.extractions = make(chan struct{}, 2)
+	started, release := holdExtractions(n)
+	defer release()
+	archive := page(t, "x")
+	type call struct {
+		tenantID, domain string
+		req              *agentv1.DeploySiteRequest
+		done             chan error
+	}
+	deploy := func(ctx context.Context, tenantID, domain string) *call {
+		up, err := n.send(tenantID, "", 0, 0, archive)
+		require.NoError(t, err)
+		c := &call{tenantID, domain, &agentv1.DeploySiteRequest{TenantId: tenantID, Domain: domain, ReleaseId: releaseOne, StagingId: up.GetStagingId(), Sha256: sum(archive)}, make(chan error, 1)}
+		go func() {
+			_, err := n.client.Deploy(ctx, c.req)
+			c.done <- err
+		}()
+		return c
+	}
+	quiet := func() {
+		t.Helper()
+		select {
+		case site := <-started:
+			t.Fatalf("%s started", site)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	first := deploy(ctxOf(t), alice, "example.com")
+	assert.Equal(t, "example.com", <-started)
+	second := deploy(ctxOf(t), alice, "second.example")
+	quiet()
+	third := deploy(ctxOf(t), bob, "bob.example")
+	assert.Equal(t, "bob.example", <-started, "another account does not wait for alice")
+
+	// One that gives up while it waits leaves its upload, and no place taken.
+	ctx, cancel := context.WithTimeout(ctxOf(t), 200*time.Millisecond)
+	defer cancel()
+	fourth := deploy(ctx, "tenant-carol", "carol.example")
+	require.Equal(t, codes.DeadlineExceeded, status.Code(<-fourth.done))
+	quiet()
+	require.Eventually(t, func() bool { return n.slotFound(fourth.tenantID, fourth.req.GetStagingId()) }, 10*time.Second, 5*time.Millisecond)
+
+	// A wait has an end of its own as well, and an answer worth a repeat.
+	n.svc.extractWait = 50 * time.Millisecond
+	fifth := deploy(ctxOf(t), "tenant-carol", "carol.example")
+	err := <-fifth.done
+	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+
+	release()
+	for _, c := range []*call{first, second, third} {
+		require.NoError(t, <-c.done, c.domain)
+	}
+	_, err = n.client.Deploy(ctxOf(t), fifth.req)
+	require.NoError(t, err)
+	assert.Empty(t, n.svc.extractions)
+}
+
+// A tenant can stop its own worker, which must not keep a place for ever.
+func TestExtractionIsBounded(t *testing.T) {
+	n := newNode(t)
+	n.svc.extractLimit = 50 * time.Millisecond
+	_, release := holdExtractions(n)
+	defer release()
+	req := n.request(releaseOne, page(t, "one"))
+	_, err := n.client.Deploy(ctxOf(t), req)
+	require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+	assert.Empty(t, n.svc.extractions)
+	n.worker.set(nil, nil)
+	n.svc.extractLimit = time.Minute
+	_, err = n.client.Deploy(ctxOf(t), req)
+	require.NoError(t, err)
 }
 
 func TestCallerThatGivesUp(t *testing.T) {

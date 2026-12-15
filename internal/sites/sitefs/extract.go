@@ -54,6 +54,11 @@ type Request struct {
 	ReleaseID string `json:"release_id,omitempty"`
 	Limits    Limits `json:"limits"`
 	Links     *Links `json:"links,omitempty"`
+	// Spare is how many bytes an extraction may add to the disk of the
+	// homes before the node counts as full, nil for no bound. The agent
+	// sets it: what the disk reports below a home may be the account's
+	// share.
+	Spare *uint64 `json:"spare,omitempty"`
 }
 
 // Response is the worker's answer. A customer mistake is in Error; a
@@ -144,6 +149,12 @@ var copyBody = io.Copy
 // Customer mistakes are *Error; anything else is a failure worth a retry.
 // The archive is rewound here, so the same descriptor can be tried again.
 func Extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limits, now time.Time) (*Extracted, error) {
+	return extract(home, archive, domain, releaseID, lim, nil, now)
+}
+
+// extract is Extract that writes nothing when the version needs more than
+// spare bytes, and fails as on a full disk.
+func extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
 	if home == nil || archive == nil {
 		return nil, errors.New("extract needs a home and an archive")
 	}
@@ -166,6 +177,9 @@ func Extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 	p, err := newPlan(src, members, lim)
 	if err != nil {
 		return nil, err
+	}
+	if need := p.diskBytes(); spare != nil && need > *spare {
+		return nil, fmt.Errorf("the version needs %d bytes of disk and %d are to spare: %w", need, *spare, syscall.ENOSPC)
 	}
 	return p.write(home, releasesDir, releaseID, now)
 }
@@ -235,7 +249,7 @@ func extractMakingRoom(home *os.Root, archive *os.File, req Request, now time.Ti
 	var room []string
 	listed := false
 	for {
-		x, err := Extract(home, archive, req.Domain, req.ReleaseID, req.Limits, now)
+		x, err := extract(home, archive, req.Domain, req.ReleaseID, req.Limits, req.Spare, now)
 		var mistake *Error
 		if !errors.As(err, &mistake) || mistake.Code != CodeQuotaExceeded {
 			return x, err
@@ -373,6 +387,21 @@ type plan struct {
 	settings []byte
 	skipped  int
 	notices  []string
+}
+
+// diskBlock is the unit most file systems store files in.
+const diskBlock = 4 << 10
+
+// diskBytes is about what the version takes on disk: whole blocks for each
+// file, folder and link. newPlan bounds the sizes, so the sum does not wrap.
+func (p *plan) diskBytes() uint64 {
+	blocks := uint64(len(p.dirs) + len(p.links))
+	for i, m := range p.members {
+		if p.rel[i] != "" && m.kind == kindFile {
+			blocks += (m.size + diskBlock - 1) / diskBlock
+		}
+	}
+	return (blocks + (uint64(len(p.settings))+diskBlock-1)/diskBlock) * diskBlock
 }
 
 func newPlan(src source, members []member, lim Limits) (*plan, error) {

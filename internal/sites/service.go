@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -49,7 +50,18 @@ const (
 	// does before it leaves the site to the next hour.
 	accountSiteWait = 5 * time.Second
 	idleSiteWait    = 100 * time.Millisecond
+	// extractWait is how long a deploy waits for its turn to unpack, and
+	// extractTimeout how long it may take then. 2 GiB in 50,000 files takes
+	// a slow disk minutes.
+	extractWait    = 2 * time.Minute
+	extractTimeout = 15 * time.Minute
 )
+
+// extractionPlaces is how many archives a node with cpus processors unpacks
+// at the same time. Each keeps one busy and the disk too, and takes up to
+// some 200 MB of memory outside the account's limits, so half the processors
+// and at most four. Two at least: one account must not hold up the others.
+func extractionPlaces(cpus int) int { return min(max(cpus/2, 2), 4) }
 
 // Worker runs one operation in a tenant's home, as the tenant.
 type Worker interface {
@@ -104,6 +116,17 @@ type Service struct {
 	linkWait time.Duration
 	// removeLimit bounds the worker of one removal.
 	removeLimit time.Duration
+	// extractions has a place for each archive unpacked at the same time,
+	// unpacking a lock per account: a customer takes one place at most.
+	// extractWait is how long a deploy waits for them, and extractLimit
+	// bounds the worker of one extraction.
+	extractions  chan struct{}
+	unpacking    state.TenantLocks
+	extractWait  time.Duration
+	extractLimit time.Duration
+	// spare reports how many bytes the disk of a folder can take with the
+	// node's reserve kept free.
+	spare func(dir string) (uint64, error)
 }
 
 // NewService returns a service that still needs Run for its background work.
@@ -120,7 +143,11 @@ func NewService(d Deps) *Service {
 		checks:   make(chan modeCheck, 64),
 		linkWait: accountSiteWait,
 
-		removeLimit: removeTimeout,
+		removeLimit:  removeTimeout,
+		extractions:  make(chan struct{}, extractionPlaces(runtime.NumCPU())),
+		extractWait:  extractWait,
+		extractLimit: extractTimeout,
+		spare:        staging.SpareBytes,
 	}
 }
 
