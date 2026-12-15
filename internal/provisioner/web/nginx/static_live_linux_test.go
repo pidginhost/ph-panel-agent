@@ -385,13 +385,20 @@ type rawHTTPClient struct {
 	reader  *bufio.Reader
 }
 
-func (c *rawHTTPClient) get(t *testing.T, host, target string) (*http.Response, string) {
+// rawResponse is what a response says apart from its body, which is read and
+// closed by then.
+type rawResponse struct {
+	StatusCode int
+	Header     http.Header
+}
+
+func (c *rawHTTPClient) get(t *testing.T, host, target string) (rawResponse, string) {
 	t.Helper()
 	return c.getWith(t, host, target, "")
 }
 
 // getWith sends extra, header lines each ending in CRLF, with the request.
-func (c *rawHTTPClient) getWith(t *testing.T, host, target, extra string) (*http.Response, string) {
+func (c *rawHTTPClient) getWith(t *testing.T, host, target, extra string) (rawResponse, string) {
 	t.Helper()
 	if c.conn == nil {
 		conn, err := net.DialTimeout("tcp", c.address, 2*time.Second)
@@ -409,12 +416,12 @@ func (c *rawHTTPClient) getWith(t *testing.T, host, target, extra string) (*http
 	if resp.Close {
 		c.close()
 	}
-	return resp, string(body)
+	return rawResponse{StatusCode: resp.StatusCode, Header: resp.Header}, string(body)
 }
 
 func (c *rawHTTPClient) close() {
 	if c.conn != nil {
-		c.conn.Close()
+		_ = c.conn.Close()
 		c.conn = nil
 	}
 }
