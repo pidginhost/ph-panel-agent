@@ -227,6 +227,7 @@ func (w *fakeWeb) on(before func(context.Context, nginx.StaticActivation) error,
 type homes struct {
 	store *state.Store
 	base  string
+	uid   int // and the group
 }
 
 func (h homes) Resolve(tenantID string) (*files.TenantInfo, error) {
@@ -236,7 +237,7 @@ func (h homes) Resolve(tenantID string) (*files.TenantInfo, error) {
 	}
 	for _, t := range ds.GetTenants() {
 		if t.GetId() == tenantID {
-			return &files.TenantInfo{HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: 1001, GID: 1001}, nil
+			return &files.TenantInfo{HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: h.uid, GID: h.uid}, nil
 		}
 	}
 	return nil, errors.New("no such account")
@@ -250,9 +251,13 @@ type node struct {
 	worker *fakeWorker
 	web    *fakeWeb
 	nginx  WebServer // used in place of web when set
-	svc    *Service
-	client agentv1.SiteServiceClient
-	stop   func()
+	// process is used in place of worker when set, and uid is the system
+	// user of both accounts.
+	process Worker
+	uid     int
+	svc     *Service
+	client  agentv1.SiteServiceClient
+	stop    func()
 
 	mu     sync.Mutex
 	passes []string
@@ -271,6 +276,7 @@ func newNode(t *testing.T) *node {
 		t:      t,
 		root:   t.TempDir(),
 		worker: &fakeWorker{},
+		uid:    1001,
 		web:    &fakeWeb{modes: map[string]siteconfig.Mode{}, status: map[string]nginx.StaticStatus{}},
 	}
 	store, err := state.Open(filepath.Join(n.root, "state.db"))
@@ -296,10 +302,14 @@ func (n *node) start() {
 	if n.nginx != nil {
 		web = n.nginx
 	}
+	var worker Worker = n.worker
+	if n.process != nil {
+		worker = n.process
+	}
 	n.svc = NewService(Deps{
 		Store:       n.store,
-		Tenants:     homes{store: n.store, base: filepath.Join(n.root, "home")},
-		Worker:      n.worker,
+		Tenants:     homes{store: n.store, base: filepath.Join(n.root, "home"), uid: n.uid},
+		Worker:      worker,
 		Web:         web,
 		StagingRoot: filepath.Join(n.root, "staging"),
 		Reapply: func(tenantID string) {

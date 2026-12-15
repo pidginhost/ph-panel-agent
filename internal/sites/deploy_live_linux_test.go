@@ -1,0 +1,572 @@
+package sites
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
+)
+
+// TestMain runs the file worker when the live tests start this binary as
+// one, with the arguments and the descriptor the agent gives its own.
+func TestMain(m *testing.M) {
+	if os.Getenv("PHPANEL_FILE_WORKER_TEST") != "1" {
+		os.Exit(m.Run())
+	}
+	flags := flag.NewFlagSet("file-worker-test", flag.ExitOnError)
+	op := flags.String("file-op", "", "")
+	base := flags.String("file-base-dir", "", "")
+	if err := flags.Parse(os.Args[1:]); err != nil {
+		os.Exit(2)
+	}
+	if err := files.RunWorker(os.Stdin, os.Stdout, *op, *base, "", "", "", 0, "", "", 0, 0, false); err != nil {
+		_, _ = io.WriteString(os.Stderr, err.Error()+"\n")
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+// liveTenantID is the system user and group of the accounts in the live
+// tests: nobody and nogroup on Debian. nginx runs as www-data in that group,
+// as on a node, where it is in the group of every account.
+const liveTenantID = 65534
+
+// liveNode is a node with nothing faked between a call of SiteService and a
+// visitor: the worker is a process that runs as the account, and nginx a
+// real master with its workers.
+type liveNode struct {
+	*node
+	p       *nginx.Provisioner
+	log     string // what nginx wrote
+	reloads atomic.Int32
+}
+
+func newLiveNode(t *testing.T) *liveNode {
+	t.Helper()
+	nginxBin := os.Getenv("PHPANEL_TEST_NGINX")
+	if nginxBin == "" {
+		t.Skip("set PHPANEL_TEST_NGINX to an nginx binary to test serving as Linux root")
+	}
+	require.Zero(t, os.Geteuid(), "root is needed to listen on port 80 and to drop privileges")
+
+	worker := liveWorker(t)
+	n := &liveNode{node: newNode(t)}
+	for _, dir := range []string{filepath.Dir(n.root), n.root} {
+		require.NoError(t, os.Chmod(dir, 0o755))
+	}
+	for _, user := range []string{"alice", "bob"} {
+		// As useradd leaves a home: closed to everyone but the group.
+		require.NoError(t, os.Chown(n.home(user), liveTenantID, liveTenantID))
+		require.NoError(t, os.Chmod(n.home(user), 0o750))
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(n.root, "nginx", "sites-enabled"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(n.root, "logrotate"), 0o755))
+
+	run := n.startNginx(nginxBin)
+	executor := platform.NewMockExecutor()
+	executor.Register("usermod", platform.CmdResult{}, nil)
+	executor.RegisterFunc("getent", func(args []string) (platform.CmdResult, error) {
+		return platform.CmdResult{Stdout: args[len(args)-1] + ":x:65534:"}, nil
+	})
+	executor.RegisterFunc("nginx", func([]string) (platform.CmdResult, error) { return run("-t", "-q") })
+	executor.RegisterFunc("systemctl", func([]string) (platform.CmdResult, error) {
+		n.reloads.Add(1)
+		return run("-s", "reload")
+	})
+	n.p = nginx.NewProvisioner(filepath.Join(n.root, "nginx", "sites-enabled"), "/run/phpanel", filepath.Join(n.root, "certs"),
+		platform.NewDebianProvider("debian", "12", executor)).
+		WithLogrotateDir(filepath.Join(n.root, "logrotate")).
+		WithDomlogsDir(filepath.Join(n.root, "domlogs")).
+		WithStaticDir(filepath.Join(n.root, "static"))
+	t.Cleanup(n.p.GuardStaticRules())
+
+	n.nginx, n.process, n.uid = n.p, worker, liveTenantID
+	n.restart()
+	n.p.WithStaticReleases(n.svc.Releases())
+	return n
+}
+
+// liveWorker is the agent's own client of the file worker. It starts this
+// test binary, which the account must be able to reach: go test builds it in
+// a folder only root can enter.
+func liveWorker(t *testing.T) *files.WorkerClient {
+	t.Helper()
+	t.Setenv("PHPANEL_FILE_WORKER_TEST", "1")
+	// A binary built with -race sleeps for a second before it exits, and the
+	// switches of a group run one after the other.
+	t.Setenv("GORACE", strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	for dir := filepath.Dir(executable); dir != "/"; dir = filepath.Dir(dir) {
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+		if info.Mode()&0o001 != 0 {
+			continue
+		}
+		require.True(t, strings.HasPrefix(dir, filepath.Join(os.TempDir(), "go-build")), "the account cannot enter %s", dir)
+		require.NoError(t, os.Chmod(dir, info.Mode().Perm()|0o011)) // #nosec G302 -- the test's own build folder
+	}
+	worker, err := files.NewWorkerClient()
+	require.NoError(t, err)
+	return worker
+}
+
+// takePort80 waits for the live tests of other packages, which go test runs
+// beside this one: they listen on port 80 as well. The nginx binary, which
+// they share, is the lock.
+func takePort80(t *testing.T, nginxBin string) {
+	t.Helper()
+	f, err := os.Open(nginxBin)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, f.Close()) })
+	require.NoError(t, syscall.Flock(int(f.Fd()), syscall.LOCK_EX))
+}
+
+// startNginx starts a master over the node's config. run calls the binary on
+// the same config.
+func (n *liveNode) startNginx(nginxBin string) (run func(args ...string) (platform.CmdResult, error)) {
+	t := n.t
+	t.Helper()
+	takePort80(t, nginxBin)
+	prefix := filepath.Join(n.root, "nginx")
+	conf := filepath.Join(prefix, "nginx.conf")
+	require.NoError(t, os.WriteFile(conf, fmt.Appendf(nil, `user www-data nogroup;
+worker_processes 2;
+pid %[1]s/nginx.pid;
+error_log stderr notice;
+events {}
+http {
+    access_log off;
+    log_format phpanel_usage '$bytes_sent';
+    client_body_temp_path %[1]s/client;
+    proxy_temp_path %[1]s/proxy;
+    fastcgi_temp_path %[1]s/fastcgi;
+    uwsgi_temp_path %[1]s/uwsgi;
+    scgi_temp_path %[1]s/scgi;
+    include %[1]s/conf.d/*.conf;
+    include %[1]s/sites-enabled/*.conf;
+}
+`, prefix), 0o644))
+	command := func(args ...string) *exec.Cmd {
+		return exec.CommandContext(context.Background(), nginxBin, append(args, "-e", "stderr", "-p", prefix+"/", "-c", conf)...) // #nosec G204 -- test-only binary from the operator's environment
+	}
+	run = func(args ...string) (platform.CmdResult, error) {
+		out, err := command(args...).CombinedOutput()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return platform.CmdResult{ExitCode: exitErr.ExitCode(), Stderr: string(out)}, nil
+		}
+		return platform.CmdResult{Stderr: string(out)}, err
+	}
+
+	n.log = filepath.Join(n.root, "nginx-output.log")
+	output, err := os.Create(n.log)
+	require.NoError(t, err)
+	master := command("-g", "daemon off;")
+	master.Stdout, master.Stderr = output, output
+	require.NoError(t, master.Start())
+	t.Cleanup(func() {
+		// Not SIGKILL: its workers would live on and keep the port.
+		assert.NoError(t, master.Process.Signal(syscall.SIGTERM))
+		assert.NoError(t, master.Wait())
+		if t.Failed() {
+			t.Logf("nginx output: %s", n.nginxLog())
+		}
+		assert.NoError(t, output.Close())
+	})
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(filepath.Join(prefix, "nginx.pid"))
+		return err == nil
+	}, 30*time.Second, 20*time.Millisecond, "nginx must start")
+	return run
+}
+
+func (n *liveNode) nginxLog() string {
+	n.t.Helper()
+	data, err := os.ReadFile(n.log)
+	require.NoError(n.t, err)
+	return string(data)
+}
+
+// checkLogs makes sure that nginx and its vhosts logged no trouble, such as
+// a file the account's group may not read.
+func (n *liveNode) checkLogs() {
+	n.t.Helper()
+	logs, err := filepath.Glob(filepath.Join(n.root, "domlogs", "*", "*-error.log"))
+	require.NoError(n.t, err)
+	require.NotEmpty(n.t, logs)
+	for _, path := range append(logs, n.log) {
+		data, err := os.ReadFile(path)
+		require.NoError(n.t, err)
+		for line := range strings.Lines(string(data)) {
+			for _, level := range []string{"[warn]", "[error]", "[crit]", "[alert]", "[emerg]"} {
+				assert.NotContains(n.t, line, level, path)
+			}
+		}
+	}
+}
+
+// taken counts the reloads the master itself says it made.
+func (n *liveNode) taken() int { return strings.Count(n.nginxLog(), "(SIGHUP) received") }
+
+// serve makes sites, domains of user's account, static on the node and in
+// the stored state, as a push of the panel does.
+func (n *liveNode) serve(tenantID, user string, sites ...string) {
+	n.t.Helper()
+	info := &provisioner.TenantInfo{
+		ID: tenantID, Username: user, HomeDir: n.home(user), UID: liveTenantID, GID: liveTenantID,
+		Runtime: provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"},
+	}
+	for _, site := range sites {
+		info.Domains = append(info.Domains, provisioner.DomainInfo{
+			Name: site, DocumentRoot: provisioner.StaticDocumentRoot(site),
+			StaticSite: &provisioner.StaticSiteInfo{Site: site, SPAMode: "auto"},
+		})
+	}
+	_, err := n.p.Provision(context.Background(), info)
+	require.NoError(n.t, err)
+	n.change(tenantID, func(a *agentv1.Tenant) {
+		for _, d := range a.Domains {
+			d.StaticSite = &agentv1.StaticSite{Site: d.Name, SpaMode: "auto"}
+		}
+	})
+}
+
+// publish uploads archive and returns the call that deploys it to site.
+func (n *liveNode) publish(tenantID, site, releaseID string, archive []byte) func(context.Context) error {
+	n.t.Helper()
+	req := &agentv1.DeploySiteRequest{
+		TenantId: tenantID, Domain: site, ReleaseId: releaseID, StagingId: n.upload(tenantID, archive), Sha256: sum(archive),
+	}
+	return func(ctx context.Context) error {
+		resp, err := n.client.Deploy(ctx, req)
+		if err != nil {
+			return err
+		}
+		if resp.GetError() != nil {
+			return fmt.Errorf("%s: %s", resp.GetError().GetCode(), resp.GetError().GetMessage())
+		}
+		if !resp.GetRelease().GetLive() {
+			return errors.New("the version is not live")
+		}
+		return nil
+	}
+}
+
+func releaseID(i int) string { return fmt.Sprintf("%08x-0000-4000-8000-000000000000", i) }
+
+// visitor is one client with an address of its own: a vhost allows 30
+// requests a second per address.
+type visitor struct{ *http.Client }
+
+func newVisitor(i int, keepAlive bool) visitor {
+	dialer := &net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 1, byte(i))}}
+	return visitor{&http.Client{
+		Timeout:       10 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport:     &http.Transport{DisableKeepAlives: !keepAlive, DialContext: dialer.DialContext},
+	}}
+}
+
+func (v visitor) get(site, path string) (status int, body string, header http.Header, err error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1"+path, nil)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	req.Host = site
+	resp, err := v.Do(req)
+	if err != nil {
+		return 0, "", nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(data), resp.Header, err
+}
+
+var scriptOf = regexp.MustCompile(`src="(/assets/[^"]+)"`)
+
+// hashedSite is version i of a site: a page that names a script after its
+// content, as the common build tools do.
+func hashedSite(t *testing.T, i int) []byte {
+	script := fmt.Sprintf("version(%d)", i)
+	name := fmt.Sprintf("/assets/app-%x.js", sum([]byte(script))[:4])
+	return zipOf(t, map[string]string{
+		"index.html": fmt.Sprintf(`<script src="%s"></script><p>version(%d)</p>`, name, i), "about.html": "about",
+		name[1:]:      script,
+		"pidgin.toml": "[[headers]]\nfor = \"/*\"\nvalues = { X-Site = \"1\" }\n",
+	})
+}
+
+// TestDeployUnderLoadWithLiveNginx has visitors load a page and then the
+// script it names while a hundred versions go live. The script of a page
+// loaded just before a switch is only in the version before by then.
+func TestDeployUnderLoadWithLiveNginx(t *testing.T) {
+	const deploys = 100
+	n := newLiveNode(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	require.NoError(t, n.publish(alice, "example.com", releaseID(0), hashedSite(t, 0))(ctx))
+	n.change(alice, func(a *agentv1.Tenant) { a.Domains = a.Domains[:1] })
+	n.serve(alice, "alice", "example.com")
+	require.Eventually(t, func() bool {
+		status, _, _, err := newVisitor(250, false).get("example.com", "/")
+		return err == nil && status == http.StatusOK
+	}, 10*time.Second, 50*time.Millisecond, "nginx serves the first version")
+	reloads, taken := n.reloads.Load(), n.taken()
+
+	var requests, failures, fromPrevious atomic.Int64
+	get := func(v visitor, path string) string {
+		requests.Add(1)
+		status, body, header, err := v.get("example.com", path)
+		if err != nil || status != http.StatusOK || header.Get("X-Site") != "1" {
+			failures.Add(1)
+			t.Errorf("%s: status %d, body %q, error %v", path, status, body, err)
+		}
+		return body
+	}
+	page := func(v visitor) (script, version string) {
+		body := get(v, "/")
+		if m := scriptOf.FindStringSubmatch(body); m != nil {
+			_, version, _ = strings.Cut(body, "<p>")
+			return m[1], strings.TrimSuffix(version, "</p>")
+		}
+		failures.Add(1)
+		t.Errorf("the page names no script: %q", body)
+		return "/", ""
+	}
+
+	// live is the version whose deploy returned last. Each visitor counts
+	// its rounds of a page and its script, and the next deploy waits for the
+	// round that was under way: no round sees two of them.
+	var live atomic.Int64
+	var stop atomic.Bool
+	var visitors sync.WaitGroup
+	rounds := make([]atomic.Int64, 12)
+	for i := range rounds {
+		visitors.Go(func() {
+			v := newVisitor(1+i, i%2 == 0)
+			for !stop.Load() {
+				script, version := page(v)
+				time.Sleep(time.Duration(rand.IntN(80)) * time.Millisecond) // #nosec G404 -- spreads the requests
+				old := version != fmt.Sprintf("version(%d)", live.Load())
+				if body := get(v, script); body != version {
+					failures.Add(1)
+					t.Errorf("the script of %s is %q", version, body)
+				} else if old {
+					fromPrevious.Add(1)
+				}
+				rounds[i].Add(1)
+				time.Sleep(70 * time.Millisecond)
+			}
+		})
+	}
+	start := time.Now()
+	for i := 1; i <= deploys; i++ {
+		deploy := n.publish(alice, "example.com", releaseID(i), hashedSite(t, i))
+		// One visitor always has its page from before the switch and asks
+		// for the script after it.
+		slow := newVisitor(100+i%10, false)
+		script, version := page(slow)
+		require.Equal(t, fmt.Sprintf("version(%d)", i-1), version)
+		require.NoError(t, deploy(ctx), "deploy %d", i)
+		live.Store(int64(i))
+		require.Equal(t, version, get(slow, script))
+		_, version = page(slow)
+		require.Equal(t, fmt.Sprintf("version(%d)", i), version, "the new page shows once the call returned")
+
+		var before [12]int64
+		for v := range rounds {
+			before[v] = rounds[v].Load()
+		}
+		require.Eventually(t, func() bool {
+			for v := range rounds {
+				if rounds[v].Load() == before[v] {
+					return false
+				}
+			}
+			return true
+		}, 30*time.Second, 5*time.Millisecond)
+	}
+	took := time.Since(start)
+	stop.Store(true)
+	visitors.Wait()
+
+	assert.Zero(t, failures.Load())
+	assert.Equal(t, reloads, n.reloads.Load(), "a deploy with the rules in force needs no reload")
+	assert.Equal(t, taken, n.taken())
+	t.Logf("%d deploys in %s: %d requests, %d failures, %d reloads; %d visitors' scripts came after a switch, and %d more on purpose",
+		deploys, took.Round(time.Millisecond), requests.Load(), failures.Load(), n.reloads.Load()-reloads, fromPrevious.Load(), deploys)
+	n.checkLogs()
+	n.checkOwnedByAccount("alice", "example.com")
+	versions, err := filepath.Glob(filepath.Join(n.siteDir(), "releases", "*-*-*-*-????????????"))
+	require.NoError(t, err)
+	assert.Len(t, versions, 6, "the live version and the five before it")
+	left, err := os.ReadDir(filepath.Join(n.root, "staging"))
+	require.NoError(t, err)
+	assert.Empty(t, left, "uploads that stayed")
+}
+
+// checkOwnedByAccount makes sure that nothing in a site was written as root,
+// and that nginx, in the account's group, can read all of it.
+func (n *liveNode) checkOwnedByAccount(user, site string) {
+	n.t.Helper()
+	seen := 0
+	require.NoError(n.t, filepath.WalkDir(filepath.Join(n.home(user), "sites"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		seen++
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if assert.True(n.t, ok) {
+			assert.Equal(n.t, [2]uint32{liveTenantID, liveTenantID}, [2]uint32{st.Uid, st.Gid}, path)
+		}
+		switch {
+		case d.IsDir():
+			assert.Equal(n.t, fs.FileMode(0o755), info.Mode().Perm(), path)
+		case d.Type().IsRegular():
+			assert.Equal(n.t, fs.FileMode(0o644), info.Mode().Perm(), path)
+		}
+		assert.NotContains(n.t, d.Name(), ".tmp")
+		return nil
+	}))
+	assert.Greater(n.t, seen, 5, site)
+}
+
+// TestNeighbourUndisturbedByRuleChanges has visitors of one account's site
+// open a connection for every request while fifty sites of another go live
+// with other rules, all at once.
+func TestNeighbourUndisturbedByRuleChanges(t *testing.T) {
+	const changing = 50
+	n := newLiveNode(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+	defer cancel()
+	sites := make([]string, changing)
+	for i := range sites {
+		sites[i] = fmt.Sprintf("s%02d.example", i)
+	}
+	n.change(alice, func(a *agentv1.Tenant) {
+		a.Domains = nil
+		for _, site := range sites {
+			a.Domains = append(a.Domains, domain(site))
+		}
+	})
+	// Version v of a site shows its number and sends /old to /v<number>.
+	version := func(v int) []byte {
+		return zipOf(t, map[string]string{
+			"index.html": fmt.Sprintf("version(%d)", v), "about.html": "about",
+			"pidgin.toml": fmt.Sprintf("[[redirects]]\nfrom = \"/old\"\nto = \"/v%d\"\n", v),
+		})
+	}
+	// all uploads a version to every site, then deploys it everywhere at once
+	// and returns how long the deploys took.
+	all := func(v int) time.Duration {
+		archive := version(v)
+		calls := make([]func(context.Context) error, changing)
+		for i, site := range sites {
+			calls[i] = n.publish(alice, site, releaseID(v), archive)
+		}
+		var deploys sync.WaitGroup
+		start := time.Now()
+		for i, deploy := range calls {
+			deploys.Go(func() { assert.NoError(t, deploy(ctx), sites[i]) })
+		}
+		deploys.Wait()
+		return time.Since(start)
+	}
+	all(1)
+	require.NoError(t, n.publish(bob, "bob.example", releaseID(1), page(t, "neighbour"))(ctx))
+	require.False(t, t.Failed())
+	n.serve(alice, "alice", sites...)
+	n.serve(bob, "bob", "bob.example")
+	rules := func(v visitor, site string) string {
+		_, _, header, err := v.get(site, "/old")
+		if err != nil {
+			return err.Error()
+		}
+		return strings.TrimPrefix(header.Get("Location"), "http://"+site)
+	}
+	for i, site := range sites {
+		require.Eventually(t, func() bool { return rules(newVisitor(100+i, false), site) == "/v1" }, 10*time.Second, 50*time.Millisecond, site)
+	}
+	require.Eventually(t, func() bool {
+		_, body, _, err := newVisitor(200, false).get("bob.example", "/")
+		return err == nil && body == "neighbour"
+	}, 10*time.Second, 50*time.Millisecond, "nginx serves the neighbour")
+	reloads, taken := n.reloads.Load(), n.taken()
+
+	var requests, failures atomic.Int64
+	var stop atomic.Bool
+	var visitors sync.WaitGroup
+	for i := range 10 {
+		visitors.Go(func() {
+			v := newVisitor(1+i, false)
+			for !stop.Load() {
+				status, body, _, err := v.get("bob.example", "/")
+				requests.Add(1)
+				if err != nil || status != http.StatusOK || body != "neighbour" {
+					failures.Add(1)
+					t.Errorf("neighbour: status %d, body %q, error %v", status, body, err)
+				}
+				time.Sleep(40 * time.Millisecond)
+			}
+		})
+	}
+	took := all(2)
+	for i, site := range sites {
+		v := newVisitor(100+i, false)
+		_, body, _, err := v.get(site, "/")
+		assert.NoError(t, err, site)
+		assert.Equal(t, "version(2)", body, site)
+		assert.Eventually(t, func() bool { return rules(v, site) == "/v2" }, 10*time.Second, 50*time.Millisecond, site)
+	}
+	stop.Store(true)
+	visitors.Wait()
+
+	assert.Zero(t, failures.Load())
+	assert.Greater(t, requests.Load(), int64(100))
+	made := n.reloads.Load() - reloads
+	assert.LessOrEqual(t, made, int32(3), "the changes share their reloads")
+	assert.Equal(t, int(made), n.taken()-taken, "nginx took every reload")
+	t.Logf("%d sites changed their rules in %s: %d requests to the neighbour, %d failures, %d reloads",
+		changing, took.Round(time.Millisecond), requests.Load(), failures.Load(), made)
+
+	// Going back brings the rules of that version back, with one reload.
+	resp, err := n.client.Activate(ctx, &agentv1.ActivateSiteRequest{TenantId: alice, Domain: sites[0], ReleaseId: releaseID(1)})
+	require.NoError(t, err)
+	require.Nil(t, resp.GetError())
+	v := newVisitor(200, false)
+	_, body, _, err := v.get(sites[0], "/")
+	require.NoError(t, err)
+	assert.Equal(t, "version(1)", body)
+	assert.Eventually(t, func() bool { return rules(v, sites[0]) == "/v1" }, 10*time.Second, 50*time.Millisecond)
+	assert.Equal(t, made+1, n.reloads.Load()-reloads)
+	n.checkLogs()
+}

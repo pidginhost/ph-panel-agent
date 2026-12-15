@@ -36,12 +36,24 @@ func newLiveStaticNode(t *testing.T) *staticNode {
 	return n
 }
 
+// takePort80 waits for the live tests of other packages, which go test runs
+// beside this one: they listen on port 80 as well. The nginx binary, which
+// they share, is the lock.
+func takePort80(t *testing.T, nginxBin string) {
+	t.Helper()
+	f, err := os.Open(nginxBin)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, f.Close()) })
+	require.NoError(t, syscall.Flock(int(f.Fd()), syscall.LOCK_EX))
+}
+
 // startLiveNginx starts a real nginx master over the node's config and
 // makes every nginx -t and reload of the node go to it. run calls the
 // binary on the same config.
 func (n *staticNode) startLiveNginx() (run func(args ...string) (platform.CmdResult, error)) {
 	t, nginxBin := n.t, os.Getenv("PHPANEL_TEST_NGINX")
 	t.Helper()
+	takePort80(t, nginxBin)
 	prefix := filepath.Join(n.root, "nginx")
 	conf := filepath.Join(prefix, "nginx.conf")
 	require.NoError(t, os.WriteFile(conf, fmt.Appendf(nil, `user nobody nogroup;
