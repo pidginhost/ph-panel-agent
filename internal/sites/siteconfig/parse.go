@@ -43,11 +43,14 @@ var (
 	redirectKeys = []string{"from", "to", "status"}
 	headerKeys   = []string{"for", "values"}
 
-	// Headers the server sets itself or that could break a response.
+	// Headers the server sets itself or that could break a response. Those
+	// about the connection are not allowed over HTTP/2, where a browser may
+	// refuse the whole response.
 	refusedHeaders = []string{
 		"Connection", "Content-Encoding", "Content-Length", "Content-Range",
-		"Content-Type", "Date", "ETag", "Last-Modified", "Location", "Server",
-		"Set-Cookie", "Trailer", "Transfer-Encoding", "Upgrade", "Vary",
+		"Content-Type", "Date", "ETag", "Keep-Alive", "Last-Modified", "Location",
+		"Proxy-Connection", "Server", "Set-Cookie", "TE", "Trailer",
+		"Transfer-Encoding", "Upgrade", "Vary",
 	}
 )
 

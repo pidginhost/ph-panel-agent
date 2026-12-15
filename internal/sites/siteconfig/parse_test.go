@@ -283,6 +283,9 @@ func TestParseRefuses(t *testing.T) {
 
 		{"refused header set-cookie", header("set-cookie", "x"), 5, "set-cookie"},
 		{"refused header Content-Type", header("Content-Type", "x"), 5, "Content-Type"},
+		{"refused header keep-alive", header("keep-alive", "timeout=5"), 5, "keep-alive"},
+		{"refused header Proxy-Connection", header("Proxy-Connection", "close"), 5, "Proxy-Connection"},
+		{"refused header TE", header("TE", "trailers"), 5, "TE"},
 		{"header name with a space", header("X Y", "x"), 5, "X Y"},
 		{"header name with a dollar", header("X$Y", "x"), 5, "X$Y"},
 		{"empty header name", header("", "x"), 5, "header name"},
