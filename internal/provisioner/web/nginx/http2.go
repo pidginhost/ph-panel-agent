@@ -28,6 +28,19 @@ var http2DirectiveSince = nginxVersion{1, 25, 1}
 // and in tests, TLS server blocks use the standalone directive.
 var legacyHTTP2 atomic.Bool
 
+// controlBytesRefusedSince is the first nginx release that refuses control
+// bytes in an address. Older ones pass them on, and a static site's redirect
+// sends what followed its prefix back to the browser.
+var controlBytesRefusedSince = nginxVersion{1, 21, 1}
+
+// staticSitesSafe records that this host's nginx is new enough for static
+// sites. DetectHTTP2Syntax sets it.
+var staticSitesSafe atomic.Bool
+
+// ServesStaticSites reports whether the nginx found by DetectHTTP2Syntax can
+// serve static sites; false while its release is not known.
+func ServesStaticSites() bool { return staticSitesSafe.Load() }
+
 // LegacyHTTP2 reports whether TLS server blocks on this host enable HTTP/2
 // with the `listen ... http2` parameter instead of `http2 on;`.
 func LegacyHTTP2() bool { return legacyHTTP2.Load() }
@@ -39,6 +52,7 @@ func LegacyHTTP2() bool { return legacyHTTP2.Load() }
 // use the listen parameter accepted by both old and new HTTP/2-capable nginx
 // releases; the OS cannot prove which binary is installed. platformName is
 // platform.Platform.String() ("ubuntu-24.04"), used only for diagnostics.
+// The same release decides ServesStaticSites; an unknown one does not.
 func DetectHTTP2Syntax(ctx context.Context, exec platform.Executor, platformName string) {
 	version, err := installedNginxVersion(ctx, exec)
 	var legacy bool
@@ -51,6 +65,7 @@ func DetectHTTP2Syntax(ctx context.Context, exec platform.Executor, platformName
 		slog.Info("nginx HTTP/2 form selected", "nginx_version", version.String(), "listen_http2", legacy)
 	}
 	legacyHTTP2.Store(legacy)
+	staticSitesSafe.Store(err == nil && slices.Compare(version[:], controlBytesRefusedSince[:]) >= 0)
 }
 
 func installedNginxVersion(ctx context.Context, exec platform.Executor) (nginxVersion, error) {

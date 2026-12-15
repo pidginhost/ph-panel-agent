@@ -43,6 +43,8 @@ type Services struct {
 	// FailedPrecondition itself when CSM is not enabled, so it is always set
 	// in production.
 	CSM agentv1.CSMServiceServer
+	// Site serves static sites; nil on nodes without the nginx provisioner.
+	Site agentv1.SiteServiceServer
 }
 
 type Server struct {
@@ -215,6 +217,9 @@ func NewWithCertStore(
 		}
 		if svc.CSM != nil {
 			agentv1.RegisterCSMServiceServer(srv, svc.CSM)
+		}
+		if svc.Site != nil {
+			agentv1.RegisterSiteServiceServer(srv, svc.Site)
 		}
 	}
 

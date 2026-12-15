@@ -20,10 +20,11 @@ func CertificateIssuanceDeferred(ctx context.Context) bool {
 	return deferred
 }
 
-// IssueQueue carries tenants with certificates pending background issuance
-// from the certificate stage to the reconciler, which issues them on its own
-// pass. Add never blocks; a dropped entry is picked up by the next periodic
-// reconcile pass.
+// IssueQueue carries tenants the reconciler re-applies soon: those with
+// certificates pending background issuance, which it issues on its own pass,
+// and those whose static site an activation left for a pass to settle. Add
+// never blocks; a dropped entry is picked up by the next periodic reconcile
+// pass.
 type IssueQueue struct {
 	ch chan string
 }

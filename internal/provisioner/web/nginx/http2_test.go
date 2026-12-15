@@ -139,6 +139,36 @@ func TestDetectHTTP2SyntaxReplacesEarlierResult(t *testing.T) {
 	assert.False(t, LegacyHTTP2())
 }
 
+// Before 1.21.1 nginx let control bytes of an address through, and a
+// redirect sends what followed its prefix back to the browser.
+func TestServesStaticSites(t *testing.T) {
+	SetLegacyHTTP2(t, false)
+	t.Cleanup(func() { staticSitesSafe.Store(false) })
+	for _, tt := range []struct {
+		name string
+		res  platform.CmdResult
+		err  error
+		want bool
+	}{
+		{name: "1.18.0", res: platform.CmdResult{Stderr: "nginx version: nginx/1.18.0 (Ubuntu)\n"}},
+		{name: "1.21.0", res: platform.CmdResult{Stderr: "nginx version: nginx/1.21.0\n"}},
+		{name: "1.21.1", res: platform.CmdResult{Stderr: "nginx version: nginx/1.21.1\n"}, want: true},
+		{name: "1.22.1", res: platform.CmdResult{Stderr: "nginx version: nginx/1.22.1\n"}, want: true},
+		{name: "2.0.0", res: platform.CmdResult{Stderr: "nginx version: nginx/2.0.0\n"}, want: true},
+		{name: "unreadable version", res: platform.CmdResult{Stderr: "nginx: invalid option\n"}},
+		{name: "no nginx", err: errors.New("executable file not found")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Start from the other answer so the assertion proves detection set it.
+			staticSitesSafe.Store(!tt.want)
+			exec := platform.NewMockExecutor()
+			exec.Register("nginx", tt.res, tt.err)
+			DetectHTTP2Syntax(context.Background(), exec, "debian-12")
+			assert.Equal(t, tt.want, ServesStaticSites())
+		})
+	}
+}
+
 // TestTLSListen: the listen parameter goes on every listen line, while the
 // standalone directive is a server-level setting that nginx rejects when
 // repeated, so it appears once per block.

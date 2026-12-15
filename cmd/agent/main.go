@@ -582,6 +582,7 @@ func run(configPath string) (err error) {
 	// which issues them outside the panel's call.
 	issueQueue := provisioner.NewIssueQueue(256)
 	webProvider := strings.ToLower(strings.TrimSpace(cfg.Provisioners.Web))
+	var nginxProv *nginx.Provisioner // nil without the nginx provisioner
 	if webProvider == "nginx" {
 		// Host bootstrap above installs and upgrades nginx. Read the
 		// release it left so every TLS vhost enables HTTP/2 in a form
@@ -593,6 +594,7 @@ func run(configPath string) (err error) {
 		// puts back a static site's rules file that went missing.
 		webProv.GuardStaticRules()
 		reg.Register(webProv)
+		nginxProv = webProv
 
 		sslProv := ssl.NewProvisioner(cfg.SSL.CertDir, nginxConfigDir, cfg.Tenants.SocketDir, plat)
 		bundleStore := acme.NewBundleStore(store)
@@ -1037,6 +1039,9 @@ func run(configPath string) (err error) {
 		TokenPath: host.CSMWebUIAdminTokenPath,
 	})
 	svc := &server.Services{File: fileSvc, Log: logSvc, Update: updateSvc, DNS: dnsSvc, Database: dbSvc, Mail: mailSvc, DAV: davSvc, WebmailImport: importSvc, ClusterBootstrap: clusterBootstrapSvc, Migration: migrationSvc, CSM: csmSvc}
+	if nginxProv != nil {
+		svc.Site = startStaticSites(workers, cfg, store, nginxProv, fileWorker, issueQueue)
+	}
 
 	// App store and engine — wired into both ProvisioningService (SetApps) and
 	// AppInstallerService (InstallApp). Constructed once and reused across the
@@ -1172,7 +1177,11 @@ func run(configPath string) (err error) {
 		if dnsApplier != nil {
 			dnsIdentity = dnsApplier.Identity
 		}
-		if err := startControlChannel(workers, cfg, certStore, agentID, store, startedAt, eventEmitter, runtimeCaps, dnsIdentity); err != nil {
+		platformID := ""
+		if plat != nil {
+			platformID = plat.ID()
+		}
+		if err := startControlChannel(workers, cfg, certStore, agentID, store, startedAt, eventEmitter, runtimeCaps, dnsIdentity, platformID); err != nil {
 			return fmt.Errorf("start control channel: %w", err)
 		}
 	}
@@ -1764,6 +1773,7 @@ func startControlChannel(
 	emitter *control.Emitter,
 	runtimeCaps func() []string,
 	dnsIdentity control.DNSClusterIdentityProvider,
+	platformID string,
 ) error {
 	ctx := workers.ctx
 	host, _, err := net.SplitHostPort(cfg.Control.PanelEndpoint)
@@ -1812,9 +1822,9 @@ func startControlChannel(
 	// Re-probed on every beat: host bootstrap can converge the WAF tree
 	// (or an operator can remove it) long after the agent started.
 	sampler.WithCapabilityProber(control.CapabilityProberFunc(func() []string {
-		caps := hostCapabilities(cfg.Provisioners.Web, cfg.Provisioners.DNS, func() bool {
+		caps := hostCapabilities(cfg.Provisioners.Web, cfg.Provisioners.DNS, platformID, func() bool {
 			return nginx.WAFAvailable(nginx.DefaultModsecDir)
-		})
+		}, nginx.ServesStaticSites)
 		if runtimeCaps != nil {
 			caps = append(caps, runtimeCaps()...)
 		}
@@ -1996,19 +2006,30 @@ func nsjailAvailable() bool {
 // control on seeing it; do not rename it without changing the panel.
 const capabilityWAF = "waf"
 
+// capabilityStaticSites is the heartbeat token for SiteService and static
+// vhosts, a wire contract like capabilityWAF.
+const capabilityStaticSites = "static_sites_v1"
+
 // hostCapabilities lists the optional features this node can currently
 // serve. Only the nginx provisioner renders ModSecurity directives, so the
 // WAF capability needs both that provider and a host tree host bootstrap
 // has converged — the same condition the vhost renderer fails closed on.
+// Static sites need that provider too, a node of the Debian family, as SELinux
+// on the others refuses a document root behind a link, and an nginx release
+// that staticSites confirms.
 //
 // Anything not positively confirmed is left out: the panel offers tenants
 // only what this list contains, so a false positive would surface a control
 // whose use fails at provisioning time. The DNS cluster token follows the
 // Knot provisioner alone: it advertises the RPC, not readiness.
-func hostCapabilities(webProvider, dnsProvider string, wafReady func() bool) []string {
+func hostCapabilities(webProvider, dnsProvider, platformID string, wafReady, staticSites func() bool) []string {
 	var caps []string
-	if strings.EqualFold(strings.TrimSpace(webProvider), "nginx") && wafReady() {
+	isNginx := strings.EqualFold(strings.TrimSpace(webProvider), "nginx")
+	if isNginx && wafReady() {
 		caps = append(caps, capabilityWAF)
+	}
+	if isNginx && platformID == "debian" && staticSites() {
+		caps = append(caps, capabilityStaticSites)
 	}
 	if strings.EqualFold(strings.TrimSpace(dnsProvider), "knot") {
 		caps = append(caps, capabilityDNSCluster)

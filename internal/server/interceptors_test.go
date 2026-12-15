@@ -283,6 +283,19 @@ func (csmStub) ListCSMBlocks(context.Context, *agentv1.ListCSMBlocksRequest) (*a
 	return &agentv1.ListCSMBlocksResponse{FirewallEnabled: true}, nil
 }
 
+// siteStub answers one unary and the streaming call of SiteService.
+type siteStub struct {
+	agentv1.UnimplementedSiteServiceServer
+}
+
+func (siteStub) GetSite(context.Context, *agentv1.GetSiteRequest) (*agentv1.GetSiteResponse, error) {
+	return &agentv1.GetSiteResponse{VhostLoaded: true}, nil
+}
+
+func (siteStub) UploadArchive(stream agentv1.SiteService_UploadArchiveServer) error {
+	return stream.SendAndClose(&agentv1.UploadSiteArchiveResponse{StagingId: "slot"})
+}
+
 // appliedClusterStub answers every DNS cluster snapshot as applied, so the
 // real-TLS test can tell "reached the applier" from "rejected".
 type appliedClusterStub struct{}
@@ -315,7 +328,7 @@ func TestRegisteredServer_OnlyPanelLeafReachesServices(t *testing.T) {
 		Info{Hostname: "agent.test", OS: "linux", Version: "test"},
 		cs,
 		nil, nil, nil,
-		&Services{DAV: snapshotStub{}, CSM: csmStub{}, DNS: dnsSvc},
+		&Services{DAV: snapshotStub{}, CSM: csmStub{}, DNS: dnsSvc, Site: siteStub{}},
 		NewBootstrapService(BootstrapDeps{}),
 		NewAlertService(nil),
 		NewEventService(nil),
@@ -378,6 +391,15 @@ func TestRegisteredServer_OnlyPanelLeafReachesServices(t *testing.T) {
 			if tc.wantCode == codes.OK {
 				assert.Equal(t, uint64(4), applied.GetGeneration())
 			}
+
+			sites := agentv1.NewSiteServiceClient(conn)
+			site, err := sites.GetSite(ctx, &agentv1.GetSiteRequest{})
+			assert.Equal(t, tc.wantCode, status.Code(err), "site: %v", err)
+			assert.Equal(t, tc.wantCode == codes.OK, site.GetVhostLoaded())
+			upload, err := sites.UploadArchive(ctx)
+			require.NoError(t, err)
+			_, err = upload.CloseAndRecv()
+			assert.Equal(t, tc.wantCode, status.Code(err), "site upload: %v", err)
 
 			stream, err := agentv1.NewAgentDAVServiceClient(conn).Snapshot(ctx, &agentv1.SnapshotRequest{
 				Kind: agentv1.SnapshotKind_SNAPSHOT_KIND_CONTACT,
