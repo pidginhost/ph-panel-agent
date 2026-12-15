@@ -157,7 +157,8 @@ GOWORK=off PHPANEL_TEST_NGINX=/usr/sbin/nginx go test -race ./internal/sites -ru
 ```
 
 The first checks how a static site and its rules are served. The second deploys
-with a real nginx master and the real file worker, which runs as `nobody`:
+with a real nginx master and the real file worker, which runs as two accounts
+the test creates, `alice` and `bob`, and removes again:
 visitors load pages and their scripts during a hundred deploys, and a neighbour
 site is requested while fifty sites change their rules. Both listen on port 80,
 so use a disposable Debian or Ubuntu container or VM with nothing on that port.

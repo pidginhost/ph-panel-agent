@@ -281,8 +281,11 @@ is counted.
 
 The tenant can change its releases and their links over SFTP at any time. nginx
 therefore serves them under the same
-[symbolic link check](#symbolic-links-in-document-roots) as any other site, and
-the agent checks a release's settings again each time it renders them.
+[symbolic link check](#symbolic-links-in-document-roots) as any other site.
+Files changed that way are served at once. Changed settings are not: the agent
+reads them when a release goes live and after its own restart, and again while a
+site has a warning or after a switch whose outcome is unknown. Each read checks
+them in full.
 
 **Text from `pidgin.toml` in the nginx config.** Redirects and headers end up in a
 config that nginx's root master reads, so no text is copied into it unescaped:

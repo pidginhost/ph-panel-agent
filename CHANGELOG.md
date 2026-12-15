@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Every node with nginx reloads it once after the upgrade, also without static sites: the first time an account is applied, the agent installs a shared nginx file for static sites. Websites stay up during the reload.
 - A failed cleanup of staged uploads is now logged as `staging sweep failed` with its directory, instead of `migration staging sweep failed`.
 - Host certificate and MTA-STS changes check the nginx config with `nginx -t` before they reload nginx.
 

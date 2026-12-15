@@ -270,8 +270,8 @@ The static site tests use the same opt-in nginx binary, 1.21.1 or newer:
 `GOWORK=off PHPANEL_TEST_NGINX=/usr/sbin/nginx go test -race ./internal/provisioner/web/nginx -run 'Static.*WithLiveNginx' -count=1` and
 `GOWORK=off PHPANEL_TEST_NGINX=/usr/sbin/nginx go test -race ./internal/sites -run 'TestDeployUnderLoadWithLiveNginx|TestNeighbourUndisturbedByRuleChanges' -count=1`.
 Run them as root on a disposable Debian or Ubuntu system with port 80 free; CI
-does not run them. The second runs the real file worker as `nobody` and a real
-nginx master: pages and scripts are loaded during a hundred deploys, and a
+does not run them. The second creates the users `alice` and `bob`, removes them
+again, and runs the real file worker as each of them and a real nginx master: pages and scripts are loaded during a hundred deploys, and a
 neighbour site is requested while fifty sites change rules. Run it after any
 change to the links, the rules files or the reload grouping.
 

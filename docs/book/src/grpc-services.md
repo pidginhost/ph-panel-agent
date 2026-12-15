@@ -290,12 +290,19 @@ the sites are served, see [Static sites](provisioners.md#static-sites).
 | `RemoveSite` | Unary | Removes every release of the site |
 
 **Upload.** An archive is a `.zip` or a `.tar.gz` of at most 512 MiB. Set
-`max_bytes` in the first message to the real size of the archive. Without it the
-node reserves room for 512 MiB and can refuse a small archive on a nearly full
-disk. Keep each message below gRPC's default limit of 4 MiB. After a cut
-connection, ask `GetUploadStatus` for the size and continue at that `offset`. A
+`max_bytes` in the first message of every stream to the real size of the whole
+archive. The node checks that this much would fit on its disk; it reserves
+nothing. Without `max_bytes` it checks for 512 MiB and can refuse a small archive
+on a nearly full disk. Keep each message below gRPC's default limit of 4 MiB. A
 slot lives for two hours after its last use and does not survive an agent
 restart.
+
+The `staging_id` comes only in the response, when the stream has ended. If the
+connection of a stream without a `staging_id` is cut, its slot is deleted and the
+upload starts over. To be able to continue, send a short first stream with the
+first part of the archive, close it and keep the `staging_id` it returns. Send
+the rest in streams that carry that id. When one of those is cut, ask
+`GetUploadStatus` for the size and continue at that `offset`.
 
 **Deploy.** The order is: upload, `Deploy`, then set `static_site` on the domain
 in the desired state. The release then exists before nginx serves the domain.
@@ -320,14 +327,19 @@ force. It can quote the customer's file.
 
 **Removing a site.** Take the static site off the domain first and let that
 change apply. While nginx may still serve the site, `RemoveSite` answers
-`FAILED_PRECONDITION`.
+`FAILED_PRECONDITION`. After a start of the agent it answers `UNAVAILABLE` until
+nginx was reloaded once, because nginx may still run vhosts from before the
+start. The first account that is applied without an error reloads nginx, also one
+without static sites. The call asks for its own account to be applied, so repeat
+it a little later. If the answer stays, the agent's log says why accounts cannot
+be applied.
 
 Responses without an `error` field (`GetSite`, `ListReleases`, `RemoveSite`)
 report a customer mistake as `FAILED_PRECONDITION` with the same message.
 
-`SiteError` codes are final: the same call gives the same answer until the
-customer changes something. `message` is written for the customer and `line` is
-the line of `pidgin.toml`, or 0.
+A `SiteError` is the customer's to solve; repeating the same call does not help.
+`message` is written for the customer and `line` is the line of `pidgin.toml`, or
+0. After one from `Deploy`, see [below](#after-a-siteerror-from-deploy).
 
 | Code | Meaning |
 |------|---------|
@@ -335,7 +347,7 @@ the line of `pidgin.toml`, or 0.
 | `checksum_mismatch` | The upload does not have the announced SHA-256 |
 | `missing_index` | The published folder has no `index.html` |
 | `limit_exceeded` | Too many entries, too large once extracted, or the list of files of a `.zip` is too large |
-| `quota_exceeded` | The account's disk quota is full |
+| `quota_exceeded` | The account's quota is full, for disk space or for the number of files, also after older versions were removed to make room. `Activate` can return it too, because switching versions needs a new link. A full disk of the node is `RESOURCE_EXHAUSTED` |
 | `config_invalid` | A mistake in `pidgin.toml` |
 | `rules_rejected` | nginx refused the redirects or headers of `pidgin.toml` |
 | `release_missing` | The release does not exist |
@@ -353,18 +365,25 @@ gRPC errors:
 | `OUT_OF_RANGE` | The archive is larger than `max_bytes` or 512 MiB | No |
 | `FAILED_PRECONDITION` | The account is suspended, the domain is served from another domain's site, the site is still served, or the upload slot is in use by another call | Once the cause is gone |
 | `FAILED_PRECONDITION` from `UploadArchive` for an expired slot | The slot is over | No; start a new upload |
-| `ABORTED` | A later activation of the same site took its place; this release did not go live | No |
-| `RESOURCE_EXHAUSTED` | The node has no room for the upload | Later, or with the real `max_bytes` |
-| `UNAVAILABLE` | Another call is at work on the site, a removal needs more time, or the connection was cut | Yes; a cut upload continues at its offset |
+| `ABORTED` | A later activation of the same site took its place; this release did not go live. A safeguard: the calls for one site run one after the other, so it is not expected | No |
+| `RESOURCE_EXHAUSTED` from `UploadArchive` | The node has no room for the upload | Later, or with the real `max_bytes` |
+| `RESOURCE_EXHAUSTED` from other calls | The node's disk is full, whatever the account's quota. The live release stays, and the upload is kept for its two hours | Later |
+| `UNAVAILABLE` | Another call is at work on the site, a removal needs more time, nginx was not reloaded since the agent started, or the connection was cut | Yes; for a cut upload see **Upload** above |
 | `INTERNAL` | A failure on the node; the agent's log has the reason | Yes |
 | `CANCELLED`, `DEADLINE_EXCEEDED` | The caller gave up | Yes |
 
-`Deploy` can be repeated with the same `release_id`. A call that was cut off goes
-on from what is already done. For two hours a finished one returns the same
-answer again and changes nothing, so a new attempt after a `SiteError` needs a
-new `release_id`. A repeated deploy does not put its release over a later one:
-it succeeds with `release.live = false`. Read that field instead of assuming
-that success means live.
+`Deploy` can be repeated with the same `release_id` after a gRPC error. A call
+that was cut off goes on from what is already done. For two hours a finished one
+returns the same answer again and changes nothing. A repeated deploy does not put
+its release over a later one: it succeeds with `release.live = false`. Read that
+field instead of assuming that success means live.
+
+#### After a SiteError from Deploy
+
+The archive is deleted with the error, and the agent keeps the error for two
+hours. The same call returns it again, whatever the customer changed meanwhile.
+An agent restart forgets it; the same call then normally returns `upload_lost`.
+A new attempt therefore always needs a new upload and a new `release_id`.
 
 ### DNSService
 

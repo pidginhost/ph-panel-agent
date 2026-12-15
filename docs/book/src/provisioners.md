@@ -212,15 +212,24 @@ link. Subdomains cannot be static sites yet.
   nginx has reloaded and started its new workers. That is normally well under a
   second, but `Deploy` and `Activate` can return just before it. If the file
   worker and the reload both hang until their timeouts, new files can be served
-  with the old rules for up to 85 seconds, and for up to a minute more while a
-  failed change is undone.
+  with the old rules for about 85 seconds, and for about a minute more while a
+  failed change is undone. A file worker that timed out can take up to 10 seconds
+  more to end, each time. If the agent is killed between the switch and the
+  reload, the old rules stay until the account is applied after its restart.
+- **`pidgin.toml` edited over SFTP**: an edit of a release's settings on the node
+  takes effect when that release is activated again or the agent restarts. The
+  regular passes do not look for it. They read the settings again only while the
+  site has a warning or after a switch whose outcome is unknown.
 - **Header paths**: an exact `for = "/page"` covers only that address, not
   `/page.html`, `/page/` or `/page/index.html`. `for = "/page/*"` covers `/page`
   and everything below it. Header names may hold only letters, digits and `-`, so
   a name such as `X_Foo` is refused.
-- **Versions kept**: the live release and the five most recent others, the
-  previous one always among them. Older ones are removed after a deploy and once
-  an hour.
+- **Versions kept**: the live release and up to five others, the most recent ones
+  and always the previous one. Older ones are removed after a deploy and once an
+  hour. When the account's quota is full during a deploy, the agent removes the
+  oldest kept versions one by one until the new one fits, but never the live or
+  the previous one. They are gone even if the deploy fails afterwards. A full disk
+  of the node removes none.
 - **Upgrade**: static sites share `conf.d/phpanel-static-sites.conf`. The first
   web pass after the upgrade installs it on every nginx node, also without static
   sites, and reloads nginx once.

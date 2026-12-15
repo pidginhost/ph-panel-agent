@@ -102,8 +102,10 @@ reload.
 
 Whether a domain is served as a static site is desired state, like everything
 else about a domain. Which release is live is not: the links in the tenant's home
-record it. A web pass reads the live release from there and writes its rules
-again, so drift in the rules file is repaired like drift in a vhost.
+record it. The agent reads the live release from there after a start, and again
+after a warning or a switch whose outcome is unknown. Every web pass writes the
+rules of the release it knows, so drift in the rules file is repaired like drift
+in a vhost.
 
 See [SiteService](grpc-services.md#siteservice),
 [Static sites](provisioners.md#static-sites) and
