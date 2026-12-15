@@ -9,10 +9,11 @@ import (
 
 // Excludes reports whether rel, a path relative to the published folder with
 // / between names, is left out by one of the patterns. A pattern without / is
-// matched against the last name of the path at any depth; any other pattern,
-// and one that starts with /, against the whole path. * stays within one
-// name; ** as a whole name crosses folders, and a final /** matches what the
-// folder holds, not the folder itself.
+// matched against every name of the path, so it also leaves out what a folder
+// of that name holds; any other pattern, and one that starts with /, is
+// matched against the whole path. * stays within one name; ** as a whole name
+// crosses folders, and a final /** matches what the folder holds, not the
+// folder itself.
 func (c *Config) Excludes(rel string) bool {
 	if c == nil || len(c.Exclude) == 0 {
 		return false
@@ -30,7 +31,12 @@ func excludeMatches(pattern string, path []string) bool {
 	anchored := strings.HasPrefix(pattern, "/")
 	pattern = strings.TrimPrefix(pattern, "/")
 	if !anchored && !strings.Contains(pattern, "/") {
-		return matchName(pattern, path[len(path)-1])
+		for _, name := range path {
+			if matchName(pattern, name) {
+				return true
+			}
+		}
+		return false
 	}
 	segs := strings.Split(pattern, "/")
 	if last := len(segs) - 1; segs[last] == "**" {
@@ -105,23 +111,23 @@ func checkExclude(p string) string {
 	}
 	for _, r := range p {
 		if strings.ContainsRune(`\?[]{}`, r) || !unicode.IsPrint(r) {
-			return fmt.Sprintf("exclude pattern %q contains %q; only * and ** are wildcards and / separates folders.", p, r)
+			return fmt.Sprintf("exclude pattern %s contains %q; only * and ** are wildcards and / separates folders.", quote(p), r)
 		}
 	}
 	if strings.HasPrefix(p, "!") {
-		return fmt.Sprintf("exclude pattern %q starts with !, but exclude cannot bring files back; list only what to leave out.", p)
+		return fmt.Sprintf("exclude pattern %s starts with !, but exclude cannot bring files back; list only what to leave out.", quote(p))
 	}
 	if p != "/" && strings.HasSuffix(p, "/") {
-		return fmt.Sprintf("exclude pattern %q ends with /; to leave out a folder and what it holds, write %q.", p, p+"**")
+		return fmt.Sprintf("exclude pattern %s ends with /; to leave out a folder and what it holds, write %s.", quote(p), quote(p+"**"))
 	}
 	for _, seg := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
 		switch {
 		case seg == "":
-			return fmt.Sprintf("exclude pattern %q has an empty folder name; write each name between single slashes.", p)
+			return fmt.Sprintf("exclude pattern %s has an empty folder name; write each name between single slashes.", quote(p))
 		case seg == "." || seg == "..":
-			return fmt.Sprintf("exclude pattern %q contains . or ..; patterns start from the published folder.", p)
+			return fmt.Sprintf("exclude pattern %s contains . or ..; patterns start from the published folder.", quote(p))
 		case seg != "**" && strings.Contains(seg, "**"):
-			return fmt.Sprintf(`exclude pattern %q uses ** inside a name; ** must stand alone between slashes, as in "drafts/**".`, p)
+			return fmt.Sprintf(`exclude pattern %s uses ** inside a name; ** must stand alone between slashes, as in "drafts/**".`, quote(p))
 		}
 	}
 	return ""
@@ -165,9 +171,12 @@ func checkRulePath(key, v string) string {
 	return ""
 }
 
-// leadsBack reports whether a redirect to a path could answer a request with
-// an address its own from matches again, for some value of :splat. to is
-// percent-encoded and compared decoded, like from.
+// leadsBack reports whether a redirect to a path answers every request it
+// matches with an address its own from matches again: a fixed target that from
+// covers, or a target whose text before :splat already lies under from's
+// folder. A target that only a crafted or empty :splat brings back, such as
+// "/:splat" for "/en/*", is allowed: each hop removes a prefix, so the chain
+// ends. to is percent-encoded and compared decoded, like from.
 func leadsBack(from, to string) bool {
 	if !strings.HasPrefix(to, "/") {
 		return false
@@ -184,25 +193,10 @@ func leadsBack(from, to string) bool {
 		return target == from
 	}
 	under := prefix + "/"
-	covered := func(p string) bool { return p == prefix || strings.HasPrefix(p, under) }
-
-	parts := strings.Split(target, ":splat")
-	head := parts[0]
-	switch {
-	case len(parts) == 1:
-		return covered(target)
-	case strings.HasPrefix(head, under):
-		return true
-	case !strings.HasPrefix(under, head):
-		return false
-	case under[len(head)] != '/':
-		// A request can supply the rest of the folder name through
-		// :splat, which never starts with a slash.
-		return true
-	default:
-		// Only an empty :splat can continue a path that needs a slash next.
-		return covered(strings.Join(parts, ""))
+	if head, _, splat := strings.Cut(target, ":splat"); splat {
+		return strings.HasPrefix(head, under)
 	}
+	return target == prefix || strings.HasPrefix(target, under)
 }
 
 // encodedLen is the length of s once its non-ASCII bytes are percent-encoded.

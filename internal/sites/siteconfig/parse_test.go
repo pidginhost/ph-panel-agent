@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -46,6 +47,48 @@ func TestParse(t *testing.T) {
 	assert.Equal(t, 1, c.LineOf("publish"))
 	assert.Equal(t, 3, c.LineOf("not_found"))
 	assert.Equal(t, 0, c.LineOf("spa"), "only publish and not_found are looked up by the extractor")
+}
+
+func TestParseAfterAByteOrderMark(t *testing.T) {
+	c, err := siteconfig.Parse([]byte("\xef\xbb\xbfpublish = \"dist\"\nspa = true\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "dist", c.Publish)
+	require.NotNil(t, c.SPA)
+	assert.True(t, *c.SPA)
+	assert.Equal(t, 1, c.LineOf("publish"))
+
+	_, err = siteconfig.Parse([]byte("\xef\xbb\xbfspa = true\npublish = \"/x\"\n"))
+	var e *siteconfig.Error
+	require.True(t, errors.As(err, &e), "got %v", err)
+	assert.Equal(t, 2, e.Line)
+	assert.Contains(t, e.Message, "publish")
+}
+
+// Messages quote customer text; a long text is cut to 64 characters, never
+// inside a character.
+func TestParseShortensQuotedText(t *testing.T) {
+	long := strings.Repeat("k", 20000)
+	tests := []struct {
+		name   string
+		raw    string
+		quoted string
+	}{
+		{"long key", long + " = 1", `"` + strings.Repeat("k", 64) + `..."`},
+		{"long multi-byte key", `"` + strings.Repeat("é", 100) + `" = 1`, `"` + strings.Repeat("é", 64) + `..."`},
+		{"long header name", "[[headers]]\nfor = \"/\"\nvalues = { \"X Y" + strings.Repeat("Y", 1000) + "\" = \"1\" }", `"X Y` + strings.Repeat("Y", 61) + `..."`},
+		{"long multi-byte pattern", `exclude = ["` + strings.Repeat("é", 80) + `?"]`, `"` + strings.Repeat("é", 64) + `..."`},
+		{"long key in a library message", long + " = 1\n" + long + " = 2", strings.Repeat("k", 10) + "..."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := siteconfig.Parse([]byte(tt.raw))
+			var e *siteconfig.Error
+			require.True(t, errors.As(err, &e), "got %v", err)
+			assert.Contains(t, e.Message, tt.quoted)
+			assert.Less(t, len(e.Message), 400)
+			assert.True(t, utf8.ValidString(e.Message))
+		})
+	}
 }
 
 func TestParseEmptyFileSetsNothing(t *testing.T) {
@@ -140,6 +183,12 @@ func TestParseAcceptsRedirectsThatDoNotLoop(t *testing.T) {
 		{"/a/*", "/a:splat.html"},
 		{"/a", "/a/"},
 		{"/a", "/A"},
+		// Only a crafted or empty :splat could reach back, and each hop
+		// is no longer than the last.
+		{"/a/*", "/a:splat"},
+		{"/abc/*", "/ab:splat"},
+		{"/en/*", "/:splat"},
+		{"/old/*", "/:splat.html"},
 		{"/*", "https://example.com/:splat"},
 		{"/*", "http://example.com:8080/?q=:splat"},
 		{"/a/*", "https://example.com/a/:splat"},
@@ -226,8 +275,8 @@ func TestParseRefuses(t *testing.T) {
 		{"leads back with a query", redirect("/a", "/a?x=1"), 3, "leads back"},
 		{"leads back from everything", redirect("/*", "/index.html"), 3, "leads back"},
 		{"leads back through splat", redirect("/a/*", "/a/new/:splat"), 3, "leads back"},
-		{"leads back when splat is empty", redirect("/a/*", "/a:splat"), 3, "leads back"},
-		{"leads back through splat after a partial name", redirect("/abc/*", "/ab:splat"), 3, "leads back"},
+		{"leads back through splat right under the folder", redirect("/a/*", "/a/:splat"), 3, "leads back"},
+		{"leads back from everything through splat", redirect("/*", "/x/:splat"), 3, "leads back"},
 		{"leads back with encoded text", redirect("/é", "/%C3%A9"), 3, "leads back"},
 		{"status 200", "[[redirects]]\nfrom = \"/a\"\nto = \"/b\"\nstatus = 200", 4, "301, 302, 307 or 308"},
 		{"status 303", "[[redirects]]\nfrom = \"/a\"\nto = \"/b\"\nstatus = 303", 4, "301, 302, 307 or 308"},

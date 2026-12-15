@@ -213,17 +213,17 @@ func buildHeaderRule(rh *rawHeaderRule, idx *lineIndex, at string, names map[str
 		case n == maxHeadersPerRule:
 			return fail("a header rule may set at most 20 headers; split it into more rules.")
 		case !headerName(name):
-			return fail(fmt.Sprintf("header name %q may contain only letters, digits and -.", name))
+			return fail(fmt.Sprintf("header name %s may contain only letters, digits and -.", quote(name)))
 		case slices.ContainsFunc(refusedHeaders, func(r string) bool { return strings.EqualFold(r, name) }):
-			return fail(fmt.Sprintf("%q is a header the server sets itself, so pidgin.toml cannot set it.", name))
+			return fail(fmt.Sprintf("%s is a header the server sets itself, so pidgin.toml cannot set it.", quote(name)))
 		case seen[lower]:
-			return fail(fmt.Sprintf("header %q appears twice in this rule, in another case; keep one.", name))
+			return fail(fmt.Sprintf("header %s appears twice in this rule, in another case; keep one.", quote(name)))
 		case !names[lower] && len(names) == maxHeaderNames:
 			return fail("pidgin.toml may use at most 50 different header names.")
 		case !printableASCII(value):
-			return fail(fmt.Sprintf("the value of header %q must be printable ASCII, without line breaks, tabs or accented letters.", name))
+			return fail(fmt.Sprintf("the value of header %s must be printable ASCII, without line breaks, tabs or accented letters.", quote(name)))
 		case len(value) > maxValueLen:
-			return fail(fmt.Sprintf("the value of header %q is longer than 2,000 characters.", name))
+			return fail(fmt.Sprintf("the value of header %s is longer than 2,000 characters.", quote(name)))
 		}
 		seen[lower] = true
 		names[lower] = true
@@ -408,7 +408,7 @@ func typeMessage(key []string) string {
 		return valuesMessage
 	}
 	if len(key) > 2 && key[0] == "headers" && key[1] == "values" {
-		return fmt.Sprintf("the value of header %q must be text in quotes.", key[2])
+		return fmt.Sprintf("the value of header %s must be text in quotes.", quote(key[2]))
 	}
 	return ""
 }
@@ -422,23 +422,54 @@ func listMessage(key string) string {
 func unknownKey(parent []string, name string) string {
 	switch strings.Join(parent, ".") {
 	case "":
-		return fmt.Sprintf("%q is not a setting of pidgin.toml; %s.", name, allowedSettings)
+		return fmt.Sprintf("%s is not a setting of pidgin.toml; %s.", quote(name), allowedSettings)
 	case "redirects":
-		return fmt.Sprintf("%q is not a redirect setting; a redirect has from, to and status.", name)
+		return fmt.Sprintf("%s is not a redirect setting; a redirect has from, to and status.", quote(name))
 	case "headers":
-		return fmt.Sprintf("%q is not a header rule setting; a header rule has for and values.", name)
+		return fmt.Sprintf("%s is not a header rule setting; a header rule has for and values.", quote(name))
 	}
-	return fmt.Sprintf("%q is not a setting of %s.", name, strings.Join(parent, "."))
+	return fmt.Sprintf("%s is not a setting of %s.", quote(name), quote(strings.Join(parent, ".")))
 }
 
-// plain makes library text safe to show on one line.
+// quoteLimit is how many characters of customer text a message quotes.
+const quoteLimit = 64
+
+// clip cuts s after quoteLimit characters, never inside one, and reports
+// whether it did.
+func clip(s string) (string, bool) {
+	n := 0
+	for i := range s {
+		if n == quoteLimit {
+			return s[:i], true
+		}
+		n++
+	}
+	return s, false
+}
+
+// quote quotes customer text for a message, cut to quoteLimit characters.
+func quote(s string) string {
+	c, cut := clip(s)
+	q := strconv.Quote(c)
+	if cut {
+		q = q[:len(q)-1] + `..."`
+	}
+	return q
+}
+
+// plain makes library text safe to show on one line. It may hold customer
+// text such as a key, so it is cut like a quote.
 func plain(s string) string {
-	return strings.Map(func(r rune) rune {
+	s = strings.Map(func(r rune) rune {
 		if !unicode.IsPrint(r) {
 			return '?'
 		}
 		return r
 	}, s)
+	if c, cut := clip(s); cut {
+		return c + "..."
+	}
+	return s
 }
 
 func invalidUTF8(b []byte) int {
