@@ -665,7 +665,14 @@ func ensureFolders(home *os.Root, releasesDir string) ([]string, error) {
 		case !errors.Is(err, fs.ErrNotExist):
 			return created, fmt.Errorf("inspect %s: %w", p, err)
 		}
-		if err := home.Mkdir(p, 0o755); err != nil {
+		err = home.Mkdir(p, 0o755)
+		if errors.Is(err, fs.ErrExist) {
+			// A deploy of another domain of the account made it meanwhile.
+			if info, err := home.Lstat(p); err == nil && info.IsDir() {
+				continue
+			}
+		}
+		if err != nil {
 			return created, fmt.Errorf("create %s: %w", p, err)
 		}
 		created = append(created, p)
@@ -862,8 +869,12 @@ func discard(home, releases *os.Root, created []string, id string, keptConfig bo
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("extraction stopped (%v) and what it wrote could not be removed: %w", cause, err)
 	}
-	if errors.Is(cause, syscall.EDQUOT) || errors.Is(cause, syscall.ENOSPC) {
+	if outOfSpace(cause) {
 		return refuse(CodeQuotaExceeded, "The account has no disk space left for this version.")
 	}
 	return cause
+}
+
+func outOfSpace(err error) bool {
+	return errors.Is(err, syscall.EDQUOT) || errors.Is(err, syscall.ENOSPC)
 }

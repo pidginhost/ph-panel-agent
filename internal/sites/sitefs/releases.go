@@ -255,12 +255,19 @@ func (s *site) clearTempLinks() error {
 	return nil
 }
 
+// makeLink makes one link. Tests replace it to run out of space.
+var makeLink = (*os.Root).Symlink
+
 // point makes name lead to version id. The link is made under a temporary
 // name and renamed over the old one, so a reader always finds one of the
 // two.
 func (s *site) point(name, id string) error {
 	tmp := tmpPrefix + name
-	if err := s.dir.Symlink("releases/"+id, tmp); err != nil {
+	if err := makeLink(s.dir, "releases/"+id, tmp); err != nil {
+		if outOfSpace(err) {
+			// A link takes a file of the quota too.
+			return refuse(CodeQuotaExceeded, "The account has no disk space or number of files left to switch versions; delete something and try again.")
+		}
 		return fmt.Errorf("create link %s: %w", tmp, err)
 	}
 	if err := s.dir.Rename(tmp, name); err != nil {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -580,6 +581,32 @@ func TestExtractRefusesPathConflicts(t *testing.T) {
 			assert.Equal(t, before, entries(t, home))
 			assert.Empty(t, entries(t, filepath.Join(home, "elsewhere")))
 		})
+	}
+}
+
+// The first deploys of several domains of one account run side by side, so
+// another worker can make the folder they share at any moment.
+func TestExtractSitesOfOneHomeAtOnce(t *testing.T) {
+	data := zipOf(t, file("index.html", "home"))
+	for range 25 {
+		home := t.TempDir()
+		root, err := os.OpenRoot(home)
+		require.NoError(t, err)
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		errs := make([]error, 8)
+		for i := range errs {
+			archive := archiveFile(t, data)
+			wg.Go(func() {
+				<-start
+				_, errs[i] = Extract(root, archive, fmt.Sprintf("site%d.example", i), testRelease, Limits{}, deployTime)
+			})
+		}
+		close(start)
+		wg.Wait()
+		require.NoError(t, errors.Join(errs...))
+		assert.Len(t, entries(t, filepath.Join(home, "sites")), len(errs))
+		require.NoError(t, root.Close())
 	}
 }
 

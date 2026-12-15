@@ -1109,3 +1109,33 @@ func TestRunPruneReportsWhatItRemoved(t *testing.T) {
 	assert.False(t, resp.Done)
 	assert.Empty(t, resp.Unfinished)
 }
+
+// A full account cannot make a link either. That is the customer's to solve,
+// also when they go back to a version and upload nothing.
+func TestActivateWithoutRoomForALink(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EDQUOT, syscall.ENOSPC} {
+		for failing, want := range map[string]string{".tmp-previous": "", ".tmp-current": "releases/" + rid(1)} {
+			t.Run(errno.Error()+"/"+failing, func(t *testing.T) {
+				home := t.TempDir()
+				addVersion(t, home, rid(1), deployTime, "")
+				addVersion(t, home, rid(2), deployTime, "")
+				setLink(t, home, "current", "releases/"+rid(1))
+				makeLink = func(dir *os.Root, target, name string) error {
+					if name == failing {
+						return &os.LinkError{Op: "symlink", Old: target, New: name, Err: errno}
+					}
+					return dir.Symlink(target, name)
+				}
+				t.Cleanup(func() { makeLink = (*os.Root).Symlink })
+
+				resp, err := Run(openHome(t, home), Request{Op: OpActivate, Domain: testDomain, ReleaseID: rid(2)}, nil, deployTime)
+				require.NoError(t, err)
+				require.NotNil(t, resp.Error)
+				assert.Equal(t, CodeQuotaExceeded, resp.Error.Code)
+				assert.False(t, resp.Done)
+				assert.Equal(t, "releases/"+rid(1), linkOf(t, home, "current"))
+				assert.Equal(t, want, linkOf(t, home, "previous"))
+			})
+		}
+	}
+}
