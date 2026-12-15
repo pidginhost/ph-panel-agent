@@ -27,8 +27,21 @@ const (
 	// maxPathBytes keeps every path of a version, with the home, the site
 	// folder and the release id in front, well below PATH_MAX.
 	maxPathBytes = 1024
-	// maxLinkTarget is PATH_MAX, the longest target a link can have.
-	maxLinkTarget = 4096
+	// maxRawPath is the longest name looked at: one may hold "./" and
+	// doubled slashes that cleaning removes, and a tar can hold names of
+	// 1 MiB.
+	maxRawPath = 4096
+	// maxDepth is how many names, folders included, one path may have. A
+	// path of 1,024 bytes holds 500, and every file reached through them
+	// costs a lookup of each.
+	maxDepth = 64
+	// maxLinkTarget is the longest target a link can have: PATH_MAX less the
+	// NUL that ends it.
+	maxLinkTarget = 4095
+	// maxLinkBytes bounds the targets of all links together: they are kept
+	// until the files are written, and at the most entries of the longest
+	// target they would take 200 MiB. A site's links are far shorter.
+	maxLinkBytes = 4 << 20
 	// maxSettingsBytes is the size limit of pidgin.toml; one byte more is
 	// read so the parser can tell the customer.
 	maxSettingsBytes = 64 << 10
@@ -42,7 +55,9 @@ const (
 	// to find its list, on top of the list itself.
 	zipEndSearch = 128 << 10
 	// tarEntryOverhead is what one tar entry may add to the stream besides
-	// its data: its header, a long name or PAX records, and padding.
+	// its data: its header, a long name or PAX records, and padding. All
+	// entries share what that allows: the tar reader parses headers of up to
+	// 1 MiB, any number of them for one entry.
 	tarEntryOverhead = 4 << 10
 	// tarTrailer is what may follow the end of a tar: blocking and the
 	// gzip trailer of concatenated streams.
@@ -84,8 +99,8 @@ type source interface {
 }
 
 var (
-	errZipList  = errors.New("zip list of files over its budget")
-	errTarLimit = errors.New("tar stream over its limit")
+	errZipList    = errors.New("zip list of files over its budget")
+	errTarHeaders = errors.New("tar stream over its limit for headers")
 )
 
 // open recognises the archive by its content and lists its members.
@@ -116,6 +131,9 @@ func cleanPath(raw string) (string, error) {
 	if !utf8.ValidString(raw) {
 		return "", refuse(CodeBadArchive, "The name %s is not valid UTF-8; rename the file.", quote(raw))
 	}
+	if len(raw) > maxRawPath {
+		return "", tooLongPath(raw)
+	}
 	if strings.IndexFunc(raw, unicode.IsControl) >= 0 {
 		return "", refuse(CodeBadArchive, "The name %s holds a control character; rename the file.", quote(raw))
 	}
@@ -139,9 +157,16 @@ func cleanPath(raw string) (string, error) {
 	}
 	out := strings.Join(kept, "/")
 	if len(out) > maxPathBytes {
-		return "", refuse(CodeBadArchive, "%s is longer than 1,024 bytes.", quote(raw))
+		return "", tooLongPath(raw)
+	}
+	if len(kept) > maxDepth {
+		return "", refuse(CodeLimitExceeded, "%s lies too deep: a path may not have more than %d names, folders included.", quote(raw), maxDepth)
 	}
 	return out, nil
+}
+
+func tooLongPath(raw string) error {
+	return refuse(CodeBadArchive, "%s is longer than 1,024 bytes.", quote(raw))
 }
 
 func isASCIILetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
@@ -178,7 +203,18 @@ func damagedAt(p string) error {
 }
 
 func tooManyEntries(lim Limits) error {
-	return refuse(CodeLimitExceeded, "The archive holds more than %s entries, the most a site may have.", formatCount(uint64(lim.Entries))) // #nosec G115 -- bounded() keeps Entries in [1, MaxEntries]
+	return refuse(CodeLimitExceeded, "The archive holds more than %s entries, folders included, the most a site may have.", formatCount(uint64(lim.Entries))) // #nosec G115 -- bounded() keeps Entries in [1, MaxEntries]
+}
+
+// linkBudget counts the targets of an archive's links.
+type linkBudget int
+
+func (b *linkBudget) add(target string) error {
+	*b += linkBudget(len(target))
+	if *b > maxLinkBytes {
+		return refuse(CodeLimitExceeded, "The targets of the archive's links take more than %s; use fewer links or shorter targets.", formatBytes(maxLinkBytes))
+	}
+	return nil
 }
 
 // budgetReaderAt fails reads past a budget while it is on.
@@ -220,6 +256,7 @@ func scanZip(archive *os.File, size int64, lim Limits) (source, []member, error)
 		path       string
 	}
 	var spans []span
+	var links linkBudget
 	for i, f := range zr.File {
 		m, err := zipMember(f)
 		if err != nil {
@@ -243,6 +280,9 @@ func scanZip(archive *os.File, size int64, lim Limits) (source, []member, error)
 		}
 		if m.kind == kindLink {
 			if m.target, err = readLinkTarget(f, m.path); err != nil {
+				return nil, nil, err
+			}
+			if err := links.add(m.target); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -311,7 +351,7 @@ func readLinkTarget(f *zip.File, p string) (string, error) {
 		return "", damagedAt(p)
 	}
 	if len(target) > maxLinkTarget {
-		return "", refuse(CodeBadArchive, "The link %s has a target longer than 4,096 bytes.", quote(p))
+		return "", refuse(CodeBadArchive, "The link %s has a target longer than 4,095 bytes.", quote(p))
 	}
 	return string(target), nil
 }
@@ -350,23 +390,36 @@ func (z *zipSource) each(want func(i int) bool, fn func(i int, body io.Reader) e
 	return nil
 }
 
-// capReader fails once more than left bytes come through.
-type capReader struct {
-	r    io.Reader
-	left uint64
+// tarReader bounds what comes out of the gzip: left is what the headers may
+// still take and the data of the files seen so far, data what files may still
+// claim.
+type tarReader struct {
+	r          io.Reader
+	left, data uint64
 }
 
-func (c *capReader) Read(p []byte) (int, error) {
+func (c *tarReader) Read(p []byte) (int, error) {
 	if uint64(len(p)) > c.left {
 		p = p[:c.left+1]
 	}
 	n, err := c.r.Read(p)
 	got := uint64(n) // #nosec G115 -- n is a byte count, never negative
 	if got > c.left {
-		return 0, errTarLimit
+		return 0, errTarHeaders
 	}
 	c.left -= got
 	return n, err
+}
+
+// admit lets the data of a file of the given size through, and reports
+// whether the files so far stay within the limit.
+func (c *tarReader) admit(size uint64) bool {
+	if size > c.data {
+		return false
+	}
+	c.data -= size
+	c.left += size
+	return true
 }
 
 type tarSource struct {
@@ -380,7 +433,7 @@ type tarSource struct {
 // stream opens the tar inside the gzip from the start of the archive. The
 // whole stream, entries the deploy skips included, is bounded so a gzip bomb
 // costs bounded time in each pass.
-func (s *tarSource) stream() (*tar.Reader, *capReader, error) {
+func (s *tarSource) stream() (*tar.Reader, *tarReader, error) {
 	if _, err := s.archive.Seek(0, io.SeekStart); err != nil {
 		return nil, nil, fmt.Errorf("rewind archive: %w", err)
 	}
@@ -389,13 +442,14 @@ func (s *tarSource) stream() (*tar.Reader, *capReader, error) {
 	if err != nil {
 		return nil, nil, damagedTar()
 	}
-	limited := &capReader{r: gz, left: s.lim.ExtractedBytes + uint64(s.lim.Entries)*tarEntryOverhead + tarTrailer} // #nosec G115 -- bounded() keeps Entries in [1, MaxEntries]
+	headers := uint64(s.lim.Entries)*tarEntryOverhead + tarTrailer // #nosec G115 -- bounded() keeps Entries in [1, MaxEntries]
+	limited := &tarReader{r: gz, left: headers, data: s.lim.ExtractedBytes}
 	return tar.NewReader(limited), limited, nil
 }
 
 func (s *tarSource) streamError(err error) error {
-	if errors.Is(err, errTarLimit) {
-		return refuse(CodeLimitExceeded, "The archive unpacks to more than %s.", formatBytes(s.lim.ExtractedBytes))
+	if errors.Is(err, errTarHeaders) {
+		return refuse(CodeLimitExceeded, "The .tar.gz archive holds too much besides its files; create it again with the usual tar settings.")
 	}
 	return damagedTar()
 }
@@ -414,6 +468,7 @@ func scanTarGz(archive *os.File, lim Limits) (source, []member, error) {
 	// bodies are kept, whatever the number and order of the entries.
 	keptTop := false
 	folder, folderEntry, twoFolders := "", 0, false
+	var links linkBudget
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -427,6 +482,12 @@ func scanTarGz(archive *os.File, lim Limits) (source, []member, error) {
 		}
 		m, err := tarMember(hdr)
 		if err != nil {
+			return nil, nil, err
+		}
+		if !limited.admit(m.size) {
+			return nil, nil, refuse(CodeLimitExceeded, "The archive unpacks to more than %s.", formatBytes(lim.ExtractedBytes))
+		}
+		if err := links.add(m.target); err != nil {
 			return nil, nil, err
 		}
 		keep := false
@@ -486,14 +547,17 @@ func tarMember(hdr *tar.Header) (member, error) {
 	if err != nil {
 		return member{}, err
 	}
+	// The reader cuts names and targets out of the text of the whole header,
+	// which a piece of it would keep in memory.
+	m.path = strings.Clone(m.path)
 	switch k {
 	case kindFile:
 		m.size = uint64(hdr.Size) // #nosec G115 -- the tar reader refuses negative sizes
 	case kindLink:
 		if len(hdr.Linkname) > maxLinkTarget {
-			return member{}, refuse(CodeBadArchive, "The link %s has a target longer than 4,096 bytes.", quote(m.path))
+			return member{}, refuse(CodeBadArchive, "The link %s has a target longer than 4,095 bytes.", quote(m.path))
 		}
-		m.target = hdr.Linkname
+		m.target = strings.Clone(hdr.Linkname)
 	}
 	return m, nil
 }
@@ -534,7 +598,7 @@ func (s *tarSource) each(want func(i int) bool, fn func(i int, body io.Reader) e
 		// The archive is the agent's own file, but the plan is only valid
 		// for what the first reading saw.
 		m, err := tarMember(hdr)
-		if err != nil || i >= len(s.members) || m.path != s.members[i].path || m.kind != s.members[i].kind || m.size != s.members[i].size {
+		if err != nil || i >= len(s.members) || m.path != s.members[i].path || m.kind != s.members[i].kind || m.size != s.members[i].size || !limited.admit(m.size) {
 			return errors.New("archive changed between its two readings")
 		}
 		if want(i) {

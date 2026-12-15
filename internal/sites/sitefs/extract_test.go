@@ -367,6 +367,7 @@ func TestExtractRefuses(t *testing.T) {
 		{name: "link escaping through another link", members: []entry{file("index.html", "a"), symlink("a/up", ".."), symlink("a/out", "up/..")}, code: CodeBadArchive, message: `"a/out" points outside the site`},
 		{name: "dangling link", members: []entry{file("index.html", "a"), symlink("l", "missing.html")}, code: CodeBadArchive, message: "not part of the site"},
 		{name: "link to a skipped file", members: []entry{file("index.html", "a"), file(".env", "SECRET=1"), symlink("env", ".env")}, code: CodeBadArchive, message: "not part of the site"},
+		{name: "link through hundreds of folders", members: []entry{file("index.html", "a"), file("d/x", "x"), symlink("a", strings.Repeat("d/../", 150)+"index.html")}, code: CodeBadArchive, message: `"a" leads through too many folders`},
 		{name: "link cycle", members: []entry{file("index.html", "a"), symlink("a", "b"), symlink("b", "a")}, code: CodeBadArchive, message: "loop"},
 		{name: "write through a link of the same archive", members: []entry{file("index.html", "a"), dir("real/"), symlink("l", "real"), file("l/x.html", "x")}, code: CodeBadArchive, message: `"l" is in the archive both as a folder`},
 		{name: "entry without a name", only: "tar.gz", members: []entry{file("index.html", "a"), file(".", "x")}, code: CodeBadArchive, message: "no name"},
@@ -424,6 +425,24 @@ func TestExtractRefuses(t *testing.T) {
 		{name: "two top folders with a pidgin.toml each", members: []entry{file("a/pidgin.toml", "spa = true\n"), file("a/index.html", "home"), file("b/pidgin.toml", "spa = false\n")}, code: CodeMissingIndex},
 		{name: "zip bomb", members: []entry{file("index.html", "home"), file("big.bin", big)}, lim: Limits{ExtractedBytes: 1 << 20}, code: CodeLimitExceeded, message: "1 MiB"},
 		{name: "50,001 entries", members: manyFiles(50_001), code: CodeLimitExceeded, message: "50,000 entries"},
+		{name: "folders of a path count", members: []entry{file("index.html", "home"), file("a/b/c/x", "")}, lim: Limits{Entries: 4}, code: CodeLimitExceeded, message: "4 entries, folders included"},
+		{name: "folders of skipped paths count", members: []entry{file("index.html", "home"), file(".git/a/b/x", "")}, lim: Limits{Entries: 4}, code: CodeLimitExceeded},
+		{name: "deep paths", members: deepFiles(1000, maxDepth), code: CodeLimitExceeded, message: "50,000 entries"},
+		{name: "path deeper than the limit", members: []entry{file("index.html", "home"), file(strings.Repeat("d/", maxDepth)+"x", "")}, code: CodeLimitExceeded, message: "more than 64 names"},
+		{name: "targets of links", members: longLinks(maxLinkBytes/maxLinkTarget + 1), code: CodeLimitExceeded, message: "more than 4 MiB"},
+		{name: "headers of one tar entry", raw: func(t testing.TB) []byte {
+			recs := paxRecord("comment", strings.Repeat("c", 1<<20-100))
+			blocks := [][]byte{tarBlock("index.html", '0', 4), tarData("home")}
+			for range 3 {
+				blocks = append(blocks, tarBlock("PaxHeaders/x", 'x', len(recs)), tarData(recs))
+			}
+			return rawTarGz(t, append(blocks, tarBlock("x", '0', 0))...)
+		}, lim: Limits{Entries: 10}, code: CodeLimitExceeded, message: "besides its files"},
+		{name: "name that only cleaning makes short", raw: func(t testing.TB) []byte {
+			recs := paxRecord("path", "x"+strings.Repeat("/", 1<<20-100))
+			return rawTarGz(t, tarBlock("index.html", '0', 4), tarData("home"),
+				tarBlock("PaxHeaders/x", 'x', len(recs)), tarData(recs), tarBlock("x", '5', 0))
+		}, code: CodeBadArchive, message: "1,024 bytes"},
 		{name: "skipped entries count", members: []entry{file("index.html", "home"), file(".a", ""), file(".b", ""), file(".c", "")}, lim: Limits{Entries: 3}, code: CodeLimitExceeded},
 		{name: "no index.html", members: []entry{file("about.html", "about")}, code: CodeMissingIndex},
 		{name: "index.html below the top", members: []entry{file("a/index.html", "home"), file("b/x.html", "x")}, code: CodeMissingIndex},
@@ -465,6 +484,47 @@ func TestExtractRefuses(t *testing.T) {
 				assert.Equal(t, tc.line, e.Line, e.Message)
 				assert.Contains(t, e.Message, tc.message)
 				assert.Empty(t, entries(t, home), "a refused archive leaves nothing in the home")
+			})
+		}
+	}
+}
+
+// deepFiles returns index.html and n empty files, each depth names deep in
+// folders of its own.
+func deepFiles(n, depth int) []entry {
+	members := []entry{file("index.html", "home")}
+	for i := range n {
+		members = append(members, file(fmt.Sprintf("%05d/", i)+strings.Repeat("a/", depth-2)+"x", ""))
+	}
+	return members
+}
+
+// longLinks returns index.html and n links with the longest target.
+func longLinks(n int) []entry {
+	members := []entry{file("index.html", "home")}
+	for i := range n {
+		members = append(members, symlink(fmt.Sprintf("l%05d", i), strings.Repeat("./", (maxLinkTarget-10)/2)+"index.html"))
+	}
+	return members
+}
+
+// At the limits nothing is refused: a folder counts once, whether or not
+// the archive has an entry for it and wherever that entry is.
+func TestExtractAtTheLimits(t *testing.T) {
+	deepest := strings.Repeat("d/", maxDepth-1) + "x"
+	for _, tc := range []struct {
+		name    string
+		members []entry
+		lim     Limits
+	}{
+		{"folders of paths", []entry{file("index.html", "home"), file("a/b/x", ""), file("a/b/y", "")}, Limits{Entries: 5}},
+		{"entries of folders after their files", []entry{file("index.html", "home"), file("a/b/x", ""), dir("a/b/"), dir("a/"), dir("./")}, Limits{Entries: 5}},
+		{"deepest path", []entry{file("index.html", "home"), file(deepest, "")}, Limits{}},
+	} {
+		for _, f := range formats {
+			t.Run(tc.name+"/"+f.name, func(t *testing.T) {
+				_, err := extractInto(t, t.TempDir(), archiveFile(t, f.build(t, tc.members...)), tc.lim)
+				require.NoError(t, err)
 			})
 		}
 	}

@@ -1,9 +1,11 @@
 package files
 
 import (
+	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"compress/flate"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -217,6 +219,80 @@ func TestWorkerClientSiteRefusesHostileArchives(t *testing.T) {
 			assert.Nil(t, resp.Extracted)
 			assert.Empty(t, dirNames(t, tenant.HomeDir))
 			assert.NoFileExists(t, filepath.Join(base, "escape.html"))
+		})
+	}
+}
+
+// The worker runs outside the account's cgroup, so what a small archive
+// makes it load comes from the memory of every account on the node.
+func TestWorkerClientSiteMemoryForSmallArchives(t *testing.T) {
+	worker, base := siteWorker(t)
+	peaks := filepath.Join(base, "peaks")
+	require.NoError(t, os.Mkdir(peaks, 0o755))
+	require.NoError(t, os.Chmod(peaks, 0o777))
+
+	tarGz := func(t *testing.T, n int, header func(i int) *tar.Header) *os.File {
+		t.Helper()
+		p := filepath.Join(t.TempDir(), "upload")
+		out, err := os.Create(p)
+		require.NoError(t, err)
+		gz := gzip.NewWriter(out)
+		tw := tar.NewWriter(gz)
+		require.NoError(t, tw.WriteHeader(&tar.Header{Name: "index.html", Mode: 0o644, Typeflag: tar.TypeReg}))
+		for i := range n {
+			require.NoError(t, tw.WriteHeader(header(i)))
+		}
+		require.NoError(t, tw.Close())
+		require.NoError(t, gz.Close())
+		require.NoError(t, out.Close())
+		f, err := os.Open(p)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = f.Close() })
+		return f
+	}
+	for _, tc := range []struct {
+		name    string
+		archive func(*testing.T) *os.File
+	}{
+		{"49,000 files in folders of their own, 500 deep", func(t *testing.T) *os.File {
+			return tarGz(t, 49_000, func(i int) *tar.Header {
+				return &tar.Header{Name: fmt.Sprintf("%05d/", i) + strings.Repeat("a/", 499) + "f", Mode: 0o644, Typeflag: tar.TypeReg}
+			})
+		}},
+		{"49,000 files in folders of their own, 60 deep", func(t *testing.T) *os.File {
+			return tarGz(t, 49_000, func(i int) *tar.Header {
+				return &tar.Header{Name: fmt.Sprintf("%05d/", i) + strings.Repeat("a/", 58) + "f", Mode: 0o644, Typeflag: tar.TypeReg}
+			})
+		}},
+		{"49,000 links of 4,094 bytes", func(t *testing.T) *os.File {
+			return tarGz(t, 49_000, func(i int) *tar.Header {
+				return &tar.Header{Name: fmt.Sprintf("l%05d", i), Linkname: strings.Repeat("./", 2042) + "index.html", Mode: 0o777, Typeflag: tar.TypeSymlink}
+			})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			archive := tc.archive(t)
+			info, err := archive.Stat()
+			require.NoError(t, err)
+			require.Less(t, info.Size(), int64(3<<20), "the archive is small")
+			peakFile := filepath.Join(peaks, strconv.FormatInt(time.Now().UnixNano(), 10))
+			t.Setenv("PHPANEL_FILE_WORKER_PEAK_FILE", peakFile)
+			tenant := siteTenant(t, base, "home-"+filepath.Base(peakFile))
+
+			start := time.Now()
+			resp, err := worker.Site(t.Context(), tenant, extractRequest(), archive)
+			require.NoError(t, err)
+			elapsed := time.Since(start)
+			raw, err := os.ReadFile(peakFile)
+			require.NoError(t, err)
+			peak, err := strconv.ParseUint(string(raw), 10, 64)
+			require.NoError(t, err)
+			t.Logf("an archive of %d bytes: peak %d MiB in %s", info.Size(), peak>>20, elapsed.Round(time.Millisecond))
+			// The race detector multiplies what the worker uses.
+			assert.Less(t, peak, uint64(400<<20), "peak memory of the worker")
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, sitefs.CodeLimitExceeded, resp.Error.Code, resp.Error.Message)
+			assert.Empty(t, dirNames(t, tenant.HomeDir))
 		})
 	}
 }

@@ -5,13 +5,16 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"flag"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -29,7 +32,8 @@ import (
 // leave behind a child that holds its stdout and stderr, and record the
 // child's pid there. PHPANEL_FILE_WORKER_REPLY_FILE names a file the
 // worker writes to stdout instead of running the operation, to stand in for a
-// worker that answers anything at all.
+// worker that answers anything at all. PHPANEL_FILE_WORKER_PEAK_FILE receives
+// the worker's peak memory in bytes once the operation ended.
 func TestMain(m *testing.M) {
 	if os.Getenv("PHPANEL_FILE_WORKER_TEST") != "1" {
 		os.Exit(m.Run())
@@ -99,13 +103,44 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	if err := RunWorker(os.Stdin, os.Stdout, *op, *base, *path, *source, *dest, os.FileMode(*mode), "", "", *offset, *limit, hide); err != nil {
+	err = RunWorker(os.Stdin, os.Stdout, *op, *base, *path, *source, *dest, os.FileMode(*mode), "", "", *offset, *limit, hide)
+	if peakFile := os.Getenv("PHPANEL_FILE_WORKER_PEAK_FILE"); peakFile != "" {
+		peak, peakErr := peakMemory()
+		if peakErr != nil || os.WriteFile(peakFile, []byte(strconv.FormatUint(peak, 10)), 0o600) != nil {
+			os.Exit(2)
+		}
+	}
+	if err != nil {
 		if _, writeErr := io.WriteString(os.Stderr, err.Error()+"\n"); writeErr != nil {
 			os.Exit(2)
 		}
 		os.Exit(1)
 	}
 	os.Exit(0)
+}
+
+// peakMemory returns the most memory this process had resident, in bytes.
+func peakMemory() (uint64, error) {
+	if runtime.GOOS != "linux" {
+		var ru syscall.Rusage
+		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+			return 0, err
+		}
+		// Bytes on darwin.
+		return uint64(ru.Maxrss), nil
+	}
+	// ru_maxrss of a process started by a larger one is the larger one's.
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return 0, err
+	}
+	_, rest, ok := strings.Cut(string(status), "VmHWM:")
+	if !ok {
+		return 0, errors.New("no VmHWM in /proc/self/status")
+	}
+	kib, _, _ := strings.Cut(strings.TrimSpace(rest), " ")
+	n, err := strconv.ParseUint(kib, 10, 64)
+	return n << 10, err
 }
 
 func TestWorkerClientExtractCpanelDocroot(t *testing.T) {

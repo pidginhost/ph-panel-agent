@@ -14,6 +14,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -336,6 +337,38 @@ func TestScanTarGzKeepsOneTopSettingsFile(t *testing.T) {
 	require.ErrorAs(t, err, &mistake)
 	require.Equal(t, CodeBadArchive, mistake.Code)
 	require.Contains(t, mistake.Message, `"pidgin.toml" is in the archive twice`)
+}
+
+// The tar reader returns names cut out of the whole header record. What the
+// scan keeps must not hold on to that record: it can be 1 MiB for a name of
+// a few bytes, and costs the archive next to nothing.
+func TestScanTarGzKeepsNoHeaders(t *testing.T) {
+	const n = 100
+	comment := paxRecord("comment", strings.Repeat("c", 1<<20-200))
+	blocks := [][]byte{tarBlock("index.html", '0', 4), tarData("home")}
+	for i := range n {
+		recs := comment + paxRecord("path", fmt.Sprintf("f%d", i))
+		typ := byte('0')
+		if i%2 == 1 {
+			recs, typ = comment+paxRecord("linkpath", "index.html"), '2'
+		}
+		blocks = append(blocks, tarBlock("PaxHeaders/x", 'x', len(recs)), tarData(recs), tarBlock(fmt.Sprintf("b%d", i), typ, 0))
+	}
+	archive := archiveFile(t, rawTarGz(t, blocks...))
+	blocks = nil
+	heap := func() int64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int64(m.HeapAlloc)
+	}
+	before := heap()
+	src, members, err := open(archive, Limits{}.bounded())
+	require.NoError(t, err)
+	require.Len(t, members, n+1)
+	require.Less(t, heap()-before, int64(20<<20), "bytes kept by the scan")
+	runtime.KeepAlive(src)
+	runtime.KeepAlive(members)
 }
 
 func TestQuote(t *testing.T) {

@@ -376,7 +376,7 @@ type plan struct {
 }
 
 func newPlan(src source, members []member, lim Limits) (*plan, error) {
-	seen, err := index(members)
+	seen, err := index(members, lim)
 	if err != nil {
 		return nil, err
 	}
@@ -455,7 +455,8 @@ func newPlan(src source, members []member, lim Limits) (*plan, error) {
 				declared += m.size
 			}
 		}
-		for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+		// A folder already there has its parents there too.
+		for d := path.Dir(rel); d != "." && !dirs[d]; d = path.Dir(d) {
 			dirs[d] = true
 		}
 		hasIndex = hasIndex || rel == "index.html" && m.kind != kindDir
@@ -487,8 +488,10 @@ func newPlan(src source, members []member, lim Limits) (*plan, error) {
 // index maps every path of the archive to its kind, folders that are only
 // part of other paths included, and refuses a path the archive holds twice
 // or as two kinds. Names that differ only by "./" or doubled slashes are
-// the same path by now.
-func index(members []member) (map[string]kind, error) {
+// the same path by now. Folders count against the limit of entries, each
+// once: a path that costs the archive a few bytes can imply hundreds, and
+// each is kept here, planned and created.
+func index(members []member, lim Limits) (map[string]kind, error) {
 	seen := make(map[string]kind, len(members))
 	for _, m := range members {
 		if m.kind == kindOther || m.path == "" {
@@ -505,10 +508,16 @@ func index(members []member) (map[string]kind, error) {
 				return nil, bothKinds(m.path)
 			}
 		}
+		if len(seen) == lim.Entries {
+			return nil, tooManyEntries(lim)
+		}
 		seen[m.path] = m.kind
 		for d := path.Dir(m.path); d != "."; d = path.Dir(d) {
 			k, ok := seen[d]
 			if !ok {
+				if len(seen) == lim.Entries {
+					return nil, tooManyEntries(lim)
+				}
 				seen[d] = implicitDir
 				continue
 			}
@@ -808,6 +817,8 @@ func linkError(name, target string, err error) error {
 	switch {
 	case errors.Is(err, syscall.ELOOP):
 		return refuse(CodeBadArchive, "The link %s is part of a loop of links.", quote(name))
+	case errors.Is(err, syscall.ENAMETOOLONG):
+		return refuse(CodeBadArchive, "The link %s leads through too many folders; shorten its target.", quote(name))
 	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
 		return refuse(CodeBadArchive, "The link %s points to %s, which is not part of the site.", quote(name), quote(target))
 	case errors.As(err, &pe) && pe.Err.Error() == "path escapes from parent":

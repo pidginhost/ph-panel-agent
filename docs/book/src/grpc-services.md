@@ -311,10 +311,17 @@ against the whole upload. `max_extracted_bytes` and `max_entries` can only lower
 the node's limits of 2 GiB and 50,000 entries. Make the deploys of one site one
 after the other.
 
-**Archive limits.** Two limits differ between the formats:
+**Archive limits.** A path may have 1,024 bytes and 64 names, folders included.
+Every folder counts as an entry, also one the archive names only as part of other
+paths. The targets of all links together may take 4 MiB.
+
+Some limits differ between the formats:
 
 - A `.zip` whose list of files is larger than 16 MiB is refused, whatever its
   number of entries. A `.tar.gz` has no such list.
+- What a `.tar.gz` holds besides the data of its files, such as headers and
+  extended attributes, may take 4 KiB for each entry allowed, about 196 MiB for
+  50,000, whatever the number of entries it has.
 - In a `.tar.gz`, files that the deploy leaves out still count against the limit
   on the extracted size, because the stream has to be read through them. In a
   `.zip` they do not count.
@@ -346,7 +353,7 @@ A `SiteError` is the customer's to solve; repeating the same call does not help.
 | `bad_archive` | The archive is damaged, of another format, or holds a name or link that is not allowed |
 | `checksum_mismatch` | The upload does not have the announced SHA-256 |
 | `missing_index` | The published folder has no `index.html` |
-| `limit_exceeded` | Too many entries, too large once extracted, or the list of files of a `.zip` is too large |
+| `limit_exceeded` | Over one of the limits above: too many entries, too large once extracted, a path that is too deep, or too much besides the files |
 | `quota_exceeded` | The account's quota is full, for disk space or for the number of files, also after older versions were removed to make room. `Activate` can return it too, because switching versions needs a new link. A full disk of the node is `RESOURCE_EXHAUSTED` |
 | `config_invalid` | A mistake in `pidgin.toml` |
 | `rules_rejected` | nginx refused the redirects or headers of `pidgin.toml` |
