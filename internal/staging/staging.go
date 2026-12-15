@@ -298,6 +298,13 @@ func New(root, archiveName string) *Staging {
 	}
 }
 
+// WithAvailable replaces the reading of how many bytes one transfer may add
+// to a filesystem. Tests use it: a test machine's disk is never full.
+func (s *Staging) WithAvailable(available func(dir string) (uint64, error)) *Staging {
+	s.available = available
+	return s
+}
+
 // Create opens a slot for one job. tenantID is required: a consumer refuses a
 // request whose tenant differs from the slot's, and an empty tenant would make
 // that guard match anything, letting one account's archive be applied to

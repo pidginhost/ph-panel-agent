@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -585,12 +586,42 @@ func TestLimitsAreLoweredToTheBounds(t *testing.T) {
 		assert.Equal(t, tt.want, reqs[len(reqs)-1].Limits)
 	}
 
-	for _, asked := range []uint64{0, 1 << 40} {
-		_, err := n.send(alice, "", 512<<20, asked, []byte("past the bound"))
-		assert.Equal(t, codes.ResourceExhausted, status.Code(err), "asked for %d", asked)
+}
+
+// An archive past its limit never fits, and the panel must not repeat the
+// upload as it does on a node without room.
+func TestUploadLimits(t *testing.T) {
+	n := newNode(t)
+	room := uint64(1 << 40)
+	n.svc.staging.WithAvailable(func(string) (uint64, error) { return room, nil })
+	for _, tt := range []struct {
+		name          string
+		offset, limit uint64
+		data          string
+	}{
+		{"past the bound, no limit given", 512 << 20, 0, "xx"},
+		{"past the bound, more allowed", 512 << 20, 1 << 40, "xx"},
+		{"past the limit in the second message", 0, 4, "more!"},
+		{"past the limit", 0, 4, "more than four"},
+		{"an offset past every limit", math.MaxUint64 - 1, 4, "xxxx"},
+	} {
+		_, err := n.send(alice, "", tt.offset, tt.limit, []byte(tt.data))
+		assert.Equal(t, codes.OutOfRange, status.Code(err), "%s: %v", tt.name, err)
 	}
-	_, err := n.send(alice, "", 0, 4, []byte("more than four"))
-	assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+	got, err := n.send(alice, "", 0, 4, []byte("four"))
+	require.NoError(t, err, "exactly the limit")
+	assert.Equal(t, uint64(4), got.GetBytesWritten())
+	_, err = n.send(alice, got.GetStagingId(), 4, 4, []byte("xx"))
+	assert.Equal(t, codes.OutOfRange, status.Code(err), "%v", err)
+	assert.True(t, n.slotFound(alice, got.GetStagingId()))
+
+	room = 100
+	_, err = n.send(alice, "", 0, 100, []byte("fits"))
+	require.NoError(t, err)
+	_, err = n.send(alice, "", 0, 101, []byte("does not"))
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	_, err = n.send(alice, "", 0, 0, []byte("small, but the node has to expect the bound"))
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
 }
 
 func TestDeploysOfOneSiteTakeTurns(t *testing.T) {

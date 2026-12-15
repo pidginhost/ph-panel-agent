@@ -27,6 +27,8 @@ const (
 
 // UploadArchive implements SiteService.
 func (s *Service) UploadArchive(stream agentv1.SiteService_UploadArchiveServer) error {
+	// Like the slot, the limit is settled by the stream's first message.
+	var limit uint64
 	id, written, done, err := s.staging.Receive(uploadTTL, func() (staging.Chunk, error) {
 		req, err := stream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -35,11 +37,19 @@ func (s *Service) UploadArchive(stream agentv1.SiteService_UploadArchiveServer) 
 		if err != nil {
 			return staging.Chunk{}, status.Errorf(codes.Unavailable, "receive upload chunk: %v", err)
 		}
+		if limit == 0 {
+			limit = lowered(req.GetMaxBytes(), maxArchiveBytes)
+		}
+		// Staging answers this as it does a node without room, which is
+		// worth a retry; an archive past its limit never fits.
+		if size := uint64(len(req.GetData())); req.GetOffset() > limit || size > limit-req.GetOffset() {
+			return staging.Chunk{}, status.Errorf(codes.OutOfRange, "the archive is larger than the %d bytes allowed", limit)
+		}
 		return staging.Chunk{
 			StagingID: req.GetStagingId(),
 			TenantID:  req.GetTenantId(),
 			Offset:    req.GetOffset(),
-			MaxBytes:  lowered(req.GetMaxBytes(), maxArchiveBytes),
+			MaxBytes:  limit,
 			Data:      req.GetData(),
 		}, nil
 	})
