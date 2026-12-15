@@ -355,7 +355,6 @@ func TestScanTarGzKeepsNoHeaders(t *testing.T) {
 		blocks = append(blocks, tarBlock("PaxHeaders/x", 'x', len(recs)), tarData(recs), tarBlock(fmt.Sprintf("b%d", i), typ, 0))
 	}
 	archive := archiveFile(t, rawTarGz(t, blocks...))
-	blocks = nil
 	heap := func() int64 {
 		runtime.GC()
 		var m runtime.MemStats
