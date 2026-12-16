@@ -812,9 +812,6 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 		return nil, status.Error(codes.Internal, "load desired state failed")
 	}
 	tenantIDs := tenantIDsOf(snapshot, desired)
-	// A tenant this node cannot serve stays locked and stays as it is: it
-	// takes no part in admission, the diff or the save below.
-	desired, refused := s.orch.SplitRefused(desired)
 
 	// Unlike executeApplyChange, SyncState is not detached from the inbound
 	// RPC ctx, and waiting for the tenant locks honours it too: a canceled
@@ -824,7 +821,6 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 		return nil, status.FromContextError(err).Err()
 	}
 	defer unlock()
-	tenantIDs = slices.DeleteFunc(tenantIDs, refused.Has)
 
 	// An unreadable state is refused rather than treated as a first sync:
 	// database admission needs every tenant's recorded names.
@@ -832,6 +828,10 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 	if err != nil {
 		return nil, status.Error(codes.Internal, "load desired state failed")
 	}
+	// A tenant this node cannot serve stays locked and stays as it is: it
+	// takes no part in admission, the diff or the save below.
+	desired, refused := s.orch.SplitRefused(stored, desired)
+	tenantIDs = slices.DeleteFunc(tenantIDs, refused.Has)
 	// Admission compares against every stored tenant, including one created
 	// since the snapshot, but admits only the tenants this sync holds.
 	if err := s.orch.AdmitDatabases(ctx, s.store, stored, desired, tenantIDs...); err != nil {
@@ -1098,9 +1098,12 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 	}
 
 	// Refused before admission and before Sync, whose failures are saved.
-	if err := s.refusedChange(current, tenantID); err != nil {
-		slog.Warn("change refused", "error", err, "op_id", req.OperationId)
-		return &agentv1.ChangeResult{Success: false, Message: err.Error()}, nil
+	refused, withheld := s.checkChange(oldState, current, req)
+	if withheld != nil {
+		slog.Warn("change refused", "error", withheld, "op_id", req.OperationId)
+	}
+	if refused {
+		return &agentv1.ChangeResult{Success: false, Message: withheld.Error()}, nil
 	}
 
 	// Sync the diff on a context detached from the inbound RPC. The
@@ -1133,7 +1136,7 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 	if err := s.orch.AdmitDatabases(syncCtx, s.store, oldState, current, tenantID); err != nil {
 		return &agentv1.ChangeResult{Success: false, Message: fmt.Sprintf("database ownership: %v", err)}, nil
 	}
-	result, err := s.orch.Sync(syncCtx, oldState, current)
+	result, err := s.orch.SyncChecked(syncCtx, oldState, current)
 	if err != nil {
 		return &agentv1.ChangeResult{Success: false, Message: fmt.Sprintf("sync: %v", err)}, nil
 	}
@@ -1156,7 +1159,11 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 		if serr := orchestrator.SaveTenantDesiredState(s.store, current, tenantID); serr != nil {
 			slog.Error("persist state after partial ApplyChange failure", "error", serr, "op_id", req.OperationId)
 		}
-		return &agentv1.ChangeResult{Success: false, Message: fmt.Sprintf("provisioning failed: %v", errMsgs)}, nil
+		message := fmt.Sprintf("provisioning failed: %v", errMsgs)
+		if withheld != nil {
+			message += "; " + withheld.Error()
+		}
+		return &agentv1.ChangeResult{Success: false, Message: message}, nil
 	}
 
 	// Persist updated state. Failure here is a serious problem: the
@@ -1176,6 +1183,10 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 		return nil, status.Errorf(codes.Internal, "persist state: %v", err)
 	}
 
+	// Answered after the save: the suspension did apply.
+	if withheld != nil {
+		return &agentv1.ChangeResult{Success: false, Message: withheld.Error()}, nil
+	}
 	return &agentv1.ChangeResult{Success: true, Message: "ok"}, nil
 }
 

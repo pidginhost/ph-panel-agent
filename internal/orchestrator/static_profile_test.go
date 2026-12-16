@@ -94,14 +94,13 @@ func TestStaticProfileRefuses(t *testing.T) {
 			desired := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{bad, good}}
 
 			t.Run("sync", func(t *testing.T) {
-				// New to the node, changed and suspended: every branch of the diff.
 				suspended := proto.Clone(bad).(*agentv1.Tenant)
 				suspended.Status = "suspended"
 				for name, state := range map[string][2]*agentv1.DesiredState{
-					"create":  {nil, desired},
-					"update":  {{Tenants: []*agentv1.Tenant{staticTenant("t1", "alice")}}, desired},
-					"suspend": {{Tenants: []*agentv1.Tenant{staticTenant("t1", "alice")}}, {Tenants: []*agentv1.Tenant{suspended, good}}},
-					"resume":  {{Tenants: []*agentv1.Tenant{suspended}}, desired},
+					"create":           {nil, desired},
+					"create suspended": {nil, {Tenants: []*agentv1.Tenant{suspended, good}}},
+					"update":           {{Tenants: []*agentv1.Tenant{staticTenant("t1", "alice")}}, desired},
+					"resume":           {{Tenants: []*agentv1.Tenant{suspended}}, desired},
 				} {
 					t.Run(name, func(t *testing.T) {
 						o, stages := staticOrchestrator()
@@ -132,6 +131,21 @@ func TestStaticProfileRefuses(t *testing.T) {
 				require.NoError(t, err)
 				assert.True(t, result.GetSuccess())
 				assert.Equal(t, []string{"provision:bob"}, stages["system"].actions)
+			})
+			t.Run("reconcile suspended", func(t *testing.T) {
+				suspended := proto.Clone(bad).(*agentv1.Tenant)
+				suspended.Status = "suspended"
+				stored := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{suspended}}
+				o, stages := staticOrchestrator()
+				result, err := o.Reconcile(t.Context(), stored)
+				require.NoError(t, err)
+				assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+				result, err = o.ReconcileTenant(t.Context(), stored, "t1")
+				require.NoError(t, err)
+				assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+				for _, stage := range staticStages {
+					assert.Equal(t, []string{"suspend:alice", "suspend:alice"}, stages[stage].actions, stage)
+				}
 			})
 			t.Run("other nodes", func(t *testing.T) {
 				reg := provisioner.NewRegistry()
@@ -208,7 +222,7 @@ func TestSplitRefused(t *testing.T) {
 	before := proto.Clone(desired)
 	o, _ := staticOrchestrator()
 
-	accepted, refused := o.SplitRefused(desired)
+	accepted, refused := o.SplitRefused(nil, desired)
 	assert.True(t, proto.Equal(before, desired), "the request is not changed")
 	assert.True(t, proto.Equal(&agentv1.DesiredState{NodeId: "n1", Hostname: "static1",
 		Tenants: []*agentv1.Tenant{staticTenant("t2", "bob")}}, accepted))
@@ -221,9 +235,147 @@ func TestSplitRefused(t *testing.T) {
 	assert.Equal(t, []string{"static node: alice: mailboxes"}, refusals(result))
 
 	desired.Tenants = desired.Tenants[2:]
-	accepted, refused = o.SplitRefused(desired)
+	accepted, refused = o.SplitRefused(nil, desired)
 	assert.Same(t, desired, accepted)
 	result = &agentv1.SyncResult{Success: true}
 	refused.Report(result)
 	assert.True(t, proto.Equal(&agentv1.SyncResult{Success: true}, result))
+}
+
+// Suspending closes the websites of an account whatever else is wrong with
+// it. Nothing but the status is taken over.
+func TestStaticProfileSuspendsMisfits(t *testing.T) {
+	for _, tc := range staticMisfits {
+		t.Run(tc.name, func(t *testing.T) {
+			misfit := staticTenant("t1", "alice")
+			tc.change(misfit)
+			suspended := proto.Clone(misfit).(*agentv1.Tenant)
+			suspended.Status = "suspended"
+
+			t.Run("stored", func(t *testing.T) {
+				o, stages := staticOrchestrator()
+				current := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{misfit}}
+				desired := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{suspended}}
+				accepted, refused := o.SplitRefused(current, desired)
+				assert.False(t, refused.Has("t1"))
+				assert.True(t, proto.Equal(desired, accepted))
+				result, err := o.Sync(t.Context(), current, desired)
+				require.NoError(t, err)
+				assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+				for _, stage := range staticStages {
+					assert.Equal(t, []string{"suspend:alice"}, stages[stage].actions, stage)
+				}
+			})
+			t.Run("with the change that does not fit", func(t *testing.T) {
+				o, stages := staticOrchestrator()
+				current := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{staticTenant("t1", "alice")}}
+				accepted, refused := o.SplitRefused(current, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{suspended}})
+				assert.False(t, refused.Has("t1"))
+				want := staticTenant("t1", "alice")
+				want.Status = "suspended"
+				assert.True(t, proto.Equal(&agentv1.DesiredState{Tenants: []*agentv1.Tenant{want}}, accepted), "%v", accepted)
+
+				result, err := o.Sync(t.Context(), current, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{suspended}})
+				require.NoError(t, err)
+				assert.False(t, result.GetSuccess())
+				require.Len(t, refusals(result), 1)
+				assert.Contains(t, refusals(result)[0], tc.want+"; suspension only, not applied: ")
+				assert.NotContains(t, refusals(result)[0], "private")
+				for _, stage := range staticStages {
+					assert.Equal(t, []string{"suspend:alice"}, stages[stage].actions, stage)
+				}
+			})
+		})
+	}
+}
+
+// Nothing on a static node touches a database server, so what another account
+// records there must not keep a website online.
+func TestStaticProfileSuspendsDespiteDatabaseConflict(t *testing.T) {
+	database := []*agentv1.Database{{Name: "shared_db", Engine: "mariadb", Username: "shared_db"}}
+	alice, bob := staticTenant("t1", "alice"), staticTenant("t2", "bob")
+	alice.Databases, bob.Databases = database, database
+	current := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{alice, bob}}
+	desired := proto.Clone(current).(*agentv1.DesiredState)
+	desired.Tenants[0].Status = "suspended"
+
+	o, stages := staticOrchestrator()
+	require.NoError(t, o.AdmitDatabases(t.Context(), nil, current, desired, "t1"))
+	result, err := o.ReconcileTenant(t.Context(), desired, "t1")
+	require.NoError(t, err)
+	assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+	assert.Equal(t, []string{"suspend:alice"}, stages["web"].actions)
+}
+
+// A domain stays with the account this node still serves it for.
+func TestStaticProfileKeepsNamesOfRefusedAccounts(t *testing.T) {
+	site := func(name string, aliases ...string) *agentv1.Domain {
+		return &agentv1.Domain{Name: name, Aliases: aliases, StaticSite: &agentv1.StaticSite{Site: "site"}}
+	}
+	const taken = "static node: bob: a domain another account still holds"
+	for _, tc := range []struct {
+		name       string
+		status     string // asked for alice
+		storedName *agentv1.Domain
+		takenName  *agentv1.Domain
+		wantAlice  string
+	}{
+		{"domain", "active", site("moved.example.com"), site("Moved.example.com"), "static node: alice: cron jobs"},
+		{"alias", "active", site("a.example.com", "moved.example.com"), site("moved.example.com"), "static node: alice: cron jobs"},
+		{"as alias", "active", site("moved.example.com"), site("b.example.com", "moved.example.com"), "static node: alice: cron jobs"},
+		{"suspended", "suspended", site("moved.example.com"), site("moved.example.com"),
+			"static node: alice: cron jobs; suspension only, not applied: domains, cron jobs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stored := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{
+				staticTenant("t1", "alice"), staticTenant("t2", "bob"), staticTenant("t3", "carol"), staticTenant("t4", "dave"),
+			}}
+			stored.Tenants[0].Domains = append(stored.Tenants[0].Domains, tc.storedName)
+			desired := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{
+				// In this order each refusal is found after the account before it.
+				staticTenant("t4", "dave"), staticTenant("t3", "carol"), staticTenant("t2", "bob"), staticTenant("t1", "alice"),
+			}}
+			desired.Tenants[3].Status = tc.status
+			desired.Tenants[3].CronJobs = []*agentv1.CronJob{{Id: "c1"}}
+			// bob gives his first domain to carol and takes the one of alice.
+			desired.Tenants[2].Domains = []*agentv1.Domain{tc.takenName}
+			desired.Tenants[1].Domains = append(desired.Tenants[1].Domains, site("bob.example.com"))
+
+			o, _ := staticOrchestrator()
+			accepted, refused := o.SplitRefused(stored, desired)
+			assert.True(t, refused.Has("t2"))
+			assert.True(t, refused.Has("t3"), "bob keeps the domain carol was to get")
+			assert.False(t, refused.Has("t4"))
+			assert.Equal(t, tc.status == "active", refused.Has("t1"))
+			result := &agentv1.SyncResult{}
+			refused.Report(result)
+			assert.Equal(t, []string{tc.wantAlice, taken, "static node: carol: a domain another account still holds"}, refusals(result))
+			assert.Len(t, accepted.GetTenants(), map[string]int{"active": 1, "suspended": 2}[tc.status])
+		})
+	}
+	t.Run("both stored it", func(t *testing.T) {
+		stored := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{staticTenant("t1", "alice"), staticTenant("t2", "bob")}}
+		stored.Tenants[1].Domains[0].Name = "alice.example.com"
+		desired := proto.Clone(stored).(*agentv1.DesiredState)
+		desired.Tenants[0].Runtime.Runtime = "php"
+		o, _ := staticOrchestrator()
+		_, refused := o.SplitRefused(stored, desired)
+		assert.False(t, refused.Has("t2"), "bob takes nothing new")
+	})
+	t.Run("suspended as well", func(t *testing.T) {
+		stored := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{staticTenant("t1", "alice"), staticTenant("t2", "bob")}}
+		desired := proto.Clone(stored).(*agentv1.DesiredState)
+		desired.Tenants[0].Runtime.Runtime = "php"
+		desired.Tenants[1].Status = "suspended"
+		desired.Tenants[1].Domains[0].Name = "alice.example.com"
+		o, _ := staticOrchestrator()
+		accepted, refused := o.SplitRefused(stored, desired)
+		assert.False(t, refused.Has("t2"))
+		want := staticTenant("t2", "bob")
+		want.Status = "suspended"
+		assert.True(t, proto.Equal(&agentv1.DesiredState{Tenants: []*agentv1.Tenant{want}}, accepted), "%v", accepted)
+		result := &agentv1.SyncResult{}
+		refused.Report(result)
+		assert.Equal(t, []string{`static node: alice: runtime "php"`, taken + "; suspension only, not applied: domains"}, refusals(result))
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path"
+	"slices"
 	"strings"
 
 	"google.golang.org/grpc"
@@ -126,16 +127,24 @@ func streamRequestTenantID(ss grpc.ServerStream, fullMethod string) string {
 	return requestTenantID(req)
 }
 
-// refusedChange returns why this node cannot serve tenantID as a change
-// leaves it in desired, or nil. A tenant the change removed is not there.
-func (s *provisioningService) refusedChange(desired *agentv1.DesiredState, tenantID string) error {
-	for _, t := range desired.GetTenants() {
-		if t.GetId() != tenantID {
-			continue
-		}
-		if err := s.orch.CheckTenant(t); err != nil {
-			return err
-		}
+// checkChange limits a change to what this node applies of it. desired is
+// the state with the change, and the changed account in it is replaced when
+// only its suspension applies. refused says that nothing applies; the error
+// names what does not.
+func (s *provisioningService) checkChange(stored, desired *agentv1.DesiredState, req *agentv1.ChangeRequest) (refused bool, err error) {
+	byID := func(t *agentv1.Tenant) bool { return t.GetId() == changedTenantID(req) }
+	i := slices.IndexFunc(desired.GetTenants(), byID)
+	if i < 0 {
+		return false, nil // removed, which always applies
 	}
-	return nil
+	var before *agentv1.Tenant
+	if j := slices.IndexFunc(stored.GetTenants(), byID); j >= 0 {
+		before = stored.Tenants[j]
+	}
+	account, err := s.orch.CheckChange(before, desired.Tenants[i], req)
+	if account == nil {
+		return true, err
+	}
+	desired.Tenants[i] = account
+	return false, err
 }

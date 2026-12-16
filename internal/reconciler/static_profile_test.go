@@ -22,6 +22,8 @@ func TestReconcilerRefusesOnStaticNode(t *testing.T) {
 		p := &recordingProvisioner{name: "system"}
 		orch, store := outcomeFixture(t, p,
 			&agentv1.Tenant{Id: "bad", Username: "alice", Runtime: &agentv1.RuntimeConfig{Runtime: "php"}},
+			// A suspended one stays closed, whatever else is stored for it.
+			&agentv1.Tenant{Id: "closed", Username: "carol", Status: "suspended", Runtime: &agentv1.RuntimeConfig{Runtime: "php"}},
 			&agentv1.Tenant{Id: "good", Username: "bob", Runtime: &agentv1.RuntimeConfig{Runtime: "static"}},
 		)
 		orch.WithStaticProfile()
@@ -49,7 +51,7 @@ func TestReconcilerRefusesOnStaticNode(t *testing.T) {
 		}
 		const want = `apply: static node: alice: runtime "php"`
 		assert.Equal(t, []string{want, want}, failures)
-		assert.Equal(t, []string{"provision:bob"}, p.getActions())
+		assert.Equal(t, []string{"suspend:carol", "provision:bob"}, p.getActions())
 		after, err := orchestrator.LoadDesiredState(store)
 		require.NoError(t, err)
 		assert.Equal(t, before.String(), after.String())

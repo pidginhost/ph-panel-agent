@@ -130,15 +130,27 @@ func (o *Orchestrator) refuseTenants(desired *agentv1.DesiredState) error {
 }
 
 func (o *Orchestrator) Sync(ctx context.Context, current, desired *agentv1.DesiredState) (*agentv1.SyncResult, error) {
+	desired, refused := o.SplitRefused(current, desired)
+	if current != nil && len(refused.ids) > 0 {
+		current = &agentv1.DesiredState{Tenants: refused.drop(current.Tenants)}
+	}
+	result, err := o.SyncChecked(ctx, current, desired)
+	if err != nil {
+		return nil, err
+	}
+	refused.Report(result)
+	return result, nil
+}
+
+// SyncChecked is Sync for a caller that already decided with CheckChange
+// what to apply. Every other account is the same in both states, so one that
+// this node cannot serve does not fail the change.
+func (o *Orchestrator) SyncChecked(ctx context.Context, current, desired *agentv1.DesiredState) (*agentv1.SyncResult, error) {
 	if err := o.refuseTenants(current); err != nil {
 		return nil, err
 	}
 	if err := o.refuseTenants(desired); err != nil {
 		return nil, err
-	}
-	desired, refused := o.SplitRefused(desired)
-	if current != nil && len(refused.ids) > 0 {
-		current = &agentv1.DesiredState{Tenants: refused.drop(current.Tenants)}
 	}
 	diff := ComputeDiff(current, desired)
 
@@ -224,12 +236,21 @@ func (o *Orchestrator) Sync(ctx context.Context, current, desired *agentv1.Desir
 		}
 	}
 
-	result := &agentv1.SyncResult{
+	return &agentv1.SyncResult{
 		Success: len(syncErrors) == 0 && allResultsSucceeded(results),
 		Results: results,
+	}, nil
+}
+
+// checkDatabases refuses a tenant whose databases another one records. A
+// static node runs no database stage, and leftovers in its state must not
+// keep it from suspending an account.
+func (o *Orchestrator) checkDatabases(t *agentv1.Tenant, holdings *db.Holdings) error {
+	if o.staticOnly {
+		return nil
 	}
-	refused.Report(result)
-	return result, nil
+	_, err := db.CheckTenantChange(t.Id, databaseTenantInfo(t), databaseTenantInfo(t), holdings)
+	return err
 }
 
 // Reconcile re-applies the stored desired state to fix drift.
@@ -254,7 +275,9 @@ func (o *Orchestrator) ReconcileTenant(ctx context.Context, desired *agentv1.Des
 		if t.GetId() != tenantID {
 			continue
 		}
-		if err := o.CheckTenant(t); err != nil {
+		// reconcile checks again: there the reason is one failed row of a
+		// full pass, here it is the error the caller reports.
+		if err := o.checkStored(t); err != nil {
 			return nil, err
 		}
 	}
@@ -273,12 +296,12 @@ func (o *Orchestrator) reconcile(ctx context.Context, desired *agentv1.DesiredSt
 		if !apply(t) {
 			continue
 		}
-		if err := o.CheckTenant(t); err != nil {
+		if err := o.checkStored(t); err != nil {
 			syncErrors = append(syncErrors, err.Error())
 			results = append(results, refusedRow(err))
 			continue
 		}
-		if _, err := db.CheckTenantChange(t.Id, databaseTenantInfo(t), databaseTenantInfo(t), holdings); err != nil {
+		if err := o.checkDatabases(t, holdings); err != nil {
 			syncErrors = append(syncErrors, fmt.Sprintf("database ownership for %s: %v", t.Id, err))
 			results = append(results, &agentv1.ProvisionerResult{Name: "db", Errors: []string{err.Error()}})
 			continue
@@ -396,9 +419,9 @@ func (o *Orchestrator) runProvisioners(ctx context.Context, tenant *provisioner.
 		required = filtered
 	}
 	if o.staticOnly {
-		// An account that applies here fits, so any other stage would only
-		// clean up mail, databases, cron or a runtime this node never ran.
-		// Asking for it would make such an account impossible to remove.
+		// Any other stage would only clean up mail, databases, cron or a
+		// runtime this node never ran. Asking for it would make an account
+		// that lists them impossible to remove or suspend.
 		required = slices.DeleteFunc(required, func(name string) bool {
 			return !slices.Contains(staticStages, name)
 		})

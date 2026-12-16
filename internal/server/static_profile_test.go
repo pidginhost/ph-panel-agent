@@ -27,7 +27,8 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
-// actionRecorder notes every operation and on which account it ran.
+// actionRecorder notes every operation and on which account it ran. It fails
+// for the account in fail, given as "alice" or for one stage as "web alice".
 type actionRecorder struct {
 	name    string
 	actions *[]string
@@ -36,7 +37,7 @@ type actionRecorder struct {
 
 func (r *actionRecorder) run(action string, t *provisioner.TenantInfo) (*provisioner.Result, error) {
 	*r.actions = append(*r.actions, r.name+" "+action+" "+t.Username)
-	if t.Username == r.fail {
+	if r.fail == t.Username || r.fail == r.name+" "+t.Username {
 		return nil, assert.AnError
 	}
 	return &provisioner.Result{}, nil
@@ -116,7 +117,11 @@ func TestStaticProfileRefusesApplyChange(t *testing.T) {
 		{"new account with php", true, change(create, &agentv1.ChangeRequest{Change: &agentv1.ChangeRequest_Tenant{Tenant: &agentv1.Tenant{
 			Id: "t1", Username: "alice", Status: "active", Runtime: &agentv1.RuntimeConfig{Runtime: "php"}}}}), `runtime "php"`},
 		{"unknown account updated", true, change(update, &agentv1.ChangeRequest{Change: &agentv1.ChangeRequest_Tenant{Tenant: &agentv1.Tenant{
-			Id: "t1", Username: "alice", Status: "active"}}}), "no runtime"},
+			Id: "t1", Username: "alice", Status: "active"}}}), "the account is not on this node"},
+		{"unknown account suspended", true, change(update, &agentv1.ChangeRequest{Change: &agentv1.ChangeRequest_Tenant{Tenant: &agentv1.Tenant{
+			Id: "t1", Username: "alice", Status: "suspended"}}}), "the account is not on this node"},
+		{"unknown account updated to php", true, change(update, &agentv1.ChangeRequest{Change: &agentv1.ChangeRequest_Tenant{Tenant: &agentv1.Tenant{
+			Id: "t1", Username: "alice", Status: "suspended", Runtime: &agentv1.RuntimeConfig{Runtime: "php"}}}}), `runtime "php"`},
 		{"runtime changed", false, change(update, &agentv1.ChangeRequest{Change: &agentv1.ChangeRequest_Tenant{Tenant: &agentv1.Tenant{
 			Id: "t1", Runtime: &agentv1.RuntimeConfig{Runtime: "php"}}}}), `runtime "php"`},
 		{"mailbox", false, change(create, &agentv1.ChangeRequest{Change: &agentv1.ChangeRequest_Email{
@@ -245,6 +250,171 @@ func TestStaticProfileSyncStateAppliesTheOthers(t *testing.T) {
 		assert.False(t, result.GetSuccess())
 		requireStored(t, store)
 	})
+}
+
+// changeTenant sends one Tenant change for alice.
+func changeTenant(t *testing.T, svc *provisioningService, ct agentv1.ChangeType, change *agentv1.Tenant) *agentv1.ChangeResult {
+	t.Helper()
+	change.Id = "t1"
+	result, err := svc.ApplyChange(t.Context(), &agentv1.ChangeRequest{TenantId: "t1", Type: ct,
+		Change: &agentv1.ChangeRequest_Tenant{Tenant: change}})
+	require.NoError(t, err)
+	return result
+}
+
+// The panel shows an account as suspended once it asked for it, so its
+// websites must close whatever else this node refuses for it.
+func TestStaticProfileAlwaysSuspends(t *testing.T) {
+	suspendAlice := []string{"system suspend alice", "web suspend alice"}
+	const create, update = agentv1.ChangeType_CREATE, agentv1.ChangeType_UPDATE
+	suspended := func(account *agentv1.Tenant) *agentv1.Tenant {
+		account.Status = "suspended"
+		return account
+	}
+	for _, tc := range []struct {
+		name    string
+		stored  func() *agentv1.Tenant
+		ct      agentv1.ChangeType
+		change  func() *agentv1.Tenant
+		message string
+	}{
+		{"status only, stored misfit", func() *agentv1.Tenant { return withMailbox(staticAccount("t1", "alice")) },
+			update, func() *agentv1.Tenant { return &agentv1.Tenant{Username: "alice", Status: "suspended"} }, "ok"},
+		{"with a wrong runtime", func() *agentv1.Tenant { return staticAccount("t1", "alice") }, update, func() *agentv1.Tenant {
+			return &agentv1.Tenant{Status: "suspended", Runtime: &agentv1.RuntimeConfig{Runtime: "php"}, Limits: &agentv1.ResourceLimits{}}
+		}, `static node: alice: runtime "php"; suspension only, not applied: limits, runtime`},
+		{"account sent again", func() *agentv1.Tenant { return staticAccount("t1", "alice") }, create,
+			func() *agentv1.Tenant { return suspended(withMailbox(staticAccount("t1", "alice"))) },
+			"static node: alice: mailboxes; suspension only, not applied: emails"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, store, actions := staticNode(t, "", tc.stored())
+			for pass := range 2 {
+				result := changeTenant(t, svc, tc.ct, tc.change())
+				assert.Equal(t, tc.message, result.GetMessage(), "pass %d", pass)
+				assert.Equal(t, tc.message == "ok", result.GetSuccess(), "pass %d", pass)
+				assert.Equal(t, suspendAlice, *actions, "pass %d", pass)
+				requireStored(t, store, suspended(tc.stored()))
+			}
+			result := changeTenant(t, svc, update, &agentv1.Tenant{Status: "active", Runtime: &agentv1.RuntimeConfig{Runtime: "php"}})
+			assert.False(t, result.GetSuccess(), "activating a misfit stays refused")
+			assert.Equal(t, suspendAlice, *actions)
+			requireStored(t, store, suspended(tc.stored()))
+		})
+		t.Run(tc.name+", one stage fails", func(t *testing.T) {
+			svc, store, actions := staticNode(t, "system alice", tc.stored())
+			result := changeTenant(t, svc, tc.ct, tc.change())
+			assert.False(t, result.GetSuccess())
+			assert.Contains(t, result.GetMessage(), "provisioning failed: ")
+			if tc.message != "ok" {
+				assert.Contains(t, result.GetMessage(), tc.message)
+			}
+			assert.Equal(t, suspendAlice, *actions)
+			requireStored(t, store, suspended(tc.stored()))
+		})
+	}
+
+	t.Run("full sync", func(t *testing.T) {
+		svc, store, actions := staticNode(t, "", staticAccount("t1", "alice"), withMailbox(staticAccount("t2", "bob")))
+		desired := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{
+			suspended(withMailbox(staticAccount("t1", "alice"))), suspended(withMailbox(staticAccount("t2", "bob"))),
+		}}
+		for pass := range 2 {
+			result, err := svc.SyncState(t.Context(), proto.Clone(desired).(*agentv1.DesiredState))
+			require.NoError(t, err)
+			assert.False(t, result.GetSuccess())
+			var refusals []string
+			for _, r := range result.GetResults() {
+				refusals = append(refusals, r.GetErrors()...)
+			}
+			assert.Equal(t, []string{"static node: alice: mailboxes; suspension only, not applied: emails"}, refusals, "pass %d", pass)
+			assert.Equal(t, append(slices.Clone(suspendAlice), "system suspend bob", "web suspend bob"), *actions, "pass %d", pass)
+			requireStored(t, store, suspended(staticAccount("t1", "alice")), suspended(withMailbox(staticAccount("t2", "bob"))))
+		}
+	})
+	t.Run("other changes to a suspended misfit stay refused", func(t *testing.T) {
+		stored := suspended(withMailbox(staticAccount("t1", "alice")))
+		svc, store, actions := staticNode(t, "", stored)
+		result, err := svc.ApplyChange(t.Context(), &agentv1.ChangeRequest{TenantId: "t1", Type: create,
+			Change: &agentv1.ChangeRequest_CronJob{CronJob: &agentv1.CronJob{Id: "c1"}}})
+		require.NoError(t, err)
+		assert.Equal(t, "static node: alice: mailboxes, cron jobs", result.GetMessage())
+		assert.Empty(t, *actions)
+		requireStored(t, store, stored)
+	})
+}
+
+func TestStaticProfileRemovesADomainOfAMisfit(t *testing.T) {
+	for status, action := range map[string]string{"active": "provision", "suspended": "suspend"} {
+		t.Run(status, func(t *testing.T) {
+			stored := withMailbox(staticAccount("t1", "alice"))
+			stored.Status = status
+			stored.Domains = append(stored.Domains, &agentv1.Domain{Name: "second.example.com"})
+			svc, store, actions := staticNode(t, "", stored)
+			result, err := svc.ApplyChange(t.Context(), &agentv1.ChangeRequest{TenantId: "t1", Type: agentv1.ChangeType_DELETE,
+				Change: &agentv1.ChangeRequest_Domain{Domain: &agentv1.Domain{Name: "second.example.com"}}})
+			require.NoError(t, err)
+			assert.True(t, result.GetSuccess(), result.GetMessage())
+			assert.Equal(t, []string{"system " + action + " alice", "web " + action + " alice"}, *actions)
+			want := withMailbox(staticAccount("t1", "alice"))
+			want.Status = status
+			requireStored(t, store, want)
+		})
+	}
+}
+
+// An account that does not fit is no reason to fail a change to another one.
+func TestStaticProfileChangesNextToAMisfit(t *testing.T) {
+	misfit := withMailbox(staticAccount("t2", "bob"))
+	svc, store, actions := staticNode(t, "", staticAccount("t1", "alice"), misfit)
+	result := changeTenant(t, svc, agentv1.ChangeType_UPDATE, &agentv1.Tenant{Status: "suspended"})
+	assert.True(t, result.GetSuccess(), result.GetMessage())
+	result = changeTenant(t, svc, agentv1.ChangeType_DELETE, &agentv1.Tenant{})
+	assert.True(t, result.GetSuccess(), result.GetMessage())
+	assert.Equal(t, []string{"system suspend alice", "web suspend alice", "web deprovision alice", "system deprovision alice"}, *actions)
+	requireStored(t, store, misfit)
+}
+
+func TestStaticProfileRepeatsAFailedRemoval(t *testing.T) {
+	removed := []string{"web deprovision alice", "system deprovision alice"}
+	t.Run("full sync", func(t *testing.T) {
+		svc, store, actions := staticNode(t, "web alice", withMailbox(staticAccount("t1", "alice")))
+		for pass := range 2 {
+			result, err := svc.SyncState(t.Context(), &agentv1.DesiredState{})
+			require.NoError(t, err)
+			assert.False(t, result.GetSuccess())
+			assert.Equal(t, slices.Repeat(removed, pass+1), *actions)
+			requireStored(t, store, withMailbox(staticAccount("t1", "alice")))
+		}
+	})
+	// The account is forgotten with the first answer, as on every node, so
+	// only that answer tells the panel what failed.
+	t.Run("change", func(t *testing.T) {
+		svc, store, actions := staticNode(t, "web alice", withMailbox(staticAccount("t1", "alice")))
+		result := changeTenant(t, svc, agentv1.ChangeType_DELETE, &agentv1.Tenant{})
+		assert.False(t, result.GetSuccess())
+		assert.Contains(t, result.GetMessage(), assert.AnError.Error())
+		assert.Equal(t, removed, *actions, "the other stage still runs")
+		requireStored(t, store)
+		assert.NotContains(t, changeTenant(t, svc, agentv1.ChangeType_DELETE, &agentv1.Tenant{}).GetMessage(), "static node")
+		requireStored(t, store)
+	})
+}
+
+// A domain can leave an account this node refuses and come with one it
+// serves. Stored under both, the two would overwrite each other's website.
+func TestStaticProfileSyncStateKeepsADomainWithOneAccount(t *testing.T) {
+	alice, bob := staticAccount("t1", "alice"), staticAccount("t2", "bob")
+	svc, store, actions := staticNode(t, "", alice, bob)
+	moved := staticAccount("t2", "bob")
+	moved.Domains = append(moved.Domains, alice.GetDomains()[0])
+	left := withMailbox(staticAccount("t1", "alice"))
+	left.Domains = nil
+	result, err := svc.SyncState(t.Context(), &agentv1.DesiredState{Tenants: []*agentv1.Tenant{moved, left}})
+	require.NoError(t, err)
+	assert.False(t, result.GetSuccess())
+	assert.Empty(t, *actions)
+	requireStored(t, store, alice, bob)
 }
 
 // A restore replaces the home and reloads the databases the account lists.
