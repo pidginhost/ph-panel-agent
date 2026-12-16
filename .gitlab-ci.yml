@@ -148,7 +148,7 @@ lint:
 # introduced in.
 sec:
   stage: check
-  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
   interruptible: true
   tags:
     - kubernetes
@@ -167,12 +167,12 @@ sec:
 # Vulnerability scan against the Go module graph. Reports against the
 # installed Go toolchain too, so a stdlib CVE shows up here the day a
 # patch release lands even if our dependency graph hasn't shifted.
-# Blocking: the module requires Go 1.27.0 and the CI image runs 1.27.4. If a
+# Blocking: the module requires Go 1.27.0 and the CI image runs 1.27.5. If a
 # new stdlib CVE lands, the job will fail the pipeline until we bump the
 # toolchain or mitigate the affected call path.
 vuln:
   stage: check
-  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
   interruptible: true
   tags:
     - kubernetes
@@ -190,7 +190,7 @@ vuln:
 
 test:
   stage: check
-  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
   interruptible: true
   tags:
     - kubernetes
@@ -219,7 +219,7 @@ test:
 # service cannot pass as green.
 test:pg:
   stage: check
-  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
   interruptible: true
   tags:
     - kubernetes
@@ -320,7 +320,7 @@ repo:test:
 
 build:
   stage: build
-  image: golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280
+  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
   interruptible: true
   tags:
     - kubernetes
