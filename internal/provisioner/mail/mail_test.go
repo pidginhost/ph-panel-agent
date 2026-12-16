@@ -521,7 +521,7 @@ func TestMailProvisionRendersRspamdSettingsSafeForUCL(t *testing.T) {
 				SpamPolicy: provisioner.MailSpamPolicy{
 					Mode:          provisioner.MailSpamModeStrict,
 					SubjectPrefix: tc.prefix,
-					Allowlist:     []string{"news$letter@example.org"},
+					Allowlist:     []string{"newsletter@example.org"},
 				},
 				Domains: []provisioner.DomainInfo{{Name: "example.com"}},
 				Emails:  []provisioner.EmailInfo{{Address: "alice@example.com", PasswordHash: "{SHA512-CRYPT}hash"}},
@@ -1072,6 +1072,16 @@ func TestMailProvisionRejectsInvalidSpamControls(t *testing.T) {
 			wantErr: "score threshold must be between 0 and 1000",
 		},
 		{
+			name:    "dropping a dollar would allow a different sender",
+			policy:  provisioner.MailSpamPolicy{Mode: provisioner.MailSpamModeStandard, Allowlist: []string{"news$letter@example.org"}},
+			wantErr: "allowlist entry 1",
+		},
+		{
+			name:    "dropping a dollar would block an entire domain",
+			policy:  provisioner.MailSpamPolicy{Mode: provisioner.MailSpamModeStandard, Blocklist: []string{"$@example.org"}},
+			wantErr: "blocklist entry 1",
+		},
+		{
 			name:    "malformed address",
 			policy:  provisioner.MailSpamPolicy{Mode: provisioner.MailSpamModeStandard, Allowlist: []string{"bad;local@example.com"}},
 			wantErr: "allowlist entry 1",
@@ -1101,6 +1111,7 @@ func TestMailProvisionRejectsInvalidSpamControls(t *testing.T) {
 				UID:        1001,
 				GID:        1001,
 				SpamPolicy: tt.policy,
+				Domains:    []provisioner.DomainInfo{{Name: "example.com"}},
 				Emails: []provisioner.EmailInfo{
 					{Address: "alice@example.com", PasswordHash: "$2y$10$hash"},
 				},
@@ -1108,6 +1119,7 @@ func TestMailProvisionRejectsInvalidSpamControls(t *testing.T) {
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.NoFileExists(t, settingsPath)
 			_, statErr := os.Stat(filepath.Join(dataDir, "tenants", "alice", "virtual_mailbox_maps"))
 			assert.ErrorIs(t, statErr, os.ErrNotExist, "validation must run before fragment writes")
 		})

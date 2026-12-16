@@ -190,3 +190,53 @@ func TestDirectoryIndexRuleRejectsProtectedDirectoryOverlap(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedDirectoryAuthTree(t *testing.T) {
+	tenant := &provisioner.TenantInfo{Username: "alice", HomeDir: "/home/alice"}
+	domain := provisioner.DomainInfo{
+		Name: "example.com", DocumentRoot: "public_html",
+		ProtectedDirs: []provisioner.ProtectedDirectoryInfo{{
+			Path: "/private", Users: []provisioner.ProtectedDirectoryUserInfo{{Username: "editor", PasswordHash: "hash"}},
+		}},
+	}
+	for _, tc := range []struct {
+		name string
+		link string
+	}{
+		{"restrictive shared directory", ""},
+		{"shared link", ".auth"},
+		{"tenant link", ".auth/alice"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := t.TempDir()
+			p := NewProvisioner(config, t.TempDir(), t.TempDir(), nil)
+			shared := filepath.Join(config, ".auth")
+			if tc.link == "" {
+				require.NoError(t, os.Mkdir(shared, 0o700))
+				_, err := p.writeProtectedDirectoryFiles(t.Context(), tenant, domain)
+				require.NoError(t, err)
+				info, err := os.Stat(shared)
+				require.NoError(t, err)
+				require.Equal(t, os.FileMode(0o755), info.Mode().Perm())
+				return
+			}
+			target := t.TempDir()
+			link := filepath.Join(config, tc.link)
+			require.NoError(t, os.MkdirAll(filepath.Dir(link), 0o755))
+			require.NoError(t, os.Symlink(target, link))
+			outside := filepath.Join(target, "keep.htpasswd")
+			if tc.link == ".auth" {
+				require.NoError(t, os.Mkdir(filepath.Join(target, tenant.Username), 0o700))
+				outside = filepath.Join(target, tenant.Username, "keep.htpasswd")
+			}
+			require.NoError(t, os.WriteFile(outside, nil, 0o600))
+			_, err := p.writeProtectedDirectoryFiles(t.Context(), tenant, domain)
+			require.Error(t, err)
+			require.Error(t, p.cleanupProtectedDirectoryFiles(tenant, nil))
+			require.FileExists(t, outside)
+			entries, err := os.ReadDir(filepath.Dir(outside))
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+		})
+	}
+}

@@ -224,3 +224,29 @@ func assertGroupFile(t *testing.T, path string, mode os.FileMode, gid int) {
 	assert.Equal(t, mode, info.Mode().Perm())
 	assert.Equal(t, uint32(gid), info.Sys().(*syscall.Stat_t).Gid)
 }
+
+func TestWriteGroupFileRepairsOwner(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("changing a file's owner requires root")
+	}
+	for _, mode := range []os.FileMode{0o600, 0o640} {
+		t.Run(mode.String(), func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "managed")
+			content := []byte("current\n")
+			require.NoError(t, os.WriteFile(path, content, mode))
+			require.NoError(t, os.Chmod(path, mode))
+			require.NoError(t, os.Chown(path, 4242, os.Getegid()))
+			before, err := os.Lstat(path)
+			require.NoError(t, err)
+
+			changed, err := WriteGroupFileIfChanged(path, content, mode, os.Getegid())
+			require.NoError(t, err)
+			require.True(t, changed)
+			after, err := os.Lstat(path)
+			require.NoError(t, err)
+			assert.False(t, os.SameFile(before, after))
+			assert.Zero(t, after.Sys().(*syscall.Stat_t).Uid)
+			assertGroupFile(t, path, mode, os.Getegid())
+		})
+	}
+}

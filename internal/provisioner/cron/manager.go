@@ -2,12 +2,15 @@ package cron
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
@@ -299,20 +302,34 @@ func (p *Provisioner) writeTenantFile(username string, body []byte) (bool, error
 	// see the host /etc. Debian cron and cronie both run root-owned 0600
 	// files; a mode change alone rewrites a legacy 0644 file. The temp file
 	// name starts with a dot, which both daemons skip.
-	changed, err := provisioner.WriteFileIfChanged(p.tenantPath(username), body, 0o600)
+	// Cron also requires an agent-owned file with a single link.
+	path := p.tenantPath(username)
+	changed, err := provisioner.WriteGroupFileIfChanged(path, body, 0o600, os.Getegid())
 	if err != nil {
-		return false, fmt.Errorf("write cron file: %w", err)
+		err = fmt.Errorf("write cron file: %w", err)
 	}
-	return changed, nil
+	return retireLegacyTemp(path, changed, err)
 }
 
 func (p *Provisioner) removeTenantFile(username string) (bool, error) {
 	path := p.tenantPath(username)
-	if err := os.Remove(path); err != nil {
-		if os.IsNotExist(err) {
+	changed, err := unlinkCronFile(path)
+	return retireLegacyTemp(path, changed, err)
+}
+
+// An interrupted write by an older agent can leave a readable copy of the
+// commands. Retire that exact name even on a no-op or a failed update.
+func retireLegacyTemp(path string, changed bool, err error) (bool, error) {
+	removed, cleanupErr := unlinkCronFile(path + ".tmp")
+	return changed || removed, errors.Join(err, cleanupErr)
+}
+
+func unlinkCronFile(path string) (bool, error) {
+	if err := unix.Unlink(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
-		return false, fmt.Errorf("remove cron file: %w", err)
+		return false, fmt.Errorf("remove cron file %s: %w", path, err)
 	}
 	return true, nil
 }

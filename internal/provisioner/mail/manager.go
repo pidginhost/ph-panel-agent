@@ -1585,6 +1585,11 @@ func normalizeSenderList(listName string, in []string) ([]string, error) {
 }
 
 func normalizeSenderMatcher(raw string) (string, error) {
+	// Unlike a display prefix, a matcher must survive UCL rendering intact.
+	// Dropping the local part of "$@example.org" would match the whole domain.
+	if rspamdUCLText(raw) != raw {
+		return "", fmt.Errorf("sender must not contain $ or control characters")
+	}
 	value := strings.ToLower(strings.TrimSpace(raw))
 	if value == "" {
 		return "", fmt.Errorf("sender address or domain is required")

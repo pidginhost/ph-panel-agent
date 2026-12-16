@@ -17,7 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
 - Mail forwarding files can no longer run commands or write files, which let tenants escape their resource limits and suspension.
 - One tenant's spam subject prefix can no longer stop spam filtering and outgoing mail signing for the whole node.
-- Other tenants can no longer read the password hashes of a tenant's protected directories.
+- Other tenants can no longer read protected directory password hashes, even for suspended sites.
+- Spam filters reject unsupported sender entries that would otherwise match a different address or an entire domain.
 
 ## [1.5.0] - 2026-12-09
 

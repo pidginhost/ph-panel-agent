@@ -43,8 +43,10 @@ The file sets `MAILTO=""`: the agent has no tenant contact address,
 and an unset `MAILTO` would mail every tenant job's output to root.
 Each file is root-owned with mode `0600`, which Debian cron and Cronie both
 accept, because tenant commands often carry credentials and every tenant jail
-sees the host `/etc`. A file left readable by an earlier agent is tightened on
-the next pass.
+sees the host `/etc`. The next pass replaces files with the wrong owner,
+group, permissions or link count even if the commands are unchanged. It also
+removes the tenant's temporary copy left by an interrupted legacy write,
+including on suspension or removal.
 
 The `root` user field is required because the system cron daemon must invoke
 `phpanel-cgexec` as root so the binary can write to the cgroup hierarchy. The
