@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,8 @@ const (
 	primaryTemplate     = dnscluster.PrimaryTemplate
 	secondaryTmplPrefix = "phc-sec-"
 	transferPort        = "853"
+	// Knot measures uncompressed records and budgets journal space per zone.
+	secondaryMaxBytes = 64 << 20
 )
 
 var (
@@ -203,6 +206,44 @@ func (o object) name() string { return o.section + "[" + o.id + "]" }
 
 func nodeHex(id string) string { return strings.ReplaceAll(id, "-", "") }
 
+var secondaryLimitItems = []string{"zone-max-size", "journal-max-usage"}
+
+func withSecondaryLimits(items confEntity) confEntity {
+	for _, item := range secondaryLimitItems {
+		items[item] = []string{strconv.Itoa(secondaryMaxBytes)}
+	}
+	return items
+}
+
+// Explicit zone settings take precedence over the template. Keep operator
+// settings intact, but only accept limits we can verify are at least as strict.
+func secondaryLimitsOverridden(zone confEntity) bool {
+	for _, item := range secondaryLimitItems {
+		values, ok := zone[item]
+		if !ok {
+			continue
+		}
+		if len(values) != 1 {
+			return true
+		}
+		// Knot SIZE accepts bytes or a binary multiplier. Scale the bound
+		// down instead of multiplying an operator value that could overflow.
+		value := values[0]
+		maxValue := uint64(secondaryMaxBytes)
+		if n := len(value); n > 0 {
+			if unit := strings.IndexByte("BKMG", value[n-1]); unit >= 0 {
+				maxValue >>= 10 * unit
+				value = value[:n-1]
+			}
+		}
+		size, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || size == 0 || size > maxValue {
+			return true
+		}
+	}
+	return false
+}
+
 // renderObjects returns the agent-owned objects the snapshot needs, keys
 // first and templates last. Templates copy the common settings from
 // template[default] in cur, falling back to dnstemplate.Common.
@@ -295,10 +336,11 @@ func renderObjects(s *dnscluster.Snapshot, cur confState) ([]object, error) {
 		remote["tls"] = []string{"on"}
 		remotes = append(remotes, object{"remote", "phc-master-" + hex, remote})
 		acls = append(acls, object{"acl", "phc-notify-" + hex, acl(s.Peers[id], key, "notify")})
-		templates = append(templates, object{"template", secondaryTmplPrefix + hex, withCommon(confEntity{
+		tmpl := withCommon(confEntity{
 			"master": {"phc-master-" + hex},
 			"acl":    {"phc-notify-" + hex},
-		})})
+		})
+		templates = append(templates, object{"template", secondaryTmplPrefix + hex, withSecondaryLimits(tmpl)})
 	}
 	return slices.Concat(keys, remotes, acls, templates), nil
 }
@@ -414,6 +456,33 @@ func planCluster(cur confState, s *dnscluster.Snapshot, managed []string, owned 
 	if err != nil {
 		return clusterPlan{}, err
 	}
+	zoneTemplate := func(z string) string {
+		if t := cur.item("zone", z, "template"); len(t) == 1 {
+			return t[0]
+		}
+		return ""
+	}
+	// Any zone reference, including an operator's, keeps a retired
+	// template in use. Repair only its limits and leave the zone alone.
+	// FinalizeCluster can delete it once the last reference is gone.
+	rendered := map[string]bool{}
+	for _, o := range objects {
+		if o.section == "template" {
+			rendered[o.id] = true
+		}
+	}
+	zones := slices.Sorted(maps.Keys(cur["zone"]))
+	for _, z := range zones {
+		id := zoneTemplate(z)
+		if !strings.HasPrefix(id, secondaryTmplPrefix) || rendered[id] {
+			continue
+		}
+		// checkCollisions verified ownership of every existing phc- template.
+		if items, exists := cur["template"][id]; exists {
+			objects = append(objects, object{"template", id, withSecondaryLimits(maps.Clone(items))})
+			rendered[id] = true
+		}
+	}
 	pl := clusterPlan{owned: owned}
 	pl.owned.Objects = slices.Clone(owned.Objects)
 	ownedObj := func(name string) bool { return slices.Contains(owned.Objects, name) }
@@ -475,12 +544,6 @@ func planCluster(cur confState, s *dnscluster.Snapshot, managed []string, owned 
 	ownedSecTemplate := func(t string) bool {
 		return strings.HasPrefix(t, secondaryTmplPrefix) && ownedObj("template["+t+"]")
 	}
-	zoneTemplate := func(z string) string {
-		if t := cur.item("zone", z, "template"); len(t) == 1 {
-			return t[0]
-		}
-		return ""
-	}
 
 	keepPrimary := map[string]bool{}
 	if s.Primary != nil {
@@ -538,6 +601,10 @@ func planCluster(cur confState, s *dnscluster.Snapshot, managed []string, owned 
 			conflict(z, dnscluster.ConflictOperatorTemplate)
 			continue
 		}
+		if secondaryLimitsOverridden(cur["zone"][z]) {
+			conflict(z, dnscluster.ConflictSecondaryLimit)
+			continue
+		}
 		cmds, ok := overrides(z)
 		if !ok {
 			conflict(z, dnscluster.ConflictOperatorTemplate)
@@ -558,7 +625,7 @@ func planCluster(cur confState, s *dnscluster.Snapshot, managed []string, owned 
 	// where the agent bound its own phc-primary: recorded bindings, and once
 	// the primary role ends also the ones ensureZone made for new tenant
 	// zones. While the role lasts, such a zone may be newer than managed.
-	for _, z := range slices.Sorted(maps.Keys(cur["zone"])) {
+	for _, z := range zones {
 		if !keepPrimary[z] && zoneTemplate(z) == primaryTemplate && (slices.Contains(owned.PrimaryZones, z) ||
 			s.Primary == nil && ownedObj("template["+primaryTemplate+"]")) {
 			unset("zone[" + z + "].template")
@@ -651,6 +718,11 @@ func (p *Provisioner) ApplyCluster(ctx context.Context, s *dnscluster.Snapshot, 
 		if len(check.cmds) > 0 {
 			return fmt.Errorf("knot configuration differs from the applied cluster state after commit (%d changes left)", len(check.cmds))
 		}
+		// An operator override can change the effective limits without
+		// leaving any commands to run. Retry with the new conflicts.
+		if !slices.Equal(check.result.Conflicts, result.Conflicts) {
+			return errors.New("knot zone conflicts changed during cluster apply")
+		}
 		if err := p.ownership.SetOwned(pl.owned); err != nil {
 			return fmt.Errorf("record dns cluster ownership: %w", err)
 		}
@@ -696,7 +768,9 @@ func (p *Provisioner) ClusterPolicyApplied(ctx context.Context, s *dnscluster.Sn
 		if err != nil {
 			return err
 		}
-		applied = len(pl.cmds) == 0
+		applied = len(pl.cmds) == 0 && !slices.ContainsFunc(pl.result.Conflicts, func(c dnscluster.Conflict) bool {
+			return c.Reason == dnscluster.ConflictSecondaryLimit
+		})
 		return nil
 	})
 	if err != nil {

@@ -408,7 +408,11 @@ recipients, and blocklist wins if the lists overlap. A positive finite
 `score_threshold` up to `1000` moves the flag-as-spam threshold and shifts the
 other actions by the same delta so their ordering remains valid; `0` keeps the
 selected mode's defaults. Invalid values fail mail provisioning before any
-tenant mail fragment is changed.
+tenant mail fragment is changed. Sender entries containing `$` or control
+characters are rejected because removing characters can change which senders
+match. In the subject prefix, tabs and line breaks become spaces. The agent
+drops other control characters and `$` to keep the shared UCL settings valid
+and prevent variable expansion. An empty prefix falls back to `[SPAM]`.
 
 `EmailAccount` desired state can carry autoresponder settings. When enabled,
 the mail provisioner writes a managed Dovecot Sieve `vacation` script at the

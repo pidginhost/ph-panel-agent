@@ -319,7 +319,7 @@ func TestMigratedPostgresEnginePreservesDigestLikeLiteralPassword(t *testing.T) 
 	require.Len(t, history, 6)
 	assert.Contains(t, history[0].Args[len(history[0].Args)-1], "pg_is_in_recovery")
 	assert.Contains(t, history[1].Args[len(history[1].Args)-1], "SELECT 1 FROM pg_roles WHERE rolname=")
-	assert.Contains(t, history[2].Args[len(history[2].Args)-1], "LOGIN PASSWORD $$sha256:literal-secret$$")
+	assert.Contains(t, history[2].Stdin, "LOGIN PASSWORD $$sha256:literal-secret$$")
 }
 
 func TestCreateMigratedDatabaseRejectsNonPostgres(t *testing.T) {

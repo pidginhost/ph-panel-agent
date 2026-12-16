@@ -248,8 +248,8 @@ func (m *MockExecutor) RunEnv(ctx context.Context, env []string, command string,
 	return result, m.errors[command]
 }
 
-// RegisterInputFunc answers RunInputEnv calls for command from fn, which
-// sees the standard input.
+// RegisterInputFunc answers RunInput and RunInputEnv calls for command from
+// fn, which sees the standard input.
 func (m *MockExecutor) RegisterInputFunc(command string, fn InputFuncHandler) {
 	m.inputs.Store(command, fn)
 }
@@ -266,11 +266,15 @@ func (m *MockExecutor) RunInputEnv(ctx context.Context, env []string, stdin stri
 	return CmdResult{}, fmt.Errorf("MockExecutor: unexpected input command %q", command)
 }
 
-// RunInput records stdin-injected invocations.
+// RunInput records stdin-injected invocations. An input handler takes
+// precedence over the argument-only handlers.
 func (m *MockExecutor) RunInput(ctx context.Context, stdin string, command string, args ...string) (CmdResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.history = append(m.history, CmdRecord{Command: command, Args: args, Stdin: stdin})
+	if fn, ok := m.inputs.Load(command); ok {
+		return fn.(InputFuncHandler)(stdin, args)
+	}
 	if fn, ok := m.funcs[command]; ok {
 		return fn(args)
 	}

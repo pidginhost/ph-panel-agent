@@ -46,7 +46,7 @@ func replaceSystemFile(path string, content []byte, mode os.FileMode, syncDir fu
 	case !errors.Is(err, os.ErrNotExist):
 		return false, fmt.Errorf("open %s: %w", target, err)
 	}
-	changed, err = writeFileIfChanged(target, content, mode, prepare)
+	changed, err = writeFileIfChanged(target, content, mode, -1, prepare)
 	if err != nil {
 		return changed, err
 	}

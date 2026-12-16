@@ -51,6 +51,11 @@ func (e *probeGateExecutor) Run(_ context.Context, _ string, args ...string) (pl
 	return platform.CmdResult{}, nil
 }
 
+// RunInput records DDL, which the engine passes on standard input.
+func (e *probeGateExecutor) RunInput(ctx context.Context, stdin string, command string, args ...string) (platform.CmdResult, error) {
+	return e.Run(ctx, command, append(append([]string(nil), args...), stdin)...)
+}
+
 func (e *probeGateExecutor) count(fragment string) int {
 	e.mu.Lock()
 	defer e.mu.Unlock()

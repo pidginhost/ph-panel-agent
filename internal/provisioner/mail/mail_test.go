@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -498,6 +499,48 @@ func TestMailProvisionWritesRspamdTenantSpamSettings(t *testing.T) {
 	assert.Contains(t, text, `"rewrite subject" = 6.0;`)
 	assert.Contains(t, text, `reject = 10.0;`)
 	assert.Contains(t, text, `subject = "JUNK %s";`)
+}
+
+// The settings file is shared by every tenant on the node. libucl refuses
+// a control byte inside a quoted string, so one tenant's value would stop
+// rspamd, and DKIM signing with it, at the next restart. "$" starts a UCL
+// variable reference and has no escape that works in every string.
+func TestMailProvisionRendersRspamdSettingsSafeForUCL(t *testing.T) {
+	cases := []struct {
+		name, prefix, subject string
+	}{
+		{"control and variable syntax", "JUNK\t$CONFDIR\x01 ${HOSTNAME}\x7f", `subject = "JUNK CONFDIR {HOSTNAME} %s";`},
+		{"nothing left falls back", "$\x01\x1f", `subject = "[SPAM] %s";`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			settingsPath := filepath.Join(t.TempDir(), "settings.conf")
+			p := mail.NewProvisioner(newMockExec(), t.TempDir(), mail.WithSpamSettingsConfig(settingsPath))
+			_, err := p.Provision(context.Background(), &provisioner.TenantInfo{
+				ID: "tenant-1", Username: "alice", HomeDir: "/home/alice", UID: 1001, GID: 1001,
+				SpamPolicy: provisioner.MailSpamPolicy{
+					Mode:          provisioner.MailSpamModeStrict,
+					SubjectPrefix: tc.prefix,
+					Allowlist:     []string{"newsletter@example.org"},
+				},
+				Domains: []provisioner.DomainInfo{{Name: "example.com"}},
+				Emails:  []provisioner.EmailInfo{{Address: "alice@example.com", PasswordHash: "{SHA512-CRYPT}hash"}},
+			})
+			require.NoError(t, err)
+
+			body, err := os.ReadFile(settingsPath)
+			require.NoError(t, err)
+			text := string(body)
+			assert.Contains(t, text, tc.subject)
+			assert.Contains(t, text, `from = ["newsletter@example.org"];`)
+			assert.NotContains(t, text, "$")
+			for _, r := range text {
+				if r != '\n' {
+					assert.False(t, unicode.IsControl(r), "control character %U in rendered settings", r)
+				}
+			}
+		})
+	}
 }
 
 func TestMailDeprovisionRemovesMailboxes(t *testing.T) {
@@ -1029,6 +1072,16 @@ func TestMailProvisionRejectsInvalidSpamControls(t *testing.T) {
 			wantErr: "score threshold must be between 0 and 1000",
 		},
 		{
+			name:    "dropping a dollar would allow a different sender",
+			policy:  provisioner.MailSpamPolicy{Mode: provisioner.MailSpamModeStandard, Allowlist: []string{"news$letter@example.org"}},
+			wantErr: "allowlist entry 1",
+		},
+		{
+			name:    "dropping a dollar would block an entire domain",
+			policy:  provisioner.MailSpamPolicy{Mode: provisioner.MailSpamModeStandard, Blocklist: []string{"$@example.org"}},
+			wantErr: "blocklist entry 1",
+		},
+		{
 			name:    "malformed address",
 			policy:  provisioner.MailSpamPolicy{Mode: provisioner.MailSpamModeStandard, Allowlist: []string{"bad;local@example.com"}},
 			wantErr: "allowlist entry 1",
@@ -1058,6 +1111,7 @@ func TestMailProvisionRejectsInvalidSpamControls(t *testing.T) {
 				UID:        1001,
 				GID:        1001,
 				SpamPolicy: tt.policy,
+				Domains:    []provisioner.DomainInfo{{Name: "example.com"}},
 				Emails: []provisioner.EmailInfo{
 					{Address: "alice@example.com", PasswordHash: "$2y$10$hash"},
 				},
@@ -1065,6 +1119,7 @@ func TestMailProvisionRejectsInvalidSpamControls(t *testing.T) {
 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.NoFileExists(t, settingsPath)
 			_, statErr := os.Stat(filepath.Join(dataDir, "tenants", "alice", "virtual_mailbox_maps"))
 			assert.ErrorIs(t, statErr, os.ErrNotExist, "validation must run before fragment writes")
 		})

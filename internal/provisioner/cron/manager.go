@@ -1,14 +1,16 @@
 package cron
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
@@ -296,29 +298,38 @@ func (p *Provisioner) writeTenantFile(username string, body []byte) (bool, error
 	if err := os.MkdirAll(p.cronDir, 0o755); err != nil { // #nosec G301 -- cron.d directories must be traversable by the cron service.
 		return false, fmt.Errorf("create cron dir: %w", err)
 	}
+	// Root-only: tenant commands often carry credentials, and tenant jails
+	// see the host /etc. Debian cron and cronie both run root-owned 0600
+	// files; a mode change alone rewrites a legacy 0644 file. The temp file
+	// name starts with a dot, which both daemons skip.
+	// Cron also requires an agent-owned file with a single link.
 	path := p.tenantPath(username)
-	existing, err := os.ReadFile(path) // #nosec G304 -- path is constrained by username validation and cronDir config
-	if err == nil && bytes.Equal(existing, body) {
-		return false, nil
+	changed, err := provisioner.WriteGroupFileIfChanged(path, body, 0o600, os.Getegid())
+	if err != nil {
+		err = fmt.Errorf("write cron file: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o644); err != nil { // #nosec G306 -- cron.d files must be readable by cron
-		return false, fmt.Errorf("write cron file: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return false, fmt.Errorf("install cron file: %w", err)
-	}
-	return true, nil
+	return retireLegacyTemp(path, changed, err)
 }
 
 func (p *Provisioner) removeTenantFile(username string) (bool, error) {
 	path := p.tenantPath(username)
-	if err := os.Remove(path); err != nil {
-		if os.IsNotExist(err) {
+	changed, err := unlinkCronFile(path)
+	return retireLegacyTemp(path, changed, err)
+}
+
+// An interrupted write by an older agent can leave a readable copy of the
+// commands. Retire that exact name even on a no-op or a failed update.
+func retireLegacyTemp(path string, changed bool, err error) (bool, error) {
+	removed, cleanupErr := unlinkCronFile(path + ".tmp")
+	return changed || removed, errors.Join(err, cleanupErr)
+}
+
+func unlinkCronFile(path string) (bool, error) {
+	if err := unix.Unlink(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
 		}
-		return false, fmt.Errorf("remove cron file: %w", err)
+		return false, fmt.Errorf("remove cron file %s: %w", path, err)
 	}
 	return true, nil
 }

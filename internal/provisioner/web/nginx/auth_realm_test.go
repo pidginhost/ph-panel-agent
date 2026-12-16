@@ -1,6 +1,7 @@
 package nginx
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -39,7 +40,7 @@ func TestProtectedDirectoryRealmRejection(t *testing.T) {
 			assert.Empty(t, vhost)
 
 			p := NewProvisioner(dirs.ConfigDir, "/run/phpanel", dirs.CertDir, nil)
-			_, err = p.writeProtectedDirectoryFiles(tenant, domain)
+			_, err = p.writeProtectedDirectoryFiles(context.Background(), tenant, domain)
 			require.ErrorContains(t, err, "realm")
 			assert.NoDirExists(t, authDir(dirs.ConfigDir, tenant.Username))
 		})

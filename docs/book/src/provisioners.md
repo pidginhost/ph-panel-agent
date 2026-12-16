@@ -121,10 +121,10 @@ Generates and manages nginx virtual host configurations:
 - **Vhost generation**: per-domain nginx config with proxy pass to the runtime socket in the tenant's private socket directory, resolved through the same helper the runtime provisioner binds with. Compatibility socket links survive reloads so draining workers can still use old paths; runtime teardown removes them.
 - **Rate limiting** — configurable request rate limits per tenant.
 - **Redirects**: renders tenant-managed HTTP redirects from `Domain.redirects` as nginx `return` rules after validating source paths and `http`/`https` targets. A whole-site redirect (source `/` keeping the path) takes the place of the root location, since a second `location /` fails `nginx -t`; ACME challenges and protected directories keep their own longer prefixes.
-- **Custom error pages**: writes tenant-managed HTML for 403/404/500 from `Domain.error_pages` into a collision-resistant internal per-domain directory under the agent config tree and points nginx `error_page` at it. The serving `location` is marked `internal` so the files are only reachable through an error-page redirect, and `fastcgi_intercept_errors`/`proxy_intercept_errors` are enabled so upstream 500s are replaced too. Empty content clears an override; unsupported status codes, invalid UTF-8, and bodies over 64 KiB are rejected before current files are replaced. Page and protected-directory `htpasswd` files are replaced by rename only when their content changes, and pages for cleared codes are removed, so nginx never finds one missing or half written.
+- **Custom error pages**: writes tenant-managed HTML for 403/404/500 from `Domain.error_pages` into a collision-resistant internal per-domain directory under the agent config tree and points nginx `error_page` at it. The serving `location` is marked `internal` so the files are only reachable through an error-page redirect, and `fastcgi_intercept_errors`/`proxy_intercept_errors` are enabled so upstream 500s are replaced too. Empty content clears an override; unsupported status codes, invalid UTF-8, and bodies over 64 KiB are rejected before current files are replaced. Page and protected-directory `htpasswd` files are replaced by rename when their content or access permissions change, and pages for cleared codes are removed, so nginx never finds one missing or half written.
 - **Per-domain WAF** — renders `modsecurity on` + a per-domain rules file (engine mode + OWASP CRS + the vendored CSM rule pack) for domains with `waf_mode` on/detect; subdomains follow their parent. Domain names and WAF readiness are preflighted before mutation, and rule/vhost files are installed atomically without following destination symlinks. Web and SSL vhost mutations plus renewal reloads are serialized; certificate activation verifies that the exact requested rules file already converged. Fails closed when the host WAF base is missing. See [Web Application Firewall](waf.md).
 - **Site controls** — renders tenant-managed hotlink protection, IP allow/deny rules, and directory listing mode from the domain state. Hotlink hosts, redirect targets, extensions, and IP/CIDR rules are validated before writing nginx config; ACME challenges and PHP dotfile protections keep precedence over tenant rules.
-- **Protected directories**: authenticates requests while retaining the site's PHP, dotfile and hotlink handlers within protected paths. Authentication does not turn PHP scripts or hidden configuration files into downloadable static content. HTTP and HTTPS use the same handlers.
+- **Protected directories**: authenticates requests while retaining the site's PHP, dotfile and hotlink handlers within protected paths. Authentication does not turn PHP scripts or hidden configuration files into downloadable static content. HTTP and HTTPS use the same handlers. The `htpasswd` files are root-owned `0640` in the tenant's group, in a `0750` directory per tenant: nginx workers read them through the web server user's membership in that group, and other tenants cannot read them. The agent checks both directories before writing and restores traversal for nginx. After a successful suspension reload, it removes unused password files. Resuming the site recreates them from desired state.
   Realms must be valid UTF-8 and cannot contain `$` or control characters, even
   at either end. Surrounding spaces are trimmed; a blank realm uses
   `Protected Area`. The value `off` is rejected because nginx would disable
@@ -338,6 +338,21 @@ Multi-engine database provisioning with safe SQL escaping:
   the role fail preflight. A conflict returns an error; reconciliation
   can safely retry after the conflicting transaction finishes.
 - **SQL escaping** — driver-specific escaping (backticks for MariaDB, double quotes for PostgreSQL) to prevent injection.
+  MariaDB database-level grants also escape `_`, `%` and `\` in the database
+  name, which a grant otherwise reads as wildcards. Each pass revokes a grant
+  left under the bare name after the escaped grant is in place, from the owner
+  and, on an owner change, from the former owner.
+  Periodic reconciliation also checks cached shared app databases for old
+  wildcard and statement statistics grants without changing their logins.
+  The MariaDB slow-query view holds the tenant lock and checks ownership
+  before reading statistics over the local socket. Conflicting records
+  prevent the read.
+- **PostgreSQL database access** -- a tenant database revokes the default
+  `CONNECT` and `TEMPORARY` rights of `PUBLIC` when it is created, restored
+  from a backup, and on every pass. Only its owner and standalone users granted
+  on it can connect. A standalone user's database grants are replaced in
+  one transaction so a refresh keeps connection access uninterrupted.
+  After a restore, resuming the suspended tenant reapplies standalone grants.
 - **Reserved names** -- the engines run as the server superuser, so they refuse
   a database, owner, user or grant target that belongs to the server before
   running any command: `mysql`, `information_schema`, `performance_schema`,
@@ -380,13 +395,24 @@ Multi-engine database provisioning with safe SQL escaping:
 - **Password handling** — database passwords remain in desired state so
   database browsing and grants-only reconciliation survive agent restarts;
   diffing compares digests so unchanged credentials do not create noisy drift.
+  SQL that sets a password reaches the client on standard input, never its
+  command line, and failures report only the server's error code.
+  Neither engine accepts embedded NUL bytes in password statements.
+  PostgreSQL role passwords cannot contain the enclosing block delimiter
+  `$_phpanel_$`.
+- **MariaDB errors** - Tenants see the server message for their own queries,
+  exports and imports. The agent disables statement echoes when the client
+  supports it and filters echoed SQL from query, import and dump errors.
+  An incomplete echo without a diagnostic gives a generic client error.
+  Statistics reads, provisioning, backups, restores and cPanel imports
+  omit server messages and report only the error code when available.
 - **Change reporting** — the DDL is idempotent (`CREATE ... IF NOT EXISTS`,
   `DO` blocks guarded on `pg_roles`), which gives no usable signal, so both
   engines probe first: `information_schema.SCHEMATA` / `mysql.user` for
   MariaDB, `pg_roles` / `pg_database` for PostgreSQL. Only a database, role or
   user that was actually created, an owner rename, a password that differs
   from the one already applied, or a grant set that differs from the previous
-  state counts as drift. The rotation check compares against the previous
+  state counts as drift. Removing legacy MariaDB grants also counts. The rotation check compares against the previous
   state rather than asking whether the password looks like a digest:
   passwords stay in the desired state in plaintext, so the digest test was
   true on every reconcile tick. The same check gates `ALTER USER` / `ALTER

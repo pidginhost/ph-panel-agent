@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
@@ -34,9 +35,25 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 	if previous != nil && previous.Engine != "" && previous.Engine != desired.Engine {
 		return false, fmt.Errorf("mariadb SyncDatabase %q: engine change from %q to %q is not supported in-place", desired.Name, previous.Engine, desired.Engine)
 	}
+	renamedOwner := previous != nil && previous.Username != "" && previous.Username != desired.Username
+	if renamedOwner {
+		if err := ValidateUserIdentifier(FamilyMariaDB, previous.Username); err != nil {
+			return false, fmt.Errorf("mariadb SyncDatabase: %w", err)
+		}
+	}
 
 	dbIdent := QuoteIdentMySQL(desired.Name)
 	userVal := QuoteValueMySQL(desired.Username)
+	// Older agents left grants that must go: one under the bare database
+	// name, a wildcard pattern that can match another tenant's database,
+	// and one on performance_schema, which shows every session's
+	// statements. Every pass revokes them once the escaped grant is in
+	// place.
+	escaped := grantPatternEscaper.Replace(desired.Name)
+	legacy := []string{performanceSchema}
+	if escaped != desired.Name {
+		legacy = append(legacy, desired.Name)
+	}
 
 	// CREATE ... IF NOT EXISTS reports nothing usable, so ask first
 	// whether the objects are already there. Without this the reconciler
@@ -48,6 +65,16 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 	userExisted, err := e.objectExists(ctx, "SELECT 1 FROM mysql.user WHERE User = "+userVal+" AND Host = 'localhost'")
 	if err != nil {
 		return false, fmt.Errorf("mariadb SyncDatabase %q: %w", desired.Name, err)
+	}
+	stale, err := e.heldGrants(ctx, desired.Username, legacy...)
+	if err != nil {
+		return false, fmt.Errorf("mariadb SyncDatabase %q: %w", desired.Name, err)
+	}
+	var oldGrants []string
+	if renamedOwner {
+		if oldGrants, err = e.heldGrants(ctx, previous.Username, append(legacy, escaped)...); err != nil {
+			return false, fmt.Errorf("mariadb SyncDatabase %q: %w", desired.Name, err)
+		}
 	}
 
 	// "Empty" or "digest" passwords mean "do not rotate":
@@ -62,7 +89,6 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 	//     entirely in both cases — the password the user already has
 	//     stays valid.
 	pwLooksLikeDigest := strings.HasPrefix(desired.Password, "sha256:")
-	renamedOwner := previous != nil && previous.Username != "" && previous.Username != desired.Username
 	rotatePassword := desired.Password != "" && !pwLooksLikeDigest &&
 		(passwordRotated(previous, desired.Password) || renamedOwner)
 	parts := []string{
@@ -79,40 +105,58 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 			fmt.Sprintf("CREATE USER IF NOT EXISTS %s@'localhost';", userVal),
 		)
 	}
-	parts = append(parts,
-		fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO %s@'localhost';", dbIdent, userVal),
-		// The db-manager "slow queries" tab runs against
-		// performance_schema.events_statements_summary_by_digest under
-		// the tenant credentials. Without this read-only grant the
-		// query fails with MariaDB 1142 and the panel surfaces it as
-		// "agent_call_failed". The grant is read-only on the system
-		// schema and only exposes statistics for the tenant's own
-		// schema (the WHERE SCHEMA_NAME='<db>' filter in the agent
-		// query keeps it that way).
-		fmt.Sprintf("GRANT SELECT ON performance_schema.* TO %s@'localhost';", userVal),
-		"FLUSH PRIVILEGES;",
-	)
-	sql := strings.Join(parts, " ")
-	if previous != nil && previous.Username != "" && previous.Username != desired.Username {
-		if err := ValidateUserIdentifier(FamilyMariaDB, previous.Username); err != nil {
-			return false, fmt.Errorf("mariadb SyncDatabase: %w", err)
-		}
-		oldUserVal := QuoteValueMySQL(previous.Username)
-		sql += fmt.Sprintf(
-			"REVOKE ALL PRIVILEGES, GRANT OPTION ON %s.* FROM %s@'localhost'; FLUSH PRIVILEGES;",
-			dbIdent,
-			oldUserVal,
-		)
+	parts = append(parts, ownerGrantSQL(desired.Name, userVal, stale)...)
+	for _, pattern := range oldGrants {
+		parts = append(parts, revokeGrantSQL(pattern, QuoteValueMySQL(previous.Username)))
 	}
+	parts = append(parts, "FLUSH PRIVILEGES;")
 
-	result, err := e.exec.Run(ctx, "mariadb", "-e", sql)
-	if err != nil {
+	if err := e.run(ctx, strings.Join(parts, " ")); err != nil {
 		return false, fmt.Errorf("mariadb SyncDatabase %q: %w", desired.Name, err)
 	}
-	if result.ExitCode != 0 {
-		return false, fmt.Errorf("mariadb SyncDatabase %q: exit %d: %s", desired.Name, result.ExitCode, result.Stderr)
+	return !dbExisted || !userExisted || renamedOwner || rotatePassword || len(stale) > 0, nil
+}
+
+// ownerGrantSQL installs the literal grant before withdrawing any wildcard.
+func ownerGrantSQL(name, userVal string, stale []string) []string {
+	parts := []string{fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO %s@'localhost';", QuoteGrantDatabaseMySQL(name), userVal)}
+	for _, pattern := range stale {
+		parts = append(parts, revokeGrantSQL(pattern, userVal))
 	}
-	return !dbExisted || !userExisted || renamedOwner || rotatePassword, nil
+	return parts
+}
+
+// ReconcileSharedGrants repairs legacy grants for an admitted shared app
+// database. Cached app credentials need no rotation and a missing database
+// or login must never be recreated by this pass.
+func (p *Provisioner) ReconcileSharedGrants(ctx context.Context, tenantID string) (bool, error) {
+	engine, ok := p.engines[FamilyMariaDB].(*MariaDBEngine)
+	if !ok {
+		return false, fmt.Errorf("shared database requires MariaDB")
+	}
+	name := SharedDatabaseName(tenantID)
+	if err := ValidateIdentifier(FamilyMariaDB, name); err != nil {
+		return false, err
+	}
+	stale, err := engine.heldGrants(ctx, name, performanceSchema, name)
+	if err != nil {
+		return false, fmt.Errorf("probe shared database grants: %w", err)
+	}
+	if len(stale) == 0 {
+		return false, nil
+	}
+	user := QuoteValueMySQL(name)
+	var parts []string
+	if slices.Contains(stale, name) {
+		parts = ownerGrantSQL(name, user, stale)
+	} else {
+		parts = []string{revokeGrantSQL(performanceSchema, user)}
+	}
+	parts = append(parts, "FLUSH PRIVILEGES;")
+	if err := engine.run(ctx, strings.Join(parts, " ")); err != nil {
+		return false, fmt.Errorf("replace shared database grants: %w", err)
+	}
+	return true, nil
 }
 
 // DropDatabase drops the database and its associated user.
@@ -130,12 +174,8 @@ func (e *MariaDBEngine) DropDatabase(ctx context.Context, info provisioner.Datab
 		sql += fmt.Sprintf("DROP USER IF EXISTS %s@'localhost'; FLUSH PRIVILEGES;", QuoteValueMySQL(info.Username))
 	}
 
-	result, err := e.exec.Run(ctx, "mariadb", "-e", sql)
-	if err != nil {
+	if err := e.run(ctx, sql); err != nil {
 		return fmt.Errorf("mariadb DropDatabase %q: %w", info.Name, err)
-	}
-	if result.ExitCode != 0 {
-		return fmt.Errorf("mariadb DropDatabase %q: exit %d: %s", info.Name, result.ExitCode, result.Stderr)
 	}
 	return nil
 }
@@ -185,18 +225,14 @@ func (e *MariaDBEngine) SyncDatabaseUser(ctx context.Context, desired provisione
 		parts = append(parts, fmt.Sprintf(
 			"GRANT %s ON %s.* TO %s@'localhost';",
 			strings.Join(privileges, ", "),
-			QuoteIdentMySQL(grant.DatabaseName),
+			QuoteGrantDatabaseMySQL(grant.DatabaseName),
 			userVal,
 		))
 	}
 	parts = append(parts, "FLUSH PRIVILEGES;")
 
-	result, err := e.exec.Run(ctx, "mariadb", "-e", strings.Join(parts, " "))
-	if err != nil {
+	if err := e.run(ctx, strings.Join(parts, " ")); err != nil {
 		return false, fmt.Errorf("mariadb SyncDatabaseUser %q: %w", desired.Username, err)
-	}
-	if result.ExitCode != 0 {
-		return false, fmt.Errorf("mariadb SyncDatabaseUser %q: exit %d: %s", desired.Username, result.ExitCode, result.Stderr)
 	}
 	return !userExisted || grantsChanged || rotatePassword, nil
 }
@@ -226,9 +262,55 @@ func (e *MariaDBEngine) objectExists(ctx context.Context, query string) (bool, e
 		return false, err
 	}
 	if res.ExitCode != 0 {
-		return false, fmt.Errorf("probe: exit %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+		return false, fmt.Errorf("probe: exit %d: %s", res.ExitCode, MariaDBErrorCode(res.Stderr))
 	}
 	return strings.TrimSpace(res.Stdout) != "", nil
+}
+
+// heldGrants returns the patterns among those given for which user@localhost
+// holds a database-level grant row, compared exactly as mysql.db stores
+// them.
+func (e *MariaDBEngine) heldGrants(ctx context.Context, user string, patterns ...string) ([]string, error) {
+	if len(patterns) == 0 {
+		return nil, nil
+	}
+	quoted := make([]string, len(patterns))
+	for i, pattern := range patterns {
+		quoted[i] = QuoteValueMySQL(pattern)
+	}
+	// -r prints an escaped pattern's backslashes as stored.
+	res, err := e.exec.Run(ctx, "mariadb", "-N", "-B", "-r", "-e",
+		"SELECT Db FROM mysql.db WHERE User = "+QuoteValueMySQL(user)+" AND Host = 'localhost' AND Db IN ("+strings.Join(quoted, ", ")+")")
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("probe grants: exit %d: %s", res.ExitCode, MariaDBErrorCode(res.Stderr))
+	}
+	rows := strings.Split(res.Stdout, "\n")
+	var held []string
+	for _, pattern := range patterns {
+		if slices.Contains(rows, pattern) {
+			held = append(held, pattern)
+		}
+	}
+	return held, nil
+}
+
+// performanceSchema is the schema older agents granted tenant logins SELECT
+// on, for the slow-query view.
+const performanceSchema = "performance_schema"
+
+// revokeGrantSQL removes one database-level grant row, named by its stored
+// pattern. MariaDB has no database-level "ALL PRIVILEGES, GRANT OPTION"
+// form, and the agent never grants GRANT OPTION. On performance_schema root
+// may revoke only SELECT, the one privilege it was granted with.
+func revokeGrantSQL(pattern, userVal string) string {
+	privileges := "ALL PRIVILEGES"
+	if pattern == performanceSchema {
+		privileges = "SELECT"
+	}
+	return fmt.Sprintf("REVOKE %s ON %s.* FROM %s@'localhost';", privileges, QuoteIdentMySQL(pattern), userVal)
 }
 
 // DropDatabaseUser drops a tenant-managed MariaDB/MySQL user.
@@ -237,12 +319,30 @@ func (e *MariaDBEngine) DropDatabaseUser(ctx context.Context, user provisioner.D
 		return fmt.Errorf("mariadb DropDatabaseUser: %w", err)
 	}
 	sql := fmt.Sprintf("DROP USER IF EXISTS %s@'localhost'; FLUSH PRIVILEGES;", QuoteValueMySQL(user.Username))
-	result, err := e.exec.Run(ctx, "mariadb", "-e", sql)
-	if err != nil {
+	if err := e.run(ctx, sql); err != nil {
 		return fmt.Errorf("mariadb DropDatabaseUser %q: %w", user.Username, err)
 	}
-	if result.ExitCode != 0 {
-		return fmt.Errorf("mariadb DropDatabaseUser %q: exit %d: %s", user.Username, result.ExitCode, result.Stderr)
+	return nil
+}
+
+// run executes agent-built DDL as the server superuser, with the SQL on
+// standard input (see errNoStdinExecutor). The client stops at the first
+// failing statement, as it does with -e.
+func (e *MariaDBEngine) run(ctx context.Context, sql string) error {
+	// stdin, unlike argv, can carry a NUL that a client may truncate.
+	if strings.IndexByte(sql, 0) >= 0 {
+		return fmt.Errorf("invalid MariaDB statement: embedded NUL")
+	}
+	in, ok := e.exec.(platform.InputExecutor)
+	if !ok {
+		return errNoStdinExecutor
+	}
+	res, err := in.RunInput(ctx, sql, "mariadb")
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("exit %d: %s", res.ExitCode, MariaDBErrorCode(res.Stderr))
 	}
 	return nil
 }

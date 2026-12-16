@@ -375,8 +375,8 @@ func TestRestore_StopsWhenMariaDBRecreateFails(t *testing.T) {
 	}{
 		{
 			name:       "non-zero exit",
-			result:     platform.CmdResult{ExitCode: 2, Stderr: "access denied"},
-			wantErrMsg: "exit 2: access denied",
+			result:     platform.CmdResult{ExitCode: 2, Stderr: "private statement\nERROR 1045 (28000): access denied"},
+			wantErrMsg: "exit 2: ERROR 1045 (28000)",
 		},
 		{
 			name:       "executor failure",
@@ -409,6 +409,8 @@ func TestRestore_StopsWhenMariaDBRecreateFails(t *testing.T) {
 
 			require.Error(t, err)
 			assert.Equal(t, "db_reload", step)
+			assert.NotContains(t, err.Error(), "private statement")
+			assert.NotContains(t, err.Error(), "access denied")
 			assert.Contains(t, err.Error(), tt.wantErrMsg)
 			for _, call := range clients.snapshot() {
 				assert.False(t, call.has("--binary-mode"), "dump import must not run after database recreation fails")

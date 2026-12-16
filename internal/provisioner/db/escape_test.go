@@ -17,6 +17,15 @@ func TestEscapeMySQL(t *testing.T) {
 	assert.Equal(t, "'back\\\\slash'", db.QuoteValueMySQL("back\\slash"))
 }
 
+// A database-level grant reads _ and % as LIKE wildcards even inside
+// backticks, so they and the escape character itself must be escaped.
+func TestQuoteGrantDatabaseMySQL(t *testing.T) {
+	assert.Equal(t, "`plain`", db.QuoteGrantDatabaseMySQL("plain"))
+	assert.Equal(t, "`john\\_\\_wp`", db.QuoteGrantDatabaseMySQL("john__wp"))
+	assert.Equal(t, "`100\\%\\\\x`", db.QuoteGrantDatabaseMySQL(`100%\x`))
+	assert.Equal(t, "`back``tick\\_`", db.QuoteGrantDatabaseMySQL("back`tick_"))
+}
+
 func TestEscapePostgreSQL(t *testing.T) {
 	assert.Equal(t, `"simple"`, db.QuoteIdentPG("simple"))
 	assert.Equal(t, `"dbl""quote"`, db.QuoteIdentPG(`dbl"quote`))

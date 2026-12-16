@@ -46,9 +46,41 @@ func TestProvisionWritesEnabledJobsToCronDFile(t *testing.T) {
 	assert.Contains(t, text, "*/15 * * * * root /var/lib/phpanel/bin/phpanel-cgexec /sys/fs/cgroup/phpanel/tenant-alice/cgroup.procs alice -- '/usr/bin/php /home/alice/public_html/poller.php' # poller")
 	assert.NotContains(t, text, "disabled.php")
 
+	// Tenant commands often carry credentials, and jails see the host /etc.
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+// Files written world-readable by earlier agents are tightened on the next
+// pass even though their content is already current.
+func TestProvisionTightensExistingWorldReadableCronDFile(t *testing.T) {
+	dir := t.TempDir()
+	p := cron.NewProvisioner(dir, "/sys/fs/cgroup/phpanel", "/var/lib/phpanel/bin/phpanel-cgexec")
+	tenant := &provisioner.TenantInfo{
+		Username: "alice",
+		HomeDir:  "/home/alice",
+		UID:      5001,
+		GID:      5001,
+		CronJobs: []provisioner.CronJobInfo{
+			{ID: "job-1", Schedule: "@daily", Command: "/usr/bin/php /home/alice/artisan schedule:run", Enabled: true},
+		},
+	}
+	_, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	path := filepath.Join(dir, "phpanel-alice")
+	require.NoError(t, os.Chmod(path, 0o644))
+
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Changed)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	result, err = p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Zero(t, result.Changed)
 }
 
 func TestRenderCgexecLineFormat(t *testing.T) {
@@ -389,4 +421,80 @@ func TestRenderDiscardsCronMail(t *testing.T) {
 	body, err := os.ReadFile(filepath.Join(dir, "phpanel-alice"))
 	require.NoError(t, err)
 	assert.Contains(t, strings.Split(string(body), "\n"), `MAILTO=""`)
+}
+
+func TestProvisionReplacesLinkedCronFile(t *testing.T) {
+	dir := t.TempDir()
+	p := cron.NewProvisioner(dir, "/sys/fs/cgroup/phpanel", "/var/lib/phpanel/bin/phpanel-cgexec")
+	tenant := &provisioner.TenantInfo{
+		Username: "alice", UID: 5001, GID: 5001,
+		CronJobs: []provisioner.CronJobInfo{{ID: "job", Schedule: "@daily", Command: "true", Enabled: true}},
+	}
+	_, err := p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	path := filepath.Join(dir, "phpanel-alice")
+	link := filepath.Join(dir, ".old")
+	require.NoError(t, os.Link(path, link))
+	result, err := p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	require.Equal(t, 1, result.Changed)
+	old, err := os.Stat(link)
+	require.NoError(t, err)
+	current, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.False(t, os.SameFile(old, current))
+	result, err = p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	assert.Zero(t, result.Changed)
+}
+
+func TestRetireInterruptedLegacyCronWrite(t *testing.T) {
+	for _, action := range []string{"active", "disabled", "suspend", "deprovision"} {
+		t.Run(action, func(t *testing.T) {
+			dir := t.TempDir()
+			p := cron.NewProvisioner(dir, "/sys/fs/cgroup/phpanel", "/var/lib/phpanel/bin/phpanel-cgexec")
+			tenant := &provisioner.TenantInfo{Username: "alice", UID: 5001, GID: 5001}
+			apply := p.Provision
+			switch action {
+			case "active":
+				tenant.CronJobs = []provisioner.CronJobInfo{{ID: "one", Schedule: "@daily", Command: "true", Enabled: true}}
+				_, err := apply(t.Context(), tenant)
+				require.NoError(t, err)
+			case "suspend":
+				apply = p.Suspend
+			case "deprovision":
+				apply = p.Deprovision
+			}
+			path := filepath.Join(dir, "phpanel-alice")
+			other := filepath.Join(dir, "phpanel-bob.tmp")
+			for _, name := range []string{path + ".tmp", other} {
+				require.NoError(t, os.WriteFile(name, []byte("# Managed by phpanel-server-agent. Do not edit.\n"), 0o644))
+			}
+			result, err := apply(t.Context(), tenant)
+			require.NoError(t, err)
+			assert.Equal(t, 1, result.Changed)
+			assert.NoFileExists(t, path+".tmp")
+			assert.FileExists(t, other)
+			if action == "active" {
+				assert.FileExists(t, path)
+			} else {
+				assert.NoFileExists(t, path)
+			}
+			result, err = apply(t.Context(), tenant)
+			require.NoError(t, err)
+			assert.Zero(t, result.Changed)
+		})
+	}
+}
+
+func TestLegacyCronCleanupFailureStillWithdrawsJob(t *testing.T) {
+	dir := t.TempDir()
+	p := cron.NewProvisioner(dir, "/sys/fs/cgroup/phpanel", "/var/lib/phpanel/bin/phpanel-cgexec")
+	path := filepath.Join(dir, "phpanel-alice")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.Mkdir(path+".tmp", 0o700))
+	_, err := p.Suspend(t.Context(), &provisioner.TenantInfo{Username: "alice"})
+	require.Error(t, err)
+	assert.NoFileExists(t, path)
+	assert.DirExists(t, path+".tmp")
 }

@@ -491,6 +491,12 @@ it drops any database. Client diagnostics can contain secrets or private
 rows and are not forwarded into errors or progress events. See
 [Backups and Restore](backups-restore.md#database-dumps-and-reloads).
 
+The provisioner's own DDL runs as the server superuser and is built from
+validated names. Statements that create a login or set its password reach
+`mariadb` or `psql` on standard input, never the command line, which every
+local user can read. A failure reports only the server's error code, because
+the client's message can quote the statement and its password.
+
 A PostgreSQL cluster member runs the db-only profile and has no tenant
 accounts, so `ImportMigratedDatabase` runs psql there as `phpanel-dbimport`, a
 dedicated account host bootstrap creates on cluster members with its own
@@ -528,7 +534,15 @@ objects outside desired state; both require admission before creation and refuse
 unrecorded existing objects. Admissions are durable before DDL and share a lock
 with desired-state changes, preventing concurrent tenants from claiming the same
 object. Imports require a recorded target. Reconciliation also checks unchanged
-records so legacy conflicts cannot silently reapply foreign grants. See
+records so legacy conflicts cannot silently reapply foreign grants. MariaDB
+reads `_` and `%` in a grant's database name as wildcards even inside
+backticks, so a grant on `john__wp` would also open `john2_wp`; the agent
+escapes them, and reconciliation replaces grants made before it did. Tenant
+logins hold no grant on `performance_schema`, which shows every session's
+statement text; the slow-query view reads only the tenant's own schema there
+with the agent's access. A PostgreSQL tenant database refuses connections and
+temporary tables from roles other than its owner and standalone users granted
+on it. See
 [Provisioners](provisioners.md#database) for the rules.
 
 ### cPanel document roots
@@ -1150,6 +1164,14 @@ follows the sendmail policy above. Tenant applications send through
 authenticated submission with one of the tenant's mailbox logins, or through
 an outside relay. A tenant without a mailbox cannot authenticate to
 submission. A forwarder-only tenant can still use local sendmail.
+
+Postfix delivers to commands and files only from the root-owned aliases file
+(`allow_mail_to_commands` and `allow_mail_to_files` are `alias`, reapplied at
+every agent start). A `|command` or file path in a tenant's `~/.forward`
+bounces with `mail to command is restricted` or `mail to file is restricted`:
+Postfix's local delivery would run it as the tenant but outside the tenant's
+cgroup and jail, so the tenant's limits, suspension and the tenant listener
+drop rule (see Network isolation) would not apply.
 
 ## Mailbox suspension
 

@@ -38,6 +38,7 @@ const (
 	ConflictLocalPrimary     = "local tenant primary"
 	ConflictUnmanagedZone    = "unmanaged zone exists"
 	ConflictOperatorTemplate = "zone uses operator template"
+	ConflictSecondaryLimit   = "zone overrides secondary size limits"
 )
 
 // Conflict is a zone the snapshot asks for that Knot cannot take safely.

@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Each GitHub release now includes its release notes, packages, binaries and signed checksums, and release candidates are marked as prereleases.
 
+### Fixed
+
+- A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
+- Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
+- Mail forwarding files can no longer run commands or write files, which let tenants escape their resource limits and suspension.
+- One tenant's spam subject prefix can no longer stop spam filtering and outgoing mail signing for the whole node.
+- Other tenants can no longer read the password hashes of a tenant's protected directories.
+- A spam allow or block entry containing a dollar sign is now refused instead of matching a different address or a whole domain.
+- Database passwords are no longer visible to other local users while the agent creates or updates database logins.
+- Tenants can no longer reach another tenant's MariaDB database through a similarly named database of their own.
+- Changing the login that owns a MariaDB database now completes instead of failing on every attempt.
+- MariaDB tenant logins can no longer see the statements other tenants are running.
+- PostgreSQL tenant databases now accept connections only from their own logins, not from every role on the server.
+
 ## [1.5.0] - 2026-12-09
 
 First public release, under the PH Panel name. Paired with PH Panel 1.5.0.
