@@ -62,9 +62,8 @@ const (
 // replaces the obsolete smtpd_use_tls.
 //
 // Order matters only for human readability; postconf -e accepts
-// them in any order. When you add or remove an entry, also list
-// the key in postfixManagedKeys below so the agent reaps stale
-// settings from main.cf on bootstrap.
+// them in any order. Bootstrap reapplies every entry on each start,
+// so a hand edit of a listed key does not survive a restart.
 //
 // The milter chain is the same on every mail node: OpenDKIM (port
 // 8891) verifies the signatures of inbound mail, then rspamd (port
@@ -145,6 +144,11 @@ func postfixSettings(localLoginSenders bool) [][2]string {
 		// Mail to an incoming-suspended address, or to a forwarder left
 		// without a destination, is refused at RCPT with a permanent error.
 		{"smtpd_recipient_restrictions", "check_recipient_access hash:" + mailDataDir + "/" + suspendedRecipientsMap},
+		// Commands and files only from the root-owned aliases file. local(8)
+		// runs a ~/.forward "|command" as the tenant but outside its cgroup
+		// and jail, past the listener rule, limits and suspension.
+		{"allow_mail_to_commands", "alias"},
+		{"allow_mail_to_files", "alias"},
 	}
 	if localLoginSenders {
 		settings = append(settings, [2]string{"local_login_sender_maps", postfixLocalLoginSenderMaps})

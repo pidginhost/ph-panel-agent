@@ -1151,6 +1151,14 @@ authenticated submission with one of the tenant's mailbox logins, or through
 an outside relay. A tenant without a mailbox cannot authenticate to
 submission. A forwarder-only tenant can still use local sendmail.
 
+Postfix delivers to commands and files only from the root-owned aliases file
+(`allow_mail_to_commands` and `allow_mail_to_files` are `alias`, reapplied at
+every agent start). A `|command` or file path in a tenant's `~/.forward`
+bounces with `mail to command is restricted` or `mail to file is restricted`:
+Postfix's local delivery would run it as the tenant but outside the tenant's
+cgroup and jail, so the tenant's limits, suspension and the tenant listener
+drop rule (see Network isolation) would not apply.
+
 ## Mailbox suspension
 
 `EmailAccount` carries three independent flags. Each withdraws one part of a

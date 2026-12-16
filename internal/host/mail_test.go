@@ -254,6 +254,20 @@ func TestPostfixSettingsRefuseSuspendedMailboxes(t *testing.T) {
 		"the login check precedes the sender ownership check")
 }
 
+// A tenant's ~/.forward must not run commands or write files: local(8)
+// would run them as the tenant outside its cgroup and jail. The root-owned
+// aliases file keeps both.
+func TestPostfixSettingsRestrictCommandAndFileDeliveryToAliases(t *testing.T) {
+	for _, localLoginSenders := range []bool{true, false} {
+		got := postfixSettingsMap(localLoginSenders)
+		assert.Equal(t, "alias", got["allow_mail_to_commands"])
+		assert.Equal(t, "alias", got["allow_mail_to_files"])
+		assert.Equal(t, "$myhostname, localhost.$mydomain, localhost", got["mydestination"])
+		_, present := got["local_recipient_maps"]
+		assert.False(t, present, "local recipient routing stays at the Postfix default")
+	}
+}
+
 func TestPostfixSettingsOmitLocalLoginSenderMapsWhenUnsupported(t *testing.T) {
 	got := postfixSettingsMap(false)
 	_, present := got["local_login_sender_maps"]
