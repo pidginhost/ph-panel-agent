@@ -29,7 +29,7 @@ var (
 	ErrSiteOfOtherAccount = errors.New("the site belongs to another account")
 	// ErrSwitchesPaused is returned while an account must wait because a
 	// switch of its links ran out of time. Nothing was tried.
-	ErrSwitchesPaused = errors.New("switching versions took too long; the account has to wait a few minutes")
+	ErrSwitchesPaused = errors.New("switching versions took too long; switches of the account are paused, try again later")
 
 	errRulesNotWritten     = errors.New("the site rules could not be written")
 	errActivationAbandoned = errors.New("the activation was stopped by an internal error")

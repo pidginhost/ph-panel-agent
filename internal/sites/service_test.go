@@ -443,7 +443,7 @@ func TestDeployFailuresKeepTheUpload(t *testing.T) {
 			require.Equal(t, tt.code, status.Code(err), "%v", err)
 			assert.NotContains(t, err.Error(), "secret.conf")
 			if tt.name == "paused" {
-				assert.Contains(t, err.Error(), "wait a few minutes")
+				assert.Contains(t, err.Error(), "try again later")
 				assert.Empty(t, n.asked(), "nothing was tried, so nothing is to settle")
 			}
 			assert.True(t, n.slotFound(alice, req.GetStagingId()))
