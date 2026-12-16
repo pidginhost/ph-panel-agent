@@ -28,8 +28,9 @@ var validRecordTypes = map[string]bool{
 // ParseZoneRead parses the output of `knotc zone-read <zone>` into records.
 // SOA records and _acme-challenge TXT records are excluded.
 // Names are normalized to relative form (FQDN -> relative to zone).
-// CAA data comes back in caaRecord.String() form, the form DiffRecords
-// compares desired CAA records in, with the value's spacing intact.
+// CAA and TXT data come back in the form Knot prints them (caaRecord.String,
+// canonicalTXT), the form DiffRecords compares desired records in, read from
+// the raw line so blanks inside quoted strings survive.
 func ParseZoneRead(output, zone string) ([]ZoneRecord, error) {
 	var records []ZoneRecord
 	zoneWithDot := zone
@@ -70,9 +71,15 @@ func ParseZoneRead(output, zone string) ([]ZoneRecord, error) {
 			continue
 		}
 
-		if rtype == "CAA" {
+		switch rtype {
+		case "CAA":
 			data = zoneReadRDATA(line)
 			if canonical, ok := canonicalCAA(data); ok {
+				data = canonical
+			}
+		case "TXT":
+			data = zoneReadRDATA(line)
+			if canonical, ok := canonicalTXT(data); ok {
 				data = canonical
 			}
 		}
@@ -172,11 +179,16 @@ func DiffRecords(current []ZoneRecord, desired []provisioner.DNSRecord) (toUnset
 		if ttl == 0 {
 			ttl = 3600 // zone default
 		}
+		// Compare and write CAA and TXT in Knot's own form, so a record
+		// the panel spells differently is not rewritten on every sync.
 		data := r.Data
-		if r.Type == "CAA" {
-			// Compare and write CAA in Knot's own form, so a record the
-			// panel spells differently is not rewritten on every sync.
+		switch r.Type {
+		case "CAA":
 			if canonical, ok := canonicalCAA(data); ok {
+				data = canonical
+			}
+		case "TXT":
+			if canonical, ok := canonicalTXT(data); ok {
 				data = canonical
 			}
 		}
@@ -295,9 +307,14 @@ func ValidateRecords(desired []provisioner.DNSRecord) error {
 		if !validRecordTypes[r.Type] {
 			return fmt.Errorf("invalid record type %q for %s (must be one of A, AAAA, CNAME, MX, TXT, NS, SRV, CAA)", r.Type, r.Name)
 		}
-		if r.Type == "CAA" {
+		switch r.Type {
+		case "CAA":
 			if _, err := parseCAA(r.Data); err != nil {
 				return fmt.Errorf("invalid CAA record for %s: %w", r.Name, err)
+			}
+		case "TXT":
+			if _, err := parseTXT(r.Data); err != nil {
+				return fmt.Errorf("invalid TXT record for %s: %w", r.Name, err)
 			}
 		}
 	}
