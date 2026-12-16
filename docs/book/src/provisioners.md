@@ -380,6 +380,8 @@ Multi-engine database provisioning with safe SQL escaping:
 - **Password handling** — database passwords remain in desired state so
   database browsing and grants-only reconciliation survive agent restarts;
   diffing compares digests so unchanged credentials do not create noisy drift.
+  SQL that sets a password reaches the client on standard input, never its
+  command line, and failures report only the server's error code.
 - **Change reporting** — the DDL is idempotent (`CREATE ... IF NOT EXISTS`,
   `DO` blocks guarded on `pg_roles`), which gives no usable signal, so both
   engines probe first: `information_schema.SCHEMATA` / `mysql.user` for

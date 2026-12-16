@@ -491,6 +491,12 @@ it drops any database. Client diagnostics can contain secrets or private
 rows and are not forwarded into errors or progress events. See
 [Backups and Restore](backups-restore.md#database-dumps-and-reloads).
 
+The provisioner's own DDL runs as the server superuser and is built from
+validated names. Statements that create a login or set its password reach
+`mariadb` or `psql` on standard input, never the command line, which every
+local user can read. A failure reports only the server's error code, because
+the client's message can quote the statement and its password.
+
 A PostgreSQL cluster member runs the db-only profile and has no tenant
 accounts, so `ImportMigratedDatabase` runs psql there as `phpanel-dbimport`, a
 dedicated account host bootstrap creates on cluster members with its own

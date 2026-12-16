@@ -34,23 +34,32 @@ func (h *mariadbHost) exec() *platform.MockExecutor {
 				sql = args[i+1]
 			}
 		}
-		upper := strings.ToUpper(sql)
-		switch {
-		case strings.Contains(upper, "INFORMATION_SCHEMA.SCHEMATA"):
-			return platform.CmdResult{ExitCode: 0, Stdout: h.match(h.schemas, sql)}, nil
-		case strings.Contains(upper, "MYSQL.USER"):
-			return platform.CmdResult{ExitCode: 0, Stdout: h.match(h.users, sql)}, nil
-		}
-		// Apply: record what the batch would have created.
-		for name := range h.pending(sql, "CREATE DATABASE IF NOT EXISTS") {
-			h.schemas[name] = true
-		}
-		for name := range h.pending(sql, "CREATE USER IF NOT EXISTS") {
-			h.users[name] = true
-		}
-		return platform.CmdResult{ExitCode: 0}, nil
+		return h.handle(sql)
+	})
+	exec.RegisterInputFunc("mariadb", func(stdin string, _ []string) (platform.CmdResult, error) {
+		return h.handle(stdin)
 	})
 	return exec
+}
+
+// handle answers a probe or applies a batch, whether the engine passed the
+// SQL with -e or on standard input.
+func (h *mariadbHost) handle(sql string) (platform.CmdResult, error) {
+	upper := strings.ToUpper(sql)
+	switch {
+	case strings.Contains(upper, "INFORMATION_SCHEMA.SCHEMATA"):
+		return platform.CmdResult{ExitCode: 0, Stdout: h.match(h.schemas, sql)}, nil
+	case strings.Contains(upper, "MYSQL.USER"):
+		return platform.CmdResult{ExitCode: 0, Stdout: h.match(h.users, sql)}, nil
+	}
+	// Apply: record what the batch would have created.
+	for name := range h.pending(sql, "CREATE DATABASE IF NOT EXISTS") {
+		h.schemas[name] = true
+	}
+	for name := range h.pending(sql, "CREATE USER IF NOT EXISTS") {
+		h.users[name] = true
+	}
+	return platform.CmdResult{ExitCode: 0}, nil
 }
 
 // match answers the engine's existence probe for whichever quoted name
@@ -228,24 +237,32 @@ func newPostgresHost() *postgresHost {
 func (h *postgresHost) exec() *platform.MockExecutor {
 	exec := platform.NewMockExecutor()
 	exec.RegisterFunc("runuser", func(args []string) (platform.CmdResult, error) {
-		sql := args[len(args)-1]
-		switch {
-		case strings.Contains(sql, "pg_is_in_recovery"):
-			return platform.CmdResult{ExitCode: 0, Stdout: "f\n"}, nil
-		case strings.HasPrefix(sql, "SELECT 1 FROM pg_roles WHERE rolname="):
-			return platform.CmdResult{ExitCode: 0, Stdout: h.hit(h.roles, sql)}, nil
-		case strings.HasPrefix(sql, "SELECT 1 FROM pg_database WHERE datname="):
-			return platform.CmdResult{ExitCode: 0, Stdout: h.hit(h.databases, sql)}, nil
-		}
-		if strings.Contains(sql, "CREATE ROLE ") {
-			h.roles[quotedName(sql, "CREATE ROLE ")] = true
-		}
-		if strings.Contains(sql, "CREATE DATABASE ") {
-			h.databases[quotedName(sql, "CREATE DATABASE ")] = true
-		}
-		return platform.CmdResult{ExitCode: 0}, nil
+		return h.handle(args[len(args)-1])
+	})
+	exec.RegisterInputFunc("runuser", func(stdin string, _ []string) (platform.CmdResult, error) {
+		return h.handle(stdin)
 	})
 	return exec
+}
+
+// handle answers a probe or applies DDL, whether the engine passed the SQL
+// with -c or on standard input.
+func (h *postgresHost) handle(sql string) (platform.CmdResult, error) {
+	switch {
+	case strings.Contains(sql, "pg_is_in_recovery"):
+		return platform.CmdResult{ExitCode: 0, Stdout: "f\n"}, nil
+	case strings.HasPrefix(sql, "SELECT 1 FROM pg_roles WHERE rolname="):
+		return platform.CmdResult{ExitCode: 0, Stdout: h.hit(h.roles, sql)}, nil
+	case strings.HasPrefix(sql, "SELECT 1 FROM pg_database WHERE datname="):
+		return platform.CmdResult{ExitCode: 0, Stdout: h.hit(h.databases, sql)}, nil
+	}
+	if strings.Contains(sql, "CREATE ROLE ") {
+		h.roles[quotedName(sql, "CREATE ROLE ")] = true
+	}
+	if strings.Contains(sql, "CREATE DATABASE ") {
+		h.databases[quotedName(sql, "CREATE DATABASE ")] = true
+	}
+	return platform.CmdResult{ExitCode: 0}, nil
 }
 
 func (h *postgresHost) hit(set map[string]bool, sql string) string {
@@ -318,7 +335,7 @@ func TestProvisionIsQuietWithAPlaintextPassword(t *testing.T) {
 	first, err := p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	assert.Equal(t, 1, first.Changed)
-	assert.Contains(t, commandArguments(exec.History()), "IDENTIFIED BY 'plaintext-secret'",
+	assert.Contains(t, commandInput(exec.History()), "IDENTIFIED BY 'plaintext-secret'",
 		"first provision must apply the panel-supplied credential")
 
 	tenant.PreviousDatabases = tenant.Databases
@@ -327,7 +344,7 @@ func TestProvisionIsQuietWithAPlaintextPassword(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, second.Changed,
 		"an unchanged plaintext password is not drift; the panel has not asked for anything new")
-	assert.NotContains(t, commandArguments(exec.History()[before:]), "ALTER USER",
+	assert.NotContains(t, commandInput(exec.History()[before:]), "ALTER USER",
 		"a quiet result must not hide a physical password rewrite")
 
 	// A real rotation still reports.
@@ -337,7 +354,7 @@ func TestProvisionIsQuietWithAPlaintextPassword(t *testing.T) {
 	third, err := p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	assert.Equal(t, 1, third.Changed, "a rotated password is real drift")
-	assert.Contains(t, commandArguments(exec.History()[before:]), "IDENTIFIED BY 'rotated-secret'",
+	assert.Contains(t, commandInput(exec.History()[before:]), "IDENTIFIED BY 'rotated-secret'",
 		"a panel-driven rotation must still be applied")
 }
 
@@ -362,7 +379,7 @@ func TestProvisionUserIsQuietWithAPlaintextPassword(t *testing.T) {
 	second, err := p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	assert.Zero(t, second.Changed)
-	assert.NotContains(t, commandArguments(exec.History()[before:]), "ALTER USER")
+	assert.NotContains(t, commandInput(exec.History()[before:]), "ALTER USER")
 
 	tenant.DatabaseUsers = []provisioner.DatabaseUserInfo{
 		{Username: "alice_ro", Engine: "mariadb", Password: "rotated-secret"},
@@ -371,7 +388,7 @@ func TestProvisionUserIsQuietWithAPlaintextPassword(t *testing.T) {
 	third, err := p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	assert.Equal(t, 1, third.Changed)
-	assert.Contains(t, commandArguments(exec.History()[before:]), "IDENTIFIED BY 'rotated-secret'")
+	assert.Contains(t, commandInput(exec.History()[before:]), "IDENTIFIED BY 'rotated-secret'")
 }
 
 func TestPostgreSQLProvisionIsQuietWithAPlaintextPassword(t *testing.T) {
@@ -390,14 +407,14 @@ func TestPostgreSQLProvisionIsQuietWithAPlaintextPassword(t *testing.T) {
 	first, err := p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	assert.Equal(t, 1, first.Changed)
-	assert.Contains(t, commandArguments(exec.History()), "LOGIN PASSWORD $$plaintext-secret$$")
+	assert.Contains(t, commandInput(exec.History()), "LOGIN PASSWORD $$plaintext-secret$$")
 
 	tenant.PreviousDatabases = tenant.Databases
 	before := len(exec.History())
 	second, err := p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	assert.Zero(t, second.Changed)
-	assert.NotContains(t, commandArguments(exec.History()[before:]), "ALTER ROLE",
+	assert.NotContains(t, commandInput(exec.History()[before:]), "ALTER ROLE",
 		"a quiet result must not hide a freshly salted PostgreSQL verifier rewrite")
 
 	tenant.Databases = []provisioner.DatabaseInfo{
@@ -407,7 +424,7 @@ func TestPostgreSQLProvisionIsQuietWithAPlaintextPassword(t *testing.T) {
 	third, err := p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	assert.Equal(t, 1, third.Changed)
-	assert.Contains(t, commandArguments(exec.History()[before:]), "LOGIN PASSWORD $$rotated-secret$$")
+	assert.Contains(t, commandInput(exec.History()[before:]), "LOGIN PASSWORD $$rotated-secret$$")
 }
 
 func TestDatabaseOwnerRenameReappliesUnchangedPassword(t *testing.T) {
@@ -444,19 +461,23 @@ func TestDatabaseOwnerRenameReappliesUnchangedPassword(t *testing.T) {
 			result, err := p.Provision(context.Background(), tenant)
 			require.NoError(t, err)
 			assert.Equal(t, 1, result.Changed)
-			assert.Contains(t, commandArguments(exec.History()), tt.wantSQL,
+			assert.Contains(t, commandInput(exec.History()), tt.wantSQL,
 				"an existing replacement owner must receive the desired credential")
 		})
 	}
 }
 
-func commandArguments(history []platform.CmdRecord) string {
+// commandInput joins everything the engines sent their clients: arguments
+// and standard input.
+func commandInput(history []platform.CmdRecord) string {
 	var out strings.Builder
 	for _, record := range history {
 		for _, arg := range record.Args {
 			out.WriteString(arg)
 			out.WriteByte('\n')
 		}
+		out.WriteString(record.Stdin)
+		out.WriteByte('\n')
 	}
 	return out.String()
 }

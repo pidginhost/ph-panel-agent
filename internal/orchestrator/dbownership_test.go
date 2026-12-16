@@ -44,7 +44,7 @@ func stateOf(tenants ...*agentv1.Tenant) *agentv1.DesiredState {
 func noMutatingSQL(t *testing.T, exec *platform.MockExecutor) {
 	t.Helper()
 	for _, rec := range exec.History() {
-		joined := strings.Join(rec.Args, " ")
+		joined := strings.Join(rec.Args, " ") + " " + rec.Stdin
 		for _, verb := range []string{"CREATE", "GRANT", "ALTER", "DROP", "REVOKE"} {
 			assert.NotContains(t, joined, verb)
 		}

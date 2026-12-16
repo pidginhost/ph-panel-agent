@@ -3,8 +3,23 @@ package db
 import (
 	"context"
 	"errors"
+	"regexp"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+)
+
+// errNoStdinExecutor refuses SQL that would otherwise have to go on argv.
+var errNoStdinExecutor = errors.New("executor cannot pass SQL on standard input")
+
+// SQL that can carry a password goes to the client on standard input,
+// because every local user can read argv through /proc. Its failures keep
+// only the error code the client prints: the message can quote the
+// statement. MariaDB 11 echoes the failing statement before its
+// "ERROR 1396 (HY000) at line 1: ..." line; psql with VERBOSITY=sqlstate
+// prints "ERROR:  42710" alone.
+var (
+	mariadbErrorCodeRe = regexp.MustCompile(`(?m)^ERROR \d+ \([0-9A-Z]{5}\)`)
+	psqlErrorCodeRe    = regexp.MustCompile(`(?m)^(?:psql:\S+ )?(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5})$`)
 )
 
 // ErrReplicaSkip is returned by an engine method when the node is a

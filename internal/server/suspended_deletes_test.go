@@ -37,13 +37,23 @@ func newFakeMariaDB(objects ...string) (*fakeMariaDB, *platform.MockExecutor) {
 	}
 	exec := platform.NewMockExecutor()
 	exec.RegisterFunc("mariadb", f.run)
+	exec.RegisterInputFunc("mariadb", f.input)
 	return f, exec
 }
 
+// run answers a probe, which passes its SQL with -e.
 func (f *fakeMariaDB) run(args []string) (platform.CmdResult, error) {
+	return f.apply(args[len(args)-1])
+}
+
+// input applies DDL, which arrives on standard input.
+func (f *fakeMariaDB) input(stdin string, _ []string) (platform.CmdResult, error) {
+	return f.apply(stdin)
+}
+
+func (f *fakeMariaDB) apply(sql string) (platform.CmdResult, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	sql := args[len(args)-1]
 	for re, kind := range map[*regexp.Regexp]string{probeDatabaseRE: "database:", probeUserRE: "user:"} {
 		if m := re.FindStringSubmatch(sql); m != nil {
 			if f.objects[kind+m[1]] {

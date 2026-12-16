@@ -25,6 +25,14 @@ func (e postgresTestExecutor) Run(ctx context.Context, command string, args ...s
 	return platform.NewRealExecutor().RunEnv(ctx, e.env, "psql", append([]string{"-X"}, args[4:]...)...)
 }
 
+// RunInput carries the role DDL the engine sends on standard input.
+func (e postgresTestExecutor) RunInput(ctx context.Context, stdin string, command string, args ...string) (platform.CmdResult, error) {
+	if command != "runuser" || len(args) < 5 || args[3] != "psql" {
+		return platform.CmdResult{}, fmt.Errorf("unexpected engine command")
+	}
+	return platform.NewRealExecutor().RunInputEnv(ctx, e.env, stdin, "psql", append([]string{"-X"}, args[4:]...)...)
+}
+
 func TestPostgresOwnershipWithLiveCatalog(t *testing.T) {
 	port := os.Getenv("PHPANEL_TEST_POSTGRES_PORT")
 	if port == "" {

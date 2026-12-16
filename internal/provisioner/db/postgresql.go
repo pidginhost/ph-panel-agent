@@ -164,7 +164,7 @@ func (e *PostgreSQLEngine) SyncDatabase(ctx context.Context, desired provisioner
 	if err != nil {
 		return false, fmt.Errorf("postgresql SyncDatabase %q: %w", desired.Name, err)
 	}
-	if err := e.runPSQL(ctx, "", doSql); err != nil {
+	if err := e.runRolePSQL(ctx, doSql); err != nil {
 		return false, fmt.Errorf("postgresql SyncDatabase %q: %w", desired.Name, err)
 	}
 
@@ -296,7 +296,7 @@ func (e *PostgreSQLEngine) SyncDatabaseUser(ctx context.Context, desired provisi
 			roleIdent,
 		)
 	}
-	if err := e.runPSQL(ctx, "", doSQL); err != nil {
+	if err := e.runRolePSQL(ctx, doSQL); err != nil {
 		return false, fmt.Errorf("postgresql SyncDatabaseUser %q: %w", desired.Username, err)
 	}
 
@@ -622,6 +622,28 @@ func (e *PostgreSQLEngine) runPSQL(ctx context.Context, databaseName, sql string
 	}
 	if result.ExitCode != 0 {
 		return fmt.Errorf("exit %d: %s", result.ExitCode, result.Stderr)
+	}
+	return nil
+}
+
+// runRolePSQL runs a role's DDL, which can carry its password, with the SQL
+// on standard input (see errNoStdinExecutor). ON_ERROR_STOP keeps psql from
+// running later statements after a failure, as -c would.
+func (e *PostgreSQLEngine) runRolePSQL(ctx context.Context, sql string) error {
+	in, ok := e.exec.(platform.InputExecutor)
+	if !ok {
+		return errNoStdinExecutor
+	}
+	res, err := in.RunInput(ctx, sql, "runuser", "-u", "postgres", "--", "psql", "-X", "-q",
+		"-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate")
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		if m := psqlErrorCodeRe.FindStringSubmatch(res.Stderr); m != nil {
+			return fmt.Errorf("exit %d: SQLSTATE %s", res.ExitCode, m[1])
+		}
+		return fmt.Errorf("exit %d", res.ExitCode)
 	}
 	return nil
 }

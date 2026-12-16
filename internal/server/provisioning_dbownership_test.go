@@ -73,12 +73,13 @@ func (f *dbOwnershipFixture) state(t *testing.T) *agentv1.DesiredState {
 	return st
 }
 
-// mutatingSQL returns every command that could change the server. Existence
-// probes run with -N -B and are read-only.
+// mutatingSQL returns every command that could change the server, from its
+// arguments or standard input. Existence probes run with -N -B and are
+// read-only.
 func (f *dbOwnershipFixture) mutatingSQL() []string {
 	var out []string
 	for _, rec := range f.exec.History() {
-		joined := strings.Join(rec.Args, " ")
+		joined := strings.Join(rec.Args, " ") + " " + rec.Stdin
 		for _, verb := range []string{"CREATE", "GRANT", "ALTER", "DROP", "REVOKE"} {
 			if strings.Contains(joined, verb) {
 				out = append(out, joined)
@@ -247,8 +248,8 @@ func TestConcurrentTenantsCannotClaimTheSameDatabase(t *testing.T) {
 	entered := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var once sync.Once
-	f.exec.RegisterFunc("mariadb", func(args []string) (platform.CmdResult, error) {
-		if strings.Contains(strings.Join(args, " "), "CREATE DATABASE") {
+	f.exec.RegisterInputFunc("mariadb", func(stdin string, _ []string) (platform.CmdResult, error) {
+		if strings.Contains(stdin, "CREATE DATABASE") {
 			once.Do(func() { entered <- struct{}{}; <-release })
 		}
 		return platform.CmdResult{}, nil

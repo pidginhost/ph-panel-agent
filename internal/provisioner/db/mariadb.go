@@ -105,12 +105,8 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 		)
 	}
 
-	result, err := e.exec.Run(ctx, "mariadb", "-e", sql)
-	if err != nil {
+	if err := e.run(ctx, sql); err != nil {
 		return false, fmt.Errorf("mariadb SyncDatabase %q: %w", desired.Name, err)
-	}
-	if result.ExitCode != 0 {
-		return false, fmt.Errorf("mariadb SyncDatabase %q: exit %d: %s", desired.Name, result.ExitCode, result.Stderr)
 	}
 	return !dbExisted || !userExisted || renamedOwner || rotatePassword, nil
 }
@@ -130,12 +126,8 @@ func (e *MariaDBEngine) DropDatabase(ctx context.Context, info provisioner.Datab
 		sql += fmt.Sprintf("DROP USER IF EXISTS %s@'localhost'; FLUSH PRIVILEGES;", QuoteValueMySQL(info.Username))
 	}
 
-	result, err := e.exec.Run(ctx, "mariadb", "-e", sql)
-	if err != nil {
+	if err := e.run(ctx, sql); err != nil {
 		return fmt.Errorf("mariadb DropDatabase %q: %w", info.Name, err)
-	}
-	if result.ExitCode != 0 {
-		return fmt.Errorf("mariadb DropDatabase %q: exit %d: %s", info.Name, result.ExitCode, result.Stderr)
 	}
 	return nil
 }
@@ -191,12 +183,8 @@ func (e *MariaDBEngine) SyncDatabaseUser(ctx context.Context, desired provisione
 	}
 	parts = append(parts, "FLUSH PRIVILEGES;")
 
-	result, err := e.exec.Run(ctx, "mariadb", "-e", strings.Join(parts, " "))
-	if err != nil {
+	if err := e.run(ctx, strings.Join(parts, " ")); err != nil {
 		return false, fmt.Errorf("mariadb SyncDatabaseUser %q: %w", desired.Username, err)
-	}
-	if result.ExitCode != 0 {
-		return false, fmt.Errorf("mariadb SyncDatabaseUser %q: exit %d: %s", desired.Username, result.ExitCode, result.Stderr)
 	}
 	return !userExisted || grantsChanged || rotatePassword, nil
 }
@@ -237,12 +225,29 @@ func (e *MariaDBEngine) DropDatabaseUser(ctx context.Context, user provisioner.D
 		return fmt.Errorf("mariadb DropDatabaseUser: %w", err)
 	}
 	sql := fmt.Sprintf("DROP USER IF EXISTS %s@'localhost'; FLUSH PRIVILEGES;", QuoteValueMySQL(user.Username))
-	result, err := e.exec.Run(ctx, "mariadb", "-e", sql)
-	if err != nil {
+	if err := e.run(ctx, sql); err != nil {
 		return fmt.Errorf("mariadb DropDatabaseUser %q: %w", user.Username, err)
 	}
-	if result.ExitCode != 0 {
-		return fmt.Errorf("mariadb DropDatabaseUser %q: exit %d: %s", user.Username, result.ExitCode, result.Stderr)
+	return nil
+}
+
+// run executes agent-built DDL as the server superuser, with the SQL on
+// standard input (see errNoStdinExecutor). The client stops at the first
+// failing statement, as it does with -e.
+func (e *MariaDBEngine) run(ctx context.Context, sql string) error {
+	in, ok := e.exec.(platform.InputExecutor)
+	if !ok {
+		return errNoStdinExecutor
+	}
+	res, err := in.RunInput(ctx, sql, "mariadb")
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		if code := mariadbErrorCodeRe.FindString(res.Stderr); code != "" {
+			return fmt.Errorf("exit %d: %s", res.ExitCode, code)
+		}
+		return fmt.Errorf("exit %d", res.ExitCode)
 	}
 	return nil
 }
