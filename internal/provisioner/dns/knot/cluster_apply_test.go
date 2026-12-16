@@ -381,6 +381,8 @@ func TestApplyClusterRendersPrimary(t *testing.T) {
 	}
 	for _, m := range muts {
 		assert.NotContains(t, m, "listen", "the listener belongs to the applier")
+		assert.NotContains(t, m, "zone-max-size")
+		assert.NotContains(t, m, "journal-max-usage")
 		assert.NotContains(t, m, "new.example.com", "ensureZone binds zones it creates")
 		assert.NotContains(t, m, "template[default]")
 		assert.NotContains(t, m, "remote[backup]")
@@ -492,6 +494,181 @@ func TestApplyClusterRendersPublisher(t *testing.T) {
 	for _, c := range calls(exec) {
 		assert.NotContains(t, c, "SOA", "a secondary is never seeded")
 	}
+}
+
+func TestApplyClusterRepairsSecondaryLimits(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		next *dnscluster.Snapshot
+	}{
+		{"active", publisherSnapshot("example.net")},
+		{"awaiting purge", &dnscluster.Snapshot{NodeID: selfID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := newFakeConf()
+			owned := &memOwnership{}
+			p, _ := newClusterProvisioner(t, conf, owned)
+			_, first, err := p.ApplyCluster(t.Context(), publisherSnapshot("example.net"), nil, owned.cur)
+			require.NoError(t, err)
+
+			// A template from before the upgrade, with one setting overridden.
+			const id = "phc-sec-" + priHex
+			delete(conf.state["template"][id], "zone-max-size")
+			conf.state["template"][id]["journal-max-usage"] = []string{"134217728"}
+			p, exec := newClusterProvisioner(t, conf, owned)
+			applied, err := p.ClusterPolicyApplied(t.Context(), tc.next, nil)
+			require.NoError(t, err)
+			assert.False(t, applied)
+
+			res, second, err := p.ApplyCluster(t.Context(), tc.next, nil, first)
+			require.NoError(t, err)
+			assert.True(t, res.Changed)
+			assert.Equal(t, first, second)
+			assert.Equal(t, []string{
+				"conf-unset template[" + id + "].journal-max-usage",
+				"conf-set template[" + id + "].journal-max-usage 67108864",
+				"conf-set template[" + id + "].zone-max-size 67108864",
+			}, mutations(exec))
+			res, _, err = p.ApplyCluster(t.Context(), tc.next, nil, second)
+			require.NoError(t, err)
+			assert.False(t, res.Changed)
+			if len(tc.next.Upstreams) == 0 {
+				assert.Equal(t, []string{"example.net"}, res.Removed)
+				require.NoError(t, p.PurgeSecondary(t.Context(), "example.net", second))
+				require.NoError(t, p.FinalizeCluster(t.Context(), tc.next, owned.cur))
+				assert.NotContains(t, conf.state["template"], id)
+			}
+		})
+	}
+}
+
+func TestApplyClusterRetriesLostSecondaryLimit(t *testing.T) {
+	for _, item := range []string{"zone-max-size", "journal-max-usage"} {
+		t.Run(item, func(t *testing.T) {
+			conf := newFakeConf()
+			owned := &memOwnership{}
+			p, _ := newClusterProvisioner(t, conf, owned)
+			_, first, err := p.ApplyCluster(t.Context(), publisherSnapshot("example.net"), nil, owned.cur)
+			require.NoError(t, err)
+
+			// The upstream has gone, but the zone keeps serving until purge.
+			// Simulate a successful write that is absent from the readback.
+			const id = "phc-sec-" + priHex
+			delete(conf.state["template"][id], item)
+			conf.fail = func(args []string) *platform.CmdResult {
+				if args[0] == "conf-set" && args[1] == "template["+id+"]."+item {
+					return &platform.CmdResult{Stdout: "OK"}
+				}
+				return nil
+			}
+			empty := &dnscluster.Snapshot{NodeID: selfID}
+			_, _, err = p.ApplyCluster(t.Context(), empty, nil, first)
+			require.ErrorContains(t, err, "changes left")
+			assert.Equal(t, first, owned.cur)
+
+			conf.fail = nil
+			res, _, err := p.ApplyCluster(t.Context(), empty, nil, owned.cur)
+			require.NoError(t, err)
+			assert.True(t, res.Changed)
+			assert.Equal(t, []string{"67108864"}, conf.state["template"][id][item])
+			assert.Equal(t, []string{"example.net"}, res.Removed)
+		})
+	}
+}
+
+func TestApplyClusterRepairsRetainedSecondaryTemplate(t *testing.T) {
+	conf := newFakeConf()
+	owned := &memOwnership{}
+	p, _ := newClusterProvisioner(t, conf, owned)
+	_, first, err := p.ApplyCluster(t.Context(), publisherSnapshot(), nil, owned.cur)
+	require.NoError(t, err)
+
+	// Operator references keep an old upstream's template in use even
+	// after the last cluster-managed zone has gone.
+	const id = "phc-sec-" + priHex
+	conf.addZone("one.example", map[string][]string{"template": {id}})
+	conf.addZone("two.example", map[string][]string{"template": {id}})
+	empty := &dnscluster.Snapshot{NodeID: selfID}
+	require.NoError(t, p.FinalizeCluster(t.Context(), empty, first))
+	require.Contains(t, conf.state["template"], id)
+	delete(conf.state["template"][id], "zone-max-size")
+	delete(conf.state["template"][id], "journal-max-usage")
+
+	p, exec := newClusterProvisioner(t, conf, owned)
+	res, got, err := p.ApplyCluster(t.Context(), empty, nil, owned.cur)
+	require.NoError(t, err)
+	assert.True(t, res.Changed)
+	assert.Empty(t, got.SecondaryZones)
+	assert.Equal(t, []string{
+		"conf-set template[" + id + "].journal-max-usage 67108864",
+		"conf-set template[" + id + "].zone-max-size 67108864",
+	}, mutations(exec))
+	res, _, err = p.ApplyCluster(t.Context(), empty, nil, got)
+	require.NoError(t, err)
+	assert.False(t, res.Changed)
+}
+
+func TestApplyClusterSecondaryLimitOverrides(t *testing.T) {
+	for _, tc := range []struct {
+		item, value string
+		conflict    bool
+	}{
+		{"zone-max-size", "67108865", true},
+		{"journal-max-usage", "128M", true},
+		{"zone-max-size", "1G", true},
+		{"journal-max-usage", "18446744073709551615K", true},
+		{"zone-max-size", "invalid", true},
+		{"journal-max-usage", "0", true},
+		{"zone-max-size", "67108864", false},
+		{"journal-max-usage", "32M", false},
+		{"zone-max-size", "65536K", false},
+	} {
+		t.Run(tc.item+"-"+tc.value, func(t *testing.T) {
+			conf := newFakeConf()
+			owned := &memOwnership{}
+			p, _ := newClusterProvisioner(t, conf, owned)
+			s := publisherSnapshot("example.net", "example.org")
+			_, first, err := p.ApplyCluster(t.Context(), s, nil, owned.cur)
+			require.NoError(t, err)
+			conf.state["zone"]["example.net"][tc.item] = []string{tc.value}
+
+			p, exec := newClusterProvisioner(t, conf, owned)
+			res, _, err := p.ApplyCluster(t.Context(), s, nil, first)
+			require.NoError(t, err)
+			if tc.conflict {
+				assert.Equal(t, []dnscluster.Conflict{{Zone: "example.net", Reason: "zone overrides secondary size limits"}}, res.Conflicts)
+			} else {
+				assert.Empty(t, res.Conflicts)
+			}
+			applied, err := p.ClusterPolicyApplied(t.Context(), s, nil)
+			require.NoError(t, err)
+			assert.Equal(t, !tc.conflict, applied)
+			assert.Empty(t, mutations(exec), "operator settings must survive")
+		})
+	}
+}
+
+func TestApplyClusterRechecksSecondaryLimitsAfterCommit(t *testing.T) {
+	conf := newFakeConf()
+	owned := &memOwnership{}
+	p, _ := newClusterProvisioner(t, conf, owned)
+	s := publisherSnapshot("example.net")
+	conf.fail = func(args []string) *platform.CmdResult {
+		if args[0] == "conf-read" && args[1] == "zone" {
+			// An operator changed the zone between commit and readback.
+			if zone := conf.state["zone"]["example.net"]; zone != nil {
+				zone["zone-max-size"] = []string{"134217728"}
+			}
+		}
+		return nil
+	}
+	_, _, err := p.ApplyCluster(t.Context(), s, nil, owned.cur)
+	require.ErrorContains(t, err, "conflicts changed")
+	conf.fail = nil
+	res, _, err := p.ApplyCluster(t.Context(), s, nil, owned.cur)
+	require.NoError(t, err)
+	assert.Equal(t, []dnscluster.Conflict{{Zone: "example.net", Reason: "zone overrides secondary size limits"}}, res.Conflicts)
+	assert.Empty(t, owned.cur.Pending)
 }
 
 func TestApplyClusterIdenticalSecondApplyIsNoop(t *testing.T) {

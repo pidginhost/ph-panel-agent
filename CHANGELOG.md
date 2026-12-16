@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
+- DNS publishers reject oversized secondary zones and report conflicts when local settings weaken the limits.
 
 ## [1.5.0] - 2026-12-09
 

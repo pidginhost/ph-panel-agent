@@ -186,10 +186,14 @@ would lose it. Set such items on the zones instead. Nothing is rebound while
 the role is blocked, and signing settings are never copied into the
 secondary templates.
 
-A secondary zone larger than 64 MiB, or a change that would take it past
-that size, is refused on transfer, and its journal is kept to the same size.
-Hosted zones are far smaller, so only a misbehaving or compromised primary
-reaches the cap, and it can no longer exhaust a publisher's memory or disk.
+Each agent-managed secondary template sets a 64 MiB zone limit and a
+64 MiB journal budget per zone. [Knot measures zone size](https://www.knot-dns.cz/docs/3.4/html/reference.html#zone-max-size)
+using uncompressed records in wire format. An incremental transfer can
+carry twice the zone limit, but the resulting zone must fit the limit.
+Total memory use and the space occupied by the
+[shared journal database](https://www.knot-dns.cz/docs/3.4/html/reference.html#journal-max-usage)
+can be higher. The agent keeps these settings on retired templates while
+any zone still uses them.
 
 A new secondary gets no local SOA and returns no zone data until its first
 transfer. Signing stays on the primary; publishers serve its signatures.
@@ -204,6 +208,11 @@ left unchanged when:
 - `unmanaged zone exists`: the zone is configured but not by the agent.
 - `zone uses operator template`: the zone has another template or its own
   `acl`, `notify` or `master` settings.
+- `zone overrides secondary size limits`: a local `zone-max-size` or
+  `journal-max-usage` setting takes precedence over the secondary template
+  and exceeds the limit or cannot be verified. Remove the override or set
+  it to a positive value at or below 64 MiB. Until then, Knot continues
+  to use the local setting.
 
 A removed peer loses transfer and NOTIFY access in the same apply. Its key,
 remote and ACL objects are deleted only after the firewall no longer admits
