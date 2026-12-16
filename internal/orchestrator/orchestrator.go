@@ -73,6 +73,9 @@ type Orchestrator struct {
 	// dnsOnly refuses all tenant state. Set on a DNS-only node, which serves
 	// zones through DNSService and hosts no accounts.
 	dnsOnly bool
+	// staticOnly refuses accounts that need more than static websites. Set
+	// on a node with the static profile.
+	staticOnly bool
 }
 
 // errDNSOnlyTenants is returned when tenant state reaches a DNS-only node.
@@ -132,6 +135,10 @@ func (o *Orchestrator) Sync(ctx context.Context, current, desired *agentv1.Desir
 	}
 	if err := o.refuseTenants(desired); err != nil {
 		return nil, err
+	}
+	desired, refused := o.SplitRefused(desired)
+	if current != nil && len(refused.ids) > 0 {
+		current = &agentv1.DesiredState{Tenants: refused.drop(current.Tenants)}
 	}
 	diff := ComputeDiff(current, desired)
 
@@ -217,10 +224,12 @@ func (o *Orchestrator) Sync(ctx context.Context, current, desired *agentv1.Desir
 		}
 	}
 
-	return &agentv1.SyncResult{
+	result := &agentv1.SyncResult{
 		Success: len(syncErrors) == 0 && allResultsSucceeded(results),
 		Results: results,
-	}, nil
+	}
+	refused.Report(result)
+	return result, nil
 }
 
 // Reconcile re-applies the stored desired state to fix drift.
@@ -238,8 +247,17 @@ func (o *Orchestrator) Reconcile(ctx context.Context, desired *agentv1.DesiredSt
 // desired is context for the database ownership check, which must see every
 // tenant's names. The caller holds tenantID's lock and read desired under
 // it; the drift reconciler works this way one tenant at a time. A tenant
-// missing from desired reconciles nothing.
+// missing from desired reconciles nothing. One this node cannot serve is
+// returned as an error, so the caller reports the reason.
 func (o *Orchestrator) ReconcileTenant(ctx context.Context, desired *agentv1.DesiredState, tenantID string) (*agentv1.SyncResult, error) {
+	for _, t := range desired.GetTenants() {
+		if t.GetId() != tenantID {
+			continue
+		}
+		if err := o.CheckTenant(t); err != nil {
+			return nil, err
+		}
+	}
 	return o.reconcile(ctx, desired, func(t *agentv1.Tenant) bool { return t.GetId() == tenantID })
 }
 
@@ -253,6 +271,11 @@ func (o *Orchestrator) reconcile(ctx context.Context, desired *agentv1.DesiredSt
 	holdings := DatabaseHoldings(desired)
 	for _, t := range desired.Tenants {
 		if !apply(t) {
+			continue
+		}
+		if err := o.CheckTenant(t); err != nil {
+			syncErrors = append(syncErrors, err.Error())
+			results = append(results, refusedRow(err))
 			continue
 		}
 		if _, err := db.CheckTenantChange(t.Id, databaseTenantInfo(t), databaseTenantInfo(t), holdings); err != nil {
@@ -371,6 +394,14 @@ func (o *Orchestrator) runProvisioners(ctx context.Context, tenant *provisioner.
 			}
 		}
 		required = filtered
+	}
+	if o.staticOnly {
+		// An account that applies here fits, so any other stage would only
+		// clean up mail, databases, cron or a runtime this node never ran.
+		// Asking for it would make such an account impossible to remove.
+		required = slices.DeleteFunc(required, func(name string) bool {
+			return !slices.Contains(staticStages, name)
+		})
 	}
 	requiredSet := make(map[string]struct{}, len(required))
 	for _, name := range required {

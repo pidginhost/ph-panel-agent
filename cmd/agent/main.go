@@ -304,6 +304,9 @@ func run(configPath string) (err error) {
 		return fmt.Errorf("open state store: %w", err)
 	}
 	defer store.Close()
+	if err := adoptNodeProfile(store, cfg); err != nil {
+		return err
+	}
 
 	// Keep the snapshotter alive through worker shutdown. On every return
 	// path, cancel and join store users, write the final snapshot, then close.
@@ -894,20 +897,7 @@ func run(configPath string) (err error) {
 	}
 
 	// Create orchestrator
-	orch := orchestrator.New(reg, cfg.Tenants.HomeBase,
-		systemEnabled,
-		cfg.Provisioners.Web != "",
-		cfg.Provisioners.DNS != "",
-	).WithDefaultLimits(defaultResourceLimits(cfg.Tenants.Defaults))
-	if cfg.DBCluster.IsMember() {
-		// Dedicated database cluster member: ignore any non-db desired
-		// state pushed to this node.
-		orch = orch.WithDBOnlyProfile()
-	}
-	if cfg.IsDNSOnly() {
-		// DNS-only node: zones arrive through DNSService; refuse tenants.
-		orch = orch.WithDNSOnlyProfile()
-	}
+	orch := newOrchestrator(reg, cfg, systemEnabled)
 
 	// File service
 	fileWorker, err := files.NewWorkerClient()
@@ -1083,12 +1073,11 @@ func run(configPath string) (err error) {
 			return err
 		}
 	}
+	serverOpts := grpcServerOptions(ctx, cfg, store, commandCgroupBase)
 	srv := server.NewWithCertStore(server.Info{
 		AgentID: agentID, Hostname: hostname, OS: osStr, Version: version,
 	}, certStore, orch, store, idempotency, svc, bootstrapSvc, alertSvc, eventSvc, plat, cfg.Tenants.HomeBase, appStore, appEngine, sharedDBMgr, fleetStore, runtimeReloader(rtProv), backupStore, backupRunner, restoreClient, restoreJobs, restorePool,
-		server.WithUnaryInterceptor(tracing.UnaryServerInterceptor(cfg.Observability.ServiceName)),
-		server.WithBaseContext(ctx),
-		server.WithTenantCgroupBase(commandCgroupBase),
+		serverOpts...,
 	)
 
 	lis, err := net.Listen("tcp", cfg.Server.Listen)
@@ -1124,9 +1113,7 @@ func run(configPath string) (err error) {
 			srv = server.NewWithCertStore(server.Info{
 				AgentID: agentID, Hostname: hostname, OS: osStr, Version: version,
 			}, certStore, orch, store, idempotency, svc, bootstrapSvc, alertSvc, eventSvc, plat, cfg.Tenants.HomeBase, appStore, appEngine, sharedDBMgr, fleetStore, runtimeReloader(rtProv), backupStore, backupRunner, restoreClient, restoreJobs, restorePool,
-				server.WithUnaryInterceptor(tracing.UnaryServerInterceptor(cfg.Observability.ServiceName)),
-				server.WithBaseContext(ctx),
-				server.WithTenantCgroupBase(commandCgroupBase),
+				serverOpts...,
 			)
 			lis, err = net.Listen("tcp", cfg.Server.Listen)
 			if err != nil {
@@ -2221,6 +2208,43 @@ func runtimeDefinitions(cfg *config.Config) map[string]*phpruntime.Definition {
 		}
 	}
 	return runtimeDefs
+}
+
+// newOrchestrator builds the orchestrator with the limits and the profile cfg
+// asks for.
+func newOrchestrator(reg *provisioner.Registry, cfg *config.Config, systemEnabled bool) *orchestrator.Orchestrator {
+	orch := orchestrator.New(reg, cfg.Tenants.HomeBase,
+		systemEnabled,
+		cfg.Provisioners.Web != "",
+		cfg.Provisioners.DNS != "",
+	).WithDefaultLimits(defaultResourceLimits(cfg.Tenants.Defaults))
+	if cfg.DBCluster.IsMember() {
+		// Dedicated database cluster member: ignore any non-db desired
+		// state pushed to this node.
+		orch = orch.WithDBOnlyProfile()
+	}
+	if cfg.IsDNSOnly() {
+		// DNS-only node: zones arrive through DNSService; refuse tenants.
+		orch = orch.WithDNSOnlyProfile()
+	}
+	if cfg.IsStatic() {
+		orch = orch.WithStaticProfile()
+	}
+	return orch
+}
+
+// grpcServerOptions are the options of the agent's gRPC server, which is
+// built twice on a node that registers with the panel.
+func grpcServerOptions(ctx context.Context, cfg *config.Config, store *state.Store, commandCgroupBase string) []server.Option {
+	opts := []server.Option{
+		server.WithUnaryInterceptor(tracing.UnaryServerInterceptor(cfg.Observability.ServiceName)),
+		server.WithBaseContext(ctx),
+		server.WithTenantCgroupBase(commandCgroupBase),
+	}
+	if cfg.IsStatic() {
+		opts = append(opts, server.WithStaticProfile(store))
+	}
+	return opts
 }
 
 // applyDNSOnlyProfile normalizes bootstrap selectors and disables mail

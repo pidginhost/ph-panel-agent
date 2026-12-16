@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,11 +14,19 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/quota"
+	"github.com/pidginhost/ph-panel-agent/internal/server"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
@@ -250,6 +261,160 @@ func TestEveryCommandAppliesStaticProfile(t *testing.T) {
 			logged := captureDefaultLog(t, func() { err = command(path) })
 			require.Error(t, err)
 			assert.Contains(t, logged, "static node: ignoring provisioners.dns")
+		})
+	}
+}
+
+// profileConfigs are the settings a node of each kind starts with.
+var profileConfigs = map[string]*config.Config{
+	"static":   {Profile: config.ProfileStatic},
+	"hosting":  {},
+	"DNS-only": {Provisioners: config.ProvisionersConfig{System: "none", DNS: "knot"}},
+}
+
+func openAgentState(t *testing.T, path string) *state.Store {
+	t.Helper()
+	store, err := state.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+func TestProfileChangeRefusedWithTenants(t *testing.T) {
+	require.True(t, profileConfigs["DNS-only"].IsDNSOnly())
+	account := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{{Id: "t1", Username: "alice"}}}
+	removed := &agentv1.DesiredState{NodeId: "n1"}
+	for _, tc := range []struct {
+		name    string
+		stored  string // "" is also a node from before profiles
+		desired *agentv1.DesiredState
+		start   string
+		want    string // the error, empty for a start
+	}{
+		{"static with accounts", "static", account, "static", ""},
+		{"hosting with accounts", "", account, "hosting", ""},
+		{"hosting to DNS-only with accounts", "", account, "DNS-only", ""},
+		{"hosting to static with accounts", "", account, "static", `from "hosting" to "static"`},
+		{"static to hosting with accounts", "static", account, "hosting", `from "static" to "hosting"`},
+		{"static to DNS-only with accounts", "static", account, "DNS-only", `from "static" to "DNS-only"`},
+		{"unknown to static with accounts", "later", account, "static", `from "later" to "static"`},
+		{"first start as static", "", nil, "static", ""},
+		{"accounts all removed, to static", "", removed, "static", ""},
+		{"accounts all removed, to hosting", "static", removed, "hosting", ""},
+		{"static to DNS-only", "static", nil, "DNS-only", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := openAgentState(t, filepath.Join(t.TempDir(), "agent.state"))
+			require.NoError(t, store.SetNodeProfile(tc.stored))
+			if tc.desired != nil {
+				require.NoError(t, orchestrator.SaveDesiredState(store, tc.desired))
+			}
+			desired, err := store.Get("desired_state", "current")
+			require.NoError(t, err)
+
+			err = adoptNodeProfile(store, profileConfigs[tc.start])
+			want := ""
+			if tc.want != "" {
+				require.ErrorContains(t, err, tc.want)
+				want = tc.stored
+			} else {
+				require.NoError(t, err)
+				if tc.start == "static" {
+					want = "static"
+				}
+				// An interrupted start comes back with the same settings.
+				require.NoError(t, adoptNodeProfile(store, profileConfigs[tc.start]))
+			}
+			got, err := store.NodeProfile()
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+			after, err := store.Get("desired_state", "current")
+			require.NoError(t, err)
+			assert.Equal(t, desired, after)
+		})
+	}
+}
+
+// Accounts that cannot be read may exist, so the profile stays. A start with
+// the same profile does not read them and goes on as before.
+func TestProfileChangeRefusedWithUnreadableState(t *testing.T) {
+	store := openAgentState(t, filepath.Join(t.TempDir(), "agent.state"))
+	require.NoError(t, store.Set("desired_state", "current", []byte("\xff\xff")))
+	require.NoError(t, adoptNodeProfile(store, profileConfigs["hosting"]))
+	require.ErrorContains(t, adoptNodeProfile(store, profileConfigs["static"]), `from "hosting" to "static"`)
+	got, err := store.NodeProfile()
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	require.NoError(t, store.Close())
+	require.Error(t, adoptNodeProfile(store, profileConfigs["hosting"]), "a store that cannot be read stops the start")
+}
+
+// run checks the profile right after it opened the state, before it creates
+// keys or starts anything. The broken certificates stop a start that gets
+// past the check, long before host bootstrap.
+func TestRunChecksTheProfileFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tenants []*agentv1.Tenant
+		want    string
+		stored  string
+	}{
+		{"accounts", []*agentv1.Tenant{{Id: "t1", Username: "alice"}}, `from "hosting" to "static"`, ""},
+		{"no accounts", nil, "load agent key", "static"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			certs, statePath := filepath.Join(dir, "certs"), filepath.Join(dir, "agent.state")
+			require.NoError(t, os.Mkdir(certs, 0o700))
+			for _, name := range []string{"agent-key.pem", "agent-cert.pem", "ca-cert.pem"} {
+				require.NoError(t, os.WriteFile(filepath.Join(certs, name), []byte("broken"), 0o600))
+			}
+			store, err := state.Open(statePath)
+			require.NoError(t, err)
+			require.NoError(t, orchestrator.SaveDesiredState(store, &agentv1.DesiredState{Tenants: tc.tenants}))
+			require.NoError(t, store.Close())
+
+			captureDefaultLog(t, func() {
+				err = run(writeAgentConfig(t, staticPanelConfig+"certs_dir: \""+certs+"\"\nstate:\n  path: \""+statePath+
+					"\"\n  key_path: \""+filepath.Join(dir, "state.key")+"\"\n"))
+			})
+			require.ErrorContains(t, err, tc.want)
+			if tc.stored == "" {
+				assert.NoFileExists(t, filepath.Join(dir, "state.key"))
+				assert.NoFileExists(t, statePath+".snapshot")
+			}
+			store = openAgentState(t, statePath)
+			got, err := store.NodeProfile()
+			require.NoError(t, err)
+			assert.Equal(t, tc.stored, got)
+		})
+	}
+}
+
+// The profile reaches the orchestrator and the gRPC server.
+func TestStaticProfileIsWired(t *testing.T) {
+	misfit := &agentv1.Tenant{Id: "t1", Username: "alice", Runtime: &agentv1.RuntimeConfig{Runtime: "php"}}
+	for name, want := range map[string]bool{"static": true, "hosting": false, "DNS-only": false} {
+		t.Run(name, func(t *testing.T) {
+			cfg := profileConfigs[name]
+			store := openAgentState(t, filepath.Join(t.TempDir(), "agent.state"))
+
+			err := newOrchestrator(provisioner.NewRegistry(), cfg, true).CheckTenant(misfit)
+			assert.Equal(t, want, errors.Is(err, orchestrator.ErrStaticProfile))
+
+			srv := server.NewInsecure(server.Info{}, &server.Services{Database: &agentv1.UnimplementedDatabaseServiceServer{}},
+				grpcServerOptions(t.Context(), cfg, store, "")...)
+			lis := bufconn.Listen(1 << 20)
+			go func() { _ = srv.Serve(lis) }()
+			t.Cleanup(srv.Stop)
+			conn, err := grpc.NewClient("passthrough:///agent.test",
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			_, err = agentv1.NewDatabaseServiceClient(conn).ListTables(t.Context(), &agentv1.ListTablesRequest{})
+			assert.Equal(t, want, status.Code(err) == codes.FailedPrecondition, "%v", err)
 		})
 	}
 }

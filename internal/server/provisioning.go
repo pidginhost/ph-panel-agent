@@ -345,6 +345,10 @@ func (s *provisioningService) requireSuspendedTenant(tenantID string) error {
 			return status.Errorf(codes.FailedPrecondition,
 				"tenant %s must be suspended before restore; current status is %q", tenantID, t.Status)
 		}
+		// A restore also reloads the databases the account lists.
+		if err := s.orch.CheckTenant(t); err != nil {
+			return status.Error(codes.FailedPrecondition, err.Error())
+		}
 		return nil
 	}
 	return status.Errorf(codes.NotFound, "tenant %s not in desired state", tenantID)
@@ -808,6 +812,9 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 		return nil, status.Error(codes.Internal, "load desired state failed")
 	}
 	tenantIDs := tenantIDsOf(snapshot, desired)
+	// A tenant this node cannot serve stays locked and stays as it is: it
+	// takes no part in admission, the diff or the save below.
+	desired, refused := s.orch.SplitRefused(desired)
 
 	// Unlike executeApplyChange, SyncState is not detached from the inbound
 	// RPC ctx, and waiting for the tenant locks honours it too: a canceled
@@ -817,6 +824,7 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 		return nil, status.FromContextError(err).Err()
 	}
 	defer unlock()
+	tenantIDs = slices.DeleteFunc(tenantIDs, refused.Has)
 
 	// An unreadable state is refused rather than treated as a first sync:
 	// database admission needs every tenant's recorded names.
@@ -853,6 +861,9 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 	} else {
 		slog.Warn("sync had failures, not persisting desired state", "results", len(result.Results))
 	}
+	// Reported after the save: a refusal would repeat on every sync, and the
+	// node must not forget the tenants it did serve because of it.
+	refused.Report(result)
 
 	return result, nil
 }
@@ -1084,6 +1095,12 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 		if err := applyChange(tenant, req); err != nil {
 			return &agentv1.ChangeResult{Success: false, Message: err.Error()}, nil //nolint:nilerr // business error in response
 		}
+	}
+
+	// Refused before admission and before Sync, whose failures are saved.
+	if err := s.refusedChange(current, tenantID); err != nil {
+		slog.Warn("change refused", "error", err, "op_id", req.OperationId)
+		return &agentv1.ChangeResult{Success: false, Message: err.Error()}, nil
 	}
 
 	// Sync the diff on a context detached from the inbound RPC. The

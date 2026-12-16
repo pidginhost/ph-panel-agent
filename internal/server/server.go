@@ -54,9 +54,10 @@ type Server struct {
 type Option func(*serverOptions)
 
 type serverOptions struct {
-	unaryInterceptors []grpc.UnaryServerInterceptor
-	baseCtx           context.Context
-	tenantCgroupBase  string
+	unaryInterceptors  []grpc.UnaryServerInterceptor
+	streamInterceptors []grpc.StreamServerInterceptor
+	baseCtx            context.Context
+	tenantCgroupBase   string
 }
 
 func WithUnaryInterceptor(interceptor grpc.UnaryServerInterceptor) Option {
@@ -137,7 +138,7 @@ func NewWithCertStore(
 		grpc.Creds(credentials.NewTLS(cs.TLSConfig())),
 		grpc.StatsHandler(bootstrapStatsHandler{}),
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
-		grpc.ChainStreamInterceptor(recoveryStreamInterceptor, modeStreamInt),
+		grpc.ChainStreamInterceptor(append([]grpc.StreamServerInterceptor{recoveryStreamInterceptor, modeStreamInt}, o.streamInterceptors...)...),
 	)
 
 	agentv1.RegisterBootstrapServiceServer(srv, bootstrapSvc)
@@ -234,7 +235,7 @@ func NewInsecure(info Info, svc *Services, opts ...Option) *Server {
 	unaryInterceptors := append([]grpc.UnaryServerInterceptor{recoveryUnaryInterceptor, loggingUnaryInterceptor}, o.unaryInterceptors...)
 	srv := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
-		grpc.ChainStreamInterceptor(recoveryStreamInterceptor),
+		grpc.ChainStreamInterceptor(append([]grpc.StreamServerInterceptor{recoveryStreamInterceptor}, o.streamInterceptors...)...),
 	)
 	agentv1.RegisterHealthServiceServer(srv, newHealthService(info))
 	if svc != nil {
@@ -275,7 +276,7 @@ func NewInsecureWithProvisioning(info Info, orch *orchestrator.Orchestrator, sto
 	unaryInterceptors := append([]grpc.UnaryServerInterceptor{recoveryUnaryInterceptor, loggingUnaryInterceptor}, o.unaryInterceptors...)
 	srv := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
-		grpc.ChainStreamInterceptor(recoveryStreamInterceptor),
+		grpc.ChainStreamInterceptor(append([]grpc.StreamServerInterceptor{recoveryStreamInterceptor}, o.streamInterceptors...)...),
 	)
 	agentv1.RegisterHealthServiceServer(srv, newHealthService(info))
 	ps := newProvisioningService(orch, store, idempotency)
