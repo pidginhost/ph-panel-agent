@@ -273,7 +273,11 @@ server {
 {{- else if and $.IsPHP (phpPath .ExactPath) }}
 {{- template "fastcgi" $ }}
 {{- else if $.IsStaticSite }}
-        {{ staticExact .ExactPath $.Hotlink $.StaticDirTry }}
+{{- $try := staticExact .ExactPath $.Hotlink $.StaticDirTry }}
+        {{ $try }}
+{{- if eq $try staticFileTry }}
+{{- template "staticFileGone" $ }}
+{{- end }}
 {{- else if $.IsStatic }}
         try_files $uri $uri/ =404;
 {{- else if $.IsPHP }}
@@ -395,7 +399,8 @@ server {
 {{ .LocationIndent }}location ~* \.({{ .Hotlink.ExtAlternation }})$ {
 {{- template "hotlinkGate" . }}
 {{- if .IsStaticSite }}
-{{ .LocationIndent }}    try_files $uri @ph_previous;
+{{ .LocationIndent }}    {{ staticFileTry }}
+{{- template "staticFileGone" . }}
 {{- else if .IsStatic }}
 {{ .LocationIndent }}    try_files $uri =404;
 {{- else if .IsPHP }}
@@ -418,12 +423,24 @@ server {
 {{ .LocationIndent }}# hashed name of any other extension: a page in its place would be cached
 {{ .LocationIndent }}# for a year.
 {{ .LocationIndent }}location ~* \.(?:{{ staticAssetExtensions }})$ {
-{{ .LocationIndent }}    try_files $uri @ph_previous;
+{{ .LocationIndent }}    {{ staticFileTry }}
+{{- template "staticFileGone" . }}
 {{ .LocationIndent }}}
 {{ .LocationIndent }}location ~ "{{ staticBroadHash }}" {
-{{ .LocationIndent }}    try_files $uri @ph_previous;
+{{ .LocationIndent }}    {{ staticFileTry }}
+{{- template "staticFileGone" . }}
 {{ .LocationIndent }}}
-{{- end }}{{end}}{{define "staticServer"}}
+{{- end }}{{end}}{{define "staticFileGone"}}
+{{- /* An error_page in a location drops all of the server's, so those for the
+other codes follow. The 404 pages still apply in @ph_previous. */}}
+{{ .LocationIndent }}    # Found, but gone when opened: a deploy moved current in between.
+{{ .LocationIndent }}    error_page 404 = @ph_previous;
+{{- range .ErrorPages }}
+{{- if ne .StatusCode 404 }}
+{{ $.LocationIndent }}    error_page {{ .StatusCode }} /__phpanel_errors/{{ .FileName }};
+{{- end }}
+{{- end }}
+{{ .LocationIndent }}    log_not_found off;{{end}}{{define "staticServer"}}
 
     # Static site. $ph_uri is the decoded path of the original request,
     # which the site's rules match: a 404 page runs these directives again
@@ -515,6 +532,10 @@ var (
 	staticHashedPath = regexp.MustCompile(staticBroadHash)
 )
 
+// staticFileTry looks for an asset in the live version, then in the one
+// before it. The template adds "staticFileGone" wherever it stands.
+const staticFileTry = "try_files $uri @ph_previous;"
+
 // staticExactHandler is what a static site does for an exact location,
 // which nginx matches before every regex location: the same as the regex
 // locations would for that path.
@@ -530,7 +551,7 @@ func staticExactHandler(path string, hotlink *hotlinkData, dirTry string) string
 	case hidden || staticPHPPath.MatchString(path):
 		return "return 404;"
 	case staticAssetPath.MatchString(path) || staticHashedPath.MatchString(path) || hotlinkExtension(path, hotlink):
-		return "try_files $uri @ph_previous;"
+		return staticFileTry
 	default:
 		return "try_files $uri $ph_html " + dirTry + " @ph_fallback;"
 	}
@@ -556,6 +577,7 @@ var tmpl = template.Must(template.New("vhost").Funcs(template.FuncMap{
 	"authRealm":             quoteAuthRealm,
 	"hashBucketSize":        func() string { return hashBucketSize },
 	"staticExact":           staticExactHandler,
+	"staticFileTry":         func() string { return staticFileTry },
 	"staticAssetExtensions": func() string { return staticAssetExtensions },
 	"staticBroadHash":       func() string { return staticBroadHash },
 	"staticStrictHash":      func() string { return staticStrictHash },

@@ -2,8 +2,10 @@ package nginx
 
 import (
 	"bufio"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -122,9 +124,20 @@ func TestStaticVHostGolden(t *testing.T) {
 
 // staticHandlerProblems lists what would bypass the static handlers: a
 // try_files that does not end in one of them, PHP, or a location that
-// stops inheriting the server's add_header or error_page lines.
+// stops inheriting the server's add_header or error_page lines. Only a
+// location that looks for an asset has error_page lines: 404 to
+// @ph_previous, and those of the server for the other codes.
 func staticHandlerProblems(vhost string) []string {
 	var problems []string
+	wantPages := []string{"error_page 404 = @ph_previous;"}
+	for line := range strings.Lines(vhost) {
+		page, ok := strings.CutPrefix(line, "    error_page ")
+		if ok && !strings.HasPrefix(page, "404 ") {
+			wantPages = append(wantPages, "error_page "+strings.TrimSpace(page))
+		}
+	}
+	var pages []string
+	asset := false
 	var blocks []string
 	scanner := bufio.NewScanner(strings.NewReader(vhost))
 	for scanner.Scan() {
@@ -140,6 +153,12 @@ func staticHandlerProblems(vhost string) []string {
 			blocks = append(blocks, line)
 		case line == "}":
 			if len(blocks) > 0 {
+				if strings.HasPrefix(blocks[len(blocks)-1], "location ") {
+					if asset && !slices.Equal(pages, wantPages) || !asset && len(pages) > 0 {
+						problems = append(problems, fmt.Sprintf("%s error pages %q", inLocation, pages))
+					}
+					pages, asset = nil, false
+				}
 				blocks = blocks[:len(blocks)-1]
 			}
 		case strings.Contains(line, "index.php"), strings.Contains(line, "fastcgi"), strings.Contains(line, "proxy_pass"):
@@ -154,10 +173,15 @@ func staticHandlerProblems(vhost string) []string {
 				}
 				continue
 			}
+			asset = line == staticFileTry
 			if !strings.HasSuffix(line, " @ph_fallback;") && !strings.HasSuffix(line, " @ph_previous;") {
 				problems = append(problems, inLocation+" "+line)
 			}
-		case strings.HasPrefix(line, "add_header "), strings.HasPrefix(line, "error_page "):
+		case strings.HasPrefix(line, "error_page "):
+			if inLocation != "" {
+				pages = append(pages, line)
+			}
+		case strings.HasPrefix(line, "add_header "):
 			if inLocation != "" {
 				problems = append(problems, inLocation+" "+line)
 			}

@@ -497,6 +497,8 @@ func TestStaticSiteWithLiveNginx(t *testing.T) {
 		files[".well-known/acme-challenge/tok"] = "from the version"
 		files[".well-known/info/index.html"] = "well-known index"
 		files["assets/index-BxK3f9aQ.js"] = "new strict"
+		files["assets/doc-Bb2Cc3Dd.pdf"] = "new document"
+		files["assets/key-Bb2Cc3Dd.bin"] = "new key"
 		for k, v := range extra {
 			if v == "" {
 				delete(files, k)
@@ -535,6 +537,16 @@ func TestStaticSiteWithLiveNginx(t *testing.T) {
 	site("bare.test", map[string]string{"index.html": ""})
 	site("barespa.test", map[string]string{"index.html": ""})
 	site("list.test", map[string]string{"index.html": "", "_astro/list/a.js": "listed"})
+	site("hot.test", map[string]string{"assets/pic-Bb2Cc3Dd.jpg": "new picture", "blog/a.jpg": "picture"})
+	// Two versions that follow: neither has an asset of the ones above.
+	names := []string{"off.test", "on.test", "auth.test", "pages.test", "panel.test", "bare.test", "barespa.test", "list.test", "hot.test"}
+	for _, name := range names {
+		for _, release := range []string{"next", "last"} {
+			for rel, body := range map[string]string{"index.html": "index " + release, "404.html": release + " 404", "nf.html": release + " rules 404"} {
+				put(filepath.Join(home, "sites", name, "releases", release, rel), body)
+			}
+		}
+	}
 
 	staticDir := filepath.Join(root, "static")
 	require.NoError(t, os.Mkdir(staticDir, 0o755))
@@ -559,6 +571,7 @@ values = { X-Docs = "1" }
 		"bare.test":    "",
 		"barespa.test": "spa = true\n",
 		"list.test":    "",
+		"hot.test":     "",
 	}
 	for name, toml := range rules {
 		data, err := renderStaticRules(parsedRules(t, toml))
@@ -592,14 +605,17 @@ values = { X-Docs = "1" }
 		static("bare.test", "bare.test"),
 		static("barespa.test", "barespa.test"),
 		static("list.test", "list.test"),
+		static("hot.test", "hot.test"),
 	}
 	domains[6].DirectoryIndexRules = []provisioner.DirectoryIndexRuleInfo{{Path: "/bare", Mode: "enabled"}}
 	domains[8].DirectoryIndexMode = "enabled"
 	domains[0].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/private", Users: users}}
-	domains[1].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/assets/key-Aa1Bb2Cc.bin", Users: users}, {Path: "/assets/key-Zz1Bb2Cc.bin", Users: users}}
+	domains[1].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/assets/key-Aa1Bb2Cc.bin", Users: users}, {Path: "/assets/key-Zz1Bb2Cc.bin", Users: users}, {Path: "/assets/key-Bb2Cc3Dd.bin", Users: users}}
 	domains[2].ProtectedDirs = []provisioner.ProtectedDirectoryInfo{{Path: "/private", Users: users}, {Path: "/assets", Users: users}}
 	domains[3].ErrorPages = panel404
 	domains[4].ErrorPages = panel404
+	domains[9].ErrorPages = append([]provisioner.ErrorPageInfo{{StatusCode: 403, Content: "panel 403"}}, panel404...)
+	domains[9].HotlinkProtection = &provisioner.HotlinkProtectionInfo{Enabled: true, AllowEmptyReferer: true, ProtectedExtensions: []string{"jpg"}}
 	tenant := &provisioner.TenantInfo{
 		Username: "alice", HomeDir: home, Domains: domains,
 		Runtime: provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"},
@@ -608,7 +624,11 @@ values = { X-Docs = "1" }
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	address := listener.Addr().String()
+	switchListener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	switchAddress := switchListener.Addr().String()
 	require.NoError(t, listener.Close())
+	require.NoError(t, switchListener.Close())
 	logDir := filepath.Join(root, "domlogs", "alice")
 	require.NoError(t, os.MkdirAll(logDir, 0o755))
 	require.NoError(t, os.Chown(logDir, worker, worker))
@@ -638,6 +658,13 @@ values = { X-Docs = "1" }
 		// would not be written at that level.
 		vhost = strings.ReplaceAll(vhost, "-error.log;", "-error.log info;")
 		vhosts.WriteString(vhost)
+		// The same vhost once more, for requests a switch overtakes. mirror
+		// reads the body of a request after try_files chose the file and
+		// before nginx opens it, so a request stops there until its body
+		// comes.
+		vhosts.WriteString(strings.ReplaceAll(vhost, "listen "+address+";", "listen "+switchAddress+`;
+    mirror /__mirror;
+    location = /__mirror { internal; return 204; }`))
 	}
 	// A control server proves the level writes the warning this test looks
 	// for: $ph_h1 is declared by a rules file and never set here.
@@ -903,6 +930,114 @@ http {
 	} {
 		t.Run(tc.host+tc.target, func(t *testing.T) { check(t, tc.host, tc.target, tc.extra, tc.want) })
 	}
+
+	// relink points a link elsewhere as the file worker does, by renaming.
+	relink := func(site, name, release string) {
+		t.Helper()
+		tmp := filepath.Join(home, "sites", site, ".tmp-link")
+		require.NoError(t, os.Symlink("releases/"+release, tmp))
+		require.NoError(t, os.Lchown(tmp, alice, alice))
+		require.NoError(t, os.Rename(tmp, filepath.Join(home, "sites", site, name)))
+	}
+	goLive := func(site string, releases ...string) {
+		t.Helper()
+		for i, release := range releases[1:] {
+			relink(site, "previous", releases[i])
+			relink(site, "current", release)
+		}
+	}
+	// ask sends a request and, when nginx has chosen the file and not opened
+	// it yet, calls during. Without during it is an ordinary request.
+	ask := func(t *testing.T, host, method, target, extra string, during func()) (rawResponse, string) {
+		t.Helper()
+		conn, err := net.DialTimeout("tcp", switchAddress, 2*time.Second)
+		require.NoError(t, err)
+		defer conn.Close() //nolint:errcheck // the answer is read by then
+		require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+		if during != nil {
+			extra += "Content-Length: 1\r\nExpect: 100-continue\r\n"
+		}
+		_, err = fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", method, target, host, extra)
+		require.NoError(t, err)
+		reader := bufio.NewReader(conn)
+		if during != nil {
+			for _, line := range []string{"HTTP/1.1 100 Continue\r\n", "\r\n"} {
+				got, err := reader.ReadString('\n')
+				require.NoError(t, err)
+				require.Equal(t, line, got, "nginx asks for the body")
+			}
+			during()
+			_, err = io.WriteString(conn, "x")
+			require.NoError(t, err)
+		}
+		resp, err := http.ReadResponse(reader, &http.Request{Method: method})
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		resp.Header.Del("Date")
+		return rawResponse{StatusCode: resp.StatusCode, Header: resp.Header}, string(body)
+	}
+	app, _ := client.get(t, "off.test", "/assets/app-Bb2Cc3Dd.js")
+	require.NotEmpty(t, app.Header.Get("ETag"))
+	for _, tc := range []struct {
+		host, method, target, extra string
+		want                        want // after one switch
+	}{
+		{"off.test", "GET", "/assets/app-Bb2Cc3Dd.js", "",
+			want{status: 200, body: "new app", headers: map[string]string{"Cache-Control": immutable, "X-Site": "off", "X-Docs": ""}}},
+		{"off.test", "HEAD", "/assets/app-Bb2Cc3Dd.js", "",
+			want{status: 200, headers: map[string]string{"Cache-Control": immutable, "X-Site": "off", "Content-Length": "7"}}},
+		{"off.test", "GET", "/assets/app-Bb2Cc3Dd.js", "Range: bytes=4-\r\n",
+			want{status: 206, body: "app", headers: map[string]string{"Cache-Control": immutable, "Content-Range": "bytes 4-6/7"}}},
+		{"off.test", "GET", "/assets/app-Bb2Cc3Dd.js", "If-None-Match: " + app.Header.Get("ETag") + "\r\n",
+			want{status: 304, headers: map[string]string{"Cache-Control": immutable}}},
+		{"off.test", "GET", "/assets/style.css", "", want{status: 404}},
+		{"on.test", "GET", "/assets/doc-Bb2Cc3Dd.pdf", "", want{status: 200, body: "new document"}},
+		{"on.test", "GET", "/assets/key-Bb2Cc3Dd.bin", auth, want{status: 200, body: "new key"}},
+		{"auth.test", "GET", "/assets/app-Bb2Cc3Dd.js", auth, want{status: 200, body: "new app"}},
+		{"auth.test", "GET", "/assets/doc-Bb2Cc3Dd.pdf", auth, want{status: 200, body: "new document"}},
+		{"pages.test", "GET", "/assets/app-Bb2Cc3Dd.js", "", want{status: 200, body: "new app"}},
+		{"panel.test", "GET", "/assets/app-Bb2Cc3Dd.js", "", want{status: 200, body: "new app"}},
+		{"list.test", "GET", "/_astro/list/a.js", "", want{status: 200, body: "listed"}},
+		{"hot.test", "GET", "/assets/pic-Bb2Cc3Dd.jpg", "", want{status: 200, body: "new picture"}},
+		{"hot.test", "GET", "/blog/a.jpg", "", want{status: 404}},
+	} {
+		for switches, releases := range map[int][]string{1: {"new", "next"}, 2: {"new", "next", "last"}} {
+			w := tc.want
+			if switches == 2 {
+				// The file is in neither of the two versions any more.
+				w = want{status: 404}
+			}
+			t.Run(fmt.Sprintf("%d switches overtake %s %s%s %s", switches, tc.method, tc.host, tc.target, tc.extra), func(t *testing.T) {
+				defer goLive(tc.host, "old", "new")
+				got, body := ask(t, tc.host, tc.method, tc.target, tc.extra, func() { goLive(tc.host, releases...) })
+				assert.Equal(t, w.status, got.StatusCode, body)
+				if w.body != "" {
+					assert.Equal(t, w.body, body)
+				}
+				for name, value := range w.headers {
+					assert.Equal(t, value, got.Header.Get(name), name)
+				}
+				after, afterBody := ask(t, tc.host, tc.method, tc.target, tc.extra, nil)
+				if w.status == 404 {
+					// nginx shows its own page, as an error page of the site
+					// would be a second one for the same request.
+					assert.Equal(t, "no-cache", got.Header.Get("Cache-Control"))
+					assert.Equal(t, after.StatusCode, got.StatusCode)
+					assert.Equal(t, after.Header.Values("X-Site"), got.Header.Values("X-Site"))
+					return
+				}
+				// No visitor can tell it from a request after the switch.
+				assert.Equal(t, after, got)
+				assert.Equal(t, afterBody, body)
+			})
+		}
+	}
+	t.Run("the panel's other error pages stay in the asset locations", func(t *testing.T) {
+		check(t, "hot.test", "/assets/pic-Bb2Cc3Dd.jpg", "Referer: http://elsewhere.test/\r\n", want{status: 403, body: "panel 403"})
+		check(t, "hot.test", "/assets/pic-Bb2Cc3Dd.jpg", "", want{status: 200, body: "new picture"})
+	})
 
 	t.Run("no uninitialized variable warnings", func(t *testing.T) {
 		resp, body := client.get(t, "control.test", "/")
