@@ -52,6 +52,9 @@ func TestMain(m *testing.M) {
 	os.Exit(0)
 }
 
+// liveWorkers is how many worker processes the live nginx has.
+const liveWorkers = 2
+
 // liveIDs are the system users and groups the live tests create for the
 // accounts. nginx runs as www-data, which the provisioner puts in both groups.
 var liveIDs = map[string]int{"alice": 2101, "bob": 2102}
@@ -194,7 +197,7 @@ func (n *liveNode) startNginx(nginxBin string) (run func(args ...string) (platfo
 	prefix := filepath.Join(n.root, "nginx")
 	conf := filepath.Join(prefix, "nginx.conf")
 	require.NoError(t, os.WriteFile(conf, fmt.Appendf(nil, `user www-data;
-worker_processes 2;
+worker_processes %[2]d;
 pid %[1]s/nginx.pid;
 error_log stderr notice;
 events {}
@@ -209,7 +212,7 @@ http {
     include %[1]s/conf.d/*.conf;
     include %[1]s/sites-enabled/*.conf;
 }
-`, prefix), 0o644))
+`, prefix, liveWorkers), 0o644))
 	command := func(args ...string) *exec.Cmd {
 		return exec.CommandContext(context.Background(), nginxBin, append(args, "-e", "stderr", "-p", prefix+"/", "-c", conf)...) // #nosec G204 -- test-only binary from the operator's environment
 	}
@@ -271,6 +274,13 @@ func (n *liveNode) checkLogs() {
 
 // taken counts the reloads the master itself says it made.
 func (n *liveNode) taken() int { return strings.Count(n.nginxLog(), "(SIGHUP) received") }
+
+// settled reports whether every worker older than the last reload has stopped
+// accepting. Until then one of them can answer, and it sends the visitor of a
+// domain it does not know to the first site.
+func (n *liveNode) settled() bool {
+	return strings.Count(n.nginxLog(), "gracefully shutting down") >= n.taken()*liveWorkers
+}
 
 // serve makes sites, domains of user's account, static on the node and in
 // the stored state, as a push of the panel does.
@@ -577,6 +587,7 @@ func TestNeighbourUndisturbedByRuleChanges(t *testing.T) {
 		_, body, _, err := newVisitor(200, false).get("bob.example", "/")
 		return err == nil && body == "neighbour"
 	}, 10*time.Second, 50*time.Millisecond, "nginx serves the neighbour")
+	require.Eventually(t, n.settled, 30*time.Second, 50*time.Millisecond, "the workers that do not know the neighbour leave")
 	reloads, taken := n.reloads.Load(), n.taken()
 
 	var requests, failures atomic.Int64
