@@ -329,12 +329,14 @@ func (r *Runner) loadMySQL(ctx context.Context, c databaseClient, dumpPath strin
 
 // recreatePostgres drops and recreates the database as the postgres
 // superuser, owned by the tenant's role so the tenant's pg_restore can
-// create objects in it. Each statement is its own psql call because neither
-// may run inside a transaction block.
+// create objects in it. Each statement is its own psql call because DROP and
+// CREATE DATABASE may not run inside a transaction block.
 func (r *Runner) recreatePostgres(ctx context.Context, name, owner string) error {
 	for _, sql := range []string{
 		fmt.Sprintf("DROP DATABASE IF EXISTS %s;", dbprov.QuoteIdentPG(name)),
 		fmt.Sprintf("CREATE DATABASE %s OWNER %s;", dbprov.QuoteIdentPG(name), dbprov.QuoteIdentPG(owner)),
+		// As the provisioner does: only the tenant's own logins may connect.
+		fmt.Sprintf("REVOKE ALL ON DATABASE %s FROM PUBLIC;", dbprov.QuoteIdentPG(name)),
 	} {
 		res, err := r.exec.Run(ctx, "sudo", "-u", "postgres", "psql", "--no-psqlrc", "--set=ON_ERROR_STOP=1", "--command="+sql)
 		if err != nil {

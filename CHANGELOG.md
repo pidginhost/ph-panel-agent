@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tenants can no longer reach another tenant's MariaDB database through a similarly named database of their own.
 - Changing the login that owns a MariaDB database now completes instead of failing on every attempt.
 - MariaDB tenant logins can no longer see the statements other tenants are running.
+- PostgreSQL tenant databases now accept connections only from their own logins, not from every role on the server.
 
 ## [1.5.0] - 2026-12-09
 

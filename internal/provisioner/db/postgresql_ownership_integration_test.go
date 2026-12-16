@@ -63,3 +63,37 @@ func TestPostgresOwnershipWithLiveCatalog(t *testing.T) {
 	require.NoError(t, err, "recorded legacy roles remain manageable")
 	assert.Contains(t, sql(`SELECT rolname FROM pg_roles WHERE rolname IN ('CaseReader', 'casereader') ORDER BY rolname;`), "CaseReader\ncasereader")
 }
+
+func TestPostgresTenantDatabasesRefuseOtherRolesWithLiveCatalog(t *testing.T) {
+	port := os.Getenv("PHPANEL_TEST_POSTGRES_PORT")
+	if port == "" {
+		t.Skip("set PHPANEL_TEST_POSTGRES_PORT for a disposable PostgreSQL server")
+	}
+	e := postgresTestExecutor{env: []string{"PATH=" + os.Getenv("PATH"), "PGHOST=127.0.0.1", "PGPORT=" + port, "PGUSER=postgres", "PGDATABASE=postgres", "PGPASSWORD=" + os.Getenv("PHPANEL_TEST_POSTGRES_PASSWORD")}}
+	ctx := context.Background()
+	sql := func(query string) string {
+		t.Helper()
+		res, err := e.Run(ctx, "runuser", "-u", "postgres", "--", "psql", "-v", "ON_ERROR_STOP=1", "-tAc", query)
+		require.NoError(t, err)
+		require.Zero(t, res.ExitCode, res.Stderr)
+		return res.Stdout
+	}
+	sql(`CREATE ROLE acl_other LOGIN PASSWORD 'fake-other-pw';`)
+	t.Cleanup(func() {
+		sql(`DROP DATABASE IF EXISTS acl_db;`)
+		sql(`DROP ROLE IF EXISTS acl_owner; DROP ROLE IF EXISTS acl_other;`)
+	})
+	privileges := `SELECT has_database_privilege('acl_other', 'acl_db', 'CONNECT'), has_database_privilege('acl_other', 'acl_db', 'TEMP'), has_database_privilege('acl_owner', 'acl_db', 'CONNECT, TEMP');`
+	engine := db.NewPostgreSQLEngine(e)
+	info := provisioner.DatabaseInfo{Name: "acl_db", Engine: "postgresql", Username: "acl_owner", Password: "fake-owner-pw"}
+
+	_, err := engine.SyncDatabase(ctx, info, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "f|f|t\n", sql(privileges), "only the owner may connect or create temporary tables")
+
+	// A database created before the agent revoked them still has them.
+	sql(`GRANT CONNECT, TEMP ON DATABASE acl_db TO PUBLIC;`)
+	_, err = engine.SyncDatabase(ctx, info, &info)
+	require.NoError(t, err)
+	assert.Equal(t, "f|f|t\n", sql(privileges))
+}

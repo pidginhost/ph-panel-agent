@@ -274,12 +274,14 @@ func TestRestoreReloadsPostgreSQLThroughTheTenant(t *testing.T) {
 	require.NoError(t, err, "step=%s", step)
 
 	root := rootCommands(mock)
-	require.Len(t, root, 5, "the restic version probe, the restore-size probe, restic restore, and the two superuser statements: %v", root)
+	require.Len(t, root, 6, "the restic version probe, the restore-size probe, restic restore, and the three superuser statements: %v", root)
 	assert.Equal(t, "restic version", root[0])
 	assert.Equal(t, "restic stats --json --mode restore-size -- snap-1", root[1])
 	assert.Equal(t, `sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 --command=DROP DATABASE IF EXISTS "alice_pg";`, root[3])
 	assert.Equal(t, `sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 --command=CREATE DATABASE "alice_pg" OWNER "alice_pg";`, root[4],
 		"the recreated database must belong to the tenant role that reloads it")
+	assert.Equal(t, `sudo -u postgres psql --no-psqlrc --set=ON_ERROR_STOP=1 --command=REVOKE ALL ON DATABASE "alice_pg" FROM PUBLIC;`, root[5],
+		"other roles must not connect to the recreated database")
 
 	calls := clients.snapshot()
 	require.Len(t, calls, 4)

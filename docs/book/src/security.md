@@ -540,7 +540,9 @@ backticks, so a grant on `john__wp` would also open `john2_wp`; the agent
 escapes them, and reconciliation replaces grants made before it did. Tenant
 logins hold no grant on `performance_schema`, which shows every session's
 statement text; the slow-query view reads only the tenant's own schema there
-with the agent's access. See
+with the agent's access. A PostgreSQL tenant database refuses connections and
+temporary tables from roles other than its owner and standalone users granted
+on it. See
 [Provisioners](provisioners.md#database) for the rules.
 
 ### cPanel document roots

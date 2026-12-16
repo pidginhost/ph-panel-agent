@@ -912,3 +912,22 @@ func TestMariaDBTenantLoginsLoseStatementStatistics(t *testing.T) {
 	require.Len(t, history, 1)
 	assert.Contains(t, history[0].Stdin, "REVOKE SELECT ON `performance_schema`.* FROM 'old_user'@'localhost';")
 }
+
+// PostgreSQL lets PUBLIC connect to and make temporary tables in a new
+// database. A tenant database keeps those rights for its own logins only,
+// on creation and on every pass, so older databases lose them too.
+func TestPostgreSQLDatabasesRefusePublicConnections(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("runuser", platform.CmdResult{ExitCode: 0}, nil)
+	engine := db.NewPostgreSQLEngine(mock)
+	info := provisioner.DatabaseInfo{Name: "shop", Engine: "postgresql", Username: "shop_role", Password: "fake-pw"}
+
+	for _, previous := range []*provisioner.DatabaseInfo{nil, &info} {
+		before := len(mock.History())
+		_, err := engine.SyncDatabase(context.Background(), info, previous)
+		require.NoError(t, err)
+		history := ddlHistory(mock.History()[before:])
+		last := history[len(history)-1].Args
+		assert.Contains(t, last[len(last)-1], `REVOKE ALL ON DATABASE "shop" FROM PUBLIC;`)
+	}
+}

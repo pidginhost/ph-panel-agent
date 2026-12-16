@@ -142,12 +142,16 @@ func (e *PostgreSQLEngine) SyncDatabase(ctx context.Context, desired provisioner
 		)
 	}
 
+	// PUBLIC may connect to and create temporary tables in a new database;
+	// only the tenant's own logins may. Every pass reapplies it, so databases
+	// created before the agent did so lose those rights too.
 	ownerSQL := fmt.Sprintf(
-		"ALTER DATABASE %s OWNER TO %s; GRANT ALL PRIVILEGES ON DATABASE %s TO %s;",
+		"ALTER DATABASE %s OWNER TO %s; GRANT ALL PRIVILEGES ON DATABASE %s TO %s; REVOKE ALL ON DATABASE %s FROM PUBLIC;",
 		QuoteIdentPG(desired.Name),
 		roleIdent,
 		QuoteIdentPG(desired.Name),
 		roleIdent,
+		QuoteIdentPG(desired.Name),
 	)
 	if previous != nil && previous.Username != "" && previous.Username != desired.Username {
 		ownerSQL += fmt.Sprintf(

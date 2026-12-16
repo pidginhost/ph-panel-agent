@@ -46,7 +46,8 @@ as the PostgreSQL superuser.
   same way. The client never names a path in the stage.
 - Only dropping and recreating the database runs privileged, with SQL
   the agent builds from validated names. A PostgreSQL database is
-  recreated owned by the tenant's role, so the reload can fill it.
+  recreated owned by the tenant's role, so the reload can fill it, and
+  without the default rights of `PUBLIC`, so other roles cannot connect.
 
 Before dropping anything, a restore checks every database: its names,
 its cached login, the tenant's system account, the dump's format, and a

@@ -342,6 +342,10 @@ Multi-engine database provisioning with safe SQL escaping:
   name, which a grant otherwise reads as wildcards. Each pass revokes a grant
   left under the bare name after the escaped grant is in place, from the owner
   and, on an owner change, from the former owner.
+- **PostgreSQL database access** -- a tenant database revokes the default
+  `CONNECT` and `TEMPORARY` rights of `PUBLIC` when it is created, restored
+  from a backup, and on every pass. Only its owner and standalone users granted
+  on it can connect.
 - **Reserved names** -- the engines run as the server superuser, so they refuse
   a database, owner, user or grant target that belongs to the server before
   running any command: `mysql`, `information_schema`, `performance_schema`,
