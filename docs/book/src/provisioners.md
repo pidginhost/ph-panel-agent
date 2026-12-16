@@ -196,11 +196,13 @@ link. Subdomains cannot be static sites yet.
   a folder with an `index.html`. Names starting with a dot, other than
   `.well-known`, and PHP files answer `404`. A missing script, style, image or
   font is a `404`, never a page in its place, and so is any other file whose name
-  holds a content hash. For such a name nginx looks in the previous release
-  first, so a page loaded just before a deploy still gets its files. Every file
-  below `_astro/`, `_next/static/`, `_nuxt/` and `_app/immutable/` counts as
-  one, and below `assets/` a name that ends in `-` and eight characters before
-  its extension.
+  holds a content hash. Such a name that the live release does not have is looked
+  up in the previous release before the answer is `404`, so a page loaded just
+  before a deploy still gets its files, also while the deploy switches. A page
+  that two deploys have overtaken gets a `404` for files only its release had.
+  Every file below `_astro/`, `_next/static/`, `_nuxt/` and `_app/immutable/`
+  counts as one, and below `assets/` a name that ends in `-` and eight
+  characters before its extension.
 - **Rules file**: the redirects, headers and client-side routing of the live
   release are rendered to `/etc/phpanel/static/<domain>.conf`, which the vhost
   includes. `<domain>.accepted` beside it is a copy of the rules nginx last
@@ -223,7 +225,9 @@ link. Subdomains cannot be static sites yet.
   config changes on the node. A switch therefore gets 3 seconds, or 10 when its
   rules changed too, and its undo as long again. After one that ran out of time
   the account's activations are refused for a minute, and for twice as long each
-  time it happens again, up to an hour. The agent's log names the account.
+  time it happens again, up to an hour. The agent's log names the account. A
+  `Deploy` refused that way keeps the release it unpacked, and the same call again
+  goes on from it. Without one the release counts as any other that is kept.
 - **`pidgin.toml` edited over SFTP**: an edit of a release's settings on the node
   takes effect when that release is activated again or the agent restarts. The
   regular passes do not look for it. They read the settings again only while the
