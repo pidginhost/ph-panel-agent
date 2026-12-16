@@ -167,3 +167,60 @@ func fileChangeTime(info os.FileInfo) (changeTime, bool) {
 	}
 	return changeTime{sec: sec.Int(), nsec: nsec.Int()}, true
 }
+
+// A daemon that reads a file through its group needs that group on every
+// version of the file, and a file left in another group is replaced even
+// when its content and mode already match.
+func TestWriteGroupFileIfChanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "users.htpasswd")
+	defaultGID, gid := secondGroup(t, dir)
+	content := []byte("editor:$2y$hash\n")
+
+	changed, err := WriteGroupFileIfChanged(path, content, 0o640, gid)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assertGroupFile(t, path, 0o640, gid)
+
+	changed, err = WriteGroupFileIfChanged(path, content, 0o640, gid)
+	require.NoError(t, err)
+	assert.False(t, changed, "content, mode and group already match")
+
+	require.NoError(t, os.Chown(path, -1, defaultGID))
+	changed, err = WriteGroupFileIfChanged(path, content, 0o640, gid)
+	require.NoError(t, err)
+	assert.True(t, changed, "a file in another group is replaced")
+	assertGroupFile(t, path, 0o640, gid)
+}
+
+// secondGroup returns the group new files in dir get and another group this
+// process may give a file. Root can use any id.
+func secondGroup(t *testing.T, dir string) (defaultGID, other int) {
+	t.Helper()
+	probe := filepath.Join(dir, ".probe")
+	require.NoError(t, os.WriteFile(probe, nil, 0o600))
+	info, err := os.Stat(probe)
+	require.NoError(t, err)
+	require.NoError(t, os.Remove(probe))
+	defaultGID = int(info.Sys().(*syscall.Stat_t).Gid)
+	if os.Geteuid() == 0 {
+		return defaultGID, 4242
+	}
+	groups, err := os.Getgroups()
+	require.NoError(t, err)
+	for _, g := range groups {
+		if g > 0 && g != defaultGID {
+			return defaultGID, g
+		}
+	}
+	t.Skip("needs membership in a second group to observe a group change")
+	return 0, 0
+}
+
+func assertGroupFile(t *testing.T, path string, mode os.FileMode, gid int) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	assert.Equal(t, mode, info.Mode().Perm())
+	assert.Equal(t, uint32(gid), info.Sys().(*syscall.Stat_t).Gid)
+}

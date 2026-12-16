@@ -176,7 +176,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 		if err != nil {
 			return nil, err
 		}
-		protected, err := p.writeProtectedDirectoryFiles(tenant, domain)
+		protected, err := p.writeProtectedDirectoryFiles(ctx, tenant, domain)
 		if err != nil {
 			return nil, err
 		}

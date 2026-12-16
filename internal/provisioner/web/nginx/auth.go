@@ -1,9 +1,12 @@
 package nginx
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -56,7 +59,8 @@ type protectedDirectoryFile struct {
 	body []byte
 }
 
-// authDir is the root-owned directory holding a tenant's htpasswd files.
+// authDir is the root-owned directory, in the tenant group, holding a
+// tenant's htpasswd files.
 func authDir(configDir, username string) string {
 	return filepath.Join(configDir, ".auth", username)
 }
@@ -131,21 +135,35 @@ func protectedDirectoryEntries(planned []protectedDirectoryFile) []protectedDire
 // directory of domain and returns their vhost data. A file that already
 // holds the planned users is left alone, and a changed one is replaced by
 // rename, so nginx never reads a truncated user list.
-func (p *Provisioner) writeProtectedDirectoryFiles(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo) ([]protectedDirectoryData, error) {
+//
+// nginx workers read these files per request. They reach them through the
+// tenant group, which holds the web server user (ensureWebServerTenantGroup)
+// and no other tenant, so the hashes stay out of other tenants' reach.
+func (p *Provisioner) writeProtectedDirectoryFiles(ctx context.Context, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo) ([]protectedDirectoryData, error) {
 	planned, err := planProtectedDirectories(p.configDir, tenant, domain)
 	if err != nil || len(planned) == 0 {
 		return nil, err
 	}
+	gid, err := p.tenantGroupID(ctx, tenant)
+	if err != nil {
+		return nil, err
+	}
 	dir := authDir(p.configDir, tenant.Username)
-	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- nginx workers (non-root) must traverse to read htpasswd files
+	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil { // #nosec G301 -- nginx workers traverse it to every tenant's auth dir
 		return nil, fmt.Errorf("create auth dir: %w", err)
 	}
-	if err := os.Chmod(dir, 0o755); err != nil { // #nosec G302 -- nginx workers (non-root) must traverse to read htpasswd files
+	if err := os.Mkdir(dir, 0o750); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, fmt.Errorf("create auth dir: %w", err)
+	}
+	// A negative gid (development, no tenant group) leaves the group as is.
+	if err := os.Chown(dir, -1, gid); err != nil {
+		return nil, fmt.Errorf("chown auth dir: %w", err)
+	}
+	if err := os.Chmod(dir, 0o750); err != nil { // #nosec G302 -- a directory: nginx workers traverse it through the tenant group
 		return nil, fmt.Errorf("chmod auth dir: %w", err)
 	}
 	for _, item := range planned {
-		// 0644: nginx workers need read access; the file holds hashes, not plaintext.
-		if _, err := writeManagedFileAtomically(item.UserFile, item.body, 0o644); err != nil {
+		if _, err := provisioner.WriteGroupFileIfChanged(item.UserFile, item.body, 0o640, gid); err != nil {
 			return nil, fmt.Errorf("write htpasswd %s: %w", item.UserFile, err)
 		}
 	}
