@@ -534,7 +534,10 @@ objects outside desired state; both require admission before creation and refuse
 unrecorded existing objects. Admissions are durable before DDL and share a lock
 with desired-state changes, preventing concurrent tenants from claiming the same
 object. Imports require a recorded target. Reconciliation also checks unchanged
-records so legacy conflicts cannot silently reapply foreign grants. See
+records so legacy conflicts cannot silently reapply foreign grants. MariaDB
+reads `_` and `%` in a grant's database name as wildcards even inside
+backticks, so a grant on `john__wp` would also open `john2_wp`; the agent
+escapes them, and reconciliation replaces grants made before it did. See
 [Provisioners](provisioners.md#database) for the rules.
 
 ### cPanel document roots

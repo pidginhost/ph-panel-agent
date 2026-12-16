@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Other tenants can no longer read the password hashes of a tenant's protected directories.
 - A spam allow or block entry containing a dollar sign is now refused instead of matching a different address or a whole domain.
 - Database passwords are no longer visible to other local users while the agent creates or updates database logins.
+- Tenants can no longer reach another tenant's MariaDB database through a similarly named database of their own.
+- Changing the login that owns a MariaDB database now completes instead of failing on every attempt.
 
 ## [1.5.0] - 2026-12-09
 

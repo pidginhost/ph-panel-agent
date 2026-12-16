@@ -19,6 +19,18 @@ func QuoteIdentMySQL(name string) string {
 	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
 }
 
+// grantPatternEscaper escapes what a database-level grant reads as LIKE
+// syntax in a database name: the wildcards and the escape character.
+var grantPatternEscaper = strings.NewReplacer(`\`, `\\`, `_`, `\_`, `%`, `\%`)
+
+// QuoteGrantDatabaseMySQL quotes a database name for the ON clause of a
+// database-level GRANT. There `_` and `%` are wildcards even inside
+// backticks, so a grant on `john__wp` would also cover `john2_wp`. Every
+// other statement reads the name literally and takes QuoteIdentMySQL.
+func QuoteGrantDatabaseMySQL(name string) string {
+	return QuoteIdentMySQL(grantPatternEscaper.Replace(name))
+}
+
 func QuoteValueMySQL(val string) string {
 	val = strings.ReplaceAll(val, `\`, `\\`)
 	val = strings.ReplaceAll(val, `'`, `\'`)

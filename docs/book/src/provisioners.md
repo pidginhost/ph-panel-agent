@@ -338,6 +338,10 @@ Multi-engine database provisioning with safe SQL escaping:
   the role fail preflight. A conflict returns an error; reconciliation
   can safely retry after the conflicting transaction finishes.
 - **SQL escaping** — driver-specific escaping (backticks for MariaDB, double quotes for PostgreSQL) to prevent injection.
+  MariaDB database-level grants also escape `_`, `%` and `\` in the database
+  name, which a grant otherwise reads as wildcards. Each pass revokes a grant
+  left under the bare name after the escaped grant is in place, from the owner
+  and, on an owner change, from the former owner.
 - **Reserved names** -- the engines run as the server superuser, so they refuse
   a database, owner, user or grant target that belongs to the server before
   running any command: `mysql`, `information_schema`, `performance_schema`,
