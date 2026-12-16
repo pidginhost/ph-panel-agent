@@ -451,7 +451,8 @@ func TestDeployFailuresKeepTheUpload(t *testing.T) {
 			n.worker.set(nil, nil)
 			// Without the answer nobody knows that the version is this call's.
 			unknown := tt.name == "extraction whose answer is lost" || tt.name == "extraction that did not finish"
-			assert.Equal(t, unknown, n.kept(releaseOne))
+			// Nothing was wrong with the version of a paused account.
+			assert.Equal(t, unknown || tt.name == "paused", n.kept(releaseOne))
 
 			n.web.on(nil, nil)
 			assertLinks(t, n, releaseTwo, releaseThree)
@@ -462,6 +463,73 @@ func TestDeployFailuresKeepTheUpload(t *testing.T) {
 			assert.False(t, n.slotFound(alice, req.GetStagingId()))
 		})
 	}
+}
+
+// While an account's switches are paused, every call again would write and
+// delete a whole version, right before the switch that has to be quick.
+func TestDeployOfAPausedAccountUnpacksOnce(t *testing.T) {
+	paused := func(context.Context, nginx.StaticActivation) error { return nginx.ErrSwitchesPaused }
+	setup := func(t *testing.T) (*node, *agentv1.DeploySiteRequest) {
+		t.Helper()
+		n := newNode(t)
+		n.deploy(releaseTwo, page(t, "two"))
+		extractions := len(n.worker.requests(sitefs.OpExtract))
+		req := n.request(releaseOne, page(t, "one"))
+		n.web.on(paused, nil)
+		for range 3 {
+			_, err := n.client.Deploy(ctxOf(t), req)
+			require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+		}
+		assert.Len(t, n.worker.requests(sitefs.OpExtract), extractions+1)
+		assert.Empty(t, n.worker.requests(sitefs.OpDeleteRelease))
+		assert.Equal(t, "two", n.live())
+		return n, req
+	}
+
+	versions := func(t *testing.T, n *node) int {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(n.siteDir(), "releases"))
+		require.NoError(t, err)
+		return len(slices.DeleteFunc(entries, func(e os.DirEntry) bool { return !e.IsDir() }))
+	}
+
+	t.Run("and goes on from that version", func(t *testing.T) {
+		n, req := setup(t)
+		extractions := len(n.worker.requests(sitefs.OpExtract))
+		n.web.on(nil, nil)
+		got, err := n.client.Deploy(ctxOf(t), req)
+		require.NoError(t, err)
+		require.Nil(t, got.GetError())
+		assert.True(t, got.GetRelease().GetLive())
+		assert.Equal(t, "one", n.live())
+		assert.Len(t, n.worker.requests(sitefs.OpExtract), extractions)
+		assert.False(t, n.slotFound(alice, req.GetStagingId()))
+	})
+
+	t.Run("and the hourly prune counts such versions", func(t *testing.T) {
+		n, _ := setup(t)
+		n.change(alice, func(a *agentv1.Tenant) { a.Domains = []*agentv1.Domain{static("example.com", "example.com", "")} })
+		for i := range sitefs.KeepOthers + 2 {
+			req := n.request(fmt.Sprintf("%08x-0000-4000-8000-000000000000", i+1), page(t, "never live"))
+			_, err := n.client.Deploy(ctxOf(t), req)
+			require.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+		}
+		n.svc.pruneAll(ctxOf(t))
+		assert.Equal(t, sitefs.KeepOthers+1, versions(t, n))
+		assert.Equal(t, "two", n.live())
+		assert.False(t, n.kept(releaseOne), "the oldest goes first")
+	})
+
+	t.Run("and the version goes like any other when nobody calls again", func(t *testing.T) {
+		n, _ := setup(t)
+		n.web.on(nil, nil)
+		for i := range sitefs.KeepOthers + 1 {
+			assert.True(t, n.kept(releaseOne), "after %d more deploys", i)
+			n.deploy(fmt.Sprintf("%08x-0000-4000-8000-000000000000", i+1), page(t, "later"))
+			assert.LessOrEqual(t, versions(t, n), sitefs.KeepOthers+1, "it counts among the kept versions")
+		}
+		assert.False(t, n.kept(releaseOne))
+	})
 }
 
 func assertLinks(t *testing.T, n *node, current, previous string) {

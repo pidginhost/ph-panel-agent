@@ -430,12 +430,13 @@ func customerMistake(err error) error {
 }
 
 // takeBack removes the version a deploy unpacked and could not make live.
-// It stays when current may lead to it, and when the caller gave up or the
-// agent stops: then nothing is wrong with it, and the same call again goes on
-// from it, even after a restart took the upload.
+// It stays when current may lead to it, and when the caller gave up, the
+// agent stops or the account's switches are paused: then nothing is wrong with
+// it, and the same call again goes on from it, even after a restart took the
+// upload. Without such a call it goes like any kept version.
 func (s *Service) takeBack(ctx context.Context, home *files.TenantInfo, key resultKey, cause error) {
 	var mistake *sitefs.Error
-	if errors.Is(cause, errLinksUnsure) || ctx.Err() != nil && !errors.As(cause, &mistake) {
+	if errors.Is(cause, errLinksUnsure) || errors.Is(cause, nginx.ErrSwitchesPaused) || ctx.Err() != nil && !errors.As(cause, &mistake) {
 		return
 	}
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
