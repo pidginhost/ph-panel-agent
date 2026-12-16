@@ -641,3 +641,51 @@ func TestACMEHelperAnchorsHTTP01WebrootsAtTenantHome(t *testing.T) {
 		"shop.example.com": {Base: home, Dir: filepath.Join(home, "sites", "shop")},
 	}, got)
 }
+
+func TestStaticCertificateCoversAliases(t *testing.T) {
+	ssl.UseStaticWebroots(t, t.TempDir())
+	for _, fallback := range []bool{false, true} {
+		t.Run(map[bool]string{true: "individual", false: "bundle"}[fallback], func(t *testing.T) {
+			store, err := state.Open(filepath.Join(t.TempDir(), "state"))
+			require.NoError(t, err)
+			defer store.Close()
+			bs := acme.NewBundleStore(store)
+			var calls [][]string
+			helper := newFailableHelper(t, t.TempDir(), bs, func(_ context.Context, names []string, _ string) ([]byte, []byte, error) {
+				calls = append(calls, names)
+				if fallback && len(calls) == 1 {
+					return nil, nil, assert.AnError
+				}
+				cert, key := testCertPEM(t, names...)
+				return cert, key, nil
+			})
+			tenant := &provisioner.TenantInfo{ID: "t1", Username: "alice", HomeDir: t.TempDir(), Domains: []provisioner.DomainInfo{
+				{Name: "x.ro", DocumentRoot: "sites/x.ro/current", SSLEnabled: true, Aliases: []string{"www.x.ro"}, StaticSite: &provisioner.StaticSiteInfo{Site: "x.ro", Placeholder: true}},
+				{Name: "other.ro", DocumentRoot: "public_html", SSLEnabled: true},
+			}}
+			for range 2 {
+				_, err = helper.Provision(t.Context(), tenant)
+				require.NoError(t, err)
+			}
+			require.NotEmpty(t, calls)
+			assert.ElementsMatch(t, []string{"x.ro", "other.ro", "www.x.ro"}, calls[0])
+			if fallback {
+				require.Len(t, calls, 3)
+				assert.ElementsMatch(t, []string{"x.ro", "www.x.ro"}, calls[1])
+			} else {
+				require.Len(t, calls, 1)
+			}
+			tenant.Domains[0].Aliases = []string{"extra.ro"}
+			_, err = helper.Provision(t.Context(), tenant)
+			require.NoError(t, err)
+			assert.Contains(t, calls[len(calls)-1], "extra.ro")
+		})
+	}
+}
+
+func TestStaticCustomCertificateMustCoverAliases(t *testing.T) {
+	s := newStaticTLS(t, false)
+	s.tenant.Domains[0].Aliases = []string{"www.site.example"}
+	_, err := s.tls.Provision(t.Context(), s.tenant)
+	require.ErrorContains(t, err, "does not cover www.site.example")
+}

@@ -182,6 +182,10 @@ type StaticSiteInfo struct {
 	// Site is the folder under sites/: the domain itself, or the target of
 	// a parked domain. Untrusted panel input.
 	Site string
+	// Placeholder keeps the site off the tenant's tree before the first deploy.
+	Placeholder bool
+	// CanonicalName is the domain or one of its aliases. Empty serves all.
+	CanonicalName string
 }
 
 // StaticDocumentRoot is the home-relative document root of a static site:

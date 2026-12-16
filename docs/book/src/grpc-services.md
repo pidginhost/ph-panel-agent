@@ -283,6 +283,7 @@ the sites are served, see [Static sites](provisioners.md#static-sites).
 | `UploadArchive` | Client streaming | Receives an archive; an empty `staging_id` starts a slot, otherwise the upload continues at `offset` |
 | `GetUploadStatus` | Unary | Reports how many bytes a slot holds; `found=false` when the slot is gone |
 | `Deploy` | Unary | Unpacks an uploaded archive (checked against its SHA-256) into a release and makes it live |
+| `GetAccountState` | Unary | Returns the applied quota, presence, loaded domains and whether they are serving or suspended. An unknown ID returns `present=false`. |
 | `GetSite` | Unary | Returns the live release, whether the vhost is loaded, and the settings in force |
 | `ListReleases` | Unary | Lists the releases kept for a domain |
 | `Activate` | Unary | Makes an existing release live |

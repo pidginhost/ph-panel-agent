@@ -1093,7 +1093,7 @@ func TestHostCapabilities(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := hostCapabilities(tt.webProvider, tt.dnsProvider, tt.platformID,
+			got := hostCapabilities(tt.webProvider, tt.dnsProvider, tt.platformID, false,
 				func() bool { return tt.wafReady }, func() bool { return tt.staticsReady })
 			require.Equal(t, tt.want, got)
 		})
@@ -1105,7 +1105,7 @@ func TestHostCapabilities(t *testing.T) {
 func TestHostCapabilitiesSkipsProbeForNonNginx(t *testing.T) {
 	probed := false
 	probe := func() bool { probed = true; return true }
-	hostCapabilities("none", "knot", "debian", probe, probe)
+	hostCapabilities("none", "knot", "debian", false, probe, probe)
 	require.False(t, probed)
 }
 

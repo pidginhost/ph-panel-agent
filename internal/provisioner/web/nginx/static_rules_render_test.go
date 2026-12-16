@@ -337,7 +337,7 @@ func TestEnsureSharedHTTPConfigWritesStaticSitesFile(t *testing.T) {
 	root := t.TempDir()
 	configDir := filepath.Join(root, "sites-enabled")
 	change := NewConfigChange()
-	changed, err := EnsureSharedHTTPConfig(change, configDir)
+	changed, err := EnsureSharedHTTPConfig(change, configDir, false)
 	require.NoError(t, err)
 	assert.True(t, changed)
 	data, err := os.ReadFile(filepath.Join(root, "conf.d", "phpanel-static-sites.conf"))
@@ -355,7 +355,7 @@ func TestEnsureSharedHTTPConfigWritesStaticSitesFile(t *testing.T) {
 		assert.Contains(t, string(data), want)
 	}
 
-	changed, err = EnsureSharedHTTPConfig(change, configDir)
+	changed, err = EnsureSharedHTTPConfig(change, configDir, false)
 	require.NoError(t, err)
 	assert.False(t, changed, "unchanged files must not ask for a reload")
 }

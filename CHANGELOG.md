@@ -9,11 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Dedicated static hosting nodes can use `profile: static` to install only the services they need and refuse incompatible accounts.
+- `SiteService.GetAccountState` reports account presence, the applied disk limit, and the domains and suspension state loaded by nginx.
 - Each GitHub release now includes its release notes, packages, binaries and signed checksums, and release candidates are marked as prereleases.
 - A domain can be served as a static site: archives are published as versions, with an optional `pidgin.toml` for redirects, headers and client-side routing, and an earlier version can be made live again.
 
 ### Changed
 
+- Retrying an incomplete account deletion resumes teardown. The reconciler leaves the account alone until deletion succeeds.
 - Every node with nginx reloads it once after the upgrade, also without static sites: the first time an account is applied, the agent installs a shared nginx file for static sites. Websites stay up during the reload.
 - A failed cleanup of staged uploads is now logged as `staging sweep failed` with its directory, instead of `migration staging sweep failed`.
 - Host certificate and MTA-STS changes check the nginx config with `nginx -t` before they reload nginx.

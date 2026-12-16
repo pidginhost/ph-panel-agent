@@ -129,6 +129,7 @@ func failOp(op string) func(context.Context, sitefs.Request) error {
 // fakeWeb follows the contract of nginx.Provisioner.ActivateStatic: Move and
 // undo run under one lock for the node, and not under the caller's context.
 type fakeWeb struct {
+	loaded map[string]map[string]bool
 	config sync.Mutex
 
 	mu     sync.Mutex

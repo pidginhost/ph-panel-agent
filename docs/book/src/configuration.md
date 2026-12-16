@@ -337,6 +337,70 @@ provisioners:
 - `db`: list of `"mariadb"`, `"mysql"`, or `"postgresql"`
 - `mail.smtp` and `mail.imap` must both be set or both empty (no partial mail config)
 
+**Static hosting node.** Start with a clean Debian or Ubuntu host and nginx
+1.21.1 or later. Set this top-level key before the first start.
+
+```yaml
+profile: "static"
+```
+
+The agent provisions Linux users, quotas, nginx and certificates. File access,
+versioned deployments, backups, usage reporting, WAF and CSM remain available.
+CSM uses its own Redis. Hosting features that run customer code are unavailable.
+The agent skips PHP packages and repositories, nsjail, WordPress tools,
+tenant cron, mail, DAV, database and DNS servers. It warns when it ignores an
+explicit setting for a disabled service. Accounts with another runtime, mail,
+databases or cron jobs are refused. An existing account can still be suspended
+or removed.
+
+Run `phpanel-agent --validate-bootstrap` to check the platform, nginx, quota
+tools and log rotation. Read the skipped checks too. They identify services
+still running from an earlier installation. The agent leaves these alone.
+
+A blank or omitted `profile` keeps the usual provisioner settings. Unknown
+profile values prevent startup, but the loader ignores unknown keys such as
+`profil`. The agent refuses a switch to or from the static profile while
+the node has stored accounts.
+
+Add the node in the panel as a dedicated static node. Check its first
+heartbeat for both `node_profile_static_v1` and `static_sites_v1` before
+placing any accounts. A hosting node can also serve static sites but reports
+only the latter of these two capabilities.
+
+On a node with a profile, package pins, signed binary updates and automatic
+rollback require agent 1.6.0 or later. An unknown profile, an unreadable
+configuration or a stored static profile keeps that protection in place.
+If the agent is configured through `PHPANEL_PROFILE`, also set it in the
+environment of `phpanel-agent-rollback.service`. A systemd drop-in for one
+service does not apply to the other.
+
+**Sizing a static node.** The repository includes
+`scripts/load-static-node.sh`. With Python 3, preview the desired state
+without contacting the agent.
+
+```sh
+scripts/load-static-node.sh --dry-run 1000 2
+```
+
+For a measurement use an empty disposable host isolated from other panel
+writes. The script replaces the entire desired state, publishes every
+site, reloads nginx and restarts the agent. It leaves the accounts on the
+node for inspection. Check installed packages and listeners with `dpkg -l`
+and `ss -ltn` before the run. Use the default local listener on port 9090
+and info-level logging to the systemd journal. Install `grpcurl`, and set
+`LOAD_AUTHORITY` to the server certificate name. Set `LOAD_CA`, `LOAD_CERT`
+and `LOAD_KEY` to absolute paths for the test CA and a short-lived test
+client certificate and key. Use these credentials only in the isolated lab.
+
+```sh
+scripts/load-static-node.sh --disposable "$TEST_AGENT_ID" 1000 2
+```
+
+This reports the first deployment on the last unpublished site, nginx
+configuration check and reload times, a full startup reconcile and idle
+memory by service. A pass with any account failure or over five minutes
+fails the run. No account capacity has been established yet.
+
 **DNS-only node.** The panel installer renders this block for a node of type
 `dns_only`. `web` and `mail` are blanked explicitly because an absent key
 means the default (`nginx`, `postfix`, `dovecot`, `rspamd`):

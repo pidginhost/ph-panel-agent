@@ -165,3 +165,18 @@ func load(path string) (*koanf.Koanf, map[string]struct{}, error) {
 	}
 	return k, named, nil
 }
+
+// ProfileRequested is for update and recovery checks. Even an unknown
+// profile must keep older agents from starting a full hosting node.
+func ProfileRequested(path string) (bool, error) {
+	k, _, err := load(path)
+	if err != nil {
+		return false, err
+	}
+	for key, value := range k.Raw() {
+		if strings.EqualFold(key, "profile") && value != nil && strings.TrimSpace(fmt.Sprint(value)) != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}

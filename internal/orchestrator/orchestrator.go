@@ -272,7 +272,7 @@ func (o *Orchestrator) Reconcile(ctx context.Context, desired *agentv1.DesiredSt
 // returned as an error, so the caller reports the reason.
 func (o *Orchestrator) ReconcileTenant(ctx context.Context, desired *agentv1.DesiredState, tenantID string) (*agentv1.SyncResult, error) {
 	for _, t := range desired.GetTenants() {
-		if t.GetId() != tenantID {
+		if t.GetId() != tenantID || t.GetStatus() == Removing {
 			continue
 		}
 		// reconcile checks again: there the reason is one failed row of a
@@ -293,7 +293,7 @@ func (o *Orchestrator) reconcile(ctx context.Context, desired *agentv1.DesiredSt
 
 	holdings := DatabaseHoldings(desired)
 	for _, t := range desired.Tenants {
-		if !apply(t) {
+		if !apply(t) || t.GetStatus() == Removing {
 			continue
 		}
 		if err := o.checkStored(t); err != nil {
@@ -656,9 +656,11 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 		di.SOAMName = d.GetSoaMname()
 		if site := d.GetStaticSite(); site != nil {
 			di.StaticSite = &provisioner.StaticSiteInfo{
-				SPAMode:   site.GetSpaMode(),
-				ReleaseID: site.GetReleaseId(),
-				Site:      site.GetSite(),
+				SPAMode:       site.GetSpaMode(),
+				ReleaseID:     site.GetReleaseId(),
+				Site:          site.GetSite(),
+				Placeholder:   site.GetPlaceholder(),
+				CanonicalName: site.GetCanonicalName(),
 			}
 		}
 		for _, rule := range d.DirectoryIndexRules {

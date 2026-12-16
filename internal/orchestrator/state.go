@@ -205,3 +205,29 @@ func idSet(ids []string) map[string]struct{} {
 	}
 	return set
 }
+
+// Removing is an internal status, never accepted from the panel. Keep the
+// complete tenant until every stage of teardown has succeeded. Replaying a
+// normal reconcile in between would recreate what was already removed.
+const Removing = "removing"
+
+// MarkRemovals saves deletion intent before the first destructive stage.
+// The caller holds all affected locks and has already checked admission.
+func MarkRemovals(store *state.Store, current, desired *agentv1.DesiredState) error {
+	keep := tenantsByID(desired)
+	pending := &agentv1.DesiredState{}
+	var ids []string
+	for _, a := range current.GetTenants() {
+		if keep[a.GetId()] != nil || a.GetStatus() == Removing {
+			continue
+		}
+		tombstone := proto.Clone(a).(*agentv1.Tenant)
+		tombstone.Status = Removing
+		pending.Tenants = append(pending.Tenants, tombstone)
+		ids = append(ids, a.GetId())
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	return SaveTenantDesiredState(store, pending, ids...)
+}

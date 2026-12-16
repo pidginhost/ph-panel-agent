@@ -120,7 +120,7 @@ Subcommands:
   reset-state-key         Discard secrets sealed under a data key lost with a replaced
                           agent key and create a new state key (agent must be stopped).
   check-rollback          Exit 0 when the previous agent binary may be restored: not when it
-                          is older than 1.2.0 and this node is in the DNS cluster.
+                          is too old for the DNS cluster state or node profile.
 
 Flags for rotate/remove:
   --user      Master user name (must be "phpanel-webmail").

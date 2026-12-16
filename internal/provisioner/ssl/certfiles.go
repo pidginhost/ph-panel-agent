@@ -36,7 +36,7 @@ func certDomainDir(certDir, domain string) (string, error) {
 
 // Go ignores PEM headers and skips malformed blocks that OpenSSL can reject.
 // Refuse them before publication, since nginx validates every vhost together.
-func verifyCustomCertificate(domain string, cert, key []byte) error {
+func verifyCustomCertificate(names []string, cert, key []byte) error {
 	var leaf *x509.Certificate
 	blocks := 0
 	for rest := cert; ; {
@@ -74,8 +74,10 @@ func verifyCustomCertificate(domain string, cert, key []byte) error {
 		// TLS parser errors can quote labels from the submitted key.
 		return errors.New("key does not match the certificate or has an unsupported type")
 	}
-	if err := leaf.VerifyHostname(domain); err != nil {
-		return fmt.Errorf("certificate does not cover %s", domain)
+	for _, domain := range names {
+		if err := leaf.VerifyHostname(domain); err != nil {
+			return fmt.Errorf("certificate does not cover %s", domain)
+		}
 	}
 	return nil
 }

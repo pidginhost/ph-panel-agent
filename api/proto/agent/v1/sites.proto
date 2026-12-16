@@ -28,6 +28,8 @@ service SiteService {
   rpc DeleteRelease(DeleteSiteReleaseRequest) returns (DeleteSiteReleaseResponse);
   // RemoveSite removes every release of the site.
   rpc RemoveSite(RemoveSiteRequest) returns (RemoveSiteResponse);
+  // GetAccountState checks the host and the vhosts loaded by nginx.
+  rpc GetAccountState(GetAccountStateRequest) returns (GetAccountStateResponse);
 }
 
 // SiteError is a customer mistake, not a failure of the agent.
@@ -144,3 +146,15 @@ message RemoveSiteRequest {
 }
 
 message RemoveSiteResponse {}
+
+message GetAccountStateRequest {
+  string tenant_id = 1;
+}
+
+message GetAccountStateResponse {
+  bool present = 1;          // The system user or account files still exist.
+  bool serving = 2;          // All loaded vhosts are live.
+  bool suspended = 3;        // All loaded vhosts are suspended.
+  uint64 disk_limit_mb = 4;  // Applied quota in MiB, zero if unlimited.
+  repeated string sites = 5; // Domains with a loaded vhost.
+}

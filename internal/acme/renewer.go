@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -245,6 +246,20 @@ func (r *Renewer) checkAndRenewBundle(ctx context.Context, bundleID string, tena
 			return false, nil
 		}
 	}
+	// A removed alias may already belong to another account. Only renew the
+	// same set of names. The next sync issues a new bundle when it changes.
+	var aliases []string
+	for _, d := range tenant.Domains {
+		if d.GetStaticSite() != nil && slices.Contains(bundle.Domains, d.GetName()) {
+			aliases = append(aliases, d.GetAliases()...)
+		}
+	}
+	slices.Sort(aliases)
+	wantAliases := slices.Clone(bundle.StaticAliases)
+	slices.Sort(wantAliases)
+	if !slices.Equal(aliases, wantAliases) {
+		return false, nil
+	}
 	if time.Until(bundle.ExpiresAt) > r.cfg.Window {
 		return false, nil
 	}
@@ -263,7 +278,7 @@ func (r *Renewer) checkAndRenewBundle(ctx context.Context, bundleID string, tena
 	var certPEM, keyPEM []byte
 	if issueErr == nil {
 		provider := r.cfg.SolverFor(bundle.ChallengeType, bundle.DNSProvider, domainRoots)
-		certPEM, keyPEM, issueErr = r.cfg.Issuer.Issue(ctx, bundle.Domains, bundle.ChallengeType, provider)
+		certPEM, keyPEM, issueErr = r.cfg.Issuer.Issue(ctx, slices.Concat(bundle.Domains, bundle.StaticAliases), bundle.ChallengeType, provider)
 	}
 	if issueErr != nil && ctx.Err() != nil {
 		// Shutdown cut the attempt short: that is not the CA's answer, so
@@ -413,6 +428,11 @@ func renewalWebroots(homeDir string, domains []*agentv1.Domain, bundleDomains []
 			return nil, fmt.Errorf("webroot for %s: %w", d.GetName(), err)
 		}
 		roots[d.GetName()] = root
+		if d.GetStaticSite() != nil {
+			for _, alias := range d.GetAliases() {
+				roots[alias] = root
+			}
+		}
 	}
 	return roots, nil
 }

@@ -70,6 +70,7 @@ type Worker interface {
 
 // WebServer is what the service needs of the web provisioner.
 type WebServer interface {
+	LoadedAccount(id string) map[string]bool
 	ActivateStatic(ctx context.Context, a nginx.StaticActivation) error
 	StaticStatus(domain string) nginx.StaticStatus
 	// StaticSiteInUse reports whether nginx may serve a site. An error
@@ -86,10 +87,11 @@ type Tenants interface {
 
 // Deps is what a Service works with.
 type Deps struct {
-	Store   *state.Store
-	Tenants Tenants
-	Worker  Worker
-	Web     WebServer
+	DiskLimitMB func(context.Context, string) (uint64, error)
+	Store       *state.Store
+	Tenants     Tenants
+	Worker      Worker
+	Web         WebServer
 	// StagingRoot is the agent-owned directory of the upload slots.
 	StagingRoot string
 	// Reapply asks for a provisioning pass of an account. It must not block.
@@ -101,13 +103,14 @@ type Deps struct {
 type Service struct {
 	agentv1.UnimplementedSiteServiceServer
 
-	store   *state.Store
-	tenants Tenants
-	worker  Worker
-	web     WebServer
-	staging *staging.Staging
-	reapply func(tenantID string)
-	log     *slog.Logger
+	diskLimitMB func(context.Context, string) (uint64, error)
+	store       *state.Store
+	tenants     Tenants
+	worker      Worker
+	web         WebServer
+	staging     *staging.Staging
+	reapply     func(tenantID string)
+	log         *slog.Logger
 
 	// sites holds one lock per site, by the site's name: around a deploy,
 	// an activation, a prune, a removal and the linking done for a pass.
@@ -134,16 +137,17 @@ type Service struct {
 // NewService returns a service that still needs Run for its background work.
 func NewService(d Deps) *Service {
 	return &Service{
-		store:    d.Store,
-		tenants:  d.Tenants,
-		worker:   d.Worker,
-		web:      d.Web,
-		staging:  staging.New(d.StagingRoot, archiveName),
-		reapply:  d.Reapply,
-		log:      d.Logger,
-		results:  newResults(),
-		checks:   make(chan modeCheck, 64),
-		linkWait: accountSiteWait,
+		diskLimitMB: d.DiskLimitMB,
+		store:       d.Store,
+		tenants:     d.Tenants,
+		worker:      d.Worker,
+		web:         d.Web,
+		staging:     staging.New(d.StagingRoot, archiveName),
+		reapply:     d.Reapply,
+		log:         d.Logger,
+		results:     newResults(),
+		checks:      make(chan modeCheck, 64),
+		linkWait:    accountSiteWait,
 
 		removeLimit:  removeTimeout,
 		extractions:  make(chan struct{}, extractionPlaces(runtime.NumCPU())),
@@ -224,6 +228,9 @@ func (s *Service) lookup(tenantID, domain string) (*target, error) {
 	for _, t := range ds.GetTenants() {
 		if t.GetId() != tenantID {
 			continue
+		}
+		if t.GetStatus() == orchestrator.Removing {
+			return nil, status.Error(codes.FailedPrecondition, "account removal underway")
 		}
 		var found *target
 		served := map[string]bool{}

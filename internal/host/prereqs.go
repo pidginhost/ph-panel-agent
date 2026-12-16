@@ -15,8 +15,9 @@ var kernelReleasePath = "/proc/sys/kernel/osrelease"
 
 // ensureCronRunning also repairs an installed but disabled or stopped daemon.
 // Package installation alone does not guarantee that cron jobs can run.
+// Only accounts that run code have any.
 func ensureCronRunning(ctx context.Context, plat platform.Platform, cfg *config.Config) error {
-	if plat == nil || strings.EqualFold(strings.TrimSpace(cfg.Provisioners.System), "none") {
+	if plat == nil || strings.EqualFold(strings.TrimSpace(cfg.Provisioners.System), "none") || !RunsTenantCode(cfg) {
 		return nil
 	}
 	unit, err := cronServiceUnit(plat.ID())

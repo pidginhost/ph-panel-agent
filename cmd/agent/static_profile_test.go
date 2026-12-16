@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 	"github.com/pidginhost/ph-panel-agent/internal/quota"
 	"github.com/pidginhost/ph-panel-agent/internal/server"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
@@ -198,7 +200,7 @@ func TestStaticProfileLeavesNoServiceToStart(t *testing.T) {
 	assert.ElementsMatch(t, []string{"nginx", "redis-server", "csm"}, units)
 	assert.False(t, shouldManageHostCert(cfg))
 	assert.Nil(t, snapshotDraftIndexer(cfg))
-	assert.NotContains(t, hostCapabilities(cfg.Provisioners.Web, cfg.Provisioners.DNS, "debian",
+	assert.NotContains(t, hostCapabilities(cfg.Provisioners.Web, cfg.Provisioners.DNS, "debian", cfg.IsStatic(),
 		func() bool { return false }, func() bool { return true }), capabilityDNSCluster)
 	assert.False(t, servesRuntimes(cfg, runtimeDefinitions(cfg)), "no runtime launcher")
 }
@@ -248,20 +250,143 @@ func TestUnknownProfileStopsEveryCommand(t *testing.T) {
 // Both of them apply the profile right after reading it, before anything
 // decides from the settings it turns off.
 func TestEveryCommandAppliesStaticProfile(t *testing.T) {
-	for name, command := range map[string]func(string) error{
-		"run":                run,
-		"validate-bootstrap": runBootstrapValidation,
+	// The state path is a directory, so run stops when it opens the store,
+	// long before host bootstrap.
+	path := writeAgentConfig(t, staticPanelConfig+"provisioners:\n  dns: knot\ncerts_dir: \""+t.TempDir()+
+		"\"\nstate:\n  path: \""+t.TempDir()+"\"\n")
+
+	t.Run("run", func(t *testing.T) {
+		stubDetectPlatform(t, platform.NewDebianProvider("debian", "13", platform.NewMockExecutor()), nil)
+		var err error
+		logged := captureDefaultLog(t, func() { err = run(path) })
+		require.ErrorContains(t, err, "open state store")
+		assert.Contains(t, logged, "static node: ignoring provisioners.dns")
+	})
+	t.Run("validate-bootstrap", func(t *testing.T) {
+		cfg, defs, err := bootstrapValidationInput(path)
+		require.NoError(t, err)
+		assertOnlyStaticServices(t, cfg)
+		assert.Equal(t, runtimeDefinitions(cfg), defs)
+	})
+}
+
+// What validate-bootstrap checks on the nodes that are not static.
+func TestBootstrapValidationInputOfOtherNodes(t *testing.T) {
+	cfg, defs, err := bootstrapValidationInput(writeAgentConfig(t, "runtimes:\n  definitions_dir: \""+t.TempDir()+"\"\n"))
+	require.NoError(t, err)
+	assert.Equal(t, "knot", cfg.Provisioners.DNS)
+	assert.Contains(t, defs, "php")
+
+	cfg, defs, err = bootstrapValidationInput(writeAgentConfig(t,
+		"provisioners: { system: none, web: \"\", dns: knot, mail: { smtp: \"\", imap: \"\", spam: rspamd } }\n"))
+	require.NoError(t, err)
+	assert.Empty(t, cfg.Provisioners.Mail.Spam)
+	assert.Nil(t, defs)
+}
+
+func stubDetectPlatform(t *testing.T, plat platform.Platform, err error) {
+	t.Helper()
+	previous := detectPlatform
+	t.Cleanup(func() { detectPlatform = previous })
+	detectPlatform = func() (platform.Platform, error) { return plat, err }
+}
+
+// A static node on a distribution that cannot serve its sites stops before it
+// uses the registration token or changes the host.
+func TestStaticNodeRefusesOtherDistributions(t *testing.T) {
+	exec := platform.NewMockExecutor()
+	for _, tc := range []struct {
+		name    string
+		plat    platform.Platform
+		goos    string
+		wantErr string
+	}{
+		{"debian", platform.NewDebianProvider("debian", "13", exec), "linux", ""},
+		{"ubuntu", platform.NewDebianProvider("ubuntu", "24.04", exec), "linux", ""},
+		{"almalinux", platform.NewRHELProvider("almalinux", "10", exec), "linux", "almalinux-10"},
+		{"unknown distribution", nil, "linux", "not recognised"},
+		{"development on a Mac", nil, "darwin", ""},
 	} {
-		t.Run(name, func(t *testing.T) {
-			// The state path is a directory, so run stops when it opens the
-			// store, long before host bootstrap.
-			path := writeAgentConfig(t, staticPanelConfig+"provisioners:\n  dns: knot\ncerts_dir: \""+t.TempDir()+
-				"\"\nstate:\n  path: \""+t.TempDir()+"\"\n")
-			var err error
-			logged := captureDefaultLog(t, func() { err = command(path) })
-			require.Error(t, err)
-			assert.Contains(t, logged, "static node: ignoring provisioners.dns")
+		t.Run(tc.name, func(t *testing.T) {
+			assert.NoError(t, checkStaticHost(&config.Config{}, tc.plat, tc.goos), "a hosting node starts as before")
+			err := checkStaticHost(profileConfigs["static"], tc.plat, tc.goos)
+			if tc.wantErr == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tc.wantErr)
 		})
+	}
+
+	t.Run("run", func(t *testing.T) {
+		stubDetectPlatform(t, platform.NewRHELProvider("almalinux", "10", exec), nil)
+		dir := t.TempDir()
+		statePath := filepath.Join(dir, "agent.state")
+		var err error
+		captureDefaultLog(t, func() {
+			err = run(writeAgentConfig(t, staticPanelConfig+"certs_dir: \""+dir+"\"\nstate:\n  path: \""+statePath+"\"\n"))
+		})
+		require.ErrorContains(t, err, "Debian or Ubuntu")
+		assert.NoFileExists(t, statePath)
+		assert.Empty(t, exec.History())
+	})
+}
+
+func TestStaticNodeRegistersNoRuntimes(t *testing.T) {
+	for name, want := range map[string]bool{"static": false, "hosting": true, "DNS-only": false} {
+		t.Run(name, func(t *testing.T) {
+			cfg := profileConfigs[name]
+			store := openAgentState(t, filepath.Join(t.TempDir(), "agent.state"))
+			reg := provisioner.NewRegistry()
+			var prov *phpruntime.Provisioner
+			var err error
+			captureDefaultLog(t, func() {
+				prov, err = registerRuntimes(t.Context(), reg, cfg, &platform.DebianProvider{}, runtimeDefinitions(cfg), store, nil)
+			})
+			require.NoError(t, err)
+			assert.Equal(t, want, prov != nil)
+			_, err = reg.Get("runtime")
+			assert.Equal(t, want, err == nil)
+		})
+	}
+	t.Run("no platform", func(t *testing.T) {
+		reg := provisioner.NewRegistry()
+		prov, err := registerRuntimes(t.Context(), reg, &config.Config{}, nil, runtimeDefinitions(&config.Config{}), nil, nil)
+		require.NoError(t, err)
+		assert.Nil(t, prov)
+	})
+}
+
+type hostCheckNames []string
+
+func (n *hostCheckNames) AddHostCheck(name string, _ func(context.Context) error) {
+	*n = append(*n, name)
+}
+
+// No site of a static node reaches a PHP-FPM pool, so the reconciler leaves
+// alone the units it stops on other nodes.
+func TestStaticNodeHasNoHostChecks(t *testing.T) {
+	for name, want := range map[string]hostCheckNames{"static": nil, "hosting": {"distro php-fpm"}, "DNS-only": nil} {
+		var got hostCheckNames
+		addHostChecks(&got, profileConfigs[name], &platform.DebianProvider{})
+		assert.Equal(t, want, got, name)
+	}
+	var got hostCheckNames
+	addHostChecks(&got, &config.Config{}, nil)
+	assert.Empty(t, got, "no platform")
+}
+
+// The panel gets no capability from an nginx that is too old, and the log of
+// the node says why.
+func TestStaticNodeReportsOldNginx(t *testing.T) {
+	for _, tc := range []struct {
+		name, version string
+		want          bool
+	}{{"static", "1.18.0", true}, {"static", "1.26.3", false}, {"hosting", "1.18.0", false}} {
+		exec := platform.NewMockExecutor()
+		exec.Register("nginx", platform.CmdResult{Stderr: "nginx version: nginx/" + tc.version + "\n"}, nil)
+		logged := captureDefaultLog(t, func() { warnStaticSitesUnavailable(t.Context(), profileConfigs[tc.name], exec) })
+		assert.Equal(t, tc.want, strings.Contains(logged, "is too old for static sites"), "%s %s", tc.name, tc.version)
 	}
 }
 
@@ -364,6 +489,7 @@ func TestRunChecksTheProfileFirst(t *testing.T) {
 		{"no accounts", nil, "load agent key", "static"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			stubDetectPlatform(t, platform.NewDebianProvider("debian", "13", platform.NewMockExecutor()), nil)
 			dir := t.TempDir()
 			certs, statePath := filepath.Join(dir, "certs"), filepath.Join(dir, "agent.state")
 			require.NoError(t, os.Mkdir(certs, 0o700))
@@ -417,4 +543,43 @@ func TestStaticProfileIsWired(t *testing.T) {
 			assert.Equal(t, want, status.Code(err) == codes.FailedPrecondition, "%v", err)
 		})
 	}
+}
+
+func TestHostCapabilitiesStatic(t *testing.T) {
+	probe := func() bool { return true }
+	for _, profile := range []string{"", "static"} {
+		cfg := &config.Config{Profile: profile}
+		got := hostCapabilities("nginx", "none", "debian", cfg.IsStatic(), probe, probe)
+		assert.Contains(t, got, "static_sites_v1")
+		assert.Equal(t, cfg.IsStatic(), slices.Contains(got, "node_profile_static_v1"))
+	}
+}
+
+func TestNodeProfileReaderRechecksFileAndStore(t *testing.T) {
+	t.Setenv("PHPANEL_PROFILE", "")
+	root := t.TempDir()
+	db := openAgentState(t, filepath.Join(root, "state.db"))
+	path := filepath.Join(root, "agent.yaml")
+	read := nodeProfileReader(path, db)
+	_, err := read()
+	require.Error(t, err, "an unreadable file blocks a downgrade")
+	for _, tt := range []struct {
+		body string
+		want bool
+	}{
+		{"profile: statc\n", true},
+		{"profile: [static]\n", true},
+		{"profile: \n", false},
+		{"profile: ' '\n", false},
+		{"dns_cluster: {enabled: true}\n", false},
+	} {
+		require.NoError(t, os.WriteFile(path, []byte(tt.body), 0600))
+		active, err := read()
+		require.NoError(t, err)
+		assert.Equal(t, tt.want, active, tt.body)
+	}
+	require.NoError(t, db.SetNodeProfile("static"))
+	active, err := read()
+	require.NoError(t, err)
+	assert.True(t, active)
 }

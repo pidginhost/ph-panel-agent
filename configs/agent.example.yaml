@@ -6,6 +6,10 @@
 # After registration, the bootstrap block is removed automatically.
 # All other fields have sensible defaults.
 
+# Set to "static" on a dedicated static hosting node before its first start.
+# Leave blank for the usual provisioner settings.
+profile: ""
+
 # ── Bootstrap (first boot only) ──────────────────────────────────────
 # Core connects to this agent and provisions mTLS certs.
 # Both fields are removed automatically after successful registration.

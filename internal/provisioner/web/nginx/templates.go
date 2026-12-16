@@ -64,10 +64,14 @@ type vhostData struct {
 	// see staticServer. StaticRulesFile is the site's rules include,
 	// StaticPrevious the version before the live one, and StaticDirTry the
 	// try_files entry for a folder: $uri/ where listing is on.
-	IsStaticSite    bool
-	StaticRulesFile string
-	StaticPrevious  string
-	StaticDirTry    string
+	IsStaticSite      bool
+	Placeholder       bool
+	CanonicalName     string
+	RedirectNames     string
+	SharedRequestZone bool
+	StaticRulesFile   string
+	StaticPrevious    string
+	StaticDirTry      string
 	// ACMERoot serves HTTP-01 challenges: the document root, or for a static
 	// site the agent-owned directory its challenges are written to.
 	ACMERoot     string
@@ -143,14 +147,54 @@ type directoryIndexRuleData struct {
 }
 
 const vhostTemplate = `# Managed by phpanel-agent — do not edit manually
+{{- if .RedirectNames }}
+server {
+{{- template "requestAccount" . }}
+    listen 80;
+{{- template "staticTLS" . }}
+    server_name {{ .RedirectNames }};
+{{ template "staticChallenge" . }}
+    location / {
+        return 301 {{ if .TLSReady }}https{{ else }}http{{ end }}://{{ .CanonicalName }}$request_uri;
+    }
+}
+{{- end }}
+{{- if .Placeholder }}
+server {
+{{- template "requestAccount" . }}
+    listen 80;
+{{- template "staticTLS" . }}
+    server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
+    access_log {{ .AccessLogPath }};
+    access_log {{ .BandwidthLogPath }} phpanel_usage;
+    error_log  {{ .ErrorLogPath }};
+    limit_req zone={{ .LimitReqZone }} burst=20 nodelay;
+    limit_conn addr 100;
+{{ template "staticChallenge" . }}
+    location / {
+        default_type text/html;
+        add_header Cache-Control no-store always;
+        return 404 '<!doctype html><meta charset="utf-8"><title>404</title><p lang="ro">Nu a fost publicat încă nimic aici.</p><p lang="en">Nothing has been published here yet.</p>';
+    }
+}
+{{- else }}
 {{- if .TLSReady }}
 server {
+{{- template "requestAccount" . }}
     listen 80;
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
+{{- if .CanonicalName }}
+{{ template "staticChallenge" . }}
+    location / {
+        return 301 https://{{ .CanonicalName }}$request_uri;
+    }
+{{- else }}
     return 301 https://$host$request_uri;
+{{- end }}
 }
 
 server {
+{{- template "requestAccount" . }}
 {{ tlsListen .LegacyHTTP2 "443" }}
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
     {{ .Certificates }}
@@ -158,6 +202,7 @@ server {
     ssl_ciphers HIGH:!aNULL:!MD5;
 {{- else }}
 server {
+{{- template "requestAccount" . }}
     listen 80;
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
 {{- end }}
@@ -374,7 +419,19 @@ server {
     }
 {{- end }}
 }
-{{define "requestHandlers"}}{{- if .IsPHP }}
+{{- end }}
+{{define "requestAccount"}}
+{{- if .SharedRequestZone }}
+    set $ph_account {{ .Username }};
+{{- end }}{{end}}{{define "staticTLS"}}
+{{- if .TLSReady }}
+{{ tlsListen .LegacyHTTP2 "443" }}
+    {{ .Certificates }}
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+{{- end }}{{end}}{{define "staticChallenge"}}    location ^~ /.well-known/acme-challenge/ {
+        root {{ .ACMERoot }};
+    }{{end}}{{define "requestHandlers"}}{{- if .IsPHP }}
 
 {{ .LocationIndent }}# Block access to dotfiles (.env, .htaccess, etc.)
 {{ .LocationIndent }}location ~ /\. {
@@ -608,7 +665,7 @@ func certificateDirectives(certDir, domain string) (string, error) {
 
 // RenderVHost generates an nginx server block for a tenant domain.
 func RenderVHost(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, socketDir, certDir string) (string, error) {
-	return renderVHostFull(tenant, domain, socketDir, certDir, DefaultModsecDir, domlogs.DefaultBaseDir, "", nil, nil, "")
+	return renderVHostFull(tenant, domain, VHostDirs{SocketDir: socketDir, CertDir: certDir, ModsecDir: DefaultModsecDir, DomlogsDir: domlogs.DefaultBaseDir}, nil, nil, "")
 }
 
 // VHostDirs names the agent-owned trees a tenant domain vhost refers to.
@@ -623,7 +680,8 @@ type VHostDirs struct {
 	DomlogsDir string
 	// StaticDir holds the rules file of each static site, <site>.conf,
 	// which its vhosts include. Empty means DefaultStaticDir.
-	StaticDir string
+	StaticDir         string
+	SharedRequestZone bool
 }
 
 // DefaultStaticDir is where the rules files of static sites live.
@@ -641,7 +699,7 @@ func RenderVHostWithDirs(tenant *provisioner.TenantInfo, domain provisioner.Doma
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
-	return renderVHostFull(tenant, domain, dirs.SocketDir, dirs.CertDir, dirs.ModsecDir, dirs.DomlogsDir, dirs.StaticDir,
+	return renderVHostFull(tenant, domain, dirs,
 		protectedDirectoryEntries(protected), errorPageEntries(errorPages), errorPageDir)
 }
 
@@ -670,7 +728,7 @@ func renderSubdomainVHost(tenant *provisioner.TenantInfo, sub provisioner.Subdom
 		return "", err
 	}
 	asDomain.WAFMode = wafMode
-	return renderVHostFull(tenant, asDomain, socketDir, certDir, modsecDir, domlogsDir, "", nil, nil, "")
+	return renderVHostFull(tenant, asDomain, VHostDirs{SocketDir: socketDir, CertDir: certDir, ModsecDir: modsecDir, DomlogsDir: domlogsDir}, nil, nil, "")
 }
 
 // vhostSocketPath resolves the backend socket a vhost passes requests
@@ -697,7 +755,7 @@ func vhostSocketPath(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 // auth_basic directives for panel-managed protected directories plus
 // error_page directives for panel-managed custom error pages.
 func RenderVHostWithAuth(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, socketDir, certDir string, protected []protectedDirectoryData, errorPages []errorPageData, errorPageDir string) (string, error) {
-	return renderVHostFull(tenant, domain, socketDir, certDir, DefaultModsecDir, domlogs.DefaultBaseDir, "", protected, errorPages, errorPageDir)
+	return renderVHostFull(tenant, domain, VHostDirs{SocketDir: socketDir, CertDir: certDir, ModsecDir: DefaultModsecDir, DomlogsDir: domlogs.DefaultBaseDir}, protected, errorPages, errorPageDir)
 }
 
 // ValidateVHostInputs shares the renderer's name and document root checks
@@ -758,6 +816,12 @@ func vhostDocumentRoot(tenant *provisioner.TenantInfo, domain provisioner.Domain
 // rules file and the previous version it names assume the document root is
 // the site's current link.
 func validateStaticDocumentRoot(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, docRoot string) error {
+	if domain.StaticSite.Placeholder && domain.StaticSite.ReleaseID != "" {
+		return fmt.Errorf("static site %s: a placeholder cannot have a release", domain.Name)
+	}
+	if name := domain.StaticSite.CanonicalName; name != "" && name != domain.Name && !slices.Contains(domain.Aliases, name) {
+		return fmt.Errorf("static site %s: canonical name %q is not a name of this domain", domain.Name, name)
+	}
 	site := domain.StaticSite.Site
 	// The site names a folder under sites/ and the rules file <site>.conf.
 	if strings.HasSuffix(site, ".") || validateWAFDomainName(site) != nil {
@@ -794,7 +858,7 @@ func ownsStaticSite(tenant *provisioner.TenantInfo, site string) bool {
 	return false
 }
 
-func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, socketDir, certDir, modsecDir, domlogsDir, staticDir string, protected []protectedDirectoryData, errorPages []errorPageData, errorPageDir string) (string, error) {
+func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, dirs VHostDirs, protected []protectedDirectoryData, errorPages []errorPageData, errorPageDir string) (string, error) {
 	docRoot, err := vhostDocumentRoot(tenant, domain)
 	if err != nil {
 		return "", fmt.Errorf("render vhost: %w", err)
@@ -851,7 +915,7 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	if err := checkLocationConflicts(redirects, protectedDirs, indexRules, len(errorPages) > 0); err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
-	socketPath, err := vhostSocketPath(tenant, domain, socketDir)
+	socketPath, err := vhostSocketPath(tenant, domain, dirs.SocketDir)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
@@ -861,9 +925,9 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	}
 	wafRulesFile := ""
 	if wafMode != provisioner.WAFModeOff {
-		wafRulesFile = wafRulesFilePath(modsecDir, domain.Name)
+		wafRulesFile = wafRulesFilePath(dirs.ModsecDir, domain.Name)
 	}
-	logDir, err := domlogs.TenantDir(domlogsDir, tenant.Username)
+	logDir, err := domlogs.TenantDir(dirs.DomlogsDir, tenant.Username)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
@@ -876,10 +940,10 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
 
-	tlsReady := domain.SSLEnabled && hasCertificate(certDir, domain.Name)
+	tlsReady := domain.SSLEnabled && hasCertificate(dirs.CertDir, domain.Name)
 	var certificates string
 	if tlsReady {
-		certificates, err = certificateDirectives(certDir, domain.Name)
+		certificates, err = certificateDirectives(dirs.CertDir, domain.Name)
 		if err != nil {
 			return "", fmt.Errorf("render certificates for %s: %w", domain.Name, err)
 		}
@@ -888,6 +952,7 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	acmeRoot := docRoot
 	var staticRules, staticPrevious, staticDirTry string
 	if staticSite {
+		staticDir := dirs.StaticDir
 		if staticDir == "" {
 			staticDir = DefaultStaticDir
 		}
@@ -938,6 +1003,20 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 		DirectoryIndexRules: indexRules,
 		WAFRulesFile:        wafRulesFile,
 		SymlinkCheckFrom:    filepath.Clean(tenant.HomeDir),
+	}
+
+	if dirs.SharedRequestZone {
+		data.SharedRequestZone = true
+		data.LimitReqZone = "phpanel_static"
+	}
+	if site := domain.StaticSite; site != nil {
+		data.Placeholder = site.Placeholder
+		if name := site.CanonicalName; name != "" {
+			data.ServerName, data.Aliases, data.CanonicalName = name, "", name
+			names := append([]string{domain.Name}, domain.Aliases...)
+			others := slices.DeleteFunc(names, func(n string) bool { return strings.EqualFold(name, n) })
+			data.RedirectNames = strings.Join(others, " ")
+		}
 	}
 
 	var buf bytes.Buffer

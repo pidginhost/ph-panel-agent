@@ -10,6 +10,7 @@ import (
 type Service struct {
 	agentv1.UnimplementedUpdateServiceServer
 	updater  *Updater
+	profiled func() (bool, error)
 	enrolled func() (bool, error)
 }
 
@@ -25,6 +26,13 @@ func (s *Service) WithEnrollment(read func() (bool, error)) *Service {
 	return s
 }
 
+// WithProfile sets the profile reader for both the request and signed binary.
+func (s *Service) WithProfile(read func() (bool, error)) *Service {
+	s.profiled = read
+	s.updater.profiled = read
+	return s
+}
+
 func (s *Service) TriggerUpdate(ctx context.Context, req *agentv1.UpdateRequest) (*agentv1.UpdateResponse, error) {
 	if req.Version == "" || req.DownloadUrl == "" || req.Sha256Checksum == "" || len(req.GpgSignature) == 0 {
 		return &agentv1.UpdateResponse{
@@ -33,7 +41,7 @@ func (s *Service) TriggerUpdate(ctx context.Context, req *agentv1.UpdateRequest)
 		}, nil
 	}
 
-	if err := CheckClusterFloor(req.Version, s.enrolled); err != nil {
+	if err := CheckNodeFloor(req.Version, s.enrolled, s.profiled); err != nil {
 		return &agentv1.UpdateResponse{Accepted: false, Message: err.Error()}, nil //nolint:nilerr // a refused update is a business result in the response
 	}
 

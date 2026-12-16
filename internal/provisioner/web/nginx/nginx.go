@@ -34,12 +34,13 @@ type Provisioner struct {
 	domlogsDir   string
 	// staticDir holds the rules file of each static site; staticACMEBase
 	// the challenge directory of each static domain (see solver).
-	staticDir      string
-	staticACMEBase string
-	static         staticState
-	activations    staticQueue
-	platform       platform.Platform // nil in tests = skip validate/reload
-	reloadPending  bool
+	sharedRequestZone bool
+	staticDir         string
+	staticACMEBase    string
+	static            staticState
+	activations       staticQueue
+	platform          platform.Platform // nil in tests = skip validate/reload
+	reloadPending     bool
 	// Tests that assign a directory to their unprivileged process's group
 	// substitute its ID floor, as in the system provisioner.
 	checkIDs func(uid, gid int) error
@@ -109,12 +110,13 @@ func (p *Provisioner) Name() string { return "web" }
 // vhostDirs returns the trees this provisioner renders tenant vhosts with.
 func (p *Provisioner) vhostDirs() VHostDirs {
 	return VHostDirs{
-		ConfigDir:  p.configDir,
-		SocketDir:  p.socketDir,
-		CertDir:    p.certDir,
-		ModsecDir:  p.modsecDir,
-		DomlogsDir: p.domlogsDir,
-		StaticDir:  p.staticDir,
+		ConfigDir:         p.configDir,
+		SocketDir:         p.socketDir,
+		CertDir:           p.certDir,
+		ModsecDir:         p.modsecDir,
+		DomlogsDir:        p.domlogsDir,
+		StaticDir:         p.staticDir,
+		SharedRequestZone: p.sharedRequestZone,
 	}
 }
 
@@ -235,12 +237,17 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 		}
 	}()
 	result := &provisioner.Result{}
-	sharedConfigChanged, err := EnsureSharedHTTPConfig(change, p.configDir)
+	sharedConfigChanged, err := EnsureSharedHTTPConfig(change, p.configDir, p.sharedRequestZone)
 	if err != nil {
 		return nil, fmt.Errorf("ensure shared nginx config: %w", err)
 	}
 	p.markReloadPending(sharedConfigChanged)
-	tenantZoneChanged, err := WriteTenantZoneConfig(change, p.configDir, tenant)
+	var tenantZoneChanged bool
+	if !p.sharedRequestZone {
+		tenantZoneChanged, err = WriteTenantZoneConfig(change, p.configDir, tenant)
+	} else {
+		tenantZoneChanged, err = RemoveTenantZoneConfig(change, p.configDir, tenant.Username)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("write tenant zone config: %w", err)
 	}
@@ -308,16 +315,12 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 		if err := p.collectIncludedStaticSite(domain.Name, formerSites); err != nil {
 			return nil, err
 		}
-		staticSite := ""
-		if domain.StaticSite != nil {
-			staticSite = domain.StaticSite.Site
-		}
 		confPath := filepath.Join(p.configDir, domain.Name+".conf")
 		vhostChanged, err := change.Write(confPath, []byte(vhost), 0644)
 		if err != nil {
 			return nil, fmt.Errorf("write vhost %s: %w", confPath, err)
 		}
-		p.noteStaticVHost(change, tenant.Username, domain.Name, staticSite, domain.StaticSite != nil, vhostChanged)
+		p.noteDomainVHost(change, tenant, domain, vhostChanged)
 		p.markReloadPending(vhostChanged)
 		if wafMode == provisioner.WAFModeOff {
 			wafRemoved, err := p.removeWAFRulesFile(change, domain.Name)
@@ -431,6 +434,7 @@ func (p *Provisioner) removeDroppedVHosts(change *ConfigChange, tenant *provisio
 				return nil, fmt.Errorf("remove stale %s vhost %s: %w", removed.kind, confPath, err)
 			}
 			p.noteStaticVHost(change, tenant.Username, name, "", false, vhostRemoved)
+			p.noteAccountVHost(change, name, accountVHost{}, vhostRemoved)
 			p.markReloadPending(vhostRemoved)
 			wafRemoved, err := p.removeWAFRulesFile(change, name)
 			if err != nil {
@@ -698,6 +702,7 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 			return nil, fmt.Errorf("remove vhost %s: %w", confPath, err)
 		}
 		p.noteStaticVHost(change, tenant.Username, domain.Name, "", false, vhostRemoved)
+		p.noteAccountVHost(change, domain.Name, accountVHost{}, vhostRemoved)
 		p.markReloadPending(vhostRemoved)
 		wafRemoved, err := p.removeWAFRulesFile(change, domain.Name)
 		if err != nil {
@@ -877,6 +882,21 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 			return nil, fmt.Errorf("write suspended page %s: %w", indexPath, err)
 		}
 
+		// Keep every static alias on its owner's suspension page. Silently
+		// dropping a name would send its requests to the default vhost.
+		serverNames := domain.Name
+		if domain.StaticSite != nil {
+			for _, alias := range domain.Aliases {
+				if err := validateHostname(alias); err != nil {
+					return nil, fmt.Errorf("suspended alias %q: %w", alias, err)
+				}
+				serverNames += " " + alias
+			}
+		}
+		serverIdentity := "server_name " + serverNames + ";"
+		if p.sharedRequestZone {
+			serverIdentity += "\n    set $ph_account " + tenant.Username + ";"
+		}
 		var suspended string
 		certChanged := false
 		if domain.SSLEnabled && hasCertificate(p.certDir, domain.Name) {
@@ -892,7 +912,7 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 			suspended = fmt.Sprintf(`# Suspended by phpanel-agent
 server {
     listen 80;
-    server_name %[1]s;
+    %[1]s
     root %[2]s;
     disable_symlinks if_not_owner from=%[3]s;
     error_page 503 /index.html;
@@ -901,7 +921,7 @@ server {
 }
 server {
 %[5]s
-    server_name %[1]s;
+    %[1]s
     %[4]s
     root %[2]s;
     disable_symlinks if_not_owner from=%[3]s;
@@ -909,20 +929,20 @@ server {
     location = /index.html { internal; }
     location / { return 503; }
 }
-`, domain.Name, docRoot, symlinkCheckFrom, certificates,
+`, serverIdentity, docRoot, symlinkCheckFrom, certificates,
 				TLSListen(legacyHTTP2.Load(), "443"))
 		} else {
 			suspended = fmt.Sprintf(`# Suspended by phpanel-agent
 server {
     listen 80;
-    server_name %[1]s;
+    %[1]s
     root %[2]s;
     disable_symlinks if_not_owner from=%[3]s;
     error_page 503 /index.html;
     location = /index.html { internal; }
     location / { return 503; }
 }
-`, domain.Name, docRoot, symlinkCheckFrom)
+`, serverIdentity, docRoot, symlinkCheckFrom)
 		}
 		if err := p.collectIncludedStaticSite(domain.Name, staticSites); err != nil {
 			return nil, err
@@ -933,6 +953,7 @@ server {
 			return nil, fmt.Errorf("write suspended vhost %s: %w", confPath, err)
 		}
 		p.noteStaticVHost(change, tenant.Username, domain.Name, "", false, suspendChanged)
+		p.noteAccountVHost(change, domain.Name, accountVHost{id: tenant.ID, suspended: true}, suspendChanged)
 		p.markReloadPending(suspendChanged)
 		if pageChanged || suspendChanged || certChanged {
 			result.Changed++

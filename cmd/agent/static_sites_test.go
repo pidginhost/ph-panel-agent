@@ -88,7 +88,7 @@ func TestStartStaticSites(t *testing.T) {
 	queue := provisioner.NewIssueQueue(4)
 	workers := startAgentWorkers(context.Background(), nil, "", 0)
 	defer workers.Stop()
-	svc := startStaticSites(workers, cfg, store, web, homeWorker{}, queue)
+	svc := startStaticSites(workers, cfg, store, web, homeWorker{}, queue, nil)
 	require.NotNil(t, svc)
 
 	require.Eventually(t, func() bool {

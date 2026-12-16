@@ -36,3 +36,23 @@ func TestSelect_DetectFailureFallsBackToVFS(t *testing.T) {
 	require.NotNil(t, b)
 	assert.Equal(t, "vfsquota", b.Name())
 }
+
+func TestDiskLimitMB(t *testing.T) {
+	exec := platform.NewMockExecutor()
+	exec.Register("repquota", platform.CmdResult{Stdout: "FileHardLimit,BlockSoftLimit,User,BlockHardLimit,FileSoftLimit\n0,0,alice,10240,0\n"}, nil)
+	v := NewVFSQuota(exec, "/home")
+	mb, err := v.DiskLimitMB(t.Context(), "alice")
+	require.NoError(t, err)
+	assert.EqualValues(t, 10, mb)
+	_, err = v.DiskLimitMB(t.Context(), "unknown")
+	require.Error(t, err)
+	z := NewZFSQuota(exec, "tank/home")
+	exec.Register("zfs", platform.CmdResult{Stdout: "10485760\n"}, nil)
+	mb, err = z.DiskLimitMB(t.Context(), "alice")
+	require.NoError(t, err)
+	assert.EqualValues(t, 10, mb)
+	exec.Register("zfs", platform.CmdResult{Stdout: "none\n"}, nil)
+	mb, err = z.DiskLimitMB(t.Context(), "alice")
+	require.NoError(t, err)
+	assert.Zero(t, mb)
+}

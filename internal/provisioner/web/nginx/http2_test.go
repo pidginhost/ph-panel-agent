@@ -165,6 +165,7 @@ func TestServesStaticSites(t *testing.T) {
 			exec.Register("nginx", tt.res, tt.err)
 			DetectHTTP2Syntax(context.Background(), exec, "debian-12")
 			assert.Equal(t, tt.want, ServesStaticSites())
+			assert.Equal(t, tt.want, CheckStaticSites(context.Background(), exec) == nil)
 		})
 	}
 }

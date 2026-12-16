@@ -97,12 +97,13 @@ scripts:
   tags:
     - kubernetes
   before_script:
-    - apk add --no-cache bash coreutils diffutils
+    - apk add --no-cache bash coreutils diffutils python3
   script:
     - bash scripts/test-package-hooks.sh
     - bash scripts/test-update-rollback-smoke.sh
     - bash scripts/test-mail-smoke.sh
     - bash scripts/test-release-notes.sh
+    - bash scripts/test-load-static-node.sh
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *script_changes

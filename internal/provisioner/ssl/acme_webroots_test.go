@@ -29,14 +29,15 @@ func TestWebrootsServeStaticDomainsFromAgentDirectory(t *testing.T) {
 	home := filepath.Join(t.TempDir(), "alice")
 
 	roots, err := webroots(home, []provisioner.DomainInfo{
-		{Name: "static.example", DocumentRoot: "sites/static.example/current", StaticSite: &provisioner.StaticSiteInfo{Site: "static.example"}},
+		{Name: "static.example", Aliases: []string{"www.static.example"}, DocumentRoot: "sites/static.example/current", StaticSite: &provisioner.StaticSiteInfo{Site: "static.example"}},
 		{Name: "parked.example", DocumentRoot: "sites/static.example/current", StaticSite: &provisioner.StaticSiteInfo{Site: "static.example"}},
 		{Name: "php.example", DocumentRoot: "sites/php"},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, map[string]solver.Webroot{
-		"static.example": {Base: filepath.Join(base, "static.example"), Dir: filepath.Join(base, "static.example")},
-		"parked.example": {Base: filepath.Join(base, "parked.example"), Dir: filepath.Join(base, "parked.example")},
-		"php.example":    {Base: home, Dir: filepath.Join(home, "sites", "php")},
+		"www.static.example": {Base: filepath.Join(base, "static.example"), Dir: filepath.Join(base, "static.example")},
+		"static.example":     {Base: filepath.Join(base, "static.example"), Dir: filepath.Join(base, "static.example")},
+		"parked.example":     {Base: filepath.Join(base, "parked.example"), Dir: filepath.Join(base, "parked.example")},
+		"php.example":        {Base: home, Dir: filepath.Join(home, "sites", "php")},
 	}, roots)
 }

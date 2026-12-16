@@ -548,17 +548,19 @@ func TestOrchestratorMapsStaticSite(t *testing.T) {
 					SpaMode: "on", ReleaseId: "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11", Site: "static.com",
 				}},
 				{Name: "php.com"},
+				{Name: "new.com", StaticSite: &agentv1.StaticSite{Site: "new.com", Placeholder: true, CanonicalName: "new.com"}},
 			},
 		}},
 	})
 	require.NoError(t, err)
 	require.Len(t, webProv.tenants, 1)
-	require.Len(t, webProv.tenants[0].Domains, 2)
+	require.Len(t, webProv.tenants[0].Domains, 3)
 
 	assert.Equal(t, &provisioner.StaticSiteInfo{
 		SPAMode: "on", ReleaseID: "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11", Site: "static.com",
 	}, webProv.tenants[0].Domains[0].StaticSite)
 	assert.Nil(t, webProv.tenants[0].Domains[1].StaticSite)
+	assert.Equal(t, &provisioner.StaticSiteInfo{Site: "new.com", Placeholder: true, CanonicalName: "new.com"}, webProv.tenants[0].Domains[2].StaticSite)
 }
 
 func TestToTenantInfoMapsSOAMName(t *testing.T) {

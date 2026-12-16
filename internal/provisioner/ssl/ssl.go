@@ -50,6 +50,7 @@ type Provisioner struct {
 // nginx -t must find and when nginx serves a site.
 type StaticSites interface {
 	StaticDir() string
+	SharedRequestZone() bool
 	// TLSVHostWritten runs in change once the domain's TLS vhost is
 	// written, under the nginx config lock.
 	TLSVHostWritten(change *nginx.ConfigChange, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, changed bool)
@@ -153,6 +154,7 @@ func (p *Provisioner) vhostDirs() nginx.VHostDirs {
 	}
 	if p.static != nil {
 		dirs.StaticDir = p.static.StaticDir()
+		dirs.SharedRequestZone = p.static.SharedRequestZone()
 	}
 	return dirs
 }
@@ -191,7 +193,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 				return nil, err
 			}
 			if len(domain.CustomCert) > 0 {
-				if err := verifyCustomCertificate(domain.Name, domain.CustomCert, domain.CustomKey); err != nil {
+				if err := verifyCustomCertificate(certificateNames(domain), domain.CustomCert, domain.CustomKey); err != nil {
 					return nil, fmt.Errorf("custom certificate for %s: %w", domain.Name, err)
 				}
 			}

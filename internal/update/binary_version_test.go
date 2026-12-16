@@ -48,7 +48,7 @@ func TestBinaryVersionMatchesLinkedVersion(t *testing.T) {
 			out, err := exec.Command("go", "build", "-race", "-ldflags", flags, "-o", binary, source).CombinedOutput()
 			require.NoError(t, err, "%s", out)
 			assert.Equal(t, "1.1.0", BinaryVersion(binary))
-			require.ErrorIs(t, checkBinaryFloor(binary, enrolled(true, nil)), ErrClusterDowngrade)
+			require.ErrorIs(t, checkBinaryFloor(binary, enrolled(true, nil), nil), ErrClusterDowngrade)
 		})
 	}
 }
@@ -75,7 +75,7 @@ func TestCheckDownloadedBinaryFloor(t *testing.T) {
 		{"no enrollment reader", self, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkBinaryFloor(tc.path, tc.enrolled)
+			err := checkBinaryFloor(tc.path, tc.enrolled, nil)
 			if tc.refused {
 				require.ErrorIs(t, err, ErrClusterDowngrade)
 			} else {

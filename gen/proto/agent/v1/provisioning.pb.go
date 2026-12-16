@@ -3727,13 +3727,12 @@ type ResourceRef struct {
 	// "unrecognised" rather than discarded.
 	ResourceType string `protobuf:"bytes,2,opt,name=resource_type,json=resourceType,proto3" json:"resource_type,omitempty"`
 	// Stable identifier within the type's namespace:
-	//
-	//	tenant          → tenant id (equal to tenant_id)
-	//	domain          → domain name (FQDN)
-	//	database        → database name
-	//	email           → email address
-	//	subdomain       → fully-qualified subdomain name (FQDN)
-	//	email_forwarder → source address
+	//   tenant          → tenant id (equal to tenant_id)
+	//   domain          → domain name (FQDN)
+	//   database        → database name
+	//   email           → email address
+	//   subdomain       → fully-qualified subdomain name (FQDN)
+	//   email_forwarder → source address
 	ResourceId    string `protobuf:"bytes,3,opt,name=resource_id,json=resourceId,proto3" json:"resource_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5234,7 +5233,11 @@ type StaticSite struct {
 	ReleaseId string `protobuf:"bytes,2,opt,name=release_id,json=releaseId,proto3" json:"release_id,omitempty"`
 	// site is the folder under sites/: the domain itself, or the target of a
 	// parked domain.
-	Site          string `protobuf:"bytes,3,opt,name=site,proto3" json:"site,omitempty"`
+	Site string `protobuf:"bytes,3,opt,name=site,proto3" json:"site,omitempty"`
+	// Until the first successful deploy only the agent's 404 page is shown.
+	Placeholder bool `protobuf:"varint,4,opt,name=placeholder,proto3" json:"placeholder,omitempty"`
+	// An empty value serves every name. Otherwise redirect to this name.
+	CanonicalName string `protobuf:"bytes,5,opt,name=canonical_name,json=canonicalName,proto3" json:"canonical_name,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -5286,6 +5289,20 @@ func (x *StaticSite) GetReleaseId() string {
 func (x *StaticSite) GetSite() string {
 	if x != nil {
 		return x.Site
+	}
+	return ""
+}
+
+func (x *StaticSite) GetPlaceholder() bool {
+	if x != nil {
+		return x.Placeholder
+	}
+	return false
+}
+
+func (x *StaticSite) GetCanonicalName() string {
+	if x != nil {
+		return x.CanonicalName
 	}
 	return ""
 }
@@ -5692,13 +5709,15 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12\x18\n" +
 	"\awritten\x18\x03 \x03(\tR\awritten\x12\x18\n" +
-	"\aremoved\x18\x04 \x03(\tR\aremoved\"Z\n" +
+	"\aremoved\x18\x04 \x03(\tR\aremoved\"\xa3\x01\n" +
 	"\n" +
 	"StaticSite\x12\x19\n" +
 	"\bspa_mode\x18\x01 \x01(\tR\aspaMode\x12\x1d\n" +
 	"\n" +
 	"release_id\x18\x02 \x01(\tR\treleaseId\x12\x12\n" +
-	"\x04site\x18\x03 \x01(\tR\x04site*\xa4\x01\n" +
+	"\x04site\x18\x03 \x01(\tR\x04site\x12 \n" +
+	"\vplaceholder\x18\x04 \x01(\bR\vplaceholder\x12%\n" +
+	"\x0ecanonical_name\x18\x05 \x01(\tR\rcanonicalName*\xa4\x01\n" +
 	"\x12MailSpamFilterMode\x12%\n" +
 	"!MAIL_SPAM_FILTER_MODE_UNSPECIFIED\x10\x00\x12\"\n" +
 	"\x1eMAIL_SPAM_FILTER_MODE_STANDARD\x10\x01\x12 \n" +

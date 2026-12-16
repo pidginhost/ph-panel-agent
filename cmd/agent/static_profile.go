@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 
 	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/host"
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
@@ -61,6 +65,29 @@ func servesRuntimes(cfg *config.Config, defs map[string]*phpruntime.Definition) 
 	return defs != nil && !cfg.IsStatic()
 }
 
+// checkStaticHost refuses to start a static node on a distribution that cannot
+// serve its sites. Without this it would register, install nginx and then
+// serve nothing. A start without a platform is allowed off Linux, for
+// development.
+func checkStaticHost(cfg *config.Config, plat platform.Platform, goos string) error {
+	if !cfg.IsStatic() || (plat == nil && goos != "linux") {
+		return nil
+	}
+	return host.CheckStaticPlatform(plat)
+}
+
+// warnStaticSitesUnavailable says why the node does not offer static sites to
+// the panel when its nginx is the reason. The node still starts: an upgrade
+// of nginx and a restart of the agent are enough to repair it.
+func warnStaticSitesUnavailable(ctx context.Context, cfg *config.Config, exec platform.Executor) {
+	if !cfg.IsStatic() {
+		return
+	}
+	if err := nginx.CheckStaticSites(ctx, exec); err != nil {
+		slog.Error("this static node cannot serve static sites", "error", err)
+	}
+}
+
 // adoptNodeProfile records the profile this start runs with. It refuses a
 // change between static and any other kind of node while accounts are stored:
 // the new profile would install or leave out services under accounts built
@@ -101,4 +128,16 @@ func adoptNodeProfile(store *state.Store, cfg *config.Config) error {
 		return fmt.Errorf("save the node profile: %w", err)
 	}
 	return nil
+}
+
+// Re-read the file on every attempt. It may have changed since startup,
+// and a missing profile in the file must not erase the stored one.
+func nodeProfileReader(path string, store *state.Store) func() (bool, error) {
+	return func() (bool, error) {
+		if requested, err := config.ProfileRequested(path); requested || err != nil {
+			return requested, err
+		}
+		profile, err := store.NodeProfile()
+		return profile != "", err
+	}
 }

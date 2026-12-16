@@ -41,6 +41,19 @@ var staticSitesSafe atomic.Bool
 // serve static sites; false while its release is not known.
 func ServesStaticSites() bool { return staticSitesSafe.Load() }
 
+// CheckStaticSites says why the installed nginx cannot serve static sites, or
+// returns nil when it can. Unlike ServesStaticSites it reads the release now.
+func CheckStaticSites(ctx context.Context, exec platform.Executor) error {
+	version, err := installedNginxVersion(ctx, exec)
+	if err != nil {
+		return err
+	}
+	if slices.Compare(version[:], controlBytesRefusedSince[:]) < 0 {
+		return fmt.Errorf("nginx %s is too old for static sites; %s or newer is needed", version, controlBytesRefusedSince)
+	}
+	return nil
+}
+
 // LegacyHTTP2 reports whether TLS server blocks on this host enable HTTP/2
 // with the `listen ... http2` parameter instead of `http2 on;`.
 func LegacyHTTP2() bool { return legacyHTTP2.Load() }

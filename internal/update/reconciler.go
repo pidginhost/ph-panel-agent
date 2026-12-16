@@ -68,6 +68,7 @@ type Reconciler struct {
 	runningVersion string
 	pkgName        string
 	sourceReady    func() bool
+	profiled       func() (bool, error)
 	enrolled       func() (bool, error)
 	now            func() time.Time
 
@@ -109,6 +110,12 @@ func NewReconciler(pin pinReader, plat platform.Platform, emitter Emitter, runni
 		now:            time.Now,
 		Interval:       time.Hour,
 	}, nil
+}
+
+// WithProfile refuses pins older than the node profile support.
+func (r *Reconciler) WithProfile(read func() (bool, error)) *Reconciler {
+	r.profiled = read
+	return r
 }
 
 // WithEnrollment sets the DNS cluster enrollment reader that refuses a pin
@@ -159,9 +166,8 @@ func (r *Reconciler) Reconcile(ctx context.Context) error {
 		// Already converged.
 		return nil
 	}
-	if err := CheckClusterFloor(pinned, r.enrolled); err != nil {
-		// An older agent cannot read the DNS cluster state: the panel
-		// withdraws the node first, or the operator pins 1.2.0 or later.
+	if err := CheckNodeFloor(pinned, r.enrolled, r.profiled); err != nil {
+		// Older agents can ignore the node profile or DNS cluster state.
 		r.emit(control.Event{
 			Type:     "agent_update_failed",
 			Severity: "error",

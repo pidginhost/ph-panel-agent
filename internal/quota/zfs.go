@@ -429,3 +429,23 @@ func isDatasetAbsent(stderr string) bool {
 func validDatasetComponent(name string) bool {
 	return platform.ValidateAccountName(name) == nil
 }
+
+// DiskLimitMB reads the applied live-data cap in MiB.
+func (z *ZFSQuota) DiskLimitMB(ctx context.Context, username string) (uint64, error) {
+	ds, err := z.dataset(username)
+	if err != nil {
+		return 0, err
+	}
+	value, ok := z.currentRefquota(ctx, ds)
+	if !ok {
+		return 0, fmt.Errorf("read applied ZFS disk limit for %s", username)
+	}
+	if value == "none" {
+		return 0, nil
+	}
+	bytes, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("parse ZFS disk limit: %w", err)
+	}
+	return bytes / (1 << 20), nil
+}

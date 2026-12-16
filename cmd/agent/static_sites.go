@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 
 	"github.com/pidginhost/ph-panel-agent/internal/config"
@@ -14,9 +15,10 @@ import (
 // startStaticSites builds SiteService on the web provisioner and starts its
 // background work. Call it before the first provisioning pass: from then on
 // passes read live versions through the service.
-func startStaticSites(workers *agentWorkers, cfg *config.Config, store *state.Store, web *nginx.Provisioner, worker sites.Worker, queue *provisioner.IssueQueue) *sites.Service {
+func startStaticSites(workers *agentWorkers, cfg *config.Config, store *state.Store, web *nginx.Provisioner, worker sites.Worker, queue *provisioner.IssueQueue, diskLimitMB func(context.Context, string) (uint64, error)) *sites.Service {
 	svc := sites.NewService(sites.Deps{
 		Store:       store,
+		DiskLimitMB: diskLimitMB,
 		Tenants:     files.NewTenantResolver(store, cfg.Tenants.HomeBase),
 		Worker:      worker,
 		Web:         web,

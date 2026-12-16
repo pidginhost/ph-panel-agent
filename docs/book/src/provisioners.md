@@ -192,6 +192,27 @@ control characters through in a requested address, which a redirect could send
 back. RHEL is not supported: the SELinux relabel refuses a document root behind a
 link. Subdomains cannot be static sites yet.
 
+`SiteService.GetAccountState` reports the user or home still present, the
+applied disk limit in MiB, and the domains loaded by nginx. When only some
+vhosts are suspended, both `serving` and `suspended` are false. Without sites,
+the account status supplies those flags. A partially removed account stays
+in the agent state until a retry of the deletion completes. The reconciler
+skips it so it cannot recreate resources in the meantime.
+
+On a dedicated static node, nginx uses one 64 MB request zone. Each account
+has its own budget of 30 requests per second per client address, shared among
+the account's sites. Other hosting nodes keep one zone per account.
+
+Before the first deployment, `placeholder: true` serves an uncached bilingual
+404 page. The agent ignores the account's files and site rules until the
+panel clears the flag. A placeholder cannot have a release ID.
+
+The optional `canonical_name` must be the domain or one of its aliases.
+Other names redirect to that address with HTTP 301, keeping the path and
+query. The redirect targets HTTPS once a certificate is present. Every name
+serves the HTTP-01 challenge directly. A static site's ACME certificate
+includes its aliases. A custom certificate must cover them too.
+
 - **Serving**: a page is found by its exact name, by its name plus `.html`, or as
   a folder with an `index.html`. Names starting with a dot, other than
   `.well-known`, and PHP files answer `404`. A missing script, style, image or

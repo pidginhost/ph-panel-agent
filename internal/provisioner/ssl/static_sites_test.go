@@ -500,3 +500,15 @@ func readFile(t *testing.T, path string) string {
 	require.NoError(t, err)
 	return string(data)
 }
+
+func TestStaticTLSUsesSharedRequestZone(t *testing.T) {
+	forEachTLSPath(t, func(t *testing.T, viaACME bool) {
+		s := newStaticTLS(t, viaACME)
+		s.web.WithSharedRequestZone(true)
+		s.pass(t)
+		conf, err := os.ReadFile(s.confPath)
+		require.NoError(t, err)
+		assert.Contains(t, string(conf), "limit_req zone=phpanel_static burst=20 nodelay;")
+		assert.Equal(t, 2, strings.Count(string(conf), "set $ph_account alice;"))
+	})
+}

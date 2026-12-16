@@ -5,11 +5,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/pidginhost/ph-panel-agent/internal/acme/solver"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
@@ -84,7 +87,7 @@ http {
 		return platform.CmdResult{Stderr: out.String()}, err
 	}
 
-	// The master starts with no server and loads each pass's vhosts on reload.
+	// The master starts with any existing vhosts and picks up changes on reload.
 	output, err := os.Create(filepath.Join(n.root, "nginx-output.log"))
 	require.NoError(t, err)
 	master := exec.CommandContext(context.Background(), nginxBin, "-g", "daemon off;", "-e", "stderr", "-p", prefix+"/", "-c", conf) // #nosec G204 -- test-only binary from the operator's environment
@@ -218,4 +221,116 @@ func TestStaticRulesLifecycleWithLiveNginx(t *testing.T) {
 		status, _ := serves()
 		return status != http.StatusMovedPermanently
 	}, 10*time.Second, 50*time.Millisecond, "the running nginx no longer serves the site")
+}
+
+func TestStaticCanonicalWithLiveNginx(t *testing.T) {
+	n := newLiveStaticNode(t)
+	nginx.SetLegacyHTTP2(t, true)
+	run := n.startLiveNginx()
+	d := staticSite("x.ro", "x.ro", "", "auto")
+	d.StaticSite.Placeholder = true
+	d.StaticSite.CanonicalName = "www.x.ro"
+	d.Aliases = []string{"www.x.ro", "x.com"}
+	d.SSLEnabled = true
+	n.provision(n.tenant(d))
+	client := &http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{DisableKeepAlives: true}}
+	request := func(host, path string, status int, location, content string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1"+path, nil)
+			if err != nil {
+				return false
+			}
+			req.Host = host
+			resp, err := client.Do(req)
+			if err != nil {
+				return false
+			}
+			defer resp.Body.Close()
+			data, err := io.ReadAll(resp.Body)
+			return err == nil && resp.StatusCode == status && resp.Header.Get("Location") == location && strings.Contains(string(data), content) && (status != 404 || resp.Header.Get("Cache-Control") == "no-store")
+		}, 5*time.Second, 30*time.Millisecond, "%s%s should answer %d %s", host, path, status, location)
+	}
+	request("www.x.ro", "/a.js", 404, "", "Nothing has been published")
+	request("x.ro", "/a?b=1", 301, "http://www.x.ro/a?b=1", "")
+	cert, key := selfSignedPEM(t, "x.ro")
+	_, err := provisioner.InstallCertPair(filepath.Join(n.root, "certs", "x.ro"), cert, key)
+	require.NoError(t, err)
+	d.StaticSite.Placeholder = false
+	d.StaticSite.ReleaseID = releaseOne
+	n.releases.set("x.ro", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, redirectConfig)}, nil)
+	n.provision(n.tenant(d))
+	request("x.ro", "/a?b=1", 301, "https://www.x.ro/a?b=1", "")
+	request("x.com", "/old", 301, "https://www.x.ro/old", "")
+	// Keep the challenge entirely in this test's temporary tree.
+	dir := filepath.Join(n.acmeDir, "x.ro", ".well-known", "acme-challenge")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "check"), []byte("token"), 0o644))
+	conf := strings.ReplaceAll(n.vhost("x.ro"), solver.StaticWebrootBase, n.acmeDir)
+	require.NoError(t, os.WriteFile(n.vhostPath("x.ro"), []byte(conf), 0o644))
+	res, err := run("-s", "reload")
+	require.NoError(t, err)
+	require.Zero(t, res.ExitCode, res.Stderr)
+	for _, name := range []string{"x.ro", "x.com", "www.x.ro"} {
+		request(name, "/.well-known/acme-challenge/check", 200, "", "token")
+	}
+}
+
+func TestStaticRequestZoneWithLiveNginx(t *testing.T) {
+	n := newLiveStaticNode(t)
+	n.p.WithSharedRequestZone(true)
+	for _, user := range []string{"alice", "bob"} {
+		name := user + ".example"
+		tenant := n.tenant(staticSite(name, name, releaseOne, "auto"))
+		tenant.Username, tenant.ID = user, user
+		tenant.HomeDir = filepath.Join(n.root, "home", user)
+		dir := filepath.Join(tenant.HomeDir, "sites", name, "current")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "page.txt"), []byte(user), 0o644))
+		n.releases.set(name, &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, "")}, nil)
+		n.provision(tenant)
+	}
+	// Start with both vhosts. During a graceful reload an old worker
+	// serving only Alice would also take requests for Bob's hostname.
+	n.startLiveNginx()
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	get := func(user string) int {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/page.txt", nil)
+		if err != nil {
+			return 0
+		}
+		req.Host = user + ".example"
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode == 200 {
+			body, err := io.ReadAll(resp.Body)
+			if err != nil || string(body) != user {
+				return 0
+			}
+		}
+		return resp.StatusCode
+	}
+	require.Eventually(t, func() bool { return get("bob") == 200 }, 5*time.Second, 30*time.Millisecond)
+	status := make(chan int, 60)
+	for range 60 {
+		go func() { status <- get("alice") }()
+	}
+	limited := 0
+	for range 60 {
+		switch code := <-status; code {
+		case 503:
+			if limited == 0 {
+				assert.Equal(t, 200, get("bob"), "the same address still has its budget on the other account")
+			}
+			limited++
+		case 200:
+		default:
+			t.Errorf("unexpected response %d", code)
+		}
+	}
+	assert.Positive(t, limited)
+	assert.Less(t, limited, 60)
 }

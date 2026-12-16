@@ -96,20 +96,31 @@ func ValidateBootstrap(ctx context.Context, opts BootstrapValidationOptions) Boo
 		return report
 	}
 
+	static := cfg.IsStatic()
 	validateSupportedDistro(opts.Platform, add)
 	validatePhpanelPackageSource(opts, add)
-	validatePHPPackageSource(opts, add)
+	if static {
+		validateStaticNode(ctx, opts.Platform, exec, cfg, add)
+	} else {
+		validatePHPPackageSource(opts, add)
+	}
 	validateRequiredPackages(ctx, opts, exec, cfg, add)
-	validateCronHost(ctx, opts.Platform, exec, cfg, add)
+	if !static {
+		validateCronHost(ctx, opts.Platform, exec, cfg, add)
+	}
 	validateWAFHost(ctx, opts, exec, cfg, add)
-	validateRedisHost(ctx, opts.Platform, exec, cfg, add)
+	if !static || redisRequired(cfg) {
+		validateRedisHost(ctx, opts.Platform, exec, cfg, add)
+	}
 	validateQuota(ctx, exec, cfg, add)
 	validateNftables(ctx, exec, cfg, add)
 	validateLinkProtection(opts, cfg, add)
-	validateMailHost(ctx, opts, exec, cfg, add)
-	validateNsjail(ctx, opts, exec, cfg, add)
-	validatePHPRuntimes(ctx, exec, opts.Platform, opts.RuntimeDefs, add)
-	validateDistroPHPFPM(ctx, exec, cfg, add)
+	if !static {
+		validateMailHost(ctx, opts, exec, cfg, add)
+		validateNsjail(ctx, opts, exec, cfg, add)
+		validatePHPRuntimes(ctx, exec, opts.Platform, opts.RuntimeDefs, add)
+		validateDistroPHPFPM(ctx, exec, cfg, add)
+	}
 	validateAgentPackageAvailability(ctx, exec, opts.Platform, add)
 
 	return report

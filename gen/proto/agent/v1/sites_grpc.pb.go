@@ -27,6 +27,7 @@ const (
 	SiteService_Activate_FullMethodName        = "/agent.v1.SiteService/Activate"
 	SiteService_DeleteRelease_FullMethodName   = "/agent.v1.SiteService/DeleteRelease"
 	SiteService_RemoveSite_FullMethodName      = "/agent.v1.SiteService/RemoveSite"
+	SiteService_GetAccountState_FullMethodName = "/agent.v1.SiteService/GetAccountState"
 )
 
 // SiteServiceClient is the client API for SiteService service.
@@ -55,6 +56,8 @@ type SiteServiceClient interface {
 	DeleteRelease(ctx context.Context, in *DeleteSiteReleaseRequest, opts ...grpc.CallOption) (*DeleteSiteReleaseResponse, error)
 	// RemoveSite removes every release of the site.
 	RemoveSite(ctx context.Context, in *RemoveSiteRequest, opts ...grpc.CallOption) (*RemoveSiteResponse, error)
+	// GetAccountState checks the host and the vhosts loaded by nginx.
+	GetAccountState(ctx context.Context, in *GetAccountStateRequest, opts ...grpc.CallOption) (*GetAccountStateResponse, error)
 }
 
 type siteServiceClient struct {
@@ -148,6 +151,16 @@ func (c *siteServiceClient) RemoveSite(ctx context.Context, in *RemoveSiteReques
 	return out, nil
 }
 
+func (c *siteServiceClient) GetAccountState(ctx context.Context, in *GetAccountStateRequest, opts ...grpc.CallOption) (*GetAccountStateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetAccountStateResponse)
+	err := c.cc.Invoke(ctx, SiteService_GetAccountState_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SiteServiceServer is the server API for SiteService service.
 // All implementations must embed UnimplementedSiteServiceServer
 // for forward compatibility.
@@ -174,6 +187,8 @@ type SiteServiceServer interface {
 	DeleteRelease(context.Context, *DeleteSiteReleaseRequest) (*DeleteSiteReleaseResponse, error)
 	// RemoveSite removes every release of the site.
 	RemoveSite(context.Context, *RemoveSiteRequest) (*RemoveSiteResponse, error)
+	// GetAccountState checks the host and the vhosts loaded by nginx.
+	GetAccountState(context.Context, *GetAccountStateRequest) (*GetAccountStateResponse, error)
 	mustEmbedUnimplementedSiteServiceServer()
 }
 
@@ -207,6 +222,9 @@ func (UnimplementedSiteServiceServer) DeleteRelease(context.Context, *DeleteSite
 }
 func (UnimplementedSiteServiceServer) RemoveSite(context.Context, *RemoveSiteRequest) (*RemoveSiteResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RemoveSite not implemented")
+}
+func (UnimplementedSiteServiceServer) GetAccountState(context.Context, *GetAccountStateRequest) (*GetAccountStateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetAccountState not implemented")
 }
 func (UnimplementedSiteServiceServer) mustEmbedUnimplementedSiteServiceServer() {}
 func (UnimplementedSiteServiceServer) testEmbeddedByValue()                     {}
@@ -362,6 +380,24 @@ func _SiteService_RemoveSite_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SiteService_GetAccountState_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetAccountStateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SiteServiceServer).GetAccountState(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SiteService_GetAccountState_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SiteServiceServer).GetAccountState(ctx, req.(*GetAccountStateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SiteService_ServiceDesc is the grpc.ServiceDesc for SiteService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -396,6 +432,10 @@ var SiteService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RemoveSite",
 			Handler:    _SiteService_RemoveSite_Handler,
+		},
+		{
+			MethodName: "GetAccountState",
+			Handler:    _SiteService_GetAccountState_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

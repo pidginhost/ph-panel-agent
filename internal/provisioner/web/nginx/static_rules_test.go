@@ -1312,3 +1312,80 @@ func TestStaticRulesFollowADomainToAnotherSite(t *testing.T) {
 		})
 	}
 }
+
+func TestStaticPlaceholderTransitions(t *testing.T) {
+	n := newStaticNode(t)
+	n.guard()
+	d := staticSite("x.ro", "x.ro", "", "auto")
+	d.StaticSite.Placeholder = true
+	n.provision(n.tenant(d))
+	assert.Zero(t, n.releases.count("x.ro"))
+	assert.NoFileExists(t, n.rulesPath("x.ro"))
+	assert.False(t, n.status("x.ro").Loaded)
+
+	d.StaticSite.Placeholder = false
+	d.StaticSite.ReleaseID = releaseOne
+	n.releases.set("x.ro", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, redirectConfig)}, nil)
+	n.provision(n.tenant(d))
+	assert.FileExists(t, n.rulesPath("x.ro"))
+	assert.True(t, n.status("x.ro").Loaded)
+	d.StaticSite.Placeholder = true
+	d.StaticSite.ReleaseID = ""
+	n.provision(n.tenant(d))
+	assert.NoFileExists(t, n.rulesPath("x.ro"))
+	assert.False(t, n.status("x.ro").Loaded)
+}
+
+func TestStaticNodeSharesRequestZone(t *testing.T) {
+	n := newStaticNode(t)
+	n.p.WithSharedRequestZone(true).WithSuspendedDir(filepath.Join(n.root, "suspended"))
+	d := staticSite("x.ro", "x.ro", releaseOne, "auto")
+	d.Aliases = []string{"www.x.ro"}
+	d.StaticSite.CanonicalName = "www.x.ro"
+	n.releases.set("x.ro", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, "")}, nil)
+	tenant := n.tenant(d)
+	n.provision(tenant)
+	conf := filepath.Join(n.root, "nginx", "conf.d")
+	limits, err := os.ReadFile(filepath.Join(conf, "phpanel-limit-conn.conf"))
+	require.NoError(t, err)
+	assert.Contains(t, string(limits), `limit_req_zone "$ph_account$binary_remote_addr" zone=phpanel_static:64m rate=30r/s;`)
+	assert.NoFileExists(t, filepath.Join(conf, "phpanel-zone-alice.conf"))
+	check := func() {
+		vhost := n.vhost("x.ro")
+		assert.NotContains(t, vhost, "zone=tenant_")
+		assert.Equal(t, strings.Count(vhost, "server {"), strings.Count(vhost, "set $ph_account alice;"))
+	}
+	check()
+	assert.Contains(t, n.vhost("x.ro"), "limit_req zone=phpanel_static burst=20 nodelay;")
+	d.StaticSite.Placeholder = true
+	d.StaticSite.ReleaseID = ""
+	n.provision(tenant)
+	check()
+	_, err = n.p.Suspend(t.Context(), tenant)
+	require.NoError(t, err)
+	check()
+	assert.Contains(t, n.vhost("x.ro"), "server_name x.ro www.x.ro;")
+}
+
+func TestLoadedAccount(t *testing.T) {
+	n := newStaticNode(t)
+	n.p.WithSuspendedDir(filepath.Join(n.root, "suspended"))
+	d := staticSite("site.example", "site.example", "", "auto")
+	d.StaticSite.Placeholder = true
+	tenant := n.tenant(d)
+	n.provision(tenant)
+	live := map[string]bool{"site.example": false}
+	assert.Equal(t, live, n.p.LoadedAccount("t1"))
+	assert.Empty(t, n.p.LoadedAccount("other"))
+	n.set(func() { n.failReload = true })
+	_, err := n.p.Suspend(t.Context(), tenant)
+	require.Error(t, err)
+	assert.Equal(t, live, n.p.LoadedAccount("t1"))
+	n.set(func() { n.failReload = false })
+	_, err = n.p.Suspend(t.Context(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"site.example": true}, n.p.LoadedAccount("t1"))
+	_, err = n.p.Deprovision(t.Context(), tenant)
+	require.NoError(t, err)
+	assert.Empty(t, n.p.LoadedAccount("t1"))
+}

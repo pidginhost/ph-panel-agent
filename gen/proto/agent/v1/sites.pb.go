@@ -1171,6 +1171,126 @@ func (*RemoveSiteResponse) Descriptor() ([]byte, []int) {
 	return file_agent_v1_sites_proto_rawDescGZIP(), []int{18}
 }
 
+type GetAccountStateRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAccountStateRequest) Reset() {
+	*x = GetAccountStateRequest{}
+	mi := &file_agent_v1_sites_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAccountStateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAccountStateRequest) ProtoMessage() {}
+
+func (x *GetAccountStateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_sites_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAccountStateRequest.ProtoReflect.Descriptor instead.
+func (*GetAccountStateRequest) Descriptor() ([]byte, []int) {
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *GetAccountStateRequest) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
+type GetAccountStateResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Present       bool                   `protobuf:"varint,1,opt,name=present,proto3" json:"present,omitempty"`                              // The system user or account files still exist.
+	Serving       bool                   `protobuf:"varint,2,opt,name=serving,proto3" json:"serving,omitempty"`                              // All loaded vhosts are live.
+	Suspended     bool                   `protobuf:"varint,3,opt,name=suspended,proto3" json:"suspended,omitempty"`                          // All loaded vhosts are suspended.
+	DiskLimitMb   uint64                 `protobuf:"varint,4,opt,name=disk_limit_mb,json=diskLimitMb,proto3" json:"disk_limit_mb,omitempty"` // Applied quota in MiB, zero if unlimited.
+	Sites         []string               `protobuf:"bytes,5,rep,name=sites,proto3" json:"sites,omitempty"`                                   // Domains with a loaded vhost.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetAccountStateResponse) Reset() {
+	*x = GetAccountStateResponse{}
+	mi := &file_agent_v1_sites_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetAccountStateResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetAccountStateResponse) ProtoMessage() {}
+
+func (x *GetAccountStateResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_sites_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetAccountStateResponse.ProtoReflect.Descriptor instead.
+func (*GetAccountStateResponse) Descriptor() ([]byte, []int) {
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *GetAccountStateResponse) GetPresent() bool {
+	if x != nil {
+		return x.Present
+	}
+	return false
+}
+
+func (x *GetAccountStateResponse) GetServing() bool {
+	if x != nil {
+		return x.Serving
+	}
+	return false
+}
+
+func (x *GetAccountStateResponse) GetSuspended() bool {
+	if x != nil {
+		return x.Suspended
+	}
+	return false
+}
+
+func (x *GetAccountStateResponse) GetDiskLimitMb() uint64 {
+	if x != nil {
+		return x.DiskLimitMb
+	}
+	return 0
+}
+
+func (x *GetAccountStateResponse) GetSites() []string {
+	if x != nil {
+		return x.Sites
+	}
+	return nil
+}
+
 var File_agent_v1_sites_proto protoreflect.FileDescriptor
 
 const file_agent_v1_sites_proto_rawDesc = "" +
@@ -1262,7 +1382,15 @@ const file_agent_v1_sites_proto_rawDesc = "" +
 	"\x11RemoveSiteRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x16\n" +
 	"\x06domain\x18\x02 \x01(\tR\x06domain\"\x14\n" +
-	"\x12RemoveSiteResponse2\x93\x05\n" +
+	"\x12RemoveSiteResponse\"5\n" +
+	"\x16GetAccountStateRequest\x12\x1b\n" +
+	"\ttenant_id\x18\x01 \x01(\tR\btenantId\"\xa5\x01\n" +
+	"\x17GetAccountStateResponse\x12\x18\n" +
+	"\apresent\x18\x01 \x01(\bR\apresent\x12\x18\n" +
+	"\aserving\x18\x02 \x01(\bR\aserving\x12\x1c\n" +
+	"\tsuspended\x18\x03 \x01(\bR\tsuspended\x12\"\n" +
+	"\rdisk_limit_mb\x18\x04 \x01(\x04R\vdiskLimitMb\x12\x14\n" +
+	"\x05sites\x18\x05 \x03(\tR\x05sites2\xeb\x05\n" +
 	"\vSiteService\x12Z\n" +
 	"\rUploadArchive\x12\".agent.v1.UploadSiteArchiveRequest\x1a#.agent.v1.UploadSiteArchiveResponse(\x01\x12^\n" +
 	"\x0fGetUploadStatus\x12$.agent.v1.GetSiteUploadStatusRequest\x1a%.agent.v1.GetSiteUploadStatusResponse\x12C\n" +
@@ -1272,7 +1400,8 @@ const file_agent_v1_sites_proto_rawDesc = "" +
 	"\bActivate\x12\x1d.agent.v1.ActivateSiteRequest\x1a\x1e.agent.v1.ActivateSiteResponse\x12X\n" +
 	"\rDeleteRelease\x12\".agent.v1.DeleteSiteReleaseRequest\x1a#.agent.v1.DeleteSiteReleaseResponse\x12G\n" +
 	"\n" +
-	"RemoveSite\x12\x1b.agent.v1.RemoveSiteRequest\x1a\x1c.agent.v1.RemoveSiteResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"RemoveSite\x12\x1b.agent.v1.RemoveSiteRequest\x1a\x1c.agent.v1.RemoveSiteResponse\x12V\n" +
+	"\x0fGetAccountState\x12 .agent.v1.GetAccountStateRequest\x1a!.agent.v1.GetAccountStateResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_sites_proto_rawDescOnce sync.Once
@@ -1286,7 +1415,7 @@ func file_agent_v1_sites_proto_rawDescGZIP() []byte {
 	return file_agent_v1_sites_proto_rawDescData
 }
 
-var file_agent_v1_sites_proto_msgTypes = make([]protoimpl.MessageInfo, 19)
+var file_agent_v1_sites_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
 var file_agent_v1_sites_proto_goTypes = []any{
 	(*SiteError)(nil),                   // 0: agent.v1.SiteError
 	(*SiteRelease)(nil),                 // 1: agent.v1.SiteRelease
@@ -1307,10 +1436,12 @@ var file_agent_v1_sites_proto_goTypes = []any{
 	(*DeleteSiteReleaseResponse)(nil),   // 16: agent.v1.DeleteSiteReleaseResponse
 	(*RemoveSiteRequest)(nil),           // 17: agent.v1.RemoveSiteRequest
 	(*RemoveSiteResponse)(nil),          // 18: agent.v1.RemoveSiteResponse
-	(*timestamppb.Timestamp)(nil),       // 19: google.protobuf.Timestamp
+	(*GetAccountStateRequest)(nil),      // 19: agent.v1.GetAccountStateRequest
+	(*GetAccountStateResponse)(nil),     // 20: agent.v1.GetAccountStateResponse
+	(*timestamppb.Timestamp)(nil),       // 21: google.protobuf.Timestamp
 }
 var file_agent_v1_sites_proto_depIdxs = []int32{
-	19, // 0: agent.v1.SiteRelease.created_at:type_name -> google.protobuf.Timestamp
+	21, // 0: agent.v1.SiteRelease.created_at:type_name -> google.protobuf.Timestamp
 	0,  // 1: agent.v1.DeploySiteResponse.error:type_name -> agent.v1.SiteError
 	1,  // 2: agent.v1.DeploySiteResponse.release:type_name -> agent.v1.SiteRelease
 	1,  // 3: agent.v1.GetSiteResponse.live:type_name -> agent.v1.SiteRelease
@@ -1327,16 +1458,18 @@ var file_agent_v1_sites_proto_depIdxs = []int32{
 	13, // 14: agent.v1.SiteService.Activate:input_type -> agent.v1.ActivateSiteRequest
 	15, // 15: agent.v1.SiteService.DeleteRelease:input_type -> agent.v1.DeleteSiteReleaseRequest
 	17, // 16: agent.v1.SiteService.RemoveSite:input_type -> agent.v1.RemoveSiteRequest
-	3,  // 17: agent.v1.SiteService.UploadArchive:output_type -> agent.v1.UploadSiteArchiveResponse
-	5,  // 18: agent.v1.SiteService.GetUploadStatus:output_type -> agent.v1.GetSiteUploadStatusResponse
-	7,  // 19: agent.v1.SiteService.Deploy:output_type -> agent.v1.DeploySiteResponse
-	10, // 20: agent.v1.SiteService.GetSite:output_type -> agent.v1.GetSiteResponse
-	12, // 21: agent.v1.SiteService.ListReleases:output_type -> agent.v1.ListSiteReleasesResponse
-	14, // 22: agent.v1.SiteService.Activate:output_type -> agent.v1.ActivateSiteResponse
-	16, // 23: agent.v1.SiteService.DeleteRelease:output_type -> agent.v1.DeleteSiteReleaseResponse
-	18, // 24: agent.v1.SiteService.RemoveSite:output_type -> agent.v1.RemoveSiteResponse
-	17, // [17:25] is the sub-list for method output_type
-	9,  // [9:17] is the sub-list for method input_type
+	19, // 17: agent.v1.SiteService.GetAccountState:input_type -> agent.v1.GetAccountStateRequest
+	3,  // 18: agent.v1.SiteService.UploadArchive:output_type -> agent.v1.UploadSiteArchiveResponse
+	5,  // 19: agent.v1.SiteService.GetUploadStatus:output_type -> agent.v1.GetSiteUploadStatusResponse
+	7,  // 20: agent.v1.SiteService.Deploy:output_type -> agent.v1.DeploySiteResponse
+	10, // 21: agent.v1.SiteService.GetSite:output_type -> agent.v1.GetSiteResponse
+	12, // 22: agent.v1.SiteService.ListReleases:output_type -> agent.v1.ListSiteReleasesResponse
+	14, // 23: agent.v1.SiteService.Activate:output_type -> agent.v1.ActivateSiteResponse
+	16, // 24: agent.v1.SiteService.DeleteRelease:output_type -> agent.v1.DeleteSiteReleaseResponse
+	18, // 25: agent.v1.SiteService.RemoveSite:output_type -> agent.v1.RemoveSiteResponse
+	20, // 26: agent.v1.SiteService.GetAccountState:output_type -> agent.v1.GetAccountStateResponse
+	18, // [18:27] is the sub-list for method output_type
+	9,  // [9:18] is the sub-list for method input_type
 	9,  // [9:9] is the sub-list for extension type_name
 	9,  // [9:9] is the sub-list for extension extendee
 	0,  // [0:9] is the sub-list for field type_name
@@ -1353,7 +1486,7 @@ func file_agent_v1_sites_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_v1_sites_proto_rawDesc), len(file_agent_v1_sites_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   19,
+			NumMessages:   21,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

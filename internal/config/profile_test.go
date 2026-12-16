@@ -72,6 +72,13 @@ func TestProfileValidation(t *testing.T) {
 			wantErr: []string{`profile "static"`, "provisioners.web", "nginx"},
 		},
 		{
+			// A section without keys blanks every default in it.
+			name:    "static with an empty provisioners section",
+			yaml:    "profile: static\nprovisioners:\n",
+			edit:    func(c *config.Config) { c.Profile, c.Provisioners = "static", config.ProvisionersConfig{} },
+			wantErr: []string{`profile "static"`, "provisioners.web is empty", "remove an empty provisioners section"},
+		},
+		{
 			name: "static on a database cluster member",
 			yaml: "profile: static\nprovisioners:\n  db: [\"postgresql\"]\ndb_cluster:\n  role: \" Member \"\n",
 			edit: func(c *config.Config) {
@@ -169,4 +176,41 @@ func TestStaticProfileIsNotDNSOnly(t *testing.T) {
 	require.True(t, cfg.IsDNSOnly())
 	cfg.Profile = "static"
 	assert.False(t, cfg.IsDNSOnly())
+}
+
+// A static node ignores these settings, so a leftover in them must not stop
+// it. The other checks stay, and so do all of them on other nodes.
+func TestStaticProfileIgnoresOtherServices(t *testing.T) {
+	for name, edit := range map[string]func(*config.Config){
+		"dns":         func(c *config.Config) { c.Provisioners.DNS = "bind" },
+		"db":          func(c *config.Config) { c.Provisioners.DB = []string{"oracle"} },
+		"smtp":        func(c *config.Config) { c.Provisioners.Mail.SMTP = "exim" },
+		"imap":        func(c *config.Config) { c.Provisioners.Mail.IMAP = "courier" },
+		"spam":        func(c *config.Config) { c.Provisioners.Mail.Spam = "spamassassin" },
+		"half a mail": func(c *config.Config) { c.Provisioners.Mail.SMTP = "" },
+		"dav":         func(c *config.Config) { c.DAV.Enabled, c.DAV.Listen = true, "" },
+		"dav drafts":  func(c *config.Config) { c.DAV.Draft.Enabled = true },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := validProfileConfig(t)
+			edit(cfg)
+			require.Error(t, cfg.Validate(), "hosting")
+			cfg.Profile = "static"
+			assert.NoError(t, cfg.Validate())
+		})
+	}
+	for name, edit := range map[string]func(*config.Config){
+		// Not ignored: it may be a misspelt member, which a static node cannot be.
+		"db cluster": func(c *config.Config) { c.DBCluster.Role = "membr" },
+
+		"waf":     func(c *config.Config) { c.Provisioners.Security.WAF = "naxsi" },
+		"csm":     func(c *config.Config) { c.Provisioners.Security.CSM = "other" },
+		"metrics": func(c *config.Config) { c.Metrics.Listen = "" },
+		"acme":    func(c *config.Config) { c.SSL.ACME.Challenge = "tls-alpn-01" },
+	} {
+		cfg := validProfileConfig(t)
+		cfg.Profile = "static"
+		edit(cfg)
+		assert.Error(t, cfg.Validate(), name)
+	}
 }

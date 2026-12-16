@@ -343,3 +343,67 @@ func TestParkedDomainSharesRules(t *testing.T) {
 	assert.Contains(t, vhost, "root /var/lib/phpanel/static-acme/parked.example;")
 	assert.NotContains(t, vhost, "static-acme/static.example")
 }
+
+func TestStaticPlaceholder(t *testing.T) {
+	dirs := staticDirs(t)
+	d := staticDomain("x.ro", "x.ro")
+	d.StaticSite.Placeholder = true
+	tenant := goldenTenant("static", "", d)
+	_, err := RenderVHostWithDirs(tenant, d, dirs)
+	require.ErrorContains(t, err, "release")
+	d.StaticSite.ReleaseID = ""
+	for _, tls := range []bool{false, true} {
+		if tls {
+			writeGoldenCert(t, dirs.CertDir, d.Name)
+		}
+		d.SSLEnabled = tls
+		conf, err := RenderVHostWithDirs(tenant, d, dirs)
+		require.NoError(t, err)
+		assert.NotContains(t, conf, "/home/")
+		assert.NotContains(t, conf, "/etc/phpanel/static/")
+		for _, line := range []string{"return 404", "Cache-Control", "no-store", "Nothing has been published", "Nu a fost publicat", "root /var/lib/phpanel/static-acme/x.ro;"} {
+			assert.Contains(t, conf, line)
+		}
+		assert.Equal(t, tls, strings.Contains(conf, "listen 443"))
+	}
+}
+
+func TestStaticCanonicalName(t *testing.T) {
+	dirs := staticDirs(t)
+	d := staticDomain("x.ro", "x.ro")
+	d.Aliases = []string{"www.x.ro", "x.com"}
+	d.SSLEnabled = true
+	writeGoldenCert(t, dirs.CertDir, d.Name)
+	tenant := goldenTenant("static", "", d)
+	for _, bad := range []string{"outside.test", "www.x.ro;", "$host"} {
+		d.StaticSite.CanonicalName = bad
+		_, err := RenderVHostWithDirs(tenant, d, dirs)
+		require.ErrorContains(t, err, "canonical")
+	}
+	for canonical, others := range map[string]string{"www.x.ro": "x.ro x.com", "x.ro": "www.x.ro x.com"} {
+		d.StaticSite.CanonicalName = canonical
+		conf, err := RenderVHostWithDirs(tenant, d, dirs)
+		require.NoError(t, err)
+		assert.NotContains(t, conf, "$host$request_uri")
+		assert.Contains(t, conf, "server_name "+others+";")
+		assert.Contains(t, conf, "server_name "+canonical+";")
+		assert.Equal(t, 2, strings.Count(conf, "listen 80;"))
+		assert.Equal(t, 2, strings.Count(conf, "listen 443"))
+		assert.Equal(t, 2, strings.Count(conf, "return 301 https://"+canonical+"$request_uri;"))
+		assert.Equal(t, 3, strings.Count(conf, "root /var/lib/phpanel/static-acme/x.ro;"))
+		assert.Equal(t, 1, strings.Count(conf, "include /etc/phpanel/static/x.ro.conf;"))
+	}
+}
+
+func TestStaticCanonicalWithoutCertificate(t *testing.T) {
+	d := staticDomain("x.ro", "x.ro")
+	d.SSLEnabled = true
+	d.Aliases = []string{"www.x.ro"}
+	d.StaticSite.CanonicalName = "www.x.ro"
+	conf, err := RenderVHostWithDirs(goldenTenant("static", "", d), d, staticDirs(t))
+	require.NoError(t, err)
+	assert.NotContains(t, conf, "443")
+	assert.Contains(t, conf, "return 301 http://www.x.ro$request_uri;")
+	assert.Equal(t, 2, strings.Count(conf, "listen 80;"))
+	assert.Equal(t, 2, strings.Count(conf, "root /var/lib/phpanel/static-acme/x.ro;"))
+}

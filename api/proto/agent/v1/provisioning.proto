@@ -1082,4 +1082,8 @@ message StaticSite {
   // site is the folder under sites/: the domain itself, or the target of a
   // parked domain.
   string site = 3;
+  // Until the first successful deploy only the agent's 404 page is shown.
+  bool placeholder = 4;
+  // An empty value serves every name. Otherwise redirect to this name.
+  string canonical_name = 5;
 }

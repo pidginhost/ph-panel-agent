@@ -75,9 +75,10 @@ type staticState struct {
 	// before it starts, a switch after its links moved, and the higher
 	// ticket wins. The same goes for the panel's mode, see modeTicket.
 	// It is the one field used without configMutationMu as well.
-	tickets atomic.Uint64
-	sites   map[string]*staticSite
-	domains map[string]*staticVHost
+	tickets                   atomic.Uint64
+	sites                     map[string]*staticSite
+	domains                   map[string]*staticVHost
+	pendingHosts, loadedHosts map[string]accountVHost
 	// inflight counts per site the reads begun and not yet applied: their
 	// site's record, and the switch ticket in it, must outlive them.
 	inflight map[string]int
@@ -112,6 +113,7 @@ type staticState struct {
 
 func newStaticState() staticState {
 	return staticState{
+		pendingHosts: map[string]accountVHost{}, loadedHosts: map[string]accountVHost{},
 		sites: map[string]*staticSite{}, domains: map[string]*staticVHost{}, inflight: map[string]int{},
 		unproven: map[string]bool{}, uncopied: map[string][]byte{}, unloaded: map[string]bool{},
 		pauses: map[string]staticPause{},
@@ -289,6 +291,7 @@ func (p *Provisioner) StaticSiteInUse(site string) (bool, error) {
 // LockConfigMutation.
 func (p *Provisioner) NginxReloaded() {
 	p.static.reloaded = true
+	p.static.publishAccountVHosts()
 	clear(p.static.unloaded)
 	for _, d := range p.static.domains {
 		d.loaded = d.static
@@ -300,11 +303,16 @@ func (p *Provisioner) NginxReloaded() {
 // caller holds LockConfigMutation. A rules file the vhost includes and that
 // is missing is put back before nginx -t, by ValidateNode.
 func (p *Provisioner) TLSVHostWritten(change *ConfigChange, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, changed bool) {
+	p.noteDomainVHost(change, tenant, domain, changed)
+}
+
+func (p *Provisioner) noteDomainVHost(change *ConfigChange, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, changed bool) {
 	site := ""
-	if domain.StaticSite != nil {
+	if domain.StaticSite != nil && !domain.StaticSite.Placeholder {
 		site = domain.StaticSite.Site
 	}
-	p.noteStaticVHost(change, tenant.Username, domain.Name, site, domain.StaticSite != nil, changed)
+	p.noteStaticVHost(change, tenant.Username, domain.Name, site, site != "", changed)
+	p.noteAccountVHost(change, domain.Name, accountVHost{id: tenant.ID}, changed)
 }
 
 // noteStaticSwitch records, under the config lock, the version a switch
@@ -345,7 +353,8 @@ func staticWants(tenant *provisioner.TenantInfo) []staticWant {
 	index := map[string]int{}
 	for _, domain := range tenant.Domains {
 		s := domain.StaticSite
-		if s == nil {
+		// A placeholder must never read or include a tenant's files.
+		if s == nil || s.Placeholder {
 			continue
 		}
 		want := staticWant{site: s.Site, wanted: s.ReleaseID, mode: siteconfig.Mode(s.SPAMode)}

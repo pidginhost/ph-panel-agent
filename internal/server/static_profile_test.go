@@ -377,6 +377,8 @@ func TestStaticProfileChangesNextToAMisfit(t *testing.T) {
 
 func TestStaticProfileRepeatsAFailedRemoval(t *testing.T) {
 	removed := []string{"web deprovision alice", "system deprovision alice"}
+	want := withMailbox(staticAccount("t1", "alice"))
+	want.Status = "removing"
 	t.Run("full sync", func(t *testing.T) {
 		svc, store, actions := staticNode(t, "web alice", withMailbox(staticAccount("t1", "alice")))
 		for pass := range 2 {
@@ -384,20 +386,36 @@ func TestStaticProfileRepeatsAFailedRemoval(t *testing.T) {
 			require.NoError(t, err)
 			assert.False(t, result.GetSuccess())
 			assert.Equal(t, slices.Repeat(removed, pass+1), *actions)
-			requireStored(t, store, withMailbox(staticAccount("t1", "alice")))
+			requireStored(t, store, want)
 		}
 	})
-	// The account is forgotten with the first answer, as on every node, so
-	// only that answer tells the panel what failed.
 	t.Run("change", func(t *testing.T) {
 		svc, store, actions := staticNode(t, "web alice", withMailbox(staticAccount("t1", "alice")))
-		result := changeTenant(t, svc, agentv1.ChangeType_DELETE, &agentv1.Tenant{})
-		assert.False(t, result.GetSuccess())
-		assert.Contains(t, result.GetMessage(), assert.AnError.Error())
-		assert.Equal(t, removed, *actions, "the other stage still runs")
+		req := &agentv1.ChangeRequest{OperationId: "delete", TenantId: "t1", Type: agentv1.ChangeType_DELETE, Change: &agentv1.ChangeRequest_Tenant{Tenant: &agentv1.Tenant{Id: "t1"}}}
+		for pass := range 2 {
+			result, err := svc.ApplyChange(t.Context(), req)
+			require.NoError(t, err)
+			assert.False(t, result.GetSuccess())
+			assert.Contains(t, result.GetMessage(), assert.AnError.Error())
+			assert.Equal(t, slices.Repeat(removed, pass+1), *actions)
+			requireStored(t, store, want)
+		}
+		ds, err := orchestrator.LoadDesiredState(store)
+		require.NoError(t, err)
+		_, err = svc.orch.ReconcileTenant(t.Context(), ds, "t1")
+		require.NoError(t, err)
+		assert.Equal(t, slices.Repeat(removed, 2), *actions, "never reprovision an account being removed")
+		assert.False(t, changeTenant(t, svc, agentv1.ChangeType_UPDATE, &agentv1.Tenant{Status: "active"}).Success)
+		reg := provisioner.NewRegistry()
+		for _, name := range []string{"system", "web"} {
+			reg.Register(&actionRecorder{name: name, actions: actions})
+		}
+		svc.orch = orchestrator.New(reg, "/home", true, true, false).WithStaticProfile()
+		result, err := svc.ApplyChange(t.Context(), req)
+		require.NoError(t, err)
+		require.True(t, result.Success)
 		requireStored(t, store)
-		assert.NotContains(t, changeTenant(t, svc, agentv1.ChangeType_DELETE, &agentv1.Tenant{}).GetMessage(), "static node")
-		requireStored(t, store)
+		assert.Equal(t, slices.Repeat(removed, 3), *actions)
 	})
 }
 
@@ -576,4 +594,21 @@ func TestStaticProfileRefusesUnaryCalls(t *testing.T) {
 	assert.Equal(t, "static node: alice: databases", status.Convert(err).Message())
 	_, err = agentv1.NewLogServiceClient(conn).DomainAccessStats(t.Context(), &agentv1.DomainAccessStatsRequest{})
 	assert.Equal(t, codes.Unimplemented, status.Code(err), "a served call reaches its handler")
+}
+
+func TestRetryFailedDeleteCannotRemoveRecreatedAccount(t *testing.T) {
+	a := staticAccount("t1", "alice")
+	svc, store, actions := staticNode(t, "web alice", a)
+	req := &agentv1.ChangeRequest{OperationId: "delete", TenantId: "t1", Type: agentv1.ChangeType_DELETE, Change: &agentv1.ChangeRequest_Tenant{Tenant: &agentv1.Tenant{Id: "t1"}}}
+	result, err := svc.ApplyChange(t.Context(), req)
+	require.NoError(t, err)
+	require.False(t, result.Success)
+	// Another operation completed removal and a restore reused this ID.
+	require.NoError(t, orchestrator.SaveDesiredState(store, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{a}}))
+	*actions = nil
+	result, err = svc.ApplyChange(t.Context(), req)
+	require.NoError(t, err)
+	assert.False(t, result.Success)
+	assert.Empty(t, *actions)
+	requireStored(t, store, a)
 }

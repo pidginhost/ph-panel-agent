@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -162,27 +163,39 @@ func main() {
 	}
 }
 
-func runBootstrapValidation(configPath string) error {
+// detectPlatform is a variable so tests do not depend on the host they run on.
+var detectPlatform = platform.Detect
+
+// bootstrapValidationInput reads the configuration as run does: the profile
+// applied, and the runtimes host bootstrap installs.
+func bootstrapValidationInput(configPath string) (*config.Config, map[string]*phpruntime.Definition, error) {
 	cfg, err := config.Load(configPath)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return nil, nil, fmt.Errorf("load config: %w", err)
 	}
 	applyDNSOnlyProfile(cfg)
 	applyStaticProfile(cfg)
-	plat, err := platform.Detect()
+	if cfg.IsDNSOnly() {
+		return cfg, nil, nil
+	}
+	if cfg.IsStatic() {
+		return cfg, runtimeDefinitions(cfg), nil
+	}
+	runtimeDefs, err := phpruntime.LoadLayered(cfg.Runtimes.DefinitionsDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load runtimes: %w", err)
+	}
+	return cfg, runtimeDefs, nil
+}
+
+func runBootstrapValidation(configPath string) error {
+	cfg, runtimeDefs, err := bootstrapValidationInput(configPath)
+	if err != nil {
+		return err
+	}
+	plat, err := detectPlatform()
 	if err != nil {
 		return fmt.Errorf("detect platform: %w", err)
-	}
-	var runtimeDefs map[string]*phpruntime.Definition
-	switch {
-	case cfg.IsDNSOnly():
-	case cfg.IsStatic():
-		runtimeDefs = runtimeDefinitions(cfg)
-	default:
-		runtimeDefs, err = phpruntime.LoadLayered(cfg.Runtimes.DefinitionsDir)
-		if err != nil {
-			return fmt.Errorf("load runtimes: %w", err)
-		}
 	}
 	report := host.ValidateBootstrap(context.Background(), host.BootstrapValidationOptions{
 		Platform:    plat,
@@ -285,11 +298,14 @@ func run(configPath string) (err error) {
 	}
 
 	// 2. Detect OS platform
-	plat, err := platform.Detect()
+	plat, err := detectPlatform()
 	if err != nil {
 		slog.Warn("platform detection failed, using defaults", "error", err)
 	} else {
 		slog.Info("platform detected", "os", plat.String())
+	}
+	if err := checkStaticHost(cfg, plat, goruntime.GOOS); err != nil {
+		return err
 	}
 	systemKind := strings.ToLower(strings.TrimSpace(cfg.Provisioners.System))
 	systemEnabled := systemKind == "" || systemKind == "linux"
@@ -583,7 +599,8 @@ func run(configPath string) (err error) {
 		// that release accepts, including on development hosts where
 		// platform detection is unavailable.
 		nginx.DetectHTTP2Syntax(ctx, platform.NewRealExecutor(), osStr)
-		webProv := nginx.NewProvisioner(nginxConfigDir, cfg.Tenants.SocketDir, cfg.SSL.CertDir, plat)
+		warnStaticSitesUnavailable(ctx, cfg, platform.NewRealExecutor())
+		webProv := nginx.NewProvisioner(nginxConfigDir, cfg.Tenants.SocketDir, cfg.SSL.CertDir, plat).WithSharedRequestZone(cfg.IsStatic())
 		// Every nginx -t and reload on the node, whoever runs it, first
 		// puts back a static site's rules file that went missing.
 		webProv.GuardStaticRules()
@@ -855,45 +872,11 @@ func run(configPath string) (err error) {
 	}
 
 	// Runtime provisioner — register only after bootstrap so the
-	// nsjail check sees the freshly-built binary. rtProv is hoisted
-	// out of the inner block so the gRPC server can pass it as the
-	// SetRuntimes RPC reloader.
-	var rtProv *phpruntime.Provisioner
-	if servesRuntimes(cfg, runtimeDefs) && plat != nil {
-		rtLauncher, err := selectRuntimeLauncher(phpruntime.IsDarwin(), nsjailAvailable(), cfg.Runtimes.RequireNsjail)
-		if err != nil {
-			return err
-		}
-		if !phpruntime.IsDarwin() && !rtLauncher.Sandboxed() {
-			slog.Warn("nsjail not found in PATH after host bootstrap; falling back to DirectLauncher — tenant runtime processes will run WITHOUT namespace/seccomp isolation. Check the bootstrap log for build failures.")
-		}
-
-		// Core scheduling only reaches the rendered jails when the operator
-		// asked for it and both the kernel and the installed nsjail can
-		// deliver it; either gap would fail every tenant launch.
-		coreSched, coreSchedReason := resolveCoreScheduling(
-			cfg.Runtimes.UseCoreScheduling,
-			phpruntime.CoreSchedulingSupported,
-			func() bool { return nsjailSupportsCoreScheduling(ctx) },
-		)
-		if coreSchedReason != "" {
-			slog.Warn("runtimes.use_core_scheduling requested but unavailable; tenant jails will run without SMT isolation", "reason", coreSchedReason)
-		}
-
-		rtProv = phpruntime.NewProvisioner(
-			runtimeDefs,
-			cfg.Tenants.SocketDir,
-			"/etc/phpanel/runtime",
-			tenantCgroupBase,
-			cfg.Runtimes.NsjailProfilesDir,
-			plat,
-			rtLauncher,
-			store,
-		).WithDefsDir(cfg.Runtimes.DefinitionsDir).
-			WithRequireNsjail(cfg.Runtimes.RequireNsjail).
-			WithCoreScheduling(coreSched).
-			WithEventEmitter(runtimeProgressEmitterFor(eventEmitter))
-		reg.Register(rtProv)
+	// nsjail check sees the freshly-built binary. The gRPC server gets
+	// rtProv as the SetRuntimes RPC reloader.
+	rtProv, err := registerRuntimes(ctx, reg, cfg, plat, runtimeDefs, store, eventEmitter)
+	if err != nil {
+		return err
 	}
 
 	// Create orchestrator
@@ -911,7 +894,7 @@ func run(configPath string) (err error) {
 	logSvc := logs.NewService(logResolver, domlogs.DefaultBaseDir)
 
 	// Update service
-	updateSvc := update.NewService(cfg.Updates.GPGKey).WithEnrollment(clusterEnrollment(store))
+	updateSvc := update.NewService(cfg.Updates.GPGKey).WithEnrollment(clusterEnrollment(store)).WithProfile(nodeProfileReader(configPath, store))
 
 	// Prometheus metrics collector
 	promCollector := metrics.NewCollector(agentID, hostname, osStr, version)
@@ -1021,7 +1004,7 @@ func run(configPath string) (err error) {
 	})
 	svc := &server.Services{File: fileSvc, Log: logSvc, Update: updateSvc, DNS: dnsSvc, Database: dbSvc, Mail: mailSvc, DAV: davSvc, WebmailImport: importSvc, ClusterBootstrap: clusterBootstrapSvc, Migration: migrationSvc, CSM: csmSvc}
 	if nginxProv != nil {
-		svc.Site = startStaticSites(workers, cfg, store, nginxProv, fileWorker, issueQueue)
+		svc.Site = startStaticSites(workers, cfg, store, nginxProv, fileWorker, issueQueue, quotaBackend.DiskLimitMB)
 	}
 
 	// App store and engine — wired into both ProvisioningService (SetApps) and
@@ -1184,11 +1167,12 @@ func run(configPath string) (err error) {
 		return fmt.Errorf("build reconciler: %w", err)
 	}
 	rec.SetIssueQueue(issueQueue)
-	// A distro php-fpm package installed by hand after bootstrap would run
-	// its shared web-server-user pool until the next restart.
-	if plat != nil && cfg.Provisioners.System != "none" {
-		rec.AddHostCheck("distro php-fpm", host.EnsureDistroPHPFPMMasked)
+	if cfg.IsStatic() {
+		rec.ObserveFullPass(func(accounts, failed int, duration time.Duration) {
+			slog.Info("static node reconcile complete", "accounts", accounts, "failed", failed, "elapsed_ms", duration.Milliseconds())
+		})
 	}
+	addHostChecks(rec, cfg, plat)
 	workers.Go(rec.Run)
 
 	// Per-tenant disk-usage reporter. Runs `repquota -u` every 30
@@ -1420,7 +1404,7 @@ func run(configPath string) (err error) {
 		if err != nil {
 			slog.Warn("update reconciler disabled", "error", err)
 		} else {
-			updateReconciler.WithEnrollment(clusterEnrollment(store))
+			updateReconciler.WithEnrollment(clusterEnrollment(store)).WithProfile(nodeProfileReader(configPath, store))
 			workers.Go(updateReconciler.Run)
 			slog.Info("update reconciler started", "interval", updateReconciler.Interval, "running_version", version)
 		}
@@ -1800,7 +1784,7 @@ func startControlChannel(
 	// Re-probed on every beat: host bootstrap can converge the WAF tree
 	// (or an operator can remove it) long after the agent started.
 	sampler.WithCapabilityProber(control.CapabilityProberFunc(func() []string {
-		caps := hostCapabilities(cfg.Provisioners.Web, cfg.Provisioners.DNS, platformID, func() bool {
+		caps := hostCapabilities(cfg.Provisioners.Web, cfg.Provisioners.DNS, platformID, cfg.IsStatic(), func() bool {
 			return nginx.WAFAvailable(nginx.DefaultModsecDir)
 		}, nginx.ServesStaticSites)
 		if runtimeCaps != nil {
@@ -2000,8 +1984,11 @@ const capabilityStaticSites = "static_sites_v1"
 // only what this list contains, so a false positive would surface a control
 // whose use fails at provisioning time. The DNS cluster token follows the
 // Knot provisioner alone: it advertises the RPC, not readiness.
-func hostCapabilities(webProvider, dnsProvider, platformID string, wafReady, staticSites func() bool) []string {
+func hostCapabilities(webProvider, dnsProvider, platformID string, staticProfile bool, wafReady, staticSites func() bool) []string {
 	var caps []string
+	if staticProfile {
+		caps = append(caps, "node_profile_static_v1")
+	}
 	isNginx := strings.EqualFold(strings.TrimSpace(webProvider), "nginx")
 	if isNginx && wafReady() {
 		caps = append(caps, capabilityWAF)
@@ -2208,6 +2195,63 @@ func runtimeDefinitions(cfg *config.Config) map[string]*phpruntime.Definition {
 		}
 	}
 	return runtimeDefs
+}
+
+// registerRuntimes builds the runtime provisioner and registers it in reg. It
+// returns nil on a node that serves no runtimes.
+func registerRuntimes(ctx context.Context, reg *provisioner.Registry, cfg *config.Config, plat platform.Platform,
+	runtimeDefs map[string]*phpruntime.Definition, store *state.Store, eventEmitter *control.Emitter,
+) (*phpruntime.Provisioner, error) {
+	if !servesRuntimes(cfg, runtimeDefs) || plat == nil {
+		return nil, nil
+	}
+	rtLauncher, err := selectRuntimeLauncher(phpruntime.IsDarwin(), nsjailAvailable(), cfg.Runtimes.RequireNsjail)
+	if err != nil {
+		return nil, err
+	}
+	if !phpruntime.IsDarwin() && !rtLauncher.Sandboxed() {
+		slog.Warn("nsjail not found in PATH after host bootstrap; falling back to DirectLauncher — tenant runtime processes will run WITHOUT namespace/seccomp isolation. Check the bootstrap log for build failures.")
+	}
+
+	// Core scheduling only reaches the rendered jails when the operator
+	// asked for it and both the kernel and the installed nsjail can
+	// deliver it; either gap would fail every tenant launch.
+	coreSched, coreSchedReason := resolveCoreScheduling(
+		cfg.Runtimes.UseCoreScheduling,
+		phpruntime.CoreSchedulingSupported,
+		func() bool { return nsjailSupportsCoreScheduling(ctx) },
+	)
+	if coreSchedReason != "" {
+		slog.Warn("runtimes.use_core_scheduling requested but unavailable; tenant jails will run without SMT isolation", "reason", coreSchedReason)
+	}
+
+	rtProv := phpruntime.NewProvisioner(
+		runtimeDefs,
+		cfg.Tenants.SocketDir,
+		"/etc/phpanel/runtime",
+		tenantCgroupBase,
+		cfg.Runtimes.NsjailProfilesDir,
+		plat,
+		rtLauncher,
+		store,
+	).WithDefsDir(cfg.Runtimes.DefinitionsDir).
+		WithRequireNsjail(cfg.Runtimes.RequireNsjail).
+		WithCoreScheduling(coreSched).
+		WithEventEmitter(runtimeProgressEmitterFor(eventEmitter))
+	reg.Register(rtProv)
+	return rtProv, nil
+}
+
+// addHostChecks adds what the reconciler re-asserts on the host itself. A
+// distro php-fpm package installed by hand after bootstrap would run its
+// shared web-server-user pool until the next restart.
+func addHostChecks(rec interface {
+	AddHostCheck(name string, fn func(context.Context) error)
+}, cfg *config.Config, plat platform.Platform,
+) {
+	if plat != nil && host.RunsTenantCode(cfg) {
+		rec.AddHostCheck("distro php-fpm", host.EnsureDistroPHPFPMMasked)
+	}
 }
 
 // newOrchestrator builds the orchestrator with the limits and the profile cfg

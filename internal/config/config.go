@@ -68,22 +68,10 @@ func (c *Config) Validate() error {
 	if c.Server.Listen == "" {
 		return fmt.Errorf("server.listen is required")
 	}
-	if c.DAV.Enabled {
-		if strings.TrimSpace(c.DAV.Listen) == "" {
-			return fmt.Errorf("dav.listen is required when dav.enabled is true")
-		}
-		if strings.TrimSpace(c.DAV.CertFile) == "" {
-			return fmt.Errorf("dav.cert_file is required when dav.enabled is true")
-		}
-		if strings.TrimSpace(c.DAV.KeyFile) == "" {
-			return fmt.Errorf("dav.key_file is required when dav.enabled is true")
-		}
-	}
-	if c.DAV.Draft.Enabled {
-		if !c.DAV.Enabled {
-			return fmt.Errorf("dav.enabled is required when dav.draft.enabled is true")
-		}
-		if err := c.DAV.Draft.validate(); err != nil {
+	// applyStaticProfile turns these services off whatever the file says.
+	static := c.IsStatic()
+	if !static {
+		if err := c.validateDAV(); err != nil {
 			return err
 		}
 	}
@@ -95,16 +83,9 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("unsupported provisioners.web %q", c.Provisioners.Web)
 	}
-	switch strings.ToLower(strings.TrimSpace(c.Provisioners.DNS)) {
-	case "", "knot":
-	default:
-		return fmt.Errorf("unsupported provisioners.dns %q", c.Provisioners.DNS)
-	}
-	for _, engine := range c.Provisioners.DB {
-		switch strings.ToLower(strings.TrimSpace(engine)) {
-		case "mariadb", "mysql", "postgresql":
-		default:
-			return fmt.Errorf("unsupported provisioners.db engine %q", engine)
+	if !static {
+		if err := c.validateDNSAndDB(); err != nil {
+			return err
 		}
 	}
 	dbClusterRole := strings.ToLower(strings.TrimSpace(c.DBCluster.Role))
@@ -118,26 +99,10 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("db_cluster.role %q requires provisioners.db to contain only postgresql", c.DBCluster.Role)
 		}
 	}
-	smtp := strings.ToLower(strings.TrimSpace(c.Provisioners.Mail.SMTP))
-	imap := strings.ToLower(strings.TrimSpace(c.Provisioners.Mail.IMAP))
-	spam := strings.ToLower(strings.TrimSpace(c.Provisioners.Mail.Spam))
-	switch smtp {
-	case "", "postfix":
-	default:
-		return fmt.Errorf("unsupported provisioners.mail.smtp %q", c.Provisioners.Mail.SMTP)
-	}
-	switch imap {
-	case "", "dovecot":
-	default:
-		return fmt.Errorf("unsupported provisioners.mail.imap %q", c.Provisioners.Mail.IMAP)
-	}
-	switch spam {
-	case "", "rspamd":
-	default:
-		return fmt.Errorf("unsupported provisioners.mail.spam %q", c.Provisioners.Mail.Spam)
-	}
-	if (smtp == "") != (imap == "") {
-		return fmt.Errorf("mail provisioning requires both provisioners.mail.smtp and provisioners.mail.imap to be set together")
+	if !static {
+		if err := c.validateMail(); err != nil {
+			return err
+		}
 	}
 	csm := strings.ToLower(strings.TrimSpace(c.Provisioners.Security.CSM))
 	switch csm {
@@ -211,6 +176,70 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+func (c *Config) validateDAV() error {
+	if c.DAV.Enabled {
+		if strings.TrimSpace(c.DAV.Listen) == "" {
+			return fmt.Errorf("dav.listen is required when dav.enabled is true")
+		}
+		if strings.TrimSpace(c.DAV.CertFile) == "" {
+			return fmt.Errorf("dav.cert_file is required when dav.enabled is true")
+		}
+		if strings.TrimSpace(c.DAV.KeyFile) == "" {
+			return fmt.Errorf("dav.key_file is required when dav.enabled is true")
+		}
+	}
+	if c.DAV.Draft.Enabled {
+		if !c.DAV.Enabled {
+			return fmt.Errorf("dav.enabled is required when dav.draft.enabled is true")
+		}
+		if err := c.DAV.Draft.validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateDNSAndDB() error {
+	switch strings.ToLower(strings.TrimSpace(c.Provisioners.DNS)) {
+	case "", "knot":
+	default:
+		return fmt.Errorf("unsupported provisioners.dns %q", c.Provisioners.DNS)
+	}
+	for _, engine := range c.Provisioners.DB {
+		switch strings.ToLower(strings.TrimSpace(engine)) {
+		case "mariadb", "mysql", "postgresql":
+		default:
+			return fmt.Errorf("unsupported provisioners.db engine %q", engine)
+		}
+	}
+	return nil
+}
+
+func (c *Config) validateMail() error {
+	smtp := strings.ToLower(strings.TrimSpace(c.Provisioners.Mail.SMTP))
+	imap := strings.ToLower(strings.TrimSpace(c.Provisioners.Mail.IMAP))
+	spam := strings.ToLower(strings.TrimSpace(c.Provisioners.Mail.Spam))
+	switch smtp {
+	case "", "postfix":
+	default:
+		return fmt.Errorf("unsupported provisioners.mail.smtp %q", c.Provisioners.Mail.SMTP)
+	}
+	switch imap {
+	case "", "dovecot":
+	default:
+		return fmt.Errorf("unsupported provisioners.mail.imap %q", c.Provisioners.Mail.IMAP)
+	}
+	switch spam {
+	case "", "rspamd":
+	default:
+		return fmt.Errorf("unsupported provisioners.mail.spam %q", c.Provisioners.Mail.Spam)
+	}
+	if (smtp == "") != (imap == "") {
+		return fmt.Errorf("mail provisioning requires both provisioners.mail.smtp and provisioners.mail.imap to be set together")
+	}
+	return nil
+}
+
 // validateProfile rejects a profile the agent does not know and settings that
 // contradict the static one. Load calls it too: some commands never call
 // Validate, and a misspelt profile must not pass for a hosting node.
@@ -226,7 +255,11 @@ func (c *Config) validateProfile() error {
 	default:
 		return fmt.Errorf("profile %q needs system users: provisioners.system must be \"linux\" or left out, got %q", ProfileStatic, c.Provisioners.System)
 	}
-	if !strings.EqualFold(strings.TrimSpace(c.Provisioners.Web), "nginx") {
+	switch web := strings.TrimSpace(c.Provisioners.Web); {
+	case web == "":
+		// Also what a provisioners section with nothing in it leaves.
+		return fmt.Errorf("profile %q needs nginx: provisioners.web is empty; set it to \"nginx\", leave it out, or remove an empty provisioners section", ProfileStatic)
+	case !strings.EqualFold(web, "nginx"):
 		return fmt.Errorf("profile %q needs nginx: provisioners.web must be \"nginx\" or left out, got %q", ProfileStatic, c.Provisioners.Web)
 	}
 	if c.DBCluster.IsMember() {
