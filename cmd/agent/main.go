@@ -168,12 +168,17 @@ func runBootstrapValidation(configPath string) error {
 		return fmt.Errorf("load config: %w", err)
 	}
 	applyDNSOnlyProfile(cfg)
+	applyStaticProfile(cfg)
 	plat, err := platform.Detect()
 	if err != nil {
 		return fmt.Errorf("detect platform: %w", err)
 	}
 	var runtimeDefs map[string]*phpruntime.Definition
-	if !cfg.IsDNSOnly() {
+	switch {
+	case cfg.IsDNSOnly():
+	case cfg.IsStatic():
+		runtimeDefs = runtimeDefinitions(cfg)
+	default:
 		runtimeDefs, err = phpruntime.LoadLayered(cfg.Runtimes.DefinitionsDir)
 		if err != nil {
 			return fmt.Errorf("load runtimes: %w", err)
@@ -246,6 +251,7 @@ func run(configPath string) (err error) {
 		return fmt.Errorf("invalid config: %w", err)
 	}
 	applyDNSOnlyProfile(cfg)
+	applyStaticProfile(cfg)
 
 	// Re-configure slog at the level the operator asked for. Until this
 	// point the boot logger ran at Info; raising or lowering here means
@@ -550,22 +556,7 @@ func run(configPath string) (err error) {
 
 	reg := provisioner.NewRegistry()
 	if plat != nil && systemEnabled {
-		sysProv := system.New(plat, cfg.Tenants.HomeBase, quotaBackend).
-			WithIdentityStore(store).
-			WithCgroupBase(tenantCgroupBase)
-		reg.Register(sysProv)
-		// phpanel-cgexec is installed alongside the agent binary in the same
-		// BIN_DIR (configurable via PHPANEL_AGENT_BIN_DIR in the install script).
-		// Derive the path from the agent's own executable so that a BIN_DIR
-		// override does not leave cron jobs pointing at the wrong location.
-		// os.Executable() on Linux resolves through /proc/self/exe to the real
-		// binary path even when invoked via a /usr/bin symlink, so filepath.Dir
-		// always returns the real BIN_DIR.
-		cgexecPath := "/var/lib/phpanel/bin/phpanel-cgexec" // fallback
-		if exe, err := os.Executable(); err == nil {
-			cgexecPath = filepath.Join(filepath.Dir(exe), "phpanel-cgexec")
-		}
-		reg.Register(cronprov.NewProvisioner("/etc/cron.d", tenantCgroupBase, cgexecPath))
+		registerAccountProvisioners(reg, cfg, plat, quotaBackend, store)
 	}
 
 	// Web provisioner (nginx)
@@ -865,7 +856,7 @@ func run(configPath string) (err error) {
 	// out of the inner block so the gRPC server can pass it as the
 	// SetRuntimes RPC reloader.
 	var rtProv *phpruntime.Provisioner
-	if runtimeDefs != nil && plat != nil {
+	if servesRuntimes(cfg, runtimeDefs) && plat != nil {
 		rtLauncher, err := selectRuntimeLauncher(phpruntime.IsDarwin(), nsjailAvailable(), cfg.Runtimes.RequireNsjail)
 		if err != nil {
 			return err
@@ -2169,13 +2160,48 @@ func defaultResourceLimits(defaults config.DefaultLimits) provisioner.ResourceLi
 	return limits
 }
 
+// registerAccountProvisioners registers the provisioners that work on the
+// tenants' Linux accounts: system and, except on a static node, whose
+// accounts have no scheduled jobs, cron.
+func registerAccountProvisioners(reg *provisioner.Registry, cfg *config.Config, plat platform.Platform, quotaBackend quota.Backend, store *state.Store) {
+	sysProv := system.New(plat, cfg.Tenants.HomeBase, quotaBackend).
+		WithIdentityStore(store).
+		WithCgroupBase(tenantCgroupBase)
+	reg.Register(sysProv)
+	if cfg.IsStatic() {
+		return
+	}
+	// phpanel-cgexec is installed alongside the agent binary in the same
+	// BIN_DIR (configurable via PHPANEL_AGENT_BIN_DIR in the install script).
+	// Derive the path from the agent's own executable so that a BIN_DIR
+	// override does not leave cron jobs pointing at the wrong location.
+	// os.Executable() on Linux resolves through /proc/self/exe to the real
+	// binary path even when invoked via a /usr/bin symlink, so filepath.Dir
+	// always returns the real BIN_DIR.
+	cgexecPath := "/var/lib/phpanel/bin/phpanel-cgexec" // fallback
+	if exe, err := os.Executable(); err == nil {
+		cgexecPath = filepath.Join(filepath.Dir(exe), "phpanel-cgexec")
+	}
+	reg.Register(cronprov.NewProvisioner("/etc/cron.d", tenantCgroupBase, cgexecPath))
+}
+
 // runtimeDefinitions loads the runtime definitions host bootstrap installs
 // and the runtime provisioner serves: the on-disk dir, else the embedded set.
 // A DNS-only node has none, so it installs no runtime packages and builds no
-// runtime provisioner (its bootstrap installs no nsjail either).
+// runtime provisioner (its bootstrap installs no nsjail either). A static
+// node knows only the static runtime, from the embedded set: files on disk
+// could name packages to install.
 func runtimeDefinitions(cfg *config.Config) map[string]*phpruntime.Definition {
 	if cfg.IsDNSOnly() {
 		return nil
+	}
+	if cfg.IsStatic() {
+		builtin, err := phpruntime.BuiltinDefinitions()
+		if err != nil {
+			slog.Warn("could not load runtime definitions", "embedded_error", err)
+			return nil
+		}
+		return map[string]*phpruntime.Definition{"static": builtin["static"]}
 	}
 	runtimeDefs, err := phpruntime.LoadLayered(cfg.Runtimes.DefinitionsDir)
 	if err != nil || len(runtimeDefs) == 0 {

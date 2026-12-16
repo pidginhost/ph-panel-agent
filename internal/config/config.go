@@ -13,6 +13,9 @@ import (
 )
 
 func (c *Config) Validate() error {
+	if err := c.validateProfile(); err != nil {
+		return err
+	}
 	if !c.Registered {
 		if c.Bootstrap.Token == "" {
 			return fmt.Errorf("bootstrap.token is required (agent not yet registered)")
@@ -208,6 +211,30 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// validateProfile rejects a profile the agent does not know and settings that
+// contradict the static one. Load calls it too: some commands never call
+// Validate, and a misspelt profile must not pass for a hosting node.
+func (c *Config) validateProfile() error {
+	if strings.TrimSpace(c.Profile) == "" {
+		return nil
+	}
+	if !c.IsStatic() {
+		return fmt.Errorf("unsupported profile %q: the only profile is %q; leave it out on a hosting or DNS-only node", c.Profile, ProfileStatic)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Provisioners.System)) {
+	case "", "linux":
+	default:
+		return fmt.Errorf("profile %q needs system users: provisioners.system must be \"linux\" or left out, got %q", ProfileStatic, c.Provisioners.System)
+	}
+	if !strings.EqualFold(strings.TrimSpace(c.Provisioners.Web), "nginx") {
+		return fmt.Errorf("profile %q needs nginx: provisioners.web must be \"nginx\" or left out, got %q", ProfileStatic, c.Provisioners.Web)
+	}
+	if c.DBCluster.IsMember() {
+		return fmt.Errorf("profile %q cannot be used with db_cluster.role %q", ProfileStatic, c.DBCluster.Role)
+	}
+	return nil
+}
+
 // ValidateStateKeyPath rejects a state key location that another agent
 // write would replace or delete: certs_dir holds identity files that
 // renewal rewrites and that re-registration asks operators to remove, and
@@ -302,6 +329,11 @@ func resolveStatePath(path string) (string, error) {
 }
 
 type Config struct {
+	// Profile names a reduced form of the agent: "" for a hosting node (or
+	// DNS-only, see IsDNSOnly), ProfileStatic for one that serves only static
+	// websites. It is never derived from the other settings, because an
+	// absent mail or DNS key means "on".
+	Profile        string               `koanf:"profile"`
 	Bootstrap      BootstrapConfig      `koanf:"bootstrap"`
 	CertsDir       string               `koanf:"certs_dir"`
 	Server         ServerConfig         `koanf:"server"`
@@ -319,6 +351,25 @@ type Config struct {
 	Reconciliation ReconciliationConfig `koanf:"reconciliation"`
 	Updates        UpdatesConfig        `koanf:"updates"`
 	Registered     bool                 `koanf:"-"` // set at runtime by main, not from YAML
+
+	// named holds the lower-cased keys set by the file or the environment;
+	// see Named.
+	named map[string]struct{}
+}
+
+// ProfileStatic is the profile of a node that serves only static websites.
+const ProfileStatic = "static"
+
+// IsStatic reports whether this node runs the static profile.
+func (c *Config) IsStatic() bool {
+	return strings.EqualFold(strings.TrimSpace(c.Profile), ProfileStatic)
+}
+
+// Named reports whether the config file or the environment set key, such as
+// "provisioners.dns". A value that is only a default of Load is not named.
+func (c *Config) Named(key string) bool {
+	_, ok := c.named[key]
+	return ok
 }
 
 // AppsConfig configures the app manifest store and install engine.
@@ -500,10 +551,12 @@ type ProvisionersConfig struct {
 
 // IsDNSOnly reports whether this agent serves only DNS, the profile the panel
 // installer renders for a dns_only node: system "none", dns set, and no web,
-// db, SMTP or IMAP. A database cluster member is never DNS-only.
+// db, SMTP or IMAP. A database cluster member or a static node is never
+// DNS-only.
 func (c *Config) IsDNSOnly() bool {
 	p := c.Provisioners
-	return strings.EqualFold(strings.TrimSpace(p.System), "none") &&
+	return !c.IsStatic() &&
+		strings.EqualFold(strings.TrimSpace(p.System), "none") &&
 		p.DNS != "" && p.Web == "" && len(p.DB) == 0 &&
 		p.Mail.SMTP == "" && p.Mail.IMAP == "" &&
 		!c.DBCluster.IsMember()

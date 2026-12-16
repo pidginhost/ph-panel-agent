@@ -1,0 +1,172 @@
+package config_test
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/ph-panel-agent/internal/config"
+)
+
+func writeProfileConfig(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
+	return path
+}
+
+// validProfileConfig is a config Validate accepts as it is.
+func validProfileConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Load(writeProfileConfig(t, "bootstrap:\n  token: \"t\"\n  core_ca_fingerprint: \"sha256:aa\"\n"))
+	require.NoError(t, err)
+	require.NoError(t, cfg.Validate())
+	return cfg
+}
+
+// A profile the agent does not know must stop every command that reads the
+// file. Some of them never call Validate, so Load refuses it as well.
+func TestProfileValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		yaml       string
+		edit       func(*config.Config)
+		wantStatic bool
+		wantErr    []string
+	}{
+		{name: "absent", yaml: "{}", edit: func(*config.Config) {}},
+		{name: "empty", yaml: "profile: \"\"\n", edit: func(c *config.Config) { c.Profile = "" }},
+		{name: "blank", yaml: "profile: \"  \"\n", edit: func(c *config.Config) { c.Profile = "  " }},
+		{name: "static", yaml: "profile: static\n", edit: func(c *config.Config) { c.Profile = "static" }, wantStatic: true},
+		{name: "static with a capital and a space", yaml: "profile: \"Static \"\n", edit: func(c *config.Config) { c.Profile = "Static " }, wantStatic: true},
+		{name: "static in capitals", yaml: "profile: \" STATIC\"\n", edit: func(c *config.Config) { c.Profile = " STATIC" }, wantStatic: true},
+		{
+			name: "static with the settings it allows",
+			yaml: "profile: static\nprovisioners:\n  system: \" Linux \"\n  web: \" Nginx \"\ndb_cluster:\n  role: standalone\n",
+			edit: func(c *config.Config) {
+				c.Profile, c.Provisioners.System, c.Provisioners.Web, c.DBCluster.Role = "static", " Linux ", " Nginx ", "standalone"
+			},
+			wantStatic: true,
+		},
+		{name: "hosting", yaml: "profile: hosting\n", edit: func(c *config.Config) { c.Profile = "hosting" }, wantErr: []string{"profile", `"hosting"`, `"static"`}},
+		{name: "misspelt", yaml: "profile: statc\n", edit: func(c *config.Config) { c.Profile = "statc" }, wantErr: []string{"profile", `"statc"`, `"static"`}},
+		{
+			name:    "static without system users",
+			yaml:    "profile: static\nprovisioners:\n  system: \" None \"\n",
+			edit:    func(c *config.Config) { c.Profile, c.Provisioners.System = "static", " None " },
+			wantErr: []string{`profile "static"`, "provisioners.system"},
+		},
+		{
+			name:    "static with another web server",
+			yaml:    "profile: static\nprovisioners:\n  web: apache\n",
+			edit:    func(c *config.Config) { c.Profile, c.Provisioners.Web = "static", "apache" },
+			wantErr: []string{`profile "static"`, "provisioners.web", "nginx"},
+		},
+		{
+			name:    "static with the web server turned off",
+			yaml:    "profile: static\nprovisioners:\n  web: \"\"\n",
+			edit:    func(c *config.Config) { c.Profile, c.Provisioners.Web = "static", "" },
+			wantErr: []string{`profile "static"`, "provisioners.web", "nginx"},
+		},
+		{
+			name: "static on a database cluster member",
+			yaml: "profile: static\nprovisioners:\n  db: [\"postgresql\"]\ndb_cluster:\n  role: \" Member \"\n",
+			edit: func(c *config.Config) {
+				c.Profile, c.Provisioners.DB, c.DBCluster.Role = "static", []string{"postgresql"}, " Member "
+			},
+			wantErr: []string{`profile "static"`, "db_cluster.role"},
+		},
+	} {
+		check := func(t *testing.T, err error) {
+			t.Helper()
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			for _, want := range tc.wantErr {
+				assert.Contains(t, err.Error(), want)
+			}
+		}
+		t.Run("load "+tc.name, func(t *testing.T) {
+			cfg, err := config.Load(writeProfileConfig(t, tc.yaml))
+			check(t, err)
+			if tc.wantErr != nil {
+				assert.Nil(t, cfg)
+				return
+			}
+			assert.Equal(t, tc.wantStatic, cfg.IsStatic())
+			assert.False(t, cfg.IsDNSOnly())
+		})
+		t.Run("validate "+tc.name, func(t *testing.T) {
+			cfg := validProfileConfig(t)
+			tc.edit(cfg)
+			check(t, cfg.Validate())
+		})
+	}
+}
+
+// Values of another type and keys in other letters take the same path as a
+// misspelt name: either the static profile or an error.
+func TestProfileFromUnusualYAML(t *testing.T) {
+	for _, body := range []string{"profile: true\n", "profile: 1\n", "profile: [static]\n", "profile: {static: true}\n", "PROFILE: statc\n"} {
+		_, err := config.Load(writeProfileConfig(t, body))
+		assert.Error(t, err, body)
+	}
+	cfg, err := config.Load(writeProfileConfig(t, "Profile: static\n"))
+	require.NoError(t, err)
+	assert.True(t, cfg.IsStatic())
+}
+
+func TestProfileFromEnvironment(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml, env string
+		wantStatic      bool
+		wantErr         string
+	}{
+		{name: "set only there", yaml: "{}", env: "static", wantStatic: true},
+		{name: "misspelt there", yaml: "profile: static\n", env: "statc", wantErr: `"statc"`},
+		// An empty variable must not turn a static node into a hosting one.
+		{name: "empty keeps the file's", yaml: "profile: static\n", env: "", wantStatic: true},
+		{name: "blank keeps the file's", yaml: "profile: static\n", env: " ", wantStatic: true},
+		{name: "empty does not hide a misspelt one", yaml: "profile: statc\n", env: "", wantErr: `"statc"`},
+		{name: "empty alone", yaml: "{}", env: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PHPANEL_PROFILE", tc.env)
+			cfg, err := config.Load(writeProfileConfig(t, tc.yaml))
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantStatic, cfg.IsStatic())
+		})
+	}
+}
+
+// Named tells a setting the operator wrote from a default of the loader.
+func TestConfigNamed(t *testing.T) {
+	t.Setenv("PHPANEL_APPS__REDIS__ENABLED", "true")
+	cfg, err := config.Load(writeProfileConfig(t, "provisioners:\n  dns: knot\n  DB: [mariadb]\n  mail:\n    smtp: \"\"\n"))
+	require.NoError(t, err)
+	for _, key := range []string{"provisioners.dns", "provisioners.db", "provisioners.mail.smtp", "apps.redis.enabled"} {
+		assert.True(t, cfg.Named(key), key)
+	}
+	for _, key := range []string{"provisioners.web", "provisioners.mail.imap", "dav.enabled", "provisioners"} {
+		assert.False(t, cfg.Named(key), key)
+	}
+	assert.False(t, (&config.Config{}).Named("provisioners.dns"))
+}
+
+// The DNS-only profile is derived from the provisioners. A config that names
+// the static profile never counts as one, whatever else it says.
+func TestStaticProfileIsNotDNSOnly(t *testing.T) {
+	cfg := &config.Config{Provisioners: config.ProvisionersConfig{System: "none", DNS: "knot"}}
+	require.True(t, cfg.IsDNSOnly())
+	cfg.Profile = "static"
+	assert.False(t, cfg.IsDNSOnly())
+}
