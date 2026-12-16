@@ -46,9 +46,41 @@ func TestProvisionWritesEnabledJobsToCronDFile(t *testing.T) {
 	assert.Contains(t, text, "*/15 * * * * root /var/lib/phpanel/bin/phpanel-cgexec /sys/fs/cgroup/phpanel/tenant-alice/cgroup.procs alice -- '/usr/bin/php /home/alice/public_html/poller.php' # poller")
 	assert.NotContains(t, text, "disabled.php")
 
+	// Tenant commands often carry credentials, and jails see the host /etc.
 	info, err := os.Stat(path)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o644), info.Mode().Perm())
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+}
+
+// Files written world-readable by earlier agents are tightened on the next
+// pass even though their content is already current.
+func TestProvisionTightensExistingWorldReadableCronDFile(t *testing.T) {
+	dir := t.TempDir()
+	p := cron.NewProvisioner(dir, "/sys/fs/cgroup/phpanel", "/var/lib/phpanel/bin/phpanel-cgexec")
+	tenant := &provisioner.TenantInfo{
+		Username: "alice",
+		HomeDir:  "/home/alice",
+		UID:      5001,
+		GID:      5001,
+		CronJobs: []provisioner.CronJobInfo{
+			{ID: "job-1", Schedule: "@daily", Command: "/usr/bin/php /home/alice/artisan schedule:run", Enabled: true},
+		},
+	}
+	_, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	path := filepath.Join(dir, "phpanel-alice")
+	require.NoError(t, os.Chmod(path, 0o644))
+
+	result, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, 1, result.Changed)
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	result, err = p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Zero(t, result.Changed)
 }
 
 func TestRenderCgexecLineFormat(t *testing.T) {

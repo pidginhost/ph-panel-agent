@@ -1,7 +1,6 @@
 package cron
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -296,20 +295,15 @@ func (p *Provisioner) writeTenantFile(username string, body []byte) (bool, error
 	if err := os.MkdirAll(p.cronDir, 0o755); err != nil { // #nosec G301 -- cron.d directories must be traversable by the cron service.
 		return false, fmt.Errorf("create cron dir: %w", err)
 	}
-	path := p.tenantPath(username)
-	existing, err := os.ReadFile(path) // #nosec G304 -- path is constrained by username validation and cronDir config
-	if err == nil && bytes.Equal(existing, body) {
-		return false, nil
-	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, body, 0o644); err != nil { // #nosec G306 -- cron.d files must be readable by cron
+	// Root-only: tenant commands often carry credentials, and tenant jails
+	// see the host /etc. Debian cron and cronie both run root-owned 0600
+	// files; a mode change alone rewrites a legacy 0644 file. The temp file
+	// name starts with a dot, which both daemons skip.
+	changed, err := provisioner.WriteFileIfChanged(p.tenantPath(username), body, 0o600)
+	if err != nil {
 		return false, fmt.Errorf("write cron file: %w", err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return false, fmt.Errorf("install cron file: %w", err)
-	}
-	return true, nil
+	return changed, nil
 }
 
 func (p *Provisioner) removeTenantFile(username string) (bool, error) {

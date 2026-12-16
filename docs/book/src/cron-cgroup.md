@@ -41,6 +41,10 @@ Cronie, including repeated backslashes before a percent sign. Adjacent quoted
 segments keep the command in one argument after either daemon parses it.
 The file sets `MAILTO=""`: the agent has no tenant contact address,
 and an unset `MAILTO` would mail every tenant job's output to root.
+Each file is root-owned with mode `0600`, which Debian cron and Cronie both
+accept, because tenant commands often carry credentials and every tenant jail
+sees the host `/etc`. A file left readable by an earlier agent is tightened on
+the next pass.
 
 The `root` user field is required because the system cron daemon must invoke
 `phpanel-cgexec` as root so the binary can write to the cgroup hierarchy. The
@@ -141,6 +145,7 @@ exec point, it aborts rather than executing the tenant command as root.
 | Tenant shell operators run on cron's root outer shell | Blocked — the whole tenant command is single-quoted at render, so the root shell passes it to cgexec as one opaque argument; operators run only on the inner, privilege-dropped, in-cgroup shell |
 | Exec while still root | Blocked — privilege drop is verified; binary aborts on failure |
 | Username resolving to root or a system account | Blocked: reserved names are rejected and the resolved uid/gid must clear the tenant id floor; the cron provisioner also writes a job line only for an account the system stage established |
+| Other tenants reading a tenant's cron commands | Blocked: cron files are root-only (`0600`) |
 | Cron job escaping tenant limits on cgroup error | Blocked: the attach fails closed and the job does not run; the system stage creates the cgroup for every tenant |
 
 ## No Additional Configuration
