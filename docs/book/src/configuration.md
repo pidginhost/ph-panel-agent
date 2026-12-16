@@ -408,7 +408,12 @@ recipients, and blocklist wins if the lists overlap. A positive finite
 `score_threshold` up to `1000` moves the flag-as-spam threshold and shifts the
 other actions by the same delta so their ordering remains valid; `0` keeps the
 selected mode's defaults. Invalid values fail mail provisioning before any
-tenant mail fragment is changed.
+tenant mail fragment is changed. All tenants on a node share that file, so
+the provisioner drops control characters and `$` from every string it renders
+there, the subject prefix included. libucl refuses a control character in a
+quoted string, which would stop rspamd and DKIM signing for every tenant, and
+`$` starts a UCL variable reference with no escape that works in every string.
+A prefix with nothing left falls back to `[SPAM]`.
 
 `EmailAccount` desired state can carry autoresponder settings. When enabled,
 the mail provisioner writes a managed Dovecot Sieve `vacation` script at the

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
 - Mail forwarding files can no longer run commands or write files, which let tenants escape their resource limits and suspension.
+- One tenant's spam subject prefix can no longer stop spam filtering and outgoing mail signing for the whole node.
 
 ## [1.5.0] - 2026-12-09
 

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode"
 
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
@@ -1445,8 +1446,8 @@ func tenantSpamSettingsFragment(tenant *provisioner.TenantInfo) (string, error) 
 	if len(recipients) == 0 {
 		return "", nil
 	}
-	subject := strings.NewReplacer("\r", " ", "\n", " ").Replace(tenant.SpamPolicy.SubjectPrefix)
-	subject = strings.TrimSpace(subject)
+	subject := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(tenant.SpamPolicy.SubjectPrefix)
+	subject = strings.TrimSpace(rspamdUCLText(subject))
 	if subject == "" {
 		subject = "[SPAM]"
 	}
@@ -1690,10 +1691,25 @@ func (p *Provisioner) writeRspamdSettingsConfig(tenantSettings string) (bool, er
 	return atomicWriteFile(p.spamSettingsPath, []byte(body), 0644)
 }
 
+// rspamdQuoteString renders raw for a UCL double-quoted string in the
+// node-wide rspamd config.
 func rspamdQuoteString(raw string) string {
-	raw = strings.ReplaceAll(raw, `\`, `\\`)
+	raw = strings.ReplaceAll(rspamdUCLText(raw), `\`, `\\`)
 	raw = strings.ReplaceAll(raw, `"`, `\"`)
 	return raw
+}
+
+// rspamdUCLText drops what a UCL quoted string cannot carry literally.
+// libucl refuses control characters, which would stop rspamd for every
+// tenant. "$" starts a variable reference, and libucl's "$$" escape only
+// works in a string that also expands a variable.
+func rspamdUCLText(raw string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '$' || unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, raw)
 }
 
 // writeDomainsList emits one line per domain owned by the tenant
