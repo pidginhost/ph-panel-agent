@@ -115,6 +115,10 @@ type Service struct {
 	// migration. Leader-guarded: returns dbprov.ErrReplicaSkip on a replica.
 	createMigrated func(ctx context.Context, info provisioner.DatabaseInfo) error
 	probeMigrated  func(context.Context, string, string) (bool, error)
+	// queryMariaDBStats runs the agent's own slow-query SQL with its server
+	// access. Tenant logins get no grant on performance_schema, which shows
+	// every session's statements.
+	queryMariaDBStats func(ctx context.Context, sql string) (*agentv1.ExecuteSQLResponse, error)
 }
 
 // NewService constructs the handler. store is the agent's bbolt
@@ -124,6 +128,7 @@ func NewService(store *state.Store) *Service {
 	return &Service{
 		store:               store,
 		execute:             executeSQLForDatabase,
+		queryMariaDBStats:   queryMariaDBAsAgent,
 		dump:                dumpDatabase,
 		importDump:          importDatabaseDump,
 		runImport:           runCpanelImportCommand,
@@ -309,7 +314,14 @@ func (s *Service) ListSlowQueries(ctx context.Context, req *agentv1.ListSlowQuer
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.execute(ctx, cred, dbInfo, sql)
+	var resp *agentv1.ExecuteSQLResponse
+	switch strings.ToLower(dbInfo.Engine) {
+	case "mariadb", "mysql":
+		// The SQL is the agent's own and filters to this database's schema.
+		resp, err = s.queryMariaDBStats(ctx, sql)
+	default:
+		resp, err = s.execute(ctx, cred, dbInfo, sql)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -852,6 +864,21 @@ func executeMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.D
 		StderrLimit: sqlCommandErrorLimitBytes,
 		Credential:  cred,
 	}, "mariadb", args...)
+	if err != nil {
+		if errors.Is(err, tenantcmd.ErrOutputLimit) {
+			return nil, fmt.Errorf("mariadb output exceeded %d bytes", sqlCommandOutputLimitBytes)
+		}
+		return nil, fmt.Errorf("mariadb: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return parseMySQLOutput(stdout)
+}
+
+// queryMariaDBAsAgent runs agent-built SQL with the agent's own server
+// access, through the unix socket as the provisioner does. Never pass it SQL
+// a tenant wrote.
+func queryMariaDBAsAgent(ctx context.Context, sql string) (*agentv1.ExecuteSQLResponse, error) {
+	stdout, stderr, err := tenantcmd.RunBufferedLimit(ctx, sqlCommandTimeout,
+		sqlCommandOutputLimitBytes, sqlCommandErrorLimitBytes, "mariadb", "--batch", "-e", sql)
 	if err != nil {
 		if errors.Is(err, tenantcmd.ErrOutputLimit) {
 			return nil, fmt.Errorf("mariadb output exceeded %d bytes", sqlCommandOutputLimitBytes)

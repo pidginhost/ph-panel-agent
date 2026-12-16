@@ -873,3 +873,42 @@ func TestMariaDBReconcileReplacesWildcardGrant(t *testing.T) {
 	require.Len(t, history, 1)
 	assert.NotContains(t, history[0].Stdin, "REVOKE")
 }
+
+// performance_schema exposes every session's statement text, so tenant
+// logins get no grant there, and reconcile removes the one older agents gave.
+func TestMariaDBTenantLoginsLoseStatementStatistics(t *testing.T) {
+	rows := map[string][]string{"shop_user": {"performance_schema"}}
+	mock := grantRowsMock(rows)
+	engine := db.NewMariaDBEngine(mock)
+	info := provisioner.DatabaseInfo{Name: "shop", Engine: "mariadb", Username: "shop_user", Password: "fake-pw"}
+
+	changed, err := engine.SyncDatabase(context.Background(), info, &info)
+	require.NoError(t, err)
+	assert.True(t, changed, "removing the grant is drift the pass corrected")
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 1)
+	sql := history[0].Stdin
+	assert.NotContains(t, sql, "GRANT SELECT ON performance_schema")
+	// Root may not revoke ALL there (ERROR 1044), only what it granted.
+	assert.Contains(t, sql, "REVOKE SELECT ON `performance_schema`.* FROM 'shop_user'@'localhost';")
+
+	delete(rows, "shop_user")
+	before := len(mock.History())
+	changed, err = engine.SyncDatabase(context.Background(), info, &info)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	history = ddlHistory(mock.History()[before:])
+	require.Len(t, history, 1)
+	assert.NotContains(t, history[0].Stdin, "performance_schema")
+
+	// A login that stops owning the database loses it too.
+	rows["old_user"] = []string{"performance_schema"}
+	before = len(mock.History())
+	previous := info
+	previous.Username = "old_user"
+	_, err = engine.SyncDatabase(context.Background(), info, &previous)
+	require.NoError(t, err)
+	history = ddlHistory(mock.History()[before:])
+	require.Len(t, history, 1)
+	assert.Contains(t, history[0].Stdin, "REVOKE SELECT ON `performance_schema`.* FROM 'old_user'@'localhost';")
+}

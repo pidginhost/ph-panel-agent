@@ -537,7 +537,10 @@ object. Imports require a recorded target. Reconciliation also checks unchanged
 records so legacy conflicts cannot silently reapply foreign grants. MariaDB
 reads `_` and `%` in a grant's database name as wildcards even inside
 backticks, so a grant on `john__wp` would also open `john2_wp`; the agent
-escapes them, and reconciliation replaces grants made before it did. See
+escapes them, and reconciliation replaces grants made before it did. Tenant
+logins hold no grant on `performance_schema`, which shows every session's
+statement text; the slow-query view reads only the tenant's own schema there
+with the agent's access. See
 [Provisioners](provisioners.md#database) for the rules.
 
 ### cPanel document roots

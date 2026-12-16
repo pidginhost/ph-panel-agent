@@ -137,11 +137,17 @@ func TestGetTableDataRejectsUnsafeTypedRequest(t *testing.T) {
 	require.Error(t, err)
 }
 
+// Tenant logins cannot read performance_schema, which holds every session's
+// statement text, so the digest read runs with the agent's server access and
+// filters to the tenant's own schema.
 func TestListSlowQueriesUsesEngineStatsAndParsesRows(t *testing.T) {
 	svc := newDatabaseTestService(t)
+	svc.execute = func(context.Context, *tenantcmd.Credential, *agentv1.Database, string) (*agentv1.ExecuteSQLResponse, error) {
+		t.Fatal("a tenant login cannot read MariaDB statement statistics")
+		return nil, nil
+	}
 	var seenSQL string
-	svc.execute = func(_ context.Context, _ *tenantcmd.Credential, db *agentv1.Database, sql string) (*agentv1.ExecuteSQLResponse, error) {
-		require.Equal(t, "app_db", db.Name)
+	svc.queryMariaDBStats = func(_ context.Context, sql string) (*agentv1.ExecuteSQLResponse, error) {
 		seenSQL = sql
 		return rows(
 			[]string{"digest", "sample", "count", "total_time_ms", "avg_time_ms", "max_time_ms", "rows_examined", "rows_sent", "first_seen", "last_seen"},
@@ -174,9 +180,41 @@ func TestListSlowQueriesUsesEngineStatsAndParsesRows(t *testing.T) {
 	}, resp.Queries[0])
 }
 
+// pg_stat_statements hides other roles' statements from a tenant login, so
+// the PostgreSQL read keeps the tenant's own account.
+func TestListSlowQueriesReadsPostgresStatsAsTheTenant(t *testing.T) {
+	svc := newDatabaseTestService(t)
+	require.NoError(t, orchestrator.SaveDesiredState(svc.store, &agentv1.DesiredState{
+		Tenants: []*agentv1.Tenant{{
+			Id:        "tenant-1",
+			Databases: []*agentv1.Database{{Name: "pg_app", Engine: "postgresql", Username: "alice", Password: "fake-pw"}},
+		}},
+	}))
+	svc.queryMariaDBStats = func(context.Context, string) (*agentv1.ExecuteSQLResponse, error) {
+		t.Fatal("PostgreSQL statistics are read as the tenant")
+		return nil, nil
+	}
+	var seenSQL string
+	var seenCred *tenantcmd.Credential
+	svc.execute = func(_ context.Context, cred *tenantcmd.Credential, db *agentv1.Database, sql string) (*agentv1.ExecuteSQLResponse, error) {
+		require.Equal(t, "pg_app", db.Name)
+		seenSQL, seenCred = sql, cred
+		return rows([]string{"queryid", "query", "calls", "total", "mean", "max", "rows", "rows", "first", "last"}), nil
+	}
+
+	_, err := svc.ListSlowQueries(context.Background(), &agentv1.ListSlowQueriesRequest{TenantId: "tenant-1", Database: "pg_app"})
+	require.NoError(t, err)
+	assert.Contains(t, seenSQL, "FROM pg_stat_statements")
+	assert.Equal(t, &tenantcmd.Credential{UID: 1001, GID: 1001}, seenCred)
+}
+
 func TestListSlowQueriesRejectsUnsafeDatabase(t *testing.T) {
 	svc := newDatabaseTestService(t)
 	svc.execute = func(context.Context, *tenantcmd.Credential, *agentv1.Database, string) (*agentv1.ExecuteSQLResponse, error) {
+		t.Fatal("unsafe request should be rejected before SQL execution")
+		return nil, nil
+	}
+	svc.queryMariaDBStats = func(context.Context, string) (*agentv1.ExecuteSQLResponse, error) {
 		t.Fatal("unsafe request should be rejected before SQL execution")
 		return nil, nil
 	}

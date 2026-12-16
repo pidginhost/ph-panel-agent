@@ -44,13 +44,15 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 
 	dbIdent := QuoteIdentMySQL(desired.Name)
 	userVal := QuoteValueMySQL(desired.Username)
-	// A grant made before database names were escaped is stored under the
-	// bare name, a wildcard pattern that can match another tenant's
-	// database. Every pass revokes it once the escaped grant is in place.
+	// Older agents left grants that must go: one under the bare database
+	// name, a wildcard pattern that can match another tenant's database,
+	// and one on performance_schema, which shows every session's
+	// statements. Every pass revokes them once the escaped grant is in
+	// place.
 	escaped := grantPatternEscaper.Replace(desired.Name)
-	var unescaped []string
+	legacy := []string{performanceSchema}
 	if escaped != desired.Name {
-		unescaped = []string{desired.Name}
+		legacy = append(legacy, desired.Name)
 	}
 
 	// CREATE ... IF NOT EXISTS reports nothing usable, so ask first
@@ -64,13 +66,13 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 	if err != nil {
 		return false, fmt.Errorf("mariadb SyncDatabase %q: %w", desired.Name, err)
 	}
-	stale, err := e.heldGrants(ctx, desired.Username, unescaped...)
+	stale, err := e.heldGrants(ctx, desired.Username, legacy...)
 	if err != nil {
 		return false, fmt.Errorf("mariadb SyncDatabase %q: %w", desired.Name, err)
 	}
 	var oldGrants []string
 	if renamedOwner {
-		if oldGrants, err = e.heldGrants(ctx, previous.Username, append(unescaped, escaped)...); err != nil {
+		if oldGrants, err = e.heldGrants(ctx, previous.Username, append(legacy, escaped)...); err != nil {
 			return false, fmt.Errorf("mariadb SyncDatabase %q: %w", desired.Name, err)
 		}
 	}
@@ -105,15 +107,6 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 	}
 	parts = append(parts,
 		fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO %s@'localhost';", QuoteGrantDatabaseMySQL(desired.Name), userVal),
-		// The db-manager "slow queries" tab runs against
-		// performance_schema.events_statements_summary_by_digest under
-		// the tenant credentials. Without this read-only grant the
-		// query fails with MariaDB 1142 and the panel surfaces it as
-		// "agent_call_failed". The grant is read-only on the system
-		// schema and only exposes statistics for the tenant's own
-		// schema (the WHERE SCHEMA_NAME='<db>' filter in the agent
-		// query keeps it that way).
-		fmt.Sprintf("GRANT SELECT ON performance_schema.* TO %s@'localhost';", userVal),
 	)
 	// The escaped grant is already in place, so the owner never loses access.
 	for _, pattern := range stale {
@@ -268,11 +261,20 @@ func (e *MariaDBEngine) heldGrants(ctx context.Context, user string, patterns ..
 	return held, nil
 }
 
+// performanceSchema is the schema older agents granted tenant logins SELECT
+// on, for the slow-query view.
+const performanceSchema = "performance_schema"
+
 // revokeGrantSQL removes one database-level grant row, named by its stored
 // pattern. MariaDB has no database-level "ALL PRIVILEGES, GRANT OPTION"
-// form, and the agent never grants GRANT OPTION.
+// form, and the agent never grants GRANT OPTION. On performance_schema root
+// may revoke only SELECT, the one privilege it was granted with.
 func revokeGrantSQL(pattern, userVal string) string {
-	return fmt.Sprintf("REVOKE ALL PRIVILEGES ON %s.* FROM %s@'localhost';", QuoteIdentMySQL(pattern), userVal)
+	privileges := "ALL PRIVILEGES"
+	if pattern == performanceSchema {
+		privileges = "SELECT"
+	}
+	return fmt.Sprintf("REVOKE %s ON %s.* FROM %s@'localhost';", privileges, QuoteIdentMySQL(pattern), userVal)
 }
 
 // DropDatabaseUser drops a tenant-managed MariaDB/MySQL user.
