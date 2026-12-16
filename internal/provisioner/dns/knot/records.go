@@ -79,7 +79,7 @@ func ParseZoneRead(output, zone string) ([]ZoneRecord, error) {
 			}
 		case "TXT":
 			data = zoneReadRDATA(line)
-			if canonical, ok := canonicalTXT(data); ok {
+			if canonical, err := canonicalTXT(data); err == nil {
 				data = canonical
 			}
 		}
@@ -188,7 +188,7 @@ func DiffRecords(current []ZoneRecord, desired []provisioner.DNSRecord) (toUnset
 				data = canonical
 			}
 		case "TXT":
-			if canonical, ok := canonicalTXT(data); ok {
+			if canonical, err := canonicalTXT(data); err == nil {
 				data = canonical
 			}
 		}
@@ -313,7 +313,7 @@ func ValidateRecords(desired []provisioner.DNSRecord) error {
 				return fmt.Errorf("invalid CAA record for %s: %w", r.Name, err)
 			}
 		case "TXT":
-			if _, err := parseTXT(r.Data); err != nil {
+			if _, err := canonicalTXT(r.Data); err != nil {
 				return fmt.Errorf("invalid TXT record for %s: %w", r.Name, err)
 			}
 		}
@@ -336,7 +336,7 @@ func FilterProtected(desired []provisioner.DNSRecord) []provisioner.DNSRecord {
 	var filtered []provisioner.DNSRecord
 	for _, r := range desired {
 		if r.Type == "TXT" && (r.Name == "_acme-challenge" || strings.HasPrefix(r.Name, "_acme-challenge.")) {
-			slog.Warn("ignoring protected ACME record from core", "name", r.Name, "data", r.Data)
+			slog.Warn("ignoring protected ACME record from core", "name", r.Name)
 			continue
 		}
 		filtered = append(filtered, r)
@@ -384,10 +384,10 @@ func (p *Provisioner) syncRecords(ctx context.Context, zone string, desired []pr
 		return false, nil
 	}
 
+	desired = FilterProtected(desired)
 	if err := ValidateRecords(desired); err != nil {
 		return false, err
 	}
-	desired = FilterProtected(desired)
 
 	res, err := p.exec.Run(ctx, "knotc", "zone-read", zoneWithDot)
 	if err != nil {

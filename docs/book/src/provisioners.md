@@ -394,18 +394,18 @@ Manages Knot DNS zones and records via the `knotc` command-line tool:
   does not rewrite the zone on every sync. A zone's CAA records now take part
   in the sync, so CAA records added outside the panel are removed like any
   other unmanaged record.
-- **TXT records**: data that does not start with `"` is the record's text,
-  as a tenant typed it: it is written as one string, with `"`, `\` and bytes
-  outside printable ASCII escaped, split into 255-byte strings (RFC 1035
-  section 3.3.14). Data that starts with `"` is zone file text, as the panel's
-  own SPF, DKIM and DMARC records are: quoted strings or single words separated
-  by blanks, with `\"`, `\\` and `\DDD` escapes. A quoted string over 255 bytes
-  is split the same way. Zone file text with an unquoted `;` or parenthesis, a
-  missing closing quote or a line break is refused before any zone write,
-  failing the sync like any invalid record. Records are compared and written in
-  the form `knotc zone-read` prints, so an unchanged record is not rewritten on
-  every sync, and a record an earlier agent wrote split into one string per
-  word is replaced on the next sync.
+- **TXT records** use zone file syntax when the first character after any
+  spaces or tabs is `"`. Separate quoted strings or bare words with blanks.
+  The agent accepts `\"`, `\\` and `\DDD` escapes. It rejects unquoted comments
+  and parentheses, missing closing quotes and line breaks in zone file text.
+  Otherwise the input is plain text. Leading and trailing blanks are part
+  of the value. Quotes, backslashes and bytes outside printable ASCII are
+  escaped for Knot.
+  In both forms, the agent splits each string into chunks of at most 255
+  bytes (RFC 1035 section 3.3.14). If the result exceeds 65535 bytes including
+  quotes, escapes and separators, the sync fails before the record transaction
+  starts. The agent compares records in the form `knotc zone-read` prints.
+  A record previously split into words is replaced on the next sync.
 - **Protected records** — SOA, apex NS, and `_acme-challenge` TXT records are excluded from sync (managed by the system / ACME provisioner respectively).
 - **Trailing dots** — Knot uses FQDN with trailing dots; the provisioner handles normalization.
 - **Zone health** — exposes Knot zone role, serial, next-event, expiry

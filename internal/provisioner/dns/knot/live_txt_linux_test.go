@@ -64,10 +64,21 @@ func TestLiveTXTRecords(t *testing.T) {
 		{Name: "plain", Type: "TXT", Data: "say \"hi\" (\\) café\ttab", TTL: 300},
 		{Name: "plain", Type: "TXT", Data: long, TTL: 300},
 		{Name: "_mta-sts", Type: "TXT", Data: `"v=STSv1; id=1"`, TTL: 300},
+		{Name: "blanks", Type: "TXT", Data: "  edge spaces  ", TTL: 300},
+		{Name: "quoted", Type: "TXT", Data: `"` + long + `"`, TTL: 300},
 		{Name: "chunked", Type: "TXT", Data: `"` + long[:255] + `" "` + long[255:] + `"`, TTL: 300},
 		{Name: "zonefile", Type: "TXT", Data: `"a  b"   bare x\"y \059 ""`, TTL: 300},
 	}
 	require.NoError(t, n.p.SyncRecords(ctx, liveZone, desired), "knotd log:\n%s", n.log)
+
+	readback, err := n.run(ctx, "zone-read", liveZone+".")
+	require.NoError(t, err)
+	split := `"` + long[:255] + `" "` + long[255:] + `"`
+	for owner, want := range map[string]string{"blanks": `"  edge spaces  "`, "quoted": split, "chunked": split} {
+		fqdn := owner + "." + liveZone
+		assert.Contains(t, string(readback), fqdn+". 300 TXT "+want)
+		assert.Equal(t, []string{want}, served(fqdn))
+	}
 
 	assert.Equal(t, []string{`"v=spf1 a mx -all"`}, served(liveZone))
 	assert.Equal(t, []string{`"v=DMARC1; p=none; rua=mailto:x@cluster.example"`}, served("_dmarc."+liveZone))
@@ -76,7 +87,6 @@ func TestLiveTXTRecords(t *testing.T) {
 		`"` + long[:255] + `" "` + long[255:] + `"`,
 	}, served("plain."+liveZone))
 	assert.Equal(t, []string{`"v=STSv1; id=1"`}, served("_mta-sts."+liveZone))
-	assert.Equal(t, []string{`"` + long[:255] + `" "` + long[255:] + `"`}, served("chunked."+liveZone))
 	assert.Equal(t, []string{`"a  b" "bare" "x\"y" ";" ""`}, served("zonefile."+liveZone))
 
 	before, _ := servedSerial(t, n.ip)
@@ -85,7 +95,7 @@ func TestLiveTXTRecords(t *testing.T) {
 	assert.Equal(t, before, after, "a second sync of the same records must not change the zone")
 
 	require.NoError(t, n.p.SyncRecords(ctx, liveZone, []provisioner.DNSRecord{www}), "knotd log:\n%s", n.log)
-	for _, owner := range []string{liveZone, "_dmarc." + liveZone, "plain." + liveZone, "_mta-sts." + liveZone, "chunked." + liveZone, "zonefile." + liveZone} {
+	for _, owner := range []string{liveZone, "_dmarc." + liveZone, "plain." + liveZone, "_mta-sts." + liveZone, "blanks." + liveZone, "quoted." + liveZone, "chunked." + liveZone, "zonefile." + liveZone} {
 		assert.Empty(t, served(owner), owner)
 	}
 }

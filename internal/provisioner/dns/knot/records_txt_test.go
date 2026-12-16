@@ -172,3 +172,58 @@ func TestSyncRecordsRefusesInvalidTXT(t *testing.T) {
 		assert.NotEqual(t, "zone-begin", h.Args[0])
 	}
 }
+
+func TestTXTRecordSize(t *testing.T) {
+	// Each complete chunk takes 255 bytes plus quotes and a separator.
+	// The last one-byte chunk brings the total to 65535.
+	limit := strings.Repeat("x", 254*255+1)
+	for _, tc := range []struct {
+		name  string
+		data  string
+		valid bool
+	}{
+		{"exact limit", limit, true},
+		{"quoted with extra whitespace", "  \"" + limit + "\"  ", true},
+		{"one byte over", limit + "x", false},
+		{"escaped bytes", strings.Repeat("\t", 16384), false},
+		{"too many empty strings", strings.Repeat("\"\" ", 21846), false},
+		{"oversized wire data", "\"" + strings.Repeat("x", 65535) + "\"", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desired := []provisioner.DNSRecord{{Name: "@", Type: "TXT", Data: tc.data}}
+			err := knot.ValidateRecords(desired)
+			if tc.valid {
+				require.NoError(t, err)
+				_, sets := knot.DiffRecords(nil, desired)
+				require.Len(t, sets, 1)
+				assert.Len(t, sets[0].Data, 65535)
+				return
+			}
+			assert.ErrorContains(t, err, "invalid TXT record for @")
+			exec := platform.NewMockExecutor()
+			exec.Register("knotc", platform.CmdResult{}, nil)
+			err = knot.NewProvisioner(exec).SyncRecords(t.Context(), "example.com", desired)
+			require.ErrorContains(t, err, "invalid TXT record for @")
+			for _, h := range exec.History() {
+				assert.NotEqual(t, "zone-begin", h.Args[0])
+			}
+		})
+	}
+}
+
+func TestSyncRecordsIgnoresMalformedProtectedTXT(t *testing.T) {
+	exec := platform.NewMockExecutor()
+	exec.Register("knotc", platform.CmdResult{}, nil)
+	err := knot.NewProvisioner(exec).SyncRecords(t.Context(), "example.com", []provisioner.DNSRecord{
+		{Name: "_acme-challenge.www", Type: "TXT", Data: "\"unfinished"},
+		{Name: "@", Type: "TXT", Data: `"plain text"`},
+	})
+	require.NoError(t, err)
+	var sets [][]string
+	for _, h := range exec.History() {
+		if h.Args[0] == "zone-set" {
+			sets = append(sets, h.Args)
+		}
+	}
+	assert.Equal(t, [][]string{{"zone-set", "example.com.", "example.com.", "3600", "TXT", "\"plain text\""}}, sets)
+}

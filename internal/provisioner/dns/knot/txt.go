@@ -2,6 +2,7 @@ package knot
 
 import (
 	"errors"
+	"math"
 	"strings"
 )
 
@@ -9,7 +10,12 @@ import (
 // allows in a TXT record.
 const maxTXTStringLen = 255
 
-// parseTXT reads TXT data into the record's character-strings.
+// knotc sends the rendered RDATA in one length-prefixed control field.
+// It is always larger than wire RDATA: even an empty string needs two
+// quotes in place of its single length byte. This bound covers both.
+const maxTXTDataLen = math.MaxUint16
+
+// canonicalTXT reads and renders TXT data in the form knotc zone-read prints.
 //
 // Data that starts with '"' (after blanks) is zone file text, as the
 // panel's own records are: strings quoted or bare words, separated by
@@ -21,15 +27,18 @@ const maxTXTStringLen = 255
 //
 // A string longer than 255 bytes is split into 255-byte strings, which
 // receivers join back together.
-func parseTXT(data string) ([][]byte, error) {
+func canonicalTXT(data string) (string, error) {
+	var b strings.Builder
 	s := strings.TrimLeft(data, " \t")
 	if !strings.HasPrefix(s, `"`) {
-		return splitTXTString([]byte(data)), nil
+		if err := writeTXTString(&b, []byte(data)); err != nil {
+			return "", err
+		}
+		return b.String(), nil
 	}
 	if strings.ContainsAny(data, "\r\n") {
-		return nil, errors.New("line break in record data")
+		return "", errors.New("line break in record data")
 	}
-	var out [][]byte
 	for s != "" {
 		var str []byte
 		var err error
@@ -42,39 +51,31 @@ func parseTXT(data string) ([][]byte, error) {
 			str, s, err = readBare(s)
 		}
 		if err != nil {
-			return nil, err
+			return "", err
 		}
-		out = append(out, splitTXTString(str)...)
+		if err := writeTXTString(&b, str); err != nil {
+			return "", err
+		}
 		s = strings.TrimLeft(s, " \t")
 	}
-	return out, nil
+	return b.String(), nil
 }
 
-// splitTXTString splits s into strings of at most maxTXTStringLen bytes.
-// An empty s stays one empty string.
-func splitTXTString(s []byte) [][]byte {
-	var out [][]byte
-	for len(s) > maxTXTStringLen {
-		out = append(out, s[:maxTXTStringLen])
-		s = s[maxTXTStringLen:]
-	}
-	return append(out, s)
-}
-
-// canonicalTXT returns data in the form knotc zone-read prints it: every
-// string quoted by writeQuoted, separated by one space. ok is false when
-// parseTXT refuses data.
-func canonicalTXT(data string) (string, bool) {
-	strs, err := parseTXT(data)
-	if err != nil {
-		return "", false
-	}
-	var b strings.Builder
-	for i, str := range strs {
-		if i > 0 {
+// writeTXTString preserves empty strings and checks the actual size after
+// splitting and escaping each chunk, including quotes and separators.
+func writeTXTString(b *strings.Builder, value []byte) error {
+	for {
+		if b.Len() > 0 {
 			b.WriteByte(' ')
 		}
-		writeQuoted(&b, str)
+		n := min(len(value), maxTXTStringLen)
+		writeQuoted(b, value[:n])
+		if b.Len() > maxTXTDataLen {
+			return errors.New("TXT data exceeds 65535 bytes after quoting for Knot")
+		}
+		value = value[n:]
+		if len(value) == 0 {
+			return nil
+		}
 	}
-	return b.String(), true
 }
