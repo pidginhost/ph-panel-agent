@@ -78,22 +78,30 @@ func TestPostgresTenantDatabasesRefuseOtherRolesWithLiveCatalog(t *testing.T) {
 		require.Zero(t, res.ExitCode, res.Stderr)
 		return res.Stdout
 	}
-	sql(`CREATE ROLE acl_other LOGIN PASSWORD 'fake-other-pw';`)
+	sql(`CREATE ROLE acl_other LOGIN;`)
 	t.Cleanup(func() {
 		sql(`DROP DATABASE IF EXISTS acl_db;`)
-		sql(`DROP ROLE IF EXISTS acl_owner; DROP ROLE IF EXISTS acl_other;`)
+		sql(`DROP ROLE IF EXISTS acl_owner; DROP ROLE IF EXISTS acl_other; DROP ROLE IF EXISTS acl_reader;`)
 	})
-	privileges := `SELECT has_database_privilege('acl_other', 'acl_db', 'CONNECT'), has_database_privilege('acl_other', 'acl_db', 'TEMP'), has_database_privilege('acl_owner', 'acl_db', 'CONNECT, TEMP');`
+	privileges := `SELECT has_database_privilege('acl_other', 'acl_db', 'CONNECT'), has_database_privilege('acl_other', 'acl_db', 'TEMP'), has_database_privilege('acl_owner', 'acl_db', 'CONNECT'), has_database_privilege('acl_owner', 'acl_db', 'TEMP');`
 	engine := db.NewPostgreSQLEngine(e)
 	info := provisioner.DatabaseInfo{Name: "acl_db", Engine: "postgresql", Username: "acl_owner", Password: "fake-owner-pw"}
 
 	_, err := engine.SyncDatabase(ctx, info, nil)
 	require.NoError(t, err)
-	assert.Equal(t, "f|f|t\n", sql(privileges), "only the owner may connect or create temporary tables")
+	assert.Equal(t, "f|f|t|t\n", sql(privileges), "only the owner may connect or create temporary tables")
 
+	reader := provisioner.DatabaseUserInfo{Username: "acl_reader", Engine: "postgresql", Grants: []provisioner.DatabaseGrantInfo{{DatabaseName: info.Name, Privileges: []string{"SELECT"}}}}
+	_, err = engine.SyncDatabaseUser(ctx, reader, nil)
+	require.NoError(t, err)
 	// A database created before the agent revoked them still has them.
 	sql(`GRANT CONNECT, TEMP ON DATABASE acl_db TO PUBLIC;`)
 	_, err = engine.SyncDatabase(ctx, info, &info)
 	require.NoError(t, err)
-	assert.Equal(t, "f|f|t\n", sql(privileges))
+	assert.Equal(t, "f|f|t|t\n", sql(privileges))
+	const checkReader = "SELECT has_database_privilege('acl_reader', 'acl_db', 'CONNECT'), has_database_privilege('acl_reader', 'acl_db', 'TEMP');"
+	assert.Equal(t, "t|f\n", sql(checkReader))
+	_, err = engine.SyncDatabaseUser(ctx, reader, &reader)
+	require.NoError(t, err)
+	assert.Equal(t, "t|f\n", sql(checkReader))
 }

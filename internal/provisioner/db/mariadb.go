@@ -105,13 +105,7 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 			fmt.Sprintf("CREATE USER IF NOT EXISTS %s@'localhost';", userVal),
 		)
 	}
-	parts = append(parts,
-		fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO %s@'localhost';", QuoteGrantDatabaseMySQL(desired.Name), userVal),
-	)
-	// The escaped grant is already in place, so the owner never loses access.
-	for _, pattern := range stale {
-		parts = append(parts, revokeGrantSQL(pattern, userVal))
-	}
+	parts = append(parts, ownerGrantSQL(desired.Name, userVal, stale)...)
 	for _, pattern := range oldGrants {
 		parts = append(parts, revokeGrantSQL(pattern, QuoteValueMySQL(previous.Username)))
 	}
@@ -121,6 +115,48 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 		return false, fmt.Errorf("mariadb SyncDatabase %q: %w", desired.Name, err)
 	}
 	return !dbExisted || !userExisted || renamedOwner || rotatePassword || len(stale) > 0, nil
+}
+
+// ownerGrantSQL installs the literal grant before withdrawing any wildcard.
+func ownerGrantSQL(name, userVal string, stale []string) []string {
+	parts := []string{fmt.Sprintf("GRANT ALL PRIVILEGES ON %s.* TO %s@'localhost';", QuoteGrantDatabaseMySQL(name), userVal)}
+	for _, pattern := range stale {
+		parts = append(parts, revokeGrantSQL(pattern, userVal))
+	}
+	return parts
+}
+
+// ReconcileSharedGrants repairs legacy grants for an admitted shared app
+// database. Cached app credentials need no rotation and a missing database
+// or login must never be recreated by this pass.
+func (p *Provisioner) ReconcileSharedGrants(ctx context.Context, tenantID string) (bool, error) {
+	engine, ok := p.engines[FamilyMariaDB].(*MariaDBEngine)
+	if !ok {
+		return false, fmt.Errorf("shared database requires MariaDB")
+	}
+	name := SharedDatabaseName(tenantID)
+	if err := ValidateIdentifier(FamilyMariaDB, name); err != nil {
+		return false, err
+	}
+	stale, err := engine.heldGrants(ctx, name, performanceSchema, name)
+	if err != nil {
+		return false, fmt.Errorf("probe shared database grants: %w", err)
+	}
+	if len(stale) == 0 {
+		return false, nil
+	}
+	user := QuoteValueMySQL(name)
+	var parts []string
+	if slices.Contains(stale, name) {
+		parts = ownerGrantSQL(name, user, stale)
+	} else {
+		parts = []string{revokeGrantSQL(performanceSchema, user)}
+	}
+	parts = append(parts, "FLUSH PRIVILEGES;")
+	if err := engine.run(ctx, strings.Join(parts, " ")); err != nil {
+		return false, fmt.Errorf("replace shared database grants: %w", err)
+	}
+	return true, nil
 }
 
 // DropDatabase drops the database and its associated user.
@@ -226,7 +262,7 @@ func (e *MariaDBEngine) objectExists(ctx context.Context, query string) (bool, e
 		return false, err
 	}
 	if res.ExitCode != 0 {
-		return false, fmt.Errorf("probe: exit %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+		return false, fmt.Errorf("probe: exit %d: %s", res.ExitCode, MariaDBErrorCode(res.Stderr))
 	}
 	return strings.TrimSpace(res.Stdout) != "", nil
 }
@@ -249,7 +285,7 @@ func (e *MariaDBEngine) heldGrants(ctx context.Context, user string, patterns ..
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("probe grants: exit %d: %s", res.ExitCode, strings.TrimSpace(res.Stderr))
+		return nil, fmt.Errorf("probe grants: exit %d: %s", res.ExitCode, MariaDBErrorCode(res.Stderr))
 	}
 	rows := strings.Split(res.Stdout, "\n")
 	var held []string
@@ -293,6 +329,10 @@ func (e *MariaDBEngine) DropDatabaseUser(ctx context.Context, user provisioner.D
 // standard input (see errNoStdinExecutor). The client stops at the first
 // failing statement, as it does with -e.
 func (e *MariaDBEngine) run(ctx context.Context, sql string) error {
+	// stdin, unlike argv, can carry a NUL that a client may truncate.
+	if strings.IndexByte(sql, 0) >= 0 {
+		return fmt.Errorf("invalid MariaDB statement: embedded NUL")
+	}
 	in, ok := e.exec.(platform.InputExecutor)
 	if !ok {
 		return errNoStdinExecutor
@@ -302,10 +342,7 @@ func (e *MariaDBEngine) run(ctx context.Context, sql string) error {
 		return err
 	}
 	if res.ExitCode != 0 {
-		if code := mariadbErrorCodeRe.FindString(res.Stderr); code != "" {
-			return fmt.Errorf("exit %d: %s", res.ExitCode, code)
-		}
-		return fmt.Errorf("exit %d", res.ExitCode)
+		return fmt.Errorf("exit %d: %s", res.ExitCode, MariaDBErrorCode(res.Stderr))
 	}
 	return nil
 }

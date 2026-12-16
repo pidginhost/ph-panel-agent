@@ -299,7 +299,7 @@ func (r *Runner) recreateMySQL(ctx context.Context, name string) error {
 		return fmt.Errorf("mariadb drop/create %s: %w", name, err)
 	}
 	if result.ExitCode != 0 {
-		return fmt.Errorf("mariadb drop/create %s exit %d: %s", name, result.ExitCode, strings.TrimSpace(result.Stderr))
+		return fmt.Errorf("mariadb drop/create %s exit %d: %s", name, result.ExitCode, dbprov.MariaDBErrorCode(result.Stderr))
 	}
 	return nil
 }

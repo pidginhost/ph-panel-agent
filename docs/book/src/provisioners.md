@@ -342,10 +342,17 @@ Multi-engine database provisioning with safe SQL escaping:
   name, which a grant otherwise reads as wildcards. Each pass revokes a grant
   left under the bare name after the escaped grant is in place, from the owner
   and, on an owner change, from the former owner.
+  Periodic reconciliation also checks cached shared app databases for old
+  wildcard and statement statistics grants without changing their logins.
+  The MariaDB slow-query view holds the tenant lock and checks ownership
+  before reading statistics over the local socket. Conflicting records
+  prevent the read.
 - **PostgreSQL database access** -- a tenant database revokes the default
   `CONNECT` and `TEMPORARY` rights of `PUBLIC` when it is created, restored
   from a backup, and on every pass. Only its owner and standalone users granted
-  on it can connect.
+  on it can connect. A standalone user's database grants are replaced in
+  one transaction so a refresh keeps connection access uninterrupted.
+  After a restore, resuming the suspended tenant reapplies standalone grants.
 - **Reserved names** -- the engines run as the server superuser, so they refuse
   a database, owner, user or grant target that belongs to the server before
   running any command: `mysql`, `information_schema`, `performance_schema`,
@@ -390,13 +397,17 @@ Multi-engine database provisioning with safe SQL escaping:
   diffing compares digests so unchanged credentials do not create noisy drift.
   SQL that sets a password reaches the client on standard input, never its
   command line, and failures report only the server's error code.
+  Neither engine accepts embedded NUL bytes in password statements.
+  PostgreSQL role passwords cannot contain the enclosing block delimiter
+  `$_phpanel_$`. MariaDB client errors omit statement text during queries,
+  dumps, imports and restores as well.
 - **Change reporting** — the DDL is idempotent (`CREATE ... IF NOT EXISTS`,
   `DO` blocks guarded on `pg_roles`), which gives no usable signal, so both
   engines probe first: `information_schema.SCHEMATA` / `mysql.user` for
   MariaDB, `pg_roles` / `pg_database` for PostgreSQL. Only a database, role or
   user that was actually created, an owner rename, a password that differs
   from the one already applied, or a grant set that differs from the previous
-  state counts as drift. The rotation check compares against the previous
+  state counts as drift. Removing legacy MariaDB grants also counts. The rotation check compares against the previous
   state rather than asking whether the password looks like a digest:
   passwords stay in the desired state in plaintext, so the digest test was
   true on every reconcile tick. The same check gates `ALTER USER` / `ALTER

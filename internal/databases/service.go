@@ -306,9 +306,22 @@ func (s *Service) GetTableData(ctx context.Context, req *agentv1.GetTableDataReq
 }
 
 func (s *Service) ListSlowQueries(ctx context.Context, req *agentv1.ListSlowQueriesRequest) (*agentv1.ListSlowQueriesResponse, error) {
+	// A privileged read has no tenant login to enforce ownership if a
+	// database is reassigned between lookup and query.
+	unlock, err := s.store.TenantLocks().Lock(ctx, req.TenantId)
+	if err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer unlock()
 	dbInfo, cred, err := s.databaseAccess(req.TenantId, req.Database)
 	if err != nil {
 		return nil, err
+	}
+	if dbprov.Family(dbInfo.Engine) == dbprov.FamilyMariaDB {
+		target := dbprov.Object{Engine: dbprov.FamilyMariaDB, Kind: dbprov.KindDatabase, Name: dbInfo.Name}
+		if err := orchestrator.RequireDatabaseObjects(s.store, req.TenantId, []dbprov.Object{target}); err != nil {
+			return nil, fmt.Errorf("verify statistics database: %w", err)
+		}
 	}
 	sql, err := slowQueriesSQL(dbInfo, int(req.Limit))
 	if err != nil {
@@ -868,7 +881,7 @@ func executeMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.D
 		if errors.Is(err, tenantcmd.ErrOutputLimit) {
 			return nil, fmt.Errorf("mariadb output exceeded %d bytes", sqlCommandOutputLimitBytes)
 		}
-		return nil, fmt.Errorf("mariadb: %s: %w", strings.TrimSpace(stderr), err)
+		return nil, fmt.Errorf("mariadb: %s: %w", dbprov.MariaDBErrorCode(stderr), err)
 	}
 	return parseMySQLOutput(stdout)
 }
@@ -877,13 +890,13 @@ func executeMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.D
 // access, through the unix socket as the provisioner does. Never pass it SQL
 // a tenant wrote.
 func queryMariaDBAsAgent(ctx context.Context, sql string) (*agentv1.ExecuteSQLResponse, error) {
-	stdout, stderr, err := tenantcmd.RunBufferedLimit(ctx, sqlCommandTimeout,
-		sqlCommandOutputLimitBytes, sqlCommandErrorLimitBytes, "mariadb", "--batch", "-e", sql)
+	stdout, stderr, err := tenantcmd.RunBufferedEnvLimit(ctx, sqlCommandTimeout, tenantcmd.DatabaseEnv(),
+		sqlCommandOutputLimitBytes, sqlCommandErrorLimitBytes, "mariadb", "--protocol=socket", "--batch", "-e", sql)
 	if err != nil {
 		if errors.Is(err, tenantcmd.ErrOutputLimit) {
 			return nil, fmt.Errorf("mariadb output exceeded %d bytes", sqlCommandOutputLimitBytes)
 		}
-		return nil, fmt.Errorf("mariadb: %s: %w", strings.TrimSpace(stderr), err)
+		return nil, fmt.Errorf("mariadb: %s: %w", dbprov.MariaDBErrorCode(stderr), err)
 	}
 	return parseMySQLOutput(stdout)
 }
@@ -994,7 +1007,7 @@ func dumpMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.Data
 		if errors.Is(err, tenantcmd.ErrOutputLimit) {
 			return nil, fmt.Errorf("mariadb dump output exceeded %d bytes", sqlDumpOutputLimitBytes)
 		}
-		return nil, fmt.Errorf("mariadb-dump: %s: %w", strings.TrimSpace(stderr), err)
+		return nil, fmt.Errorf("mariadb-dump: %s: %w", dbprov.MariaDBErrorCode(stderr), err)
 	}
 	return []byte(stdout), nil
 }
@@ -1042,6 +1055,13 @@ func (s *Service) ImportCpanelDump(ctx context.Context, cred *tenantcmd.Credenti
 	if err != nil {
 		if errors.Is(err, tenantcmd.ErrOutputLimit) {
 			return fmt.Errorf("%s import output exceeded limit: %w", command, err)
+		}
+		if command == "mariadb" {
+			reason := dbprov.MariaDBErrorCode(stderr)
+			if strings.Contains(stderr, "sandbox mode") && reason == "client error" {
+				reason = "sandbox mode refused the command"
+			}
+			return fmt.Errorf("mariadb import %s: %s: %w", database, reason, err)
 		}
 		return fmt.Errorf("%s import %s: %s: %w", command, database, tenantcmd.ExitOutput(stderr), err)
 	}
@@ -1364,7 +1384,7 @@ func importMySQLDump(ctx context.Context, cred *tenantcmd.Credential, db *agentv
 		if errors.Is(err, tenantcmd.ErrOutputLimit) {
 			return fmt.Errorf("mariadb import output exceeded limit: %w", err)
 		}
-		return fmt.Errorf("mariadb import: %s: %w", strings.TrimSpace(stderr), err)
+		return fmt.Errorf("mariadb import: %s: %w", dbprov.MariaDBErrorCode(stderr), err)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strings"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
@@ -18,9 +19,22 @@ var errNoStdinExecutor = errors.New("executor cannot pass SQL on standard input"
 // "ERROR 1396 (HY000) at line 1: ..." line; psql with VERBOSITY=sqlstate
 // prints "ERROR:  42710" alone.
 var (
-	mariadbErrorCodeRe = regexp.MustCompile(`(?m)^ERROR \d+ \([0-9A-Z]{5}\)`)
+	mariadbErrorCodeRe = regexp.MustCompile(`(?m)^ERROR \d{4,5} \([0-9A-Z]{5}\)`)
 	psqlErrorCodeRe    = regexp.MustCompile(`(?m)^(?:psql:\S+ )?(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5})$`)
 )
+
+// MariaDBErrorCode returns only a bounded server code. Ignore any statement
+// echoed between separators, including lines that resemble diagnostics.
+func MariaDBErrorCode(stderr string) string {
+	const separator = "--------------\n"
+	if i := strings.LastIndex(stderr, separator); i >= 0 {
+		stderr = stderr[i+len(separator):]
+	}
+	if code := mariadbErrorCodeRe.FindString(stderr); code != "" {
+		return code
+	}
+	return "client error"
+}
 
 // ErrReplicaSkip is returned by an engine method when the node is a
 // streaming replica and the DDL must not run locally. The leader applies
