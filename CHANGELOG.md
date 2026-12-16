@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Standalone PostgreSQL users keep their connection access while the agent refreshes grants.
 - Shared app databases receive the same MariaDB access protections as other tenant databases.
 - MariaDB errors no longer display failed statements or private data.
+- MariaDB queries, exports and imports show tenants the server error without repeating the failed statement.
 - Database passwords are no longer visible to other local users while the agent creates or updates database logins.
 - Tenants can no longer reach another tenant's MariaDB database through a similarly named database of their own.
 - Changing the login that owns a MariaDB database now completes instead of failing on every attempt.

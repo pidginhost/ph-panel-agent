@@ -25,7 +25,7 @@ cat >&2 <<'OUT'
 SELECT 'echoed-statement'
 --------------
 
-ERROR 1054 (42S22) at line 1: Unknown column 'nmae' in 'SELECT'
+ERROR 1054 (42S22) at line 1: Unknown column 'missing_column' in 'SELECT'
 OUT
 exit 1
 `)
@@ -37,16 +37,18 @@ exit 1
 		run  func() error
 	}{
 		{"execute", func() error {
-			_, err := executeSQLForDatabase(context.Background(), cred, db, "SELECT nmae FROM t")
+			_, err := executeSQLForDatabase(context.Background(), cred, db, "SELECT missing_column FROM t")
 			return err
 		}},
 		{"dump", func() error { _, err := dumpDatabase(context.Background(), cred, db); return err }},
-		{"import", func() error { return importDatabaseDump(context.Background(), cred, db, []byte("SELECT nmae FROM t;")) }},
+		{"import", func() error {
+			return importDatabaseDump(context.Background(), cred, db, []byte("SELECT missing_column FROM t;"))
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := tc.run()
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), "ERROR 1054 (42S22) at line 1: Unknown column 'nmae' in 'SELECT'")
+			assert.Contains(t, err.Error(), "ERROR 1054 (42S22) at line 1: Unknown column 'missing_column' in 'SELECT'")
 			assert.NotContains(t, err.Error(), "echoed-statement")
 		})
 	}

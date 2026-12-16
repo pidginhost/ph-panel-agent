@@ -58,3 +58,21 @@ func TestMariaDBHelpOffersSandbox(t *testing.T) {
 	assert.False(t, mariadbHelpOffersSandbox("  --connect-expired-password\n                      expired password sandbox mode even if --batch was\n"))
 	assert.False(t, mariadbHelpOffersSandbox(""))
 }
+
+func TestMariaDBClientsDisableStatementEchoWhenOffered(t *testing.T) {
+	for _, tc := range []struct {
+		name, help string
+		want       []string
+	}{
+		{"both", "  --sandbox  x\n  --print-query-on-error  y", []string{"--sandbox", "--skip-print-query-on-error", "--batch"}},
+		{"echo only", "  --print-query-on-error  y", []string{"--skip-print-query-on-error", "--batch"}},
+		{"older", "  --other  see --print-query-on-error", []string{"--batch"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := t.TempDir()
+			writeDatabaseTimeoutExecutable(t, filepath.Join(bin, "mariadb"), "#!/bin/sh\nprintf '%s\\n' '"+tc.help+"'\n")
+			t.Setenv("PATH", bin)
+			assert.Equal(t, tc.want, mariadbClientArgs(t.Context(), "--batch"))
+		})
+	}
+}

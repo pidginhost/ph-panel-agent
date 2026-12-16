@@ -20,18 +20,31 @@ func mariadbClientArgs(ctx context.Context, args ...string) []string {
 	// --no-defaults keeps the probe from reading the agent's option files.
 	out, _, err := tenantcmd.RunBufferedEnvLimit(ctx, sqlCommandTimeout, tenantcmd.DatabaseEnv(),
 		sqlCommandErrorLimitBytes, sqlCommandErrorLimitBytes, "mariadb", "--no-defaults", "--help")
-	if err != nil || !mariadbHelpOffersSandbox(out) {
+	if err != nil {
 		return args
 	}
-	return append([]string{"--sandbox"}, args...)
+	var options []string
+	if mariadbHelpOffersSandbox(out) {
+		options = append(options, "--sandbox")
+	}
+	// Suppress the statement at the source. A large echo can exhaust
+	// the stderr limit before the client prints the server diagnostic.
+	if mariadbHelpOffers(out, "--print-query-on-error") {
+		options = append(options, "--skip-print-query-on-error")
+	}
+	return append(options, args...)
 }
 
 // mariadbHelpOffersSandbox reports whether `mariadb --help` lists the
 // --sandbox option, as opposed to mentioning sandbox mode in another
 // option's description.
 func mariadbHelpOffersSandbox(help string) bool {
+	return mariadbHelpOffers(help, "--sandbox")
+}
+
+func mariadbHelpOffers(help, option string) bool {
 	for line := range strings.Lines(help) {
-		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == "--sandbox" {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == option {
 			return true
 		}
 	}
