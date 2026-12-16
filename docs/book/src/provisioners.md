@@ -399,8 +399,10 @@ Multi-engine database provisioning with safe SQL escaping:
   command line, and failures report only the server's error code.
   Neither engine accepts embedded NUL bytes in password statements.
   PostgreSQL role passwords cannot contain the enclosing block delimiter
-  `$_phpanel_$`. MariaDB client errors omit statement text during queries,
-  dumps, imports and restores as well.
+  `$_phpanel_$`. MariaDB client errors never include a statement the client
+  echoes. A tenant's own queries, exports and imports keep the server's
+  message, as with PostgreSQL; statistics reads, backups, restores and
+  cPanel imports report only the error code.
 - **Change reporting** — the DDL is idempotent (`CREATE ... IF NOT EXISTS`,
   `DO` blocks guarded on `pg_roles`), which gives no usable signal, so both
   engines probe first: `information_schema.SCHEMATA` / `mysql.user` for

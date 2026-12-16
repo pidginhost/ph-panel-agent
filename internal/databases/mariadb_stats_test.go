@@ -70,10 +70,9 @@ exit 1
 		name string
 		run  func() error
 	}{
+		// Tenant queries, exports and imports keep the server message:
+		// TestMariaDBTenantClientErrorsKeepServerMessage.
 		{"stats", func() error { _, err := queryMariaDBAsAgent(ctx, "SELECT 1"); return err }},
-		{"query", func() error { _, err := executeMySQL(ctx, cred, db, "SELECT 1"); return err }},
-		{"dump", func() error { _, err := dumpMySQL(ctx, cred, db); return err }},
-		{"import", func() error { return importMySQLDump(ctx, cred, db, nil) }},
 		{"cpanel", func() error {
 			return NewService(nil).ImportCpanelDump(ctx, cred, "alice", "mysql", db.Name, db.Username, "", strings.NewReader(""))
 		}},

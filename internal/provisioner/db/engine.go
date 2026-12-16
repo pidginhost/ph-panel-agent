@@ -23,14 +23,21 @@ var (
 	psqlErrorCodeRe    = regexp.MustCompile(`(?m)^(?:psql:\S+ )?(?:ERROR|FATAL|PANIC):\s+([0-9A-Z]{5})$`)
 )
 
-// MariaDBErrorCode returns only a bounded server code. Ignore any statement
-// echoed between separators, including lines that resemble diagnostics.
-func MariaDBErrorCode(stderr string) string {
+// MariaDBClientMessage drops any statement the client echoed between
+// separators and keeps the diagnostics after it. Use it only where the
+// tenant who wrote the SQL reads the error.
+func MariaDBClientMessage(stderr string) string {
 	const separator = "--------------\n"
 	if i := strings.LastIndex(stderr, separator); i >= 0 {
 		stderr = stderr[i+len(separator):]
 	}
-	if code := mariadbErrorCodeRe.FindString(stderr); code != "" {
+	return strings.TrimSpace(stderr)
+}
+
+// MariaDBErrorCode returns only a bounded server code. Ignore any statement
+// echoed between separators, including lines that resemble diagnostics.
+func MariaDBErrorCode(stderr string) string {
+	if code := mariadbErrorCodeRe.FindString(MariaDBClientMessage(stderr)); code != "" {
 		return code
 	}
 	return "client error"

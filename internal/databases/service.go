@@ -881,7 +881,7 @@ func executeMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.D
 		if errors.Is(err, tenantcmd.ErrOutputLimit) {
 			return nil, fmt.Errorf("mariadb output exceeded %d bytes", sqlCommandOutputLimitBytes)
 		}
-		return nil, fmt.Errorf("mariadb: %s: %w", dbprov.MariaDBErrorCode(stderr), err)
+		return nil, fmt.Errorf("mariadb: %s: %w", dbprov.MariaDBClientMessage(stderr), err)
 	}
 	return parseMySQLOutput(stdout)
 }
@@ -1007,7 +1007,7 @@ func dumpMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.Data
 		if errors.Is(err, tenantcmd.ErrOutputLimit) {
 			return nil, fmt.Errorf("mariadb dump output exceeded %d bytes", sqlDumpOutputLimitBytes)
 		}
-		return nil, fmt.Errorf("mariadb-dump: %s: %w", dbprov.MariaDBErrorCode(stderr), err)
+		return nil, fmt.Errorf("mariadb-dump: %s: %w", dbprov.MariaDBClientMessage(stderr), err)
 	}
 	return []byte(stdout), nil
 }
@@ -1384,7 +1384,7 @@ func importMySQLDump(ctx context.Context, cred *tenantcmd.Credential, db *agentv
 		if errors.Is(err, tenantcmd.ErrOutputLimit) {
 			return fmt.Errorf("mariadb import output exceeded limit: %w", err)
 		}
-		return fmt.Errorf("mariadb import: %s: %w", dbprov.MariaDBErrorCode(stderr), err)
+		return fmt.Errorf("mariadb import: %s: %w", dbprov.MariaDBClientMessage(stderr), err)
 	}
 	return nil
 }
