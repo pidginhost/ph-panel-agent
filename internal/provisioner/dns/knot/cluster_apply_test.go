@@ -469,6 +469,9 @@ func TestApplyClusterRendersPublisher(t *testing.T) {
 		"conf-set " + tmpl + ".master phc-master-" + priHex,
 		"conf-set " + tmpl + ".acl phc-notify-" + priHex,
 		"conf-set " + tmpl + ".storage /srv/knot",
+		// A peer's zone cannot grow past the cap on this publisher.
+		"conf-set " + tmpl + ".zone-max-size 67108864",
+		"conf-set " + tmpl + ".journal-max-usage 67108864",
 		"conf-set zone[example.net]",
 		"conf-set zone[example.net].template phc-sec-" + priHex,
 		"conf-set zone[example.org].template phc-sec-" + priHex,

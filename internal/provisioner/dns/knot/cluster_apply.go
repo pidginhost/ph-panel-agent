@@ -21,6 +21,11 @@ const (
 	primaryTemplate     = dnscluster.PrimaryTemplate
 	secondaryTmplPrefix = "phc-sec-"
 	transferPort        = "853"
+	// secondaryMaxBytes caps a zone pulled from a peer, and its journal,
+	// at 64 MiB: thousands of times a large tenant zone, and small enough
+	// that one compromised primary cannot exhaust a publisher's memory or
+	// disk. Knot's defaults are unlimited and 1/20 of the journal DB.
+	secondaryMaxBytes = "67108864"
 )
 
 var (
@@ -296,8 +301,10 @@ func renderObjects(s *dnscluster.Snapshot, cur confState) ([]object, error) {
 		remotes = append(remotes, object{"remote", "phc-master-" + hex, remote})
 		acls = append(acls, object{"acl", "phc-notify-" + hex, acl(s.Peers[id], key, "notify")})
 		templates = append(templates, object{"template", secondaryTmplPrefix + hex, withCommon(confEntity{
-			"master": {"phc-master-" + hex},
-			"acl":    {"phc-notify-" + hex},
+			"master":            {"phc-master-" + hex},
+			"acl":               {"phc-notify-" + hex},
+			"zone-max-size":     {secondaryMaxBytes},
+			"journal-max-usage": {secondaryMaxBytes},
 		})})
 	}
 	return slices.Concat(keys, remotes, acls, templates), nil

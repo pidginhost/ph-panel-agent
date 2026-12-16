@@ -144,7 +144,7 @@ start with `phc-` and that it recorded creating:
 | `template[phc-primary]` | Bound to every tenant primary; NOTIFY, transfer ACLs and `serial-policy: unixtime` |
 | `remote[phc-master-<primary>]` | Transfer source on a publisher |
 | `acl[phc-notify-<primary>]` | NOTIFY permission on a publisher |
-| `template[phc-sec-<primary>]` | Bound to each secondary zone of that primary |
+| `template[phc-sec-<primary>]` | Bound to each secondary zone of that primary; `zone-max-size` and `journal-max-usage` of 64 MiB |
 
 Every remote uses TLS to port 853, the peer's pin (`cert-key`) and a `via`
 source address per family taken from the node's entered addresses. Every ACL
@@ -185,6 +185,11 @@ example `dnssec-signing`, `dnssec-policy`, `module`, `zonefile-sync`,
 would lose it. Set such items on the zones instead. Nothing is rebound while
 the role is blocked, and signing settings are never copied into the
 secondary templates.
+
+A secondary zone larger than 64 MiB, or a change that would take it past
+that size, is refused on transfer, and its journal is kept to the same size.
+Hosted zones are far smaller, so only a misbehaving or compromised primary
+reaches the cap, and it can no longer exhaust a publisher's memory or disk.
 
 A new secondary gets no local SOA and returns no zone data until its first
 transfer. Signing stays on the primary; publishers serve its signatures.
