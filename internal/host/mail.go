@@ -100,6 +100,9 @@ func postfixSettings(localLoginSenders bool) [][2]string {
 		{"smtpd_tls_cert_file", "/etc/phpanel/certs/host.crt"},
 		{"smtpd_tls_key_file", "/etc/phpanel/certs/host.key"},
 		{"smtpd_tls_security_level", "may"},
+		// Tenant mail.<domain> certificates, chosen by SNI. Clients that
+		// send no SNI get the host certificate above.
+		{"tls_server_sni_maps", "hash:" + mailCerts.sniMap},
 		{"smtpd_sasl_type", "dovecot"},
 		{"smtpd_sasl_path", "private/auth"},
 		{"smtpd_sasl_auth_enable", "yes"},
@@ -722,6 +725,10 @@ func ensureMailHostConfig(ctx context.Context, mailCfg config.MailProvisionerCon
 		if err := ensurePostfixMapDatabases(ctx, mailDataDir); err != nil {
 			return fmt.Errorf("postfix maps: %w", err)
 		}
+		// main.cf names this map below; a missing one fails every smtpd.
+		if err := prepareMailSNI(ctx, filepath.Join(mailDataDir, "domains"), mailSNIServices{postfix: true}, false); err != nil {
+			return fmt.Errorf("postfix maps: %w", err)
+		}
 		localSenderPolicy = detectLocalLoginSenderMaps(ctx)
 		if err := applyPostfixSettings(ctx, localSenderPolicy); err != nil {
 			return fmt.Errorf("postfix main.cf: %w", err)
@@ -749,9 +756,15 @@ func ensureMailHostConfig(ctx context.Context, mailCfg config.MailProvisionerCon
 		if err := os.MkdirAll(dovecotConfDir, 0755); err != nil { // #nosec G301 -- system config dir; dovecot daemon must traverse
 			return fmt.Errorf("mkdir %s: %w", dovecotConfDir, err)
 		}
-		snippet := dovecotConfSnippet(detectDovecotV24(ctx))
+		useV24 := detectDovecotV24(ctx)
+		snippet := dovecotConfSnippet(useV24)
 		if err := atomicWrite(dovecotConfFile, []byte(snippet), 0644); err != nil {
 			return fmt.Errorf("write %s: %w", dovecotConfFile, err)
+		}
+		// Rewritten for the detected syntax, so a Dovecot upgrade gets
+		// the right form. Without it clients get the host certificate.
+		if err := prepareMailSNI(ctx, filepath.Join(mailDataDir, "domains"), mailSNIServices{dovecot: true}, useV24); err != nil {
+			slog.Warn("host bootstrap: dovecot per-domain certificates not published", "error", err)
 		}
 		// Replace Debian's auth-system.conf.ext with an empty
 		// override so the PAM passdb is no longer loaded. Every

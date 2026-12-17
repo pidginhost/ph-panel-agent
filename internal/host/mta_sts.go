@@ -142,17 +142,3 @@ func readMTASTSManifest(path string) ([]mtaStsEntry, error) {
 	}
 	return out, nil
 }
-
-// mtaStsCertSANs returns the policy-host SAN for each enabled entry, in
-// manifest order, for inclusion in the host certificate.
-func mtaStsCertSANs(entries []mtaStsEntry) []string {
-	out := make([]string, 0, len(entries))
-	for _, e := range entries {
-		domain, ok := normalizeMTASTSDomain(e.Domain)
-		if !ok {
-			continue
-		}
-		out = append(out, mtaSTSHostPrefix+domain)
-	}
-	return out
-}

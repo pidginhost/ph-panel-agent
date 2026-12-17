@@ -119,13 +119,17 @@ func TestReadMTASTSManifest_ReturnsReadErrors(t *testing.T) {
 	assert.Nil(t, got)
 }
 
-// TestMTAStsCertSANs maps enabled entries to their policy-host SANs.
+// TestMTAStsCertSANs maps enabled entries to their policy-host SANs on
+// each domain's own certificate.
 func TestMTAStsCertSANs(t *testing.T) {
 	entries := []mtaStsEntry{
 		{Domain: "example.com", Mode: "testing"},
 		{Domain: "secure.example.org", Mode: "enforce"},
 	}
-	got := mtaStsCertSANs(entries)
+	var got []string
+	for _, e := range entries {
+		got = append(got, mailCertNames(e.Domain, true)[1:]...)
+	}
 	want := []string{"mta-sts.example.com", "mta-sts.secure.example.org"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Errorf("SANs = %v, want %v", got, want)

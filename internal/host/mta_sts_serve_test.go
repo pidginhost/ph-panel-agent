@@ -1,6 +1,8 @@
 package host
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,13 +13,13 @@ import (
 )
 
 // TestRenderMTASTSNginxConf builds one TLS server block per enabled
-// domain: listens on 443, presents the host cert, and serves the
-// policy file from the domain's policy dir. Anything else 404s so the
-// policy host never leaks other content.
+// domain: listens on 443, presents the certificate chosen for that
+// policy host, and serves the policy file from the domain's policy dir.
+// Anything else 404s so the policy host never leaks other content.
 func TestRenderMTASTSNginxConf(t *testing.T) {
-	entries := []mtaStsEntry{
-		{Domain: "example.com", Mode: "testing"},
-		{Domain: "secure.org", Mode: "enforce"},
+	entries := []mtaSTSHost{
+		{Domain: "example.com", Cert: "/etc/phpanel/certs/mail/example.com.crt", Key: "/etc/phpanel/certs/mail/example.com.key"},
+		{Domain: "secure.org", Cert: hostCertPath, Key: hostKeyPath},
 	}
 	conf := renderMTASTSNginxConf(entries, false)
 
@@ -26,6 +28,8 @@ func TestRenderMTASTSNginxConf(t *testing.T) {
 		"server_name mta-sts.secure.org;",
 		"listen 443 ssl;",
 		"listen [::]:443 ssl;",
+		"ssl_certificate /etc/phpanel/certs/mail/example.com.crt;",
+		"ssl_certificate_key /etc/phpanel/certs/mail/example.com.key;",
 		"ssl_certificate /etc/phpanel/certs/host.crt;",
 		"ssl_certificate_key /etc/phpanel/certs/host.key;",
 		"root /var/lib/phpanel/mta-sts/example.com;",
@@ -53,9 +57,9 @@ func TestRenderMTASTSNginxConf(t *testing.T) {
 // `nginx -t` for the whole host. Both listen lines carry the http2
 // parameter instead.
 func TestRenderMTASTSNginxConfOldNginx(t *testing.T) {
-	entries := []mtaStsEntry{
-		{Domain: "example.com", Mode: "testing"},
-		{Domain: "secure.org", Mode: "enforce"},
+	entries := []mtaSTSHost{
+		{Domain: "example.com", Cert: hostCertPath, Key: hostKeyPath},
+		{Domain: "secure.org", Cert: hostCertPath, Key: hostKeyPath},
 	}
 	conf := renderMTASTSNginxConf(entries, true)
 
@@ -115,7 +119,7 @@ func TestReconcileMTASTSConfRemovesEmptyExistingConf(t *testing.T) {
 	confPath := filepath.Join(t.TempDir(), "mta-sts.conf")
 	require.NoError(t, os.WriteFile(confPath, nil, 0o644))
 
-	changed, err := reconcileMTASTSConfAt("", nil, confPath, "unused.crt", "unused.key")
+	changed, err := reconcileMTASTSConfAt("", confPath)
 	require.NoError(t, err)
 	assert.True(t, changed)
 
@@ -127,27 +131,54 @@ func TestReconcileMTASTSConfReturnsExistingReadErrors(t *testing.T) {
 	confPath := filepath.Join(t.TempDir(), "mta-sts.conf")
 	require.NoError(t, os.Mkdir(confPath, 0o755))
 
-	changed, err := reconcileMTASTSConfAt("", nil, confPath, "unused.crt", "unused.key")
+	changed, err := reconcileMTASTSConfAt("", confPath)
 	require.Error(t, err)
 	assert.False(t, changed)
 	assert.Contains(t, err.Error(), "read existing conf")
 }
 
-func TestCertCoversMTASTSEntriesRequiresPolicySANs(t *testing.T) {
+func TestMTASTSServedHostsRequirePolicySANs(t *testing.T) {
 	dir := t.TempDir()
 	certPath, keyPath := writeTestCert(t, "agent.example", []string{"agent.example", "mta-sts.example.com"})
+	host := func(domain string) []mtaSTSHost {
+		return mtaSTSServedHosts([]mtaStsEntry{{Domain: domain, Mode: "enforce"}}, filepath.Join(dir, "mail"), certPath, keyPath)
+	}
 
-	assert.True(t, certCoversMTASTSEntries(certPath, keyPath, []mtaStsEntry{
-		{Domain: "example.com", Mode: "enforce"},
-	}))
-	assert.False(t, certCoversMTASTSEntries(certPath, keyPath, []mtaStsEntry{
-		{Domain: "missing.example", Mode: "enforce"},
-	}))
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	require.NoError(t, err)
+	assert.Equal(t, []mtaSTSHost{{Domain: "example.com", Cert: certPath, Key: keyPath, fingerprint: sha256.Sum256(pair.Certificate[0])}}, host("example.com"))
+	assert.Empty(t, host("missing.example"))
 	_, otherKey := writeTestCert(t, "other.example", nil)
-	assert.False(t, certCoversMTASTSEntries(certPath, otherKey, []mtaStsEntry{{Domain: "example.com", Mode: "enforce"}}))
-	assert.False(t, certCoversMTASTSEntries(certPath, filepath.Join(dir, "missing.key"), []mtaStsEntry{
-		{Domain: "example.com", Mode: "enforce"},
-	}))
+	assert.Empty(t, mtaSTSServedHosts([]mtaStsEntry{{Domain: "example.com", Mode: "enforce"}}, dir, certPath, otherKey))
+	assert.Empty(t, mtaSTSServedHosts([]mtaStsEntry{{Domain: "example.com", Mode: "enforce"}}, dir, certPath, filepath.Join(dir, "missing.key")))
+}
+
+func TestMTASTSServedHostsPreferTheDomainCertificate(t *testing.T) {
+	mailDir := t.TempDir()
+	hostCert, hostKey := writeTestCert(t, "agent.example", []string{"agent.example", "mta-sts.alpha.example"})
+	cert, key := writeTestCert(t, "mail.alpha.example", []string{"mail.alpha.example", "mta-sts.alpha.example"})
+	wantCert, wantKey := mailCertPaths(mailDir, "alpha.example")
+	for src, dst := range map[string]string{cert: wantCert, key: wantKey} {
+		body, err := os.ReadFile(src)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(dst, body, 0o600))
+	}
+	// A pair without the policy host does not serve it.
+	onlyMail, onlyMailKey := writeTestCert(t, "mail.beta.example", []string{"mail.beta.example"})
+	betaCert, betaKey := mailCertPaths(mailDir, "beta.example")
+	for src, dst := range map[string]string{onlyMail: betaCert, onlyMailKey: betaKey} {
+		body, err := os.ReadFile(src)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(dst, body, 0o600))
+	}
+
+	got := mtaSTSServedHosts([]mtaStsEntry{
+		{Domain: "alpha.example", Mode: "testing"},
+		{Domain: "beta.example", Mode: "testing"},
+	}, mailDir, hostCert, hostKey)
+	pair, err := tls.LoadX509KeyPair(wantCert, wantKey)
+	require.NoError(t, err)
+	assert.Equal(t, []mtaSTSHost{{Domain: "alpha.example", Cert: wantCert, Key: wantKey, fingerprint: sha256.Sum256(pair.Certificate[0])}}, got)
 }
 
 func TestMTASTSConfRetriesActivation(t *testing.T) {
@@ -155,15 +186,15 @@ func TestMTASTSConfRetriesActivation(t *testing.T) {
 		t.Run("wanted="+conf, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "mta-sts.conf")
 			require.NoError(t, os.WriteFile(path, []byte("old policy vhost"), 0o644))
-			changed, err := reconcileMTASTSConfAt(conf, nil, path, "", "")
+			changed, err := reconcileMTASTSConfAt(conf, path)
 			require.NoError(t, err)
 			require.True(t, changed)
 			// The first pass stopped after publication, before nginx reloaded.
-			changed, err = reconcileMTASTSConfAt(conf, nil, path, "", "")
+			changed, err = reconcileMTASTSConfAt(conf, path)
 			require.NoError(t, err)
 			require.True(t, changed, "retry must reload the published configuration")
 			require.NoError(t, completeMTASTSReload(path))
-			changed, err = reconcileMTASTSConfAt(conf, nil, path, "", "")
+			changed, err = reconcileMTASTSConfAt(conf, path)
 			require.NoError(t, err)
 			assert.False(t, changed)
 		})

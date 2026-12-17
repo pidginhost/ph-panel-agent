@@ -2,6 +2,8 @@ package host
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"os"
@@ -14,8 +16,8 @@ import (
 
 const (
 	// hostCertPath / hostKeyPath are where EnsureHostCert installs the
-	// host TLS chain; the MTA-STS :443 server presents the same cert
-	// (it carries the mta-sts.<domain> SANs).
+	// host TLS chain. Older host certificates also carry mta-sts.<domain>
+	// names; a policy host uses one until its domain has its own.
 	hostCertPath = "/etc/phpanel/certs/host.crt"
 	hostKeyPath  = "/etc/phpanel/certs/host.key"
 
@@ -26,19 +28,57 @@ const (
 	mtaSTSNginxConfPath = "/etc/nginx/sites-enabled/zz-phpanel-mta-sts.conf"
 )
 
-// renderMTASTSNginxConf produces one TLS server block per enabled
-// domain. Each serves only /.well-known/mta-sts.txt from the domain's
+// mtaSTSHost is a policy host and the certificate nginx presents for it.
+type mtaSTSHost struct {
+	Domain, Cert, Key string
+	fingerprint       [sha256.Size]byte
+}
+
+// mtaSTSServedHosts picks a certificate for each enabled policy host: the
+// domain's own pair when it covers mta-sts.<domain>, else the host
+// certificate when it still does. A host neither covers is left out, so
+// nginx never presents a certificate senders cannot validate.
+func mtaSTSServedHosts(entries []mtaStsEntry, mailCertDir, hostCert, hostKey string) []mtaSTSHost {
+	var out []mtaSTSHost
+	for _, e := range entries {
+		domain, ok := normalizeMTASTSDomain(e.Domain)
+		if !ok {
+			continue
+		}
+		name := []string{mtaSTSHostPrefix + domain}
+		cert, key := mailCertPaths(mailCertDir, domain)
+		for _, candidate := range []mtaSTSHost{{Domain: domain, Cert: cert, Key: key}, {Domain: domain, Cert: hostCert, Key: hostKey}} {
+			pair, err := tls.LoadX509KeyPair(candidate.Cert, candidate.Key)
+			if err != nil || !pairCoversNames(pair, name, 0) {
+				continue
+			}
+			// A renewal replaces the chain without changing either path.
+			hash := sha256.New()
+			for _, der := range pair.Certificate {
+				hash.Write(der)
+			}
+			hash.Sum(candidate.fingerprint[:0])
+			out = append(out, candidate)
+			break
+		}
+	}
+	return out
+}
+
+// renderMTASTSNginxConf produces one TLS server block per served policy
+// host. Each serves only /.well-known/mta-sts.txt from the domain's
 // policy dir and 404s everything else, so the policy host can never
 // leak other content. legacyHTTP2 selects the HTTP/2 form the host's
-// nginx accepts (nginx.TLSListen). Returns "" when there are no enabled
-// domains; the caller then removes the conf file.
-func renderMTASTSNginxConf(entries []mtaStsEntry, legacyHTTP2 bool) string {
-	if len(entries) == 0 {
+// nginx accepts (nginx.TLSListen). Returns "" when there are no hosts;
+// the caller then removes the conf file.
+func renderMTASTSNginxConf(hosts []mtaSTSHost, legacyHTTP2 bool) string {
+	if len(hosts) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	b.WriteString("# Managed by phpanel-agent. Re-applied on every agent start.\n")
-	for _, e := range entries {
+	for _, h := range hosts {
+		fmt.Fprintf(&b, "# Certificate chain SHA256 %x\n", h.fingerprint)
 		fmt.Fprintf(&b, `server {
 %[5]s
     server_name mta-sts.%[1]s;
@@ -57,7 +97,7 @@ func renderMTASTSNginxConf(entries []mtaStsEntry, legacyHTTP2 bool) string {
         return 404;
     }
 }
-`, e.Domain, hostCertPath, hostKeyPath, mtaSTSPolicyDir, nginx.TLSListen(legacyHTTP2, "443", "[::]:443"))
+`, h.Domain, h.Cert, h.Key, mtaSTSPolicyDir, nginx.TLSListen(legacyHTTP2, "443", "[::]:443"))
 	}
 	return b.String()
 }
@@ -117,9 +157,9 @@ func pruneMTASTSPolicies(policyDir string, wanted map[string]struct{}) error {
 // block from the manifest the mail provisioner writes. It is safe to
 // call on every agent start / renewal tick and after a reconcile.
 //
-// The :443 conf references the host cert, so it is only written once
-// the cert exists and covers the enabled mta-sts.<domain> SANs
-// (EnsureHostCert runs first). When no domain has MTA-STS enabled the
+// Each :443 server block presents a certificate that covers its policy
+// host (EnsureHostCert runs first); a host without one is left out until
+// its certificate is issued. When no domain has MTA-STS enabled the
 // conf file and policy tree are removed. A pending reload is retried even
 // when the configuration already matches.
 func EnsureMTASTSServing(ctx context.Context, plat platform.Platform) error {
@@ -132,37 +172,40 @@ func EnsureMTASTSServing(ctx context.Context, plat platform.Platform) error {
 		return fmt.Errorf("mta-sts policies: %w", err)
 	}
 
-	conf := renderMTASTSNginxConf(entries, nginx.LegacyHTTP2())
-	changed, err := reconcileMTASTSConf(conf, entries)
+	unlock := nginx.LockConfigMutation()
+	defer unlock()
+	hosts := mtaSTSServedHosts(entries, mailCerts.certDir, hostCertPath, hostKeyPath)
+	conf := renderMTASTSNginxConf(hosts, nginx.LegacyHTTP2())
+	changed, err := reconcileMTASTSConfAt(conf, mailCerts.mtaConf)
 	if err != nil {
 		return err
 	}
 	if changed && plat != nil {
-		if err := reloadNginx(ctx, plat); err != nil {
+		if err := reloadNginxLocked(ctx, plat); err != nil {
 			return fmt.Errorf("mta-sts: reload nginx: %w", err)
 		}
-		return completeMTASTSReload(mtaSTSNginxConfPath)
+		if err := completeMTASTSReload(mailCerts.mtaConf); err != nil {
+			return err
+		}
+		// Mail reconciliation left any pair named by the previous nginx
+		// configuration in place. It is now safe to retire those pairs.
+		domains, _, err := readMailCertDomains(filepath.Join(mailDataDir, "domains"))
+		if err != nil {
+			return err
+		}
+		return pruneMailCerts(mailCerts.certDir, domains)
 	}
 	return nil
 }
 
-// reconcileMTASTSConf writes (or removes, when conf is empty) the
-// :443 server-block file and reports whether nginx needs to reload. Only when a server block is wanted does it require the host
-// cert to cover every policy host; without that, nginx would expose an
-// MTA-STS endpoint senders cannot validate.
-func reconcileMTASTSConf(conf string, entries []mtaStsEntry) (bool, error) {
-	return reconcileMTASTSConfAt(conf, entries, mtaSTSNginxConfPath, hostCertPath, hostKeyPath)
-}
-
-func reconcileMTASTSConfAt(conf string, entries []mtaStsEntry, confPath, certPath, keyPath string) (bool, error) {
+// reconcileMTASTSConfAt writes (or removes, when conf is empty) the
+// :443 server-block file and reports whether nginx needs to reload.
+func reconcileMTASTSConfAt(conf, confPath string) (bool, error) {
 	existing, exists, err := readMTASTSConf(confPath)
 	if err != nil {
 		return false, err
 	}
 
-	if conf != "" && !certCoversMTASTSEntries(certPath, keyPath, entries) {
-		conf = ""
-	}
 	wantFile := conf != ""
 	if exists == wantFile && string(existing) == conf {
 		_, err := os.Lstat(mtaSTSReloadMarker(confPath))
@@ -211,11 +254,4 @@ func readMTASTSConf(path string) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("mta-sts: read existing conf: %w", err)
 	}
 	return existing, true, nil
-}
-
-func certCoversMTASTSEntries(certPath, keyPath string, entries []mtaStsEntry) bool {
-	if len(entries) == 0 {
-		return true
-	}
-	return certCoversAllSANs(certPath, keyPath, mtaStsCertSANs(entries), 0)
 }

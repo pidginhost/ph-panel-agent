@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.
+- Mail clients and servers connecting to a hosted domain now see a certificate for that domain only, and nodes with many mail domains keep renewing their certificates.
 
 ### Fixed
 
@@ -28,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tenant tools the agent runs, such as wp-cli and database clients, can no longer list other users' processes.
 - DNS cluster changes on a busy node are no longer reported as failed while the node is still applying them.
 - A tenant can no longer receive, redirect, send or sign mail on the node for a domain whose ownership the panel has not verified.
+- Mail policy hosts now serve a renewed certificate right away.
 
 ## [1.6.0] - 2026-12-17
 
