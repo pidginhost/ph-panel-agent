@@ -882,16 +882,14 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 			return nil, fmt.Errorf("write suspended page %s: %w", indexPath, err)
 		}
 
-		// Keep every static alias on its owner's suspension page. Silently
+		// Keep every alias on its owner's suspension page. Silently
 		// dropping a name would send its requests to the default vhost.
 		serverNames := domain.Name
-		if domain.StaticSite != nil {
-			for _, alias := range domain.Aliases {
-				if err := validateHostname(alias); err != nil {
-					return nil, fmt.Errorf("suspended alias %q: %w", alias, err)
-				}
-				serverNames += " " + alias
+		for _, alias := range domain.Aliases {
+			if err := validateHostname(alias); err != nil {
+				return nil, fmt.Errorf("suspended alias %q: %w", alias, err)
 			}
+			serverNames += " " + alias
 		}
 		serverIdentity := "server_name " + serverNames + ";"
 		if p.sharedRequestZone {

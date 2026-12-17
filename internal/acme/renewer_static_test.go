@@ -33,3 +33,13 @@ func TestRenewalWebrootsServeStaticDomainsFromAgentDirectory(t *testing.T) {
 		"php.example":        {Base: home, Dir: filepath.Join(home, "sites", "php")},
 	}, roots)
 }
+
+func TestRenewalWebrootsServeAliasesOfEverySite(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "alice")
+	roots, err := renewalWebroots(home, []*agentv1.Domain{
+		{Name: "php.example", Aliases: []string{"www.php.example"}, DocumentRoot: "sites/php", CanonicalName: "www.php.example"},
+	}, []string{"php.example"})
+	require.NoError(t, err)
+	root := solver.Webroot{Base: home, Dir: filepath.Join(home, "sites", "php")}
+	assert.Equal(t, map[string]solver.Webroot{"php.example": root, "www.php.example": root}, roots)
+}

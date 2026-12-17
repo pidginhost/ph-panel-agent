@@ -383,6 +383,13 @@ message Domain {
   // SiteService deploys whatever the account's runtime. document_root must
   // then be sites/<site>/current.
   StaticSite static_site = 19;
+  // The domain's own redirects, headers, denied paths, front controllers
+  // and asset caching.
+  SiteRules site_rules = 22;
+  // An empty value serves every name. Otherwise the other names, the
+  // domain and its aliases, redirect to this one, which must be among
+  // them.
+  string canonical_name = 23;
 }
 
 message HotlinkProtection {
@@ -445,16 +452,53 @@ message DNSRecord {
 
 message HTTPRedirect {
   // Path on this domain that should redirect. "/" with
-  // preserve_path=true is a whole-domain redirect.
+  // preserve_path=true is a whole-domain redirect. A path ending in
+  // "/*" also redirects the folder and everything under it, the way a
+  // static site's pidgin.toml writes it.
   string source_path = 1;
-  // Absolute http(s) target URL. The agent validates this before
+  // Absolute http(s) target URL, or a path on this domain. ":splat"
+  // stands for what "/*" matched. The agent validates this before
   // rendering nginx config.
   string target_url = 2;
   // 301/302/307/308. Zero defaults to 301.
   uint32 status_code = 3;
   // When true nginx appends the original request URI to target_url.
-  // When false only the exact source_path redirects.
+  // When false only the exact source_path redirects. Not allowed with
+  // a "/*" source.
   bool preserve_path = 4;
+}
+
+// SiteRules are a domain's own rules for a site its account's runtime
+// serves. A static site takes its rules from its pidgin.toml and ignores
+// these. Paths follow pidgin.toml: an exact path, or one ending in "/*"
+// for a folder and everything under it.
+message SiteRules {
+  repeated SiteHeaderRule headers = 1;
+  // Paths answered with 403 before any other rule of the site.
+  repeated string deny_paths = 2;
+  // Folders whose requests for missing files go to a PHP script.
+  repeated FrontController front_controllers = 3;
+  // Lets browsers cache static files (scripts, styles, images, fonts and
+  // media) for 30 days.
+  bool asset_cache = 4;
+}
+
+message SiteHeaderRule {
+  string path = 1;
+  repeated SiteHeader values = 2;
+}
+
+message SiteHeader {
+  string name = 1;
+  string value = 2;
+}
+
+// FrontController sends requests under path for files that do not exist
+// to script, as WordPress and Laravel expect. path "/" changes the
+// script for the whole site. PHP sites only.
+message FrontController {
+  string path = 1;
+  string script = 2;
 }
 
 message ProtectedDirectory {
@@ -1084,6 +1128,7 @@ message StaticSite {
   string site = 3;
   // Until the first successful deploy only the agent's 404 page is shown.
   bool placeholder = 4;
-  // An empty value serves every name. Otherwise redirect to this name.
-  string canonical_name = 5;
+  // canonical_name moved to Domain.
+  reserved 5;
+  reserved "canonical_name";
 }

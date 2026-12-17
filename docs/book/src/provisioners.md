@@ -174,6 +174,48 @@ Generates and manages nginx virtual host configurations:
 - **Fail-closed provision**: a failure to create the tenant log dir, to resolve the tenant group for it, or to add the web-server user to the tenant group fails the provision before any vhost is written; these failure modes previously produced a "successfully" provisioned tenant that served only 502/404.
 - **Upgrading from home-dir logs**: the first reconcile after the upgrade rewrites every vhost, reloads nginx, and replaces the logrotate policy, so nothing points nginx at `<home>/logs` afterwards. Files nginx wrote there before are left in place: the tenant owns that directory and nginx no longer opens anything in it. Visitor statistics, log tails, and error counts start from the new files; the month's bandwidth total carries over.
 
+### Site rules
+
+Each domain carries its own rules, which the vhost renders as server-level
+directives. They are panel input, checked with the same code as a static
+site's `pidgin.toml`, so both accept and refuse the same paths, targets and
+headers. A path is exact, or ends in `/*` for a folder and everything below
+it. No rule touches `/.well-known/acme-challenge/`.
+
+- **Redirects**: a redirect whose source ends in `/*`, whose target is a path
+  on the domain, or whose target uses `:splat` becomes a server-level rule
+  matched against the raw request, in order, before any location. The
+  request's query string follows unless the target has its own. Such a
+  redirect cannot also preserve the path. Other redirects keep their exact or
+  prefix locations.
+- **Denied paths** (`site_rules.deny_paths`) answer `403` before any redirect,
+  with the domain's 403 page if it has one. `/*` is refused: a password or the
+  IP access rules close a whole site.
+- **Headers** (`site_rules.headers`) are set on every answer for the paths
+  they name, from the decoded path of the original request, so an error page
+  gets the headers of the address asked for. A later rule's value wins. A
+  header the application also sends is sent twice. `Cache-Control` is sent
+  only with successful and redirect answers.
+- **Asset caching** (`site_rules.asset_cache`) sends
+  `Cache-Control: public, max-age=2592000` for scripts, styles, images,
+  fonts and media. A header rule for `Cache-Control` overrides it.
+- **Front controllers** (`site_rules.front_controllers`, PHP sites only):
+  requests for missing files in the folder go to its script, as WordPress in
+  a subfolder expects. Path `/` changes the script of the whole site, which is
+  `/index.php` by default. Protected folders and directory listing rules
+  inside such a folder fall back to its script. A front controller at or
+  inside a protected folder is refused, because its location would bypass
+  the password. Paths and scripts may hold letters, digits and `- . _ ~ /`;
+  scripts end in `.php`.
+
+The optional `canonical_name` on a domain must be the domain or one of its
+aliases. Other names redirect to that address with HTTP 301, keeping the path
+and query. The redirect targets HTTPS once a certificate is present. Every
+name serves the HTTP-01 challenge directly, with the same symlink guard as
+the site. The domain's ACME certificate includes its aliases, and a custom
+certificate must cover them too. A suspended account keeps every alias on
+its suspension page.
+
 ### Static sites
 
 A domain with `static_site` set serves the live release of a static site,
@@ -207,11 +249,8 @@ Before the first deployment, `placeholder: true` serves an uncached bilingual
 404 page. The agent ignores the account's files and site rules until the
 panel clears the flag. A placeholder cannot have a release ID.
 
-The optional `canonical_name` must be the domain or one of its aliases.
-Other names redirect to that address with HTTP 301, keeping the path and
-query. The redirect targets HTTPS once a certificate is present. Every name
-serves the HTTP-01 challenge directly. A static site's ACME certificate
-includes its aliases. A custom certificate must cover them too.
+A static site takes its headers and denied paths from its `pidgin.toml`
+and ignores the domain's `site_rules`. The domain's redirects still apply.
 
 - **Serving**: a page is found by its exact name, by its name plus `.html`, or as
   a folder with an `index.html`. Names starting with a dot, other than

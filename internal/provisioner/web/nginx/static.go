@@ -61,24 +61,9 @@ const (
 // the raw $request_uri, so :splat goes out as the client sent it, without a
 // line break. A failure is a *siteconfig.Error with the rule's line.
 func renderStaticRules(e siteconfig.Effective) ([]byte, error) {
-	// Header names in order of first use, case-insensitively, as $ph_hN.
-	slots := map[string]int{}
-	var names []string
-	for _, rule := range e.Headers {
-		for _, h := range rule.Values {
-			if !staticHeaderName(h.Name) {
-				return nil, &siteconfig.Error{Line: rule.Line, Message: fmt.Sprintf("header name %s may contain only letters, digits and -.", quoteName(h.Name))}
-			}
-			lower := strings.ToLower(h.Name)
-			if _, ok := slots[lower]; ok || lower == "cache-control" {
-				continue
-			}
-			if len(names) == maxStaticHeaders {
-				return nil, &siteconfig.Error{Line: rule.Line, Message: "pidgin.toml may use at most 50 different header names."}
-			}
-			names = append(names, h.Name)
-			slots[lower] = len(names)
-		}
+	names, slots, err := headerSlots(e.Headers, "pidgin.toml")
+	if err != nil {
+		return nil, err
 	}
 
 	var b strings.Builder
@@ -93,52 +78,11 @@ func renderStaticRules(e siteconfig.Effective) ([]byte, error) {
 	// original path when a 404 page re-runs these directives.
 	b.WriteString("if ($ph_uri ~ \"^/\\.well-known/acme-challenge/\") {\n    break;\n}\n")
 
-	for _, rule := range e.Headers {
-		pattern := `"` + headerPattern(rule.For) + `"`
-		if len(pattern) > maxStaticToken {
-			return nil, &siteconfig.Error{Line: rule.Line, Message: "for is too long for the web server once its punctuation and accented letters are escaped; shorten it."}
-		}
-		// One if per rule in file order, so a later rule's value wins.
-		fmt.Fprintf(&b, "if ($ph_uri ~ %s) {\n", pattern)
-		for _, h := range rule.Values {
-			value, ok := staticString(h.Value)
-			if !ok {
-				return nil, &siteconfig.Error{Line: rule.Line, Message: fmt.Sprintf("the value of header %s must be printable ASCII, without line breaks or tabs.", quoteName(h.Name))}
-			}
-			if len(value) > maxStaticToken {
-				return nil, &siteconfig.Error{Line: rule.Line, Message: fmt.Sprintf("the value of header %s is too long for the web server once its quotes, backslashes and $ signs are escaped; shorten it.", quoteName(h.Name))}
-			}
-			variable := "$ph_cc_file"
-			if n, ok := slots[strings.ToLower(h.Name)]; ok {
-				variable = fmt.Sprintf("$ph_h%d", n)
-			}
-			fmt.Fprintf(&b, "    set %s %s;\n", variable, value)
-		}
-		b.WriteString("}\n")
+	if err := writeHeaderRules(&b, e.Headers, slots, "$ph_cc_file"); err != nil {
+		return nil, err
 	}
-
-	for _, r := range e.Redirects {
-		switch r.Status {
-		case 301, 302, 307, 308:
-		default:
-			return nil, &siteconfig.Error{Line: r.Line, Message: "status must be 301, 302, 307 or 308."}
-		}
-		prefix, wild := strings.CutSuffix(r.From, "/*")
-		if !wild && strings.Contains(r.To, ":splat") {
-			return nil, &siteconfig.Error{Line: r.Line, Message: "to uses :splat, but from has no * to fill it; end from with /* or remove :splat."}
-		}
-		pattern := `"` + redirectPattern(prefix, wild) + `"`
-		if len(pattern) > maxStaticToken {
-			return nil, &siteconfig.Error{Line: r.Line, Message: "from is too long for the web server once its punctuation and accented letters are escaped; shorten it."}
-		}
-		target, ok := redirectTarget(r.To)
-		if !ok {
-			return nil, &siteconfig.Error{Line: r.Line, Message: "to may not contain line breaks, tabs or other control characters."}
-		}
-		if len(target) > maxStaticToken {
-			return nil, &siteconfig.Error{Line: r.Line, Message: "to is too long for the web server once :splat and its special characters are written out; shorten it."}
-		}
-		fmt.Fprintf(&b, "if ($request_uri ~ %s) {\n    return %d %s;\n}\n", pattern, r.Status, target)
+	if err := writeRedirects(&b, e.Redirects, "$request_uri", ""); err != nil {
+		return nil, err
 	}
 
 	for i, name := range names {
@@ -158,6 +102,92 @@ func renderStaticRules(e siteconfig.Effective) ([]byte, error) {
 		b.WriteString("location @ph_fallback {\n    return 404;\n}\n")
 	}
 	return []byte(b.String()), nil
+}
+
+// headerSlots gives each header name of rules a $ph_hN variable, in order of
+// first use and case-insensitively. Cache-Control gets none: the caller has
+// its own variable for it. source names the rules in a message.
+func headerSlots(rules []siteconfig.HeaderRule, source string) ([]string, map[string]int, error) {
+	slots := map[string]int{}
+	var names []string
+	for _, rule := range rules {
+		for _, h := range rule.Values {
+			if !staticHeaderName(h.Name) {
+				return nil, nil, &siteconfig.Error{Line: rule.Line, Message: fmt.Sprintf("header name %s may contain only letters, digits and -.", quoteName(h.Name))}
+			}
+			lower := strings.ToLower(h.Name)
+			if _, ok := slots[lower]; ok || lower == "cache-control" {
+				continue
+			}
+			if len(names) == maxStaticHeaders {
+				return nil, nil, &siteconfig.Error{Line: rule.Line, Message: source + " may use at most 50 different header names."}
+			}
+			names = append(names, h.Name)
+			slots[lower] = len(names)
+		}
+	}
+	return names, slots, nil
+}
+
+// writeHeaderRules writes one if per rule, in order, so a later rule's value
+// wins. A rule matches $ph_uri, the decoded path of the original request;
+// Cache-Control goes to ccVar.
+func writeHeaderRules(b *strings.Builder, rules []siteconfig.HeaderRule, slots map[string]int, ccVar string) error {
+	for _, rule := range rules {
+		pattern := `"` + headerPattern(rule.For) + `"`
+		if len(pattern) > maxStaticToken {
+			return &siteconfig.Error{Line: rule.Line, Message: "for is too long for the web server once its punctuation and accented letters are escaped; shorten it."}
+		}
+		fmt.Fprintf(b, "if ($ph_uri ~ %s) {\n", pattern)
+		for _, h := range rule.Values {
+			value, ok := staticString(h.Value)
+			if !ok {
+				return &siteconfig.Error{Line: rule.Line, Message: fmt.Sprintf("the value of header %s must be printable ASCII, without line breaks or tabs.", quoteName(h.Name))}
+			}
+			if len(value) > maxStaticToken {
+				return &siteconfig.Error{Line: rule.Line, Message: fmt.Sprintf("the value of header %s is too long for the web server once its quotes, backslashes and $ signs are escaped; shorten it.", quoteName(h.Name))}
+			}
+			variable := ccVar
+			if n, ok := slots[strings.ToLower(h.Name)]; ok {
+				variable = fmt.Sprintf("$ph_h%d", n)
+			}
+			fmt.Fprintf(b, "    set %s %s;\n", variable, value)
+		}
+		b.WriteString("}\n")
+	}
+	return nil
+}
+
+// writeRedirects writes one if per redirect, in order, matching subject,
+// the raw $request_uri or a copy of it, so :splat goes out as the client
+// sent it, without a line break. guard, when set, is a lookahead placed
+// after the pattern's ^ that keeps paths the agent serves itself out of
+// reach.
+func writeRedirects(b *strings.Builder, redirects []siteconfig.Redirect, subject, guard string) error {
+	for _, r := range redirects {
+		switch r.Status {
+		case 301, 302, 307, 308:
+		default:
+			return &siteconfig.Error{Line: r.Line, Message: "status must be 301, 302, 307 or 308."}
+		}
+		prefix, wild := strings.CutSuffix(r.From, "/*")
+		if !wild && strings.Contains(r.To, ":splat") {
+			return &siteconfig.Error{Line: r.Line, Message: "to uses :splat, but from has no * to fill it; end from with /* or remove :splat."}
+		}
+		pattern := `"^` + guard + redirectPattern(prefix, wild)[1:] + `"`
+		if len(pattern) > maxStaticToken {
+			return &siteconfig.Error{Line: r.Line, Message: "from is too long for the web server once its punctuation and accented letters are escaped; shorten it."}
+		}
+		target, ok := redirectTarget(r.To)
+		if !ok {
+			return &siteconfig.Error{Line: r.Line, Message: "to may not contain line breaks, tabs or other control characters."}
+		}
+		if len(target) > maxStaticToken {
+			return &siteconfig.Error{Line: r.Line, Message: "to is too long for the web server once :splat and its special characters are written out; shorten it."}
+		}
+		fmt.Fprintf(b, "if (%s ~ %s) {\n    return %d %s;\n}\n", subject, pattern, r.Status, target)
+	}
+	return nil
 }
 
 // quoteName quotes a header name for a message, cut after 64 characters

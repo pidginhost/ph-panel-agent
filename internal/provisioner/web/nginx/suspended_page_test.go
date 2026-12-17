@@ -162,3 +162,22 @@ func TestNginxSuspendGenericPageWhenNoBranding(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(conf), "error_page 503 /index.html;")
 }
+
+// An alias, which a canonical name gives any site, stays on the suspension
+// page; dropping it would send its requests to the default vhost.
+func TestNginxSuspendKeepsAliasesOfEverySite(t *testing.T) {
+	configDir := t.TempDir()
+	tenant := &provisioner.TenantInfo{
+		Username: "fay",
+		HomeDir:  t.TempDir(),
+		Domains: []provisioner.DomainInfo{
+			{Name: "fay.example.com", Aliases: []string{"www.fay.example.com"}, CanonicalName: "www.fay.example.com"},
+		},
+	}
+	p := NewProvisioner(configDir, "/run/phpanel", t.TempDir(), nil).WithSuspendedDir(t.TempDir()).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+	_, err := p.Suspend(context.Background(), tenant)
+	require.NoError(t, err)
+	conf, err := os.ReadFile(filepath.Join(configDir, "fay.example.com.conf"))
+	require.NoError(t, err)
+	assert.Contains(t, string(conf), "server_name fay.example.com www.fay.example.com;")
+}

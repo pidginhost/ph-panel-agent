@@ -22,6 +22,7 @@ type BundleRecord struct {
 	TenantUsername string   `json:"tenant_username"`
 	Domains        []string `json:"domains"`
 	// Extra SANs share a primary domain's vhost and certificate directory.
+	// The JSON name predates aliases on sites other than static ones.
 	StaticAliases       []string  `json:"static_aliases,omitempty"`
 	ChallengeType       string    `json:"challenge_type"`
 	DNSProvider         string    `json:"dns_provider"`
