@@ -254,7 +254,13 @@ func TestDevVersionFromCommit(t *testing.T) {
 	}{
 		{name: "commit", stamp: "2026-10-15T04:12:34Z", sha: "eddcf347", want: "0.0.0+git20261015041234.eddcf347"},
 		{name: "gitlab utc offset", stamp: "2026-10-15T04:12:34+00:00", sha: "eddcf347", want: "0.0.0+git20261015041234.eddcf347"},
-		{name: "local offset", stamp: "2026-10-15T07:12:34+03:00", sha: "eddcf347", wantErr: true},
+		// GitLab writes a merge commit's time in the merging user's time zone.
+		{name: "local offset", stamp: "2026-10-15T07:12:34+03:00", sha: "eddcf347", want: "0.0.0+git20261015041234.eddcf347"},
+		{name: "offset crosses a day", stamp: "2026-12-17T01:00:13+02:00", sha: "778c3bb6", want: "0.0.0+git20261216230013.778c3bb6"},
+		{name: "offset crosses a year", stamp: "2026-12-31T22:30:00-05:30", sha: "778c3bb6", want: "0.0.0+git20270101040000.778c3bb6"},
+		{name: "offset crosses a leap day", stamp: "2028-03-01T00:15:00+01:00", sha: "778c3bb6", want: "0.0.0+git20280229231500.778c3bb6"},
+		{name: "malformed offset", stamp: "2026-10-15T07:12:34+3:00", sha: "eddcf347", wantErr: true},
+		{name: "impossible date", stamp: "2026-13-15T07:12:34Z", sha: "eddcf347", wantErr: true},
 		{name: "empty time", stamp: "", sha: "eddcf347", wantErr: true},
 		{name: "empty sha", stamp: "2026-10-15T04:12:34Z", sha: "", wantErr: true},
 		{name: "not a sha", stamp: "2026-10-15T04:12:34Z", sha: "abc/def", wantErr: true},
