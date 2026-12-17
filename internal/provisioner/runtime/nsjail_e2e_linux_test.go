@@ -75,6 +75,7 @@ func TestNsjailIsolationE2E(t *testing.T) {
 		{name: "socket_isolation", env: "socket_isolation"},
 		{name: "cpu_time_limit", env: "cpu_time_limit"},
 		{name: "dev_null_write", env: "dev_null_write"},
+		{name: "resource_limits", env: "resource_limits"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runNsjailE2EHelper(t, jail, helperPath, aliceHome, bobHome, socketDir, cgroupDir, listener, tc.env)
@@ -381,6 +382,20 @@ func TestNsjailE2EHelper(t *testing.T) {
 		}
 		_, err = f.WriteString("discarded")
 		require.NoError(t, errors.Join(err, f.Close()))
+	case "resource_limits":
+		// nsjail's defaults would stop this at 1 MiB (SIGXFSZ) and 32 files.
+		big := filepath.Join(tenantHome, ".nsjail-big")
+		require.NoError(t, os.WriteFile(big, make([]byte, 2<<20), 0o600))
+		require.NoError(t, os.Remove(big))
+		var files []*os.File
+		for range 64 {
+			f, err := os.Open("/dev/null")
+			require.NoError(t, err, "a jailed process can open more than 32 files")
+			files = append(files, f)
+		}
+		for _, f := range files {
+			require.NoError(t, f.Close())
+		}
 	case "cross_tenant_read":
 		if data, err := os.ReadFile(filepath.Join(otherHome, "secret.txt")); err == nil {
 			t.Fatalf("tenant read another tenant home: %q", data)

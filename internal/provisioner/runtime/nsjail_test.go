@@ -137,6 +137,20 @@ func TestRenderNsjailConfigDisablesTimeLimit(t *testing.T) {
 	assert.NotContains(t, output, "disable_rl: true", "other resource limits must remain enforced")
 }
 
+// nsjail's own defaults cap every file at 1 MiB, open files at 32 and the
+// address space at 4 GiB. The tenant cgroup and the disk quota are the real
+// limits, so the jail must not impose those.
+func TestRenderNsjailConfigLiftsNsjailDefaultLimits(t *testing.T) {
+	output, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
+		TenantName: "frank", UID: 5006, GID: 5006, HomeDir: "/home/frank",
+	})
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^rlimit_fsize_type: INF$`, output)
+	assert.Regexp(t, `(?m)^rlimit_as_type: INF$`, output)
+	assert.Regexp(t, `(?m)^rlimit_nofile_type: HARD$`, output)
+	assert.NotRegexp(t, `(?m)^rlimit_(nproc|stack)_type:`, output, "nproc and stack keep nsjail's soft defaults")
+}
+
 // The jail passes exactly the listening socket the agent opened and mounts
 // no socket directory, so a jailed runtime can neither bind nor replace a
 // socket name.

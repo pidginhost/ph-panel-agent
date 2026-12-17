@@ -69,6 +69,11 @@ time_limit: 0
 # RLIMIT_CPU also defaults to 600 seconds, accumulated over a process's
 # lifetime. CPU bandwidth is enforced by the tenant cgroup instead.
 rlimit_cpu_type: INF
+# nsjail otherwise caps each file at 1 MiB, the address space at 4 GiB and
+# open files at 32. The tenant cgroup and the disk quota are the limits.
+rlimit_fsize_type: INF
+rlimit_as_type: INF
+rlimit_nofile_type: HARD
 
 uidmap {
   inside_id: "{{ .UID }}"

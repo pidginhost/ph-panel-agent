@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL tenant databases now accept connections only from their own logins, not from every role on the server.
 - Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
 - Requests now wait while a crashed site application restarts, and recovery is reported only once it answers.
+- PHP, Python and Node.js sites can now write large files and keep many files open at once.
 - Node.js applications now start with the built-in runtime definition instead of failing at launch.
 
 ## [1.5.0] - 2026-12-09
