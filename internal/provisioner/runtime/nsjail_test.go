@@ -1,6 +1,8 @@
 package runtime_test
 
 import (
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,12 +13,11 @@ import (
 
 func TestRenderNsjailConfig(t *testing.T) {
 	cfg := runtime.NsjailConfig{
-		TenantName:      "alice",
-		UID:             5001,
-		GID:             5001,
-		HomeDir:         "/home/alice",
-		TenantSocketDir: "/run/phpanel/alice",
-		RuntimeBinary:   "/usr/sbin/php-fpm8.3",
+		TenantName:    "alice",
+		UID:           5001,
+		GID:           5001,
+		HomeDir:       "/home/alice",
+		RuntimeBinary: "/usr/sbin/php-fpm8.3",
 	}
 
 	output, err := runtime.RenderNsjailConfig(cfg)
@@ -32,9 +33,8 @@ func TestRenderNsjailConfig(t *testing.T) {
 	assert.NotContains(t, output, "cgroup_mem_swap_max")
 	assert.NotContains(t, output, "cgroup_pids_max")
 	assert.Contains(t, output, `src: "/home/alice"`)
-	assert.Contains(t, output, `src: "/run/phpanel/alice"`)
-	assert.Contains(t, output, `dst: "/run/phpanel/alice"`)
-	assert.NotContains(t, output, `src: "/run/phpanel"`, "the shared socket dir must not be mounted")
+	assert.NotContains(t, output, `/run/phpanel`, "no socket dir is mounted: the runtime serves the agent's listener")
+	assert.Regexp(t, `(?m)^pass_fd: 3$`, output)
 	assert.Contains(t, output, "clone_newpid: true")
 	assert.Contains(t, output, "clone_newnet: false")
 	// No seccomp when empty
@@ -43,12 +43,11 @@ func TestRenderNsjailConfig(t *testing.T) {
 
 func TestRenderNsjailConfigWithSeccomp(t *testing.T) {
 	cfg := runtime.NsjailConfig{
-		TenantName:      "bob",
-		UID:             5002,
-		GID:             5002,
-		HomeDir:         "/home/bob",
-		TenantSocketDir: "/run/phpanel/bob",
-		SeccompProfile:  "read write open close mmap",
+		TenantName:     "bob",
+		UID:            5002,
+		GID:            5002,
+		HomeDir:        "/home/bob",
+		SeccompProfile: "read write open close mmap",
 	}
 
 	output, err := runtime.RenderNsjailConfig(cfg)
@@ -58,11 +57,10 @@ func TestRenderNsjailConfigWithSeccomp(t *testing.T) {
 
 func TestRenderNsjailConfigMounts(t *testing.T) {
 	cfg := runtime.NsjailConfig{
-		TenantName:      "carol",
-		UID:             5003,
-		GID:             5003,
-		HomeDir:         "/home/carol",
-		TenantSocketDir: "/run/phpanel/carol",
+		TenantName: "carol",
+		UID:        5003,
+		GID:        5003,
+		HomeDir:    "/home/carol",
 	}
 
 	output, err := runtime.RenderNsjailConfig(cfg)
@@ -94,7 +92,6 @@ func TestRenderNsjailConfigCoreSchedulingOptIn(t *testing.T) {
 		UID:               5004,
 		GID:               5004,
 		HomeDir:           "/home/dora",
-		TenantSocketDir:   "/run/phpanel/dora",
 		RuntimeBinary:     "/usr/sbin/php-fpm8.3",
 		UseCoreScheduling: true,
 	}
@@ -106,12 +103,11 @@ func TestRenderNsjailConfigCoreSchedulingOptIn(t *testing.T) {
 
 func TestRenderNsjailConfigOmitsCoreSchedulingByDefault(t *testing.T) {
 	cfg := runtime.NsjailConfig{
-		TenantName:      "erin",
-		UID:             5005,
-		GID:             5005,
-		HomeDir:         "/home/erin",
-		TenantSocketDir: "/run/phpanel/erin",
-		RuntimeBinary:   "/usr/sbin/php-fpm8.3",
+		TenantName:    "erin",
+		UID:           5005,
+		GID:           5005,
+		HomeDir:       "/home/erin",
+		RuntimeBinary: "/usr/sbin/php-fpm8.3",
 	}
 
 	output, err := runtime.RenderNsjailConfig(cfg)
@@ -123,12 +119,11 @@ func TestRenderNsjailConfigOmitsCoreSchedulingByDefault(t *testing.T) {
 
 func TestRenderNsjailConfigDisablesTimeLimit(t *testing.T) {
 	cfg := runtime.NsjailConfig{
-		TenantName:      "frank",
-		UID:             5006,
-		GID:             5006,
-		HomeDir:         "/home/frank",
-		TenantSocketDir: "/run/phpanel/frank",
-		RuntimeBinary:   "/usr/sbin/php-fpm8.3",
+		TenantName:    "frank",
+		UID:           5006,
+		GID:           5006,
+		HomeDir:       "/home/frank",
+		RuntimeBinary: "/usr/sbin/php-fpm8.3",
 	}
 
 	output, err := runtime.RenderNsjailConfig(cfg)
@@ -142,16 +137,21 @@ func TestRenderNsjailConfigDisablesTimeLimit(t *testing.T) {
 	assert.NotContains(t, output, "disable_rl: true", "other resource limits must remain enforced")
 }
 
-func TestRenderNsjailConfigRequiresAbsoluteTenantSocketDir(t *testing.T) {
-	for _, dir := range []string{"", "run/phpanel/alice", "/run/phpanel/../alice"} {
-		_, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
-			TenantName:      "alice",
-			UID:             5001,
-			GID:             5001,
-			HomeDir:         "/home/alice",
-			TenantSocketDir: dir,
-		})
-		require.ErrorContains(t, err, "tenant socket dir", "dir %q", dir)
+// The jail passes exactly the listening socket the agent opened and mounts
+// no socket directory, so a jailed runtime can neither bind nor replace a
+// socket name.
+func TestRenderNsjailConfigPassesOnlyTheListener(t *testing.T) {
+	output, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
+		TenantName: "alice",
+		UID:        5001,
+		GID:        5001,
+		HomeDir:    "/home/alice",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, strings.Count(output, "pass_fd:"))
+	assert.Contains(t, output, "pass_fd: 3\n")
+	for _, mount := range regexp.MustCompile(`(?m)^  (?:src|dst): "([^"]*)"$`).FindAllStringSubmatch(output, -1) {
+		assert.NotContains(t, mount[1], "/run/phpanel", "socket dirs stay outside the jail")
 	}
 }
 
@@ -161,11 +161,10 @@ func TestRenderNsjailConfigRequiresAbsoluteTenantSocketDir(t *testing.T) {
 // not own it: every fopen("/dev/null", "w") and shell "> /dev/null" failed.
 func TestRenderNsjailConfigDevIsNotSticky(t *testing.T) {
 	output, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
-		TenantName:      "fred",
-		UID:             5006,
-		GID:             5006,
-		HomeDir:         "/home/fred",
-		TenantSocketDir: "/run/phpanel/fred",
+		TenantName: "fred",
+		UID:        5006,
+		GID:        5006,
+		HomeDir:    "/home/fred",
 	})
 	require.NoError(t, err)
 	assert.Contains(t, output, "mount {\n  dst: \"/dev\"\n  fstype: \"tmpfs\"\n  options: \"mode=755\"\n  rw: false\n}")

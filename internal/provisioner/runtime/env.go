@@ -37,6 +37,9 @@ func validateTenantEnv(env map[string]string) error {
 		if err := validateEnvKey(k); err != nil {
 			return fmt.Errorf("runtime env: %w", err)
 		}
+		if k == listenFDEnv || k == fpmSocketsEnv {
+			return fmt.Errorf("runtime env: %s is set by the agent", k)
+		}
 		if isLoaderEnvKey(k) {
 			return fmt.Errorf("runtime env: %s is not allowed: it makes the dynamic loader or glibc load a shared object", k)
 		}

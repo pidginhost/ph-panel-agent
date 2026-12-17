@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every node with nginx reloads it once after the upgrade, also without static sites: the first time an account is applied, the agent installs a shared nginx file for static sites. Websites stay up during the reload.
 - A failed cleanup of staged uploads is now logged as `staging sweep failed` with its directory, instead of `migration staging sweep failed`.
 - Host certificate and MTA-STS changes check the nginx config with `nginx -t` before they reload nginx.
+- Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.
 
 ### Fixed
 
@@ -34,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Changing the login that owns a MariaDB database now completes instead of failing on every attempt.
 - MariaDB tenant logins can no longer see the statements other tenants are running.
 - PostgreSQL tenant databases now accept connections only from their own logins, not from every role on the server.
+- Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
+- Node.js applications now start with the built-in runtime definition instead of failing at launch.
 
 ## [1.5.0] - 2026-12-09
 

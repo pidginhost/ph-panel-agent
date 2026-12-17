@@ -64,6 +64,14 @@ func TestSetRuntimesRejectsIncompleteEntriesWithoutReconcile(t *testing.T) {
 		{name: "missing name", def: &agentv1.RuntimeDef{Version: "1", Binary: "/bin/true"}},
 		{name: "missing version", def: &agentv1.RuntimeDef{Name: "node", Binary: "/usr/bin/node"}},
 		{name: "unsafe name", def: &agentv1.RuntimeDef{Name: "../escape", Version: "1", Binary: "/bin/true"}},
+		{name: "binds the socket path", def: &agentv1.RuntimeDef{
+			Name: "python", Version: "3.12", Binary: "/usr/bin/python3.12", SocketType: "unix",
+			Args: []string{"-m", "gunicorn", "--bind", "unix:{{.SocketPath}}", "app:app"},
+		}},
+		{name: "env names the socket dir", def: &agentv1.RuntimeDef{
+			Name: "node", Version: "24", Binary: "/usr/bin/node", SocketType: "unix",
+			Env: map[string]string{"PHPANEL_SOCKET": "{{.SocketDir}}/app.sock"},
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			reloader := runtime.NewProvisioner(nil, "", "", "", "", nil, nil, nil).WithDefsDir(t.TempDir())

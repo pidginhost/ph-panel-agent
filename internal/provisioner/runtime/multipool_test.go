@@ -31,20 +31,6 @@ func (l *observingLauncher) Start(ctx context.Context, req runtime.LaunchRequest
 
 func (l *observingLauncher) Sandboxed() bool { return l.base.Sandboxed() }
 
-type socketFileLauncher struct {
-	base       *runtime.FakeLauncher
-	socketPath string
-}
-
-func (l *socketFileLauncher) Start(ctx context.Context, req runtime.LaunchRequest) (runtime.Process, error) {
-	if err := os.WriteFile(l.socketPath, []byte("socket inode"), 0644); err != nil {
-		return nil, err
-	}
-	return l.base.Start(ctx, req)
-}
-
-func (l *socketFileLauncher) Sandboxed() bool { return false }
-
 type healthStartedEmitter struct {
 	started chan struct{}
 }
@@ -463,7 +449,7 @@ func TestPHPMultiPoolSuspendStopsAllPools(t *testing.T) {
 		filepath.Join(h.socketDir, "alice", "alice.php-8.3.sock"),
 	}
 	for _, socket := range sockets {
-		require.NoError(t, os.WriteFile(socket, []byte("socket inode"), 0644))
+		require.FileExists(t, socket, "the agent bound each pool's listener")
 	}
 
 	_, err = h.p.Suspend(context.Background(), tenant)
@@ -515,7 +501,10 @@ func TestPHPMultiPoolSweepsUnmanagedDesiredSocketBeforeLaunch(t *testing.T) {
 
 	_, err := h.p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
-	assert.NoFileExists(t, desiredSocket, "an unmanaged desired socket must be unlinked before its new owner launches")
+	info, err := os.Lstat(desiredSocket)
+	require.NoError(t, err)
+	assert.Equal(t, os.ModeSocket, info.Mode().Type(),
+		"an unmanaged desired socket must be replaced by the new owner's listener")
 }
 
 func TestPHPMultiPoolRemovesSocketAfterHealthCheckFailure(t *testing.T) {
@@ -524,7 +513,7 @@ func TestPHPMultiPoolRemovesSocketAfterHealthCheckFailure(t *testing.T) {
 	socketPath := filepath.Join(socketDir, "alice", "alice.sock")
 	defs := multiPHPDefs()
 	defs["php"].Versions[0].HealthCheck = runtime.HealthCheckDef{Type: "socket_connect", Timeout: "10ms"}
-	launcher := &socketFileLauncher{base: runtime.NewFakeLauncher(), socketPath: socketPath}
+	launcher := runtime.NewFakeLauncher()
 	p := runtime.NewProvisioner(defs, socketDir, filepath.Join(dir, "runtime"),
 		filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
 	tenant := multiPHPTenant(t, dir, provisioner.DomainInfo{Name: "a.com"})
@@ -572,12 +561,12 @@ func TestPHPMultiPoolRemovesSocketBeforeReplacingPool(t *testing.T) {
 	_, err := h.p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	oldSocket := filepath.Join(h.socketDir, "alice", "alice.sock")
-	require.NoError(t, os.WriteFile(oldSocket, []byte("stale socket inode"), 0644))
+	old := socketSnapshot(t, oldSocket, h.launcher)
 
 	tenant.Runtime.Settings = map[string]string{"memory_limit": "256M"}
 	_, err = h.p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
-	assert.NoFileExists(t, oldSocket, "replacement must not leave the killed process's socket inode behind")
+	old.assertReplaced(t, "replacement must not leave the killed process's socket behind")
 	assert.Equal(t, 2, h.launcher.Launches())
 }
 
@@ -625,14 +614,14 @@ func TestPHPMultiPoolRemovesStaleSocketTransferredToNewDefault(t *testing.T) {
 	_, err := h.p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	staleSocket := filepath.Join(h.socketDir, "alice", "alice.sock")
-	require.NoError(t, os.WriteFile(staleSocket, []byte("stale socket inode"), 0644))
+	old := socketSnapshot(t, staleSocket, h.launcher)
 
 	// The unsuffixed socket transfers from the stale 8.4 pool to the new
 	// 8.3 default pool. It must still be unlinked after its owner stops.
 	tenant.Runtime.Version = "8.3"
 	_, err = h.p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
-	assert.NoFileExists(t, staleSocket)
+	old.assertReplaced(t, "the new default pool gets its own socket")
 	assert.Equal(t, 2, h.launcher.Launches())
 }
 
@@ -660,13 +649,15 @@ func TestRuntimeFamilySwitchSweepsUntrackedPHPArtifacts(t *testing.T) {
 		filepath.Join(configDir, "alice.conf"),
 		filepath.Join(configDir, "php-8.3.conf"),
 		filepath.Join(configDir, "nsjail-php-8.3.cfg"),
-		filepath.Join(tenantSocketDir, "alice.sock"),
 		filepath.Join(tenantSocketDir, "alice.php-8.3.sock"),
 		filepath.Join(socketDir, "alice.php-8.3.sock"),
 	}
 	for _, path := range stale {
 		require.NoError(t, os.WriteFile(path, []byte("stale"), 0644))
 	}
+	// The node runtime keeps the default name; its stale inode is replaced.
+	defaultSocket := filepath.Join(tenantSocketDir, "alice.sock")
+	require.NoError(t, os.WriteFile(defaultSocket, []byte("stale"), 0644))
 	legacyDefault := filepath.Join(socketDir, "alice.sock")
 	require.NoError(t, os.WriteFile(legacyDefault, []byte("stale"), 0644))
 
@@ -679,6 +670,9 @@ func TestRuntimeFamilySwitchSweepsUntrackedPHPArtifacts(t *testing.T) {
 	for _, path := range stale {
 		assert.NoFileExists(t, path, "a runtime-family switch must remove orphaned PHP pool artifacts")
 	}
+	info, err := os.Lstat(defaultSocket)
+	require.NoError(t, err)
+	assert.Equal(t, os.ModeSocket, info.Mode().Type(), "the stale default inode is replaced by the agent's listener")
 	target, err := os.Readlink(legacyDefault)
 	require.NoError(t, err, "the default name the node runtime still answers to must keep resolving")
 	assert.Equal(t, filepath.Join("alice", "alice.sock"), target)
@@ -741,4 +735,32 @@ func ownedTenantSocketDir(t *testing.T, socketDir string, tenant *provisioner.Te
 	uid, gid := expectedSocketDirOwner(tenant.UID, tenant.GID)
 	require.NoError(t, os.Chown(dir, uid, gid))
 	return dir
+}
+
+// poolSocket records a pool's socket and listener before a replacement.
+type poolSocket struct {
+	path     string
+	info     os.FileInfo
+	listener *os.File
+}
+
+func socketSnapshot(t *testing.T, path string, launcher *runtime.FakeLauncher) poolSocket {
+	t.Helper()
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	extra := launcher.LastRequest().ExtraFiles
+	require.Len(t, extra, 1)
+	return poolSocket{path: path, info: info, listener: extra[0]}
+}
+
+// assertReplaced checks that the stopped pool's listener is closed and the
+// name now holds a different socket.
+func (s poolSocket) assertReplaced(t *testing.T, msg string) {
+	t.Helper()
+	_, err := s.listener.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed, msg)
+	info, err := os.Lstat(s.path)
+	require.NoError(t, err)
+	assert.Equal(t, os.ModeSocket, info.Mode().Type())
+	assert.False(t, os.SameFile(s.info, info), msg)
 }

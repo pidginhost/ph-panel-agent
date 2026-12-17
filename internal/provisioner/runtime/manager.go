@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -119,7 +118,10 @@ type poolEntry struct {
 	sv         *Supervisor
 	confPath   string // generated fpm pool conf ("" when none)
 	socketPath string
-	jailPath   string
+	// listener is the socket the agent bound at socketPath and passed to
+	// the runtime; it stays open across supervisor restarts.
+	listener *poolListener
+	jailPath string
 	// jailDirty survives failed reconciles until this supervisor is replaced.
 	// Its child may have read any intermediate config during a crash restart.
 	jailDirty bool
@@ -370,18 +372,12 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 		return fail("lookup_user", fmt.Errorf("tenant %s: %w", tenant.Username, err))
 	}
 
-	// 3b. Prepare the tenant's private socket directory. It is the only
-	// socket location bound into the jail, so the jailed runtime cannot
-	// bind any other tenant's socket name.
-	tenantSocketDir, err := p.prepareTenantSocketDir(tenant.Username, uid, gid)
+	// 3b. Prepare the tenant's socket directory. The agent owns it and binds
+	// every pool socket in it, so the tenant can never replace the name
+	// nginx proxies to; the runtime gets the listening descriptor instead.
+	socketGID, err := p.prepareTenantSocketDir(tenant.Username, gid)
 	if err != nil {
 		return fail("socket_dir", err)
-	}
-	socketOwners := []int{uid}
-	if !p.launcher.Sandboxed() && os.Geteuid() != 0 {
-		// Without nsjail a root agent drops the runtime to the tenant, and
-		// an unprivileged agent runs it as itself.
-		socketOwners = append(socketOwners, os.Geteuid())
 	}
 	account := tenantcmd.Credential{UID: uid, GID: gid}
 
@@ -399,7 +395,6 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 			UID:               uid,
 			GID:               gid,
 			HomeDir:           tenant.HomeDir,
-			TenantSocketDir:   tenantSocketDir,
 			RuntimeBinary:     plans[i].spec.Binary,
 			SeccompPolicyFile: seccompPath,
 			UseCoreScheduling: p.useCoreScheduling,
@@ -500,7 +495,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	var errs []error
 	errs = append(errs, poolErrs...)
 	for _, plan := range plans {
-		changed, err := p.startPool(ctx, tenant, tenantCgroup, plan, filesChanged[plan.key], socketOwners, account)
+		changed, err := p.startPool(ctx, tenant, tenantCgroup, plan, filesChanged[plan.key], socketGID, account)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -616,7 +611,7 @@ func (p *Provisioner) startPool(
 	tenantCgroup string,
 	plan poolPlan,
 	filesChanged bool,
-	socketOwners []int,
+	socketGID int,
 	account tenantcmd.Credential,
 ) (bool, error) {
 	spec := plan.spec
@@ -659,8 +654,8 @@ func (p *Provisioner) startPool(
 	p.mu.Unlock()
 	if existing != nil && !existing.sv.IsStopped() && !filesChanged && !existing.jailDirty &&
 		existing.sv.IsRunning() && launchRequestEqual(existing.sv.Request(), launchReq) {
-		if spec.HealthCheck.Type == "socket_connect" {
-			if err := verifySocketOwner(spec.SocketPath, socketOwners); err != nil {
+		if spec.HealthCheck.Type == "socket_connect" && existing.listener != nil {
+			if err := existing.listener.verify(spec.SocketPath); err != nil {
 				return false, errors.Join(fmt.Errorf("runtime socket identity for pool %s: %w", plan.key, err),
 					p.cleanFailedPool(tenant.ID, plan.key, existing))
 			}
@@ -669,7 +664,7 @@ func (p *Provisioner) startPool(
 	}
 
 	if existing != nil {
-		if err := stopSupervisor(existing.sv); err != nil {
+		if err := stopPoolEntry(existing); err != nil {
 			return false, fmt.Errorf("stop existing supervisor for pool %s: %w", plan.key, err)
 		}
 		if err := p.removeReplacedPoolArtifacts(existing, plan); err != nil {
@@ -678,10 +673,20 @@ func (p *Provisioner) startPool(
 		p.deletePoolEntryIf(tenant.ID, plan.key, existing)
 	}
 
-	if !p.launcher.Sandboxed() && os.Geteuid() == 0 && plan.version.ConfigTemplate == "php-fpm-pool.conf.tmpl" {
+	if !p.launcher.Sandboxed() && os.Geteuid() == 0 && plan.version.ConfigTemplate == phpFPMPoolTemplate {
 		if err := archiveRootPHPLog(tenant.HomeDir); err != nil {
 			return false, fmt.Errorf("prepare direct PHP log for pool %s: %w", plan.key, err)
 		}
+	}
+
+	var listener *poolListener
+	if spec.SocketPath != "" {
+		var err error
+		listener, err = openPoolListener(p.socketDir, tenant.Username, spec.SocketPath, socketGID)
+		if err != nil {
+			return false, fmt.Errorf("open socket for pool %s: %w", plan.key, err)
+		}
+		launchReq.ExtraFiles = []*os.File{listener.file}
 	}
 
 	tenantID, username, runtimeName, version := tenant.ID, tenant.Username, tenant.Runtime.Runtime, plan.version.ID
@@ -690,7 +695,7 @@ func (p *Provisioner) startPool(
 	if len(plan.patterns) > 0 {
 		sv.SetOrphanPatterns(plan.patterns)
 	}
-	entry := &poolEntry{sv: sv, socketPath: spec.SocketPath, jailPath: plan.jailPath}
+	entry := &poolEntry{sv: sv, socketPath: spec.SocketPath, listener: listener, jailPath: plan.jailPath}
 	if len(spec.GeneratedFiles) > 0 {
 		entry.confPath = spec.GeneratedFiles[0].Path
 	}
@@ -727,8 +732,9 @@ func (p *Provisioner) startPool(
 	}
 	p.emitRuntimeProgress(tenant, "provision", "launch", "completed", "runtime supervisor launched", nil)
 
-	// Wait for health check (socket connect).
-	if spec.SocketPath != "" && spec.HealthCheck.Type == "socket_connect" {
+	// Wait until the runtime answers on the socket. The agent holds the
+	// listener, so a plain connect would succeed before the runtime runs.
+	if listener != nil && spec.HealthCheck.Type == "socket_connect" {
 		p.emitRuntimeProgress(tenant, "provision", "health_check", "started", "waiting for runtime socket", nil)
 
 		timeout := 10 * time.Second
@@ -737,7 +743,7 @@ func (p *Provisioner) startPool(
 				timeout = parsed
 			}
 		}
-		if err := waitForSocket(ctx, spec.SocketPath, timeout, socketOwners); err != nil {
+		if err := waitForPool(ctx, spec.SocketPath, timeout, probeFor(plan.version), listener); err != nil {
 			cleanupErr := p.cleanFailedPool(tenant.ID, plan.key, entry)
 			return false, errors.Join(
 				fmt.Errorf("runtime health check failed for %s %s: %w", tenant.Runtime.Runtime, plan.version.ID, err),
@@ -756,8 +762,21 @@ func stopSupervisor(sv *Supervisor) error {
 	return sv.WaitStopped()
 }
 
-func (p *Provisioner) cleanFailedPool(tenantID, key string, entry *poolEntry) error {
+// stopPoolEntry stops a pool's supervisor, then releases the agent's
+// listening socket. A pool whose process could not be stopped keeps it, since
+// that process may still be serving it.
+func stopPoolEntry(entry *poolEntry) error {
 	if err := stopSupervisor(entry.sv); err != nil {
+		return err
+	}
+	if err := entry.listener.Close(); err != nil {
+		return fmt.Errorf("close socket %s: %w", entry.socketPath, err)
+	}
+	return nil
+}
+
+func (p *Provisioner) cleanFailedPool(tenantID, key string, entry *poolEntry) error {
+	if err := stopPoolEntry(entry); err != nil {
 		return err
 	}
 	if entry.socketPath != "" {
@@ -882,7 +901,7 @@ func (p *Provisioner) stopConflictingPoolOwners(tenant *provisioner.TenantInfo, 
 
 	var errs []error
 	for key, entry := range conflicting {
-		if err := stopSupervisor(entry.sv); err != nil {
+		if err := stopPoolEntry(entry); err != nil {
 			errs = append(errs, fmt.Errorf("stop pool %s before artifact handoff for tenant %s: %w", key, tenant.ID, err))
 			continue
 		}
@@ -942,7 +961,7 @@ func (p *Provisioner) stopStalePools(tenant *provisioner.TenantInfo, plans []poo
 
 	var errs []error
 	for key, entry := range stale {
-		if err := stopSupervisor(entry.sv); err != nil {
+		if err := stopPoolEntry(entry); err != nil {
 			errs = append(errs, fmt.Errorf("stop stale pool %s for tenant %s: %w", key, tenant.ID, err))
 			continue
 		}
@@ -1101,7 +1120,7 @@ func (p *Provisioner) Deprovision(_ context.Context, tenant *provisioner.TenantI
 	pools := p.supervisors[tenant.ID]
 	p.mu.Unlock()
 	for key, entry := range pools {
-		if err := stopSupervisor(entry.sv); err != nil {
+		if err := stopPoolEntry(entry); err != nil {
 			errs = append(errs, fmt.Errorf("stop supervisor %s for %s: %w", key, tenant.Username, err))
 			allSupervisorsStopped = false
 			continue
@@ -1173,7 +1192,7 @@ func (p *Provisioner) Suspend(_ context.Context, tenant *provisioner.TenantInfo)
 	var errs []error
 	allSupervisorsStopped := true
 	for key, entry := range pools {
-		if err := stopSupervisor(entry.sv); err != nil {
+		if err := stopPoolEntry(entry); err != nil {
 			errs = append(errs, fmt.Errorf("stop supervisor %s for %s: %w", key, tenant.Username, err))
 			allSupervisorsStopped = false
 			continue
@@ -1272,40 +1291,6 @@ func (p *Provisioner) resolveSeccomp(profile string) (string, error) {
 		return "", nil
 	}
 	return path, nil
-}
-
-// waitForSocket polls until a Unix socket becomes connectable or timeout, then
-// requires the socket to be owned by one of owners. A connectable socket with
-// any other owner fails at once: it is not a slow start but a listener that is
-// not the tenant's pool.
-func waitForSocket(ctx context.Context, socketPath string, timeout time.Duration, owners []int) error {
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	dialer := net.Dialer{Timeout: 500 * time.Millisecond}
-	for {
-		conn, err := dialer.DialContext(waitCtx, "unix", socketPath)
-		if err == nil {
-			if closeErr := conn.Close(); closeErr != nil {
-				return fmt.Errorf("close health check connection to %s: %w", socketPath, closeErr)
-			}
-			return verifySocketOwner(socketPath, owners)
-		}
-		retry := time.NewTimer(250 * time.Millisecond)
-		select {
-		case <-retry.C:
-		case <-waitCtx.Done():
-			if !retry.Stop() {
-				select {
-				case <-retry.C:
-				default:
-				}
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return fmt.Errorf("wait for socket %s: %w", socketPath, ctxErr)
-			}
-			return fmt.Errorf("socket %s not ready after %s", socketPath, timeout)
-		}
-	}
 }
 
 func (p *Provisioner) emitRuntimeProgress(tenant *provisioner.TenantInfo, operation, step, status, message string, err error) {

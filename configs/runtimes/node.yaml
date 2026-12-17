@@ -10,7 +10,6 @@ versions:
     nsjail_profile: "node.cfg"
     env:
       NODE_ENV: production
-      PHPANEL_SOCKET: "{{.SocketPath}}"
     health_check:
       type: socket_connect
       timeout: 10s

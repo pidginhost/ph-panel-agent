@@ -387,6 +387,7 @@ package:deb:
         mkdir -p "${PKGDIR}/DEBIAN"
         mkdir -p "${PKGDIR}/usr/share/phpanel-agent"
         mkdir -p "${PKGDIR}/usr/lib/systemd/system"
+        mkdir -p "${PKGDIR}/usr/lib/phpanel"
 
         sed -e "s/^Version:.*/Version: ${DEB_VERSION}/" \
             -e "s/^Architecture:.*/Architecture: ${arch}/" \
@@ -405,6 +406,7 @@ package:deb:
         cp deployments/packaging/install-agent-runtime.sh "${PKGDIR}/usr/share/phpanel-agent/install-agent-runtime.sh"
         chmod 755 "${PKGDIR}/usr/share/phpanel-agent/install-agent-runtime.sh"
         cp deployments/systemd/*.service "${PKGDIR}/usr/lib/systemd/system/"
+        install -m 0644 deployments/packaging/node-socket-wrapper.js "${PKGDIR}/usr/lib/phpanel/node-socket-wrapper.js"
 
         DEB_FILE="${BINARY_NAME}_${DEB_VERSION}_${arch}.deb"
         dpkg-deb --build "${PKGDIR}" "dist/${DEB_FILE}"
@@ -457,6 +459,7 @@ package:rpm:
         cp deployments/packaging/install-agent-runtime.sh "$TOP/SOURCES/"
         cp deployments/systemd/phpanel-agent.service "$TOP/SOURCES/"
         cp deployments/systemd/phpanel-agent-rollback.service "$TOP/SOURCES/"
+        cp deployments/packaging/node-socket-wrapper.js "$TOP/SOURCES/"
         sed "s/^Version:.*/Version:        ${RPM_VERSION}/" \
           deployments/packaging/rpm/phpanel-agent.spec > "$TOP/SPECS/phpanel-agent.spec"
         rpmbuild -bb --define "_topdir $TOP" --target "$rpmarch" "$TOP/SPECS/phpanel-agent.spec"

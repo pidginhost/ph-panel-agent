@@ -7,12 +7,15 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
@@ -30,11 +33,12 @@ func shortTempDir(t *testing.T) string {
 }
 
 // expectedSocketDirOwner mirrors the ownership rule for the per-tenant socket
-// directory: the tenant owns it when the agent runs as root. An unprivileged
-// test run cannot give files away, so the directory stays the test user's.
-func expectedSocketDirOwner(uid, gid int) (int, int) {
+// directory: the agent owns it, with the tenant's group when the agent runs
+// as root. An unprivileged test run cannot give files to another group, so
+// the group stays the test user's.
+func expectedSocketDirOwner(_, gid int) (int, int) {
 	if os.Geteuid() == 0 {
-		return uid, gid
+		return 0, gid
 	}
 	return os.Geteuid(), os.Getegid()
 }
@@ -47,46 +51,99 @@ func sharedSocketDir(t *testing.T, dir string) string {
 	return socketDir
 }
 
-// listeningLauncher binds a real unix listener at path on every start, the
-// way a php-fpm master binds its pool socket.
-type listeningLauncher struct {
-	base *runtime.FakeLauncher
-	path string
-	// Leave a foreign listener at the expected name for rejection tests.
-	keepAgentOwner bool
+// fcgiValuesResult is php-fpm's reply to a FastCGI management probe.
+var fcgiValuesResult = []byte{1, 10, 0, 0, 0, 0, 0, 0}
+
+var httpBadRequest = []byte("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+
+// servingLauncher stands in for a runtime that serves the listening socket
+// it inherits: every launch answers readiness probes on ExtraFiles[0] until
+// its process exits. With replaceSocket it also puts its own listener at
+// path, the way a runtime that binds the name itself would.
+type servingLauncher struct {
+	base          *runtime.FakeLauncher
+	path          string
+	reply         []byte
+	replaceSocket bool
 
 	mu        sync.Mutex
 	listeners []net.Listener
 }
 
-func newListeningLauncher(t *testing.T, path string, sandboxed bool) *listeningLauncher {
+func newServingLauncher(t *testing.T, path string, sandboxed bool) *servingLauncher {
 	t.Helper()
 	base := runtime.NewFakeLauncher()
 	base.SetSandboxed(sandboxed)
-	l := &listeningLauncher{base: base, path: path}
+	l := &servingLauncher{base: base, path: path, reply: httpBadRequest}
 	t.Cleanup(l.close)
 	return l
 }
 
-func (l *listeningLauncher) Start(ctx context.Context, req runtime.LaunchRequest) (runtime.Process, error) {
-	ln, err := net.Listen("unix", l.path)
+func (l *servingLauncher) Start(ctx context.Context, req runtime.LaunchRequest) (runtime.Process, error) {
+	if len(req.ExtraFiles) != 1 {
+		return nil, fmt.Errorf("want one inherited listener, got %d", len(req.ExtraFiles))
+	}
+	ln, err := net.FileListener(req.ExtraFiles[0])
 	if err != nil {
 		return nil, err
 	}
-	if os.Geteuid() == 0 && req.Tenant != nil && !l.keepAgentOwner {
-		if err := os.Chown(l.path, req.Tenant.UID, req.Tenant.GID); err != nil {
+	served := []net.Listener{ln}
+	if l.replaceSocket {
+		if err := os.Remove(l.path); err != nil {
 			return nil, errors.Join(err, ln.Close())
 		}
+		own, err := net.Listen("unix", l.path)
+		if err != nil {
+			return nil, errors.Join(err, ln.Close())
+		}
+		served = append(served, own)
+	}
+	proc, err := l.base.Start(ctx, req)
+	if err != nil {
+		for _, s := range served {
+			_ = s.Close()
+		}
+		return nil, err
 	}
 	l.mu.Lock()
-	l.listeners = append(l.listeners, ln)
+	l.listeners = append(l.listeners, served...)
 	l.mu.Unlock()
-	return l.base.Start(ctx, req)
+	for _, s := range served {
+		go serve(s, l.reply)
+	}
+	return &servingProcess{Process: proc, listeners: served}, nil
 }
 
-func (l *listeningLauncher) Sandboxed() bool { return l.base.Sandboxed() }
+func serve(ln net.Listener, reply []byte) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		buf := make([]byte, 64)
+		_, _ = conn.Read(buf)
+		_, _ = conn.Write(reply)
+		_ = conn.Close()
+	}
+}
 
-func (l *listeningLauncher) close() {
+// servingProcess stops serving once the fake runtime process exits.
+type servingProcess struct {
+	runtime.Process
+	listeners []net.Listener
+}
+
+func (p *servingProcess) Wait() error {
+	err := p.Process.Wait()
+	for _, ln := range p.listeners {
+		_ = ln.Close()
+	}
+	return err
+}
+
+func (l *servingLauncher) Sandboxed() bool { return l.base.Sandboxed() }
+
+func (l *servingLauncher) close() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, ln := range l.listeners {
@@ -117,7 +174,7 @@ func nodeTenant(t *testing.T, dir string, uid, gid int) *provisioner.TenantInfo 
 	return tenant
 }
 
-func TestRuntimeProvisionJailMountsOnlyTenantSocketDir(t *testing.T) {
+func TestRuntimeProvisionJailMountsNoSocketDir(t *testing.T) {
 	dir := t.TempDir()
 	socketDir := sharedSocketDir(t, dir)
 	launcher := runtime.NewFakeLauncher()
@@ -137,10 +194,11 @@ func TestRuntimeProvisionJailMountsOnlyTenantSocketDir(t *testing.T) {
 		content, readErr := os.ReadFile(filepath.Join(dir, "runtime", "alice", jail))
 		require.NoError(t, readErr)
 		cfg := string(content)
-		assert.Contains(t, cfg, `src: "`+tenantSocketDir+`"`, jail)
-		assert.Contains(t, cfg, `dst: "`+tenantSocketDir+`"`, jail)
-		assert.NotContains(t, cfg, `src: "`+socketDir+`"`,
-			"%s: the shared socket dir must never be visible inside a tenant jail", jail)
+		assert.Contains(t, cfg, "pass_fd: 3\n", jail)
+		for _, mounted := range []string{socketDir, tenantSocketDir} {
+			assert.NotContains(t, cfg, `src: "`+mounted, "%s: no socket dir is visible inside a tenant jail", jail)
+			assert.NotContains(t, cfg, `dst: "`+mounted, "%s: no socket dir is visible inside a tenant jail", jail)
+		}
 	}
 }
 
@@ -166,7 +224,7 @@ func TestRuntimeProvisionPreparesPrivateTenantSocketDir(t *testing.T) {
 	info, err := os.Lstat(filepath.Join(socketDir, "alice"))
 	require.NoError(t, err)
 	require.True(t, info.IsDir(), "the planted symlink must be replaced by a real directory")
-	assert.Equal(t, os.FileMode(0o750), info.Mode().Perm())
+	assert.Equal(t, os.FileMode(0o710), info.Mode().Perm())
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	require.True(t, ok)
 	wantUID, wantGID := expectedSocketDirOwner(5001, 5001)
@@ -197,7 +255,7 @@ func TestRuntimeProvisionRepairsTenantSocketDirInPlace(t *testing.T) {
 
 	info, err := os.Lstat(tenantSocketDir)
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o750), info.Mode().Perm(), "a tenant-widened mode must be reset every reconcile")
+	assert.Equal(t, os.FileMode(0o710), info.Mode().Perm(), "a widened mode must be reset every reconcile")
 	assert.FileExists(t, sentinel, "the tenant's own directory is repaired in place, not recreated")
 }
 
@@ -245,36 +303,48 @@ func TestRuntimeProvisionRefusesUnsafeSharedSocketDir(t *testing.T) {
 	}
 }
 
-func TestRuntimeProvisionHealthCheckRejectsSocketOwnedByAnotherUID(t *testing.T) {
-	dir := shortTempDir(t)
-	socketDir := sharedSocketDir(t, dir)
-	socketPath := filepath.Join(socketDir, "alice", "alice.sock")
-	// The jailed runtime runs as the tenant, so a listener owned by any other
-	// uid cannot be the tenant's pool. The test process owns the listener and
-	// the tenant uid, above the tenant id floor, is deliberately different.
-	tenantUID := 5001
-	if os.Geteuid() == tenantUID {
-		tenantUID++
-	}
-	launcher := newListeningLauncher(t, socketPath, true)
-	p := runtime.NewProvisioner(nodeSocketDefs(runtime.HealthCheckDef{Type: "socket_connect", Timeout: "5s"}),
-		socketDir, filepath.Join(dir, "runtime"), filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
+// Only the agent's own listener may sit at the name nginx proxies to. A
+// different socket there, whether a runtime bound the name itself or the
+// entry was replaced after a healthy launch, fails the pool both at launch and
+// when an unchanged supervisor is reconciled.
+func TestRuntimeProvisionRejectsAnotherListenerAtTheName(t *testing.T) {
+	for _, reconcile := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reconcile=%v", reconcile), func(t *testing.T) {
+			dir := shortTempDir(t)
+			socketDir := sharedSocketDir(t, dir)
+			socketPath := filepath.Join(socketDir, "alice", "alice.sock")
+			launcher := newServingLauncher(t, socketPath, true)
+			launcher.replaceSocket = !reconcile
+			p := runtime.NewProvisioner(nodeSocketDefs(runtime.HealthCheckDef{Type: "socket_connect", Timeout: "5s"}),
+				socketDir, filepath.Join(dir, "runtime"), filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
+			tenant := nodeTenant(t, dir, 5001, 5001)
+			t.Cleanup(func() { _, err := p.Deprovision(context.Background(), tenant); require.NoError(t, err) })
+			if reconcile {
+				_, err := p.Provision(context.Background(), tenant)
+				require.NoError(t, err)
+				require.NoError(t, os.Remove(socketPath))
+				foreign, err := net.Listen("unix", socketPath)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = foreign.Close() })
+				go serve(foreign, httpBadRequest)
+			}
 
-	_, err := p.Provision(context.Background(), nodeTenant(t, dir, tenantUID, tenantUID))
-	require.ErrorContains(t, err, "owned by uid")
-	require.NotNil(t, launcher.base.LastProcess())
-	assert.True(t, launcher.base.LastProcess().Killed(), "an unverified pool must not stay supervised")
-	assert.NoFileExists(t, socketPath, "the foreign listener's name must not survive the failed launch")
+			_, err := p.Provision(context.Background(), tenant)
+			require.ErrorContains(t, err, "not the pool's listener")
+			require.NotNil(t, launcher.base.LastProcess())
+			assert.True(t, launcher.base.LastProcess().Killed(), "an unverified pool must not stay supervised")
+			assert.NoFileExists(t, socketPath, "the foreign listener's name must not survive the failed launch")
+		})
+	}
 }
 
-// Direct launches run as the tenant when the agent is root, and otherwise
-// as the unprivileged developer. Both startup and reconciliation accept the
-// socket that the actual launch account owns.
+// The agent hands the same kind of listener to a direct launch as to a jailed
+// one; startup and reconciliation both accept it without a restart.
 func TestRuntimeProvisionHealthCheckAcceptsDirectRuntimeSocket(t *testing.T) {
 	dir := shortTempDir(t)
 	socketDir := sharedSocketDir(t, dir)
 	socketPath := filepath.Join(socketDir, "alice", "alice.sock")
-	launcher := newListeningLauncher(t, socketPath, false)
+	launcher := newServingLauncher(t, socketPath, false)
 	p := runtime.NewProvisioner(nodeSocketDefs(runtime.HealthCheckDef{Type: "socket_connect", Timeout: "5s"}),
 		socketDir, filepath.Join(dir, "runtime"), filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
 
@@ -287,34 +357,60 @@ func TestRuntimeProvisionHealthCheckAcceptsDirectRuntimeSocket(t *testing.T) {
 	assert.Equal(t, 1, launcher.base.Launches())
 }
 
-func TestRuntimeProvisionRejectsRootOwnedDirectSocket(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("requires root to create both tenant-owned and root-owned sockets")
-	}
-	for _, reconcile := range []bool{false, true} {
-		t.Run(fmt.Sprintf("reconcile=%v", reconcile), func(t *testing.T) {
-			dir := shortTempDir(t)
-			socketDir := sharedSocketDir(t, dir)
-			socketPath := filepath.Join(socketDir, "alice", "alice.sock")
-			launcher := newListeningLauncher(t, socketPath, false)
-			launcher.keepAgentOwner = !reconcile
-			p := runtime.NewProvisioner(nodeSocketDefs(runtime.HealthCheckDef{Type: "socket_connect", Timeout: "1s"}),
-				socketDir, filepath.Join(dir, "runtime"), filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
-			tenant := nodeTenant(t, dir, 5001, 5001)
-			t.Cleanup(func() { _, err := p.Deprovision(context.Background(), tenant); require.NoError(t, err) })
-			if reconcile {
-				_, err := p.Provision(context.Background(), tenant)
-				require.NoError(t, err)
-				require.NoError(t, os.Chown(socketPath, 0, 0))
-			}
+// A runtime that never answers on the inherited socket fails the health
+// check, even though the agent's listener accepts the connection itself.
+func TestRuntimeProvisionHealthCheckNeedsTheRuntimeToAnswer(t *testing.T) {
+	dir := shortTempDir(t)
+	socketDir := sharedSocketDir(t, dir)
+	socketPath := filepath.Join(socketDir, "alice", "alice.sock")
+	launcher := runtime.NewFakeLauncher()
+	p := runtime.NewProvisioner(nodeSocketDefs(runtime.HealthCheckDef{Type: "socket_connect", Timeout: "300ms"}),
+		socketDir, filepath.Join(dir, "runtime"), filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
 
-			_, err := p.Provision(context.Background(), tenant)
-			require.ErrorContains(t, err, "owned by uid 0")
-			require.NotNil(t, launcher.base.LastProcess())
-			assert.True(t, launcher.base.LastProcess().Killed())
-			assert.NoFileExists(t, socketPath)
-		})
-	}
+	_, err := p.Provision(context.Background(), nodeTenant(t, dir, 5001, 5001))
+	require.ErrorContains(t, err, "health check failed")
+	assert.True(t, launcher.LastProcess().Killed())
+	assert.NoFileExists(t, socketPath)
+}
+
+// A supervisor restart reuses the pool's listener, so clients queue in its
+// backlog instead of finding no socket; replacing or stopping the pool
+// releases it.
+func TestRuntimeRestartReusesTheListener(t *testing.T) {
+	dir := shortTempDir(t)
+	socketDir := sharedSocketDir(t, dir)
+	socketPath := filepath.Join(socketDir, "alice", "alice.sock")
+	launcher := runtime.NewFakeLauncher()
+	p := runtime.NewProvisioner(nodeSocketDefs(runtime.HealthCheckDef{Type: "none"}),
+		socketDir, filepath.Join(dir, "runtime"), filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
+	tenant := nodeTenant(t, dir, 5001, 5001)
+	_, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	first := launcher.LastRequest().ExtraFiles
+	require.Len(t, first, 1)
+	before, err := os.Lstat(socketPath)
+	require.NoError(t, err)
+
+	launcher.LastProcess().SimulateExit(errors.New("crashed"))
+	require.Eventually(t, func() bool { return launcher.Launches() == 2 }, 5*time.Second, 10*time.Millisecond)
+	assert.Same(t, first[0], launcher.LastRequest().ExtraFiles[0], "a crash restart reuses the same listener")
+	after, err := os.Lstat(socketPath)
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(before, after), "the socket nginx uses is never recreated by a restart")
+
+	tenant.Runtime.Entrypoint = "changed.js"
+	_, err = p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	require.Equal(t, 3, launcher.Launches())
+	_, err = first[0].Stat()
+	assert.ErrorIs(t, err, os.ErrClosed, "replacing the pool closes its listener")
+	replaced := launcher.LastRequest().ExtraFiles[0]
+
+	_, err = p.Deprovision(context.Background(), tenant)
+	require.NoError(t, err)
+	_, err = replaced.Stat()
+	assert.ErrorIs(t, err, os.ErrClosed, "teardown closes the listener")
+	assert.NoFileExists(t, socketPath)
 }
 
 func TestRuntimeProvisionLinksLegacySocketNamesDuringMigration(t *testing.T) {
@@ -361,7 +457,8 @@ func TestRuntimeProvisionRestoresAbsentLegacySocketNames(t *testing.T) {
 			path := filepath.Join(socketDir, "alice", name)
 			// Model the direct runtime's socket ownership, including the
 			// tenant credential when this test runs as root.
-			launcher := newListeningLauncher(t, path, false)
+			launcher := newServingLauncher(t, path, false)
+			launcher.reply = fcgiValuesResult
 			defs := multiPHPDefs()
 			for i := range defs["php"].Versions {
 				defs["php"].Versions[i].HealthCheck = runtime.HealthCheckDef{Type: "socket_connect", Timeout: "1s"}
@@ -434,7 +531,7 @@ func TestRuntimeLifecycleClearsTenantAndLegacySockets(t *testing.T) {
 				filepath.Join(socketDir, "alice", "alice.php-8.3.sock"),
 			}
 			for _, socket := range tenantSockets {
-				require.NoError(t, os.WriteFile(socket, []byte("socket inode"), 0o600))
+				require.FileExists(t, socket, "the agent bound each pool's listener")
 			}
 
 			require.NoError(t, tt.run(p, tenant))
@@ -498,12 +595,12 @@ func TestPoolListenMatchesNginxBackend(t *testing.T) {
 		}
 		spec, err := runtime.RenderLaunchSpec(python, &runtime.Definition{Name: "python"}, &runtime.VersionDef{
 			Binary:     "/usr/bin/python3.12",
-			Args:       []string{"-m", "gunicorn", "--bind", "unix:{{.SocketPath}}", "{{.Entrypoint}}"},
+			Args:       []string{"-m", "gunicorn", "--bind", "fd://{{.ListenFD}}", "{{.Entrypoint}}"},
 			SocketType: "unix",
 		}, socketDir, "/etc/phpanel/runtime")
 		require.NoError(t, err)
-		assert.Equal(t, "/run/phpanel/bob/bob.sock", spec.SocketPath)
-		assert.Contains(t, spec.Args, "unix:/run/phpanel/bob/bob.sock")
+		assert.Equal(t, "/run/phpanel/bob/bob.sock", spec.SocketPath, "the agent binds the socket nginx proxies to")
+		assert.Contains(t, spec.Args, "fd://3")
 
 		vhost, err := nginx.RenderVHost(python, provisioner.DomainInfo{Name: "app.example"}, socketDir, t.TempDir())
 		require.NoError(t, err)
@@ -588,7 +685,7 @@ func TestRuntimeProvisionRemovesDirectoriesAtSocketNames(t *testing.T) {
 			dir := shortTempDir(t)
 			socketDir := sharedSocketDir(t, dir)
 			path := filepath.Join(socketDir, "alice", "alice.sock")
-			launcher := newListeningLauncher(t, path, false)
+			launcher := newServingLauncher(t, path, false)
 			p := runtime.NewProvisioner(nodeSocketDefs(runtime.HealthCheckDef{Type: "socket_connect", Timeout: "1s"}),
 				socketDir, filepath.Join(dir, "runtime"), filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
 			tenant := nodeTenant(t, dir, 5001, 5001)
@@ -602,6 +699,8 @@ func TestRuntimeProvisionRemovesDirectoriesAtSocketNames(t *testing.T) {
 			}
 			for _, name := range []string{"alice.sock", "alice.php-old.sock"} {
 				planted := filepath.Join(socketDir, "alice", name)
+				// An earlier agent may have left anything at a socket name.
+				require.NoError(t, os.RemoveAll(planted))
 				require.NoError(t, os.Mkdir(planted, 0o700))
 				require.NoError(t, os.WriteFile(filepath.Join(planted, "keep-busy"), nil, 0o600))
 			}
@@ -631,7 +730,7 @@ func TestRuntimeProvisionRechecksUnchangedSocketOwner(t *testing.T) {
 	dir := shortTempDir(t)
 	socketDir := sharedSocketDir(t, dir)
 	path := filepath.Join(socketDir, "alice", "alice.sock")
-	launcher := newListeningLauncher(t, path, false)
+	launcher := newServingLauncher(t, path, false)
 	p := runtime.NewProvisioner(nodeSocketDefs(runtime.HealthCheckDef{Type: "socket_connect", Timeout: "1s"}),
 		socketDir, filepath.Join(dir, "runtime"), filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
 	tenant := nodeTenant(t, dir, 5001, 5001)
@@ -652,4 +751,139 @@ func TestRuntimeProvisionRechecksUnchangedSocketOwner(t *testing.T) {
 	conn, err := net.Dial("unix", foreign)
 	require.NoError(t, err, "rejecting a foreign listener must not remove its target")
 	require.NoError(t, conn.Close())
+}
+
+// TestTenantCannotRedirectItsBackendSocket pins the closed runtime socket gap
+// recorded in docs/STATUS.md. nginx reaches a tenant runtime through a name in
+// <socket_dir>/<username>, and a unix connect follows a symlink at that name.
+// The agent now owns that directory and the socket at the name, and hands the
+// runtime the listening descriptor, so the tenant can neither remove the name
+// nor plant a link there, and the name nginx uses always reaches the
+// descriptor the runtime serves.
+func TestTenantCannotRedirectItsBackendSocket(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		longTmpDir bool
+	}{
+		{name: "default_tmpdir"},
+		{name: "long_tmpdir", longTmpDir: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.longTmpDir {
+				tmpDir := filepath.Join(t.TempDir(), strings.Repeat("x", 120))
+				require.NoError(t, os.Mkdir(tmpDir, 0o700))
+				t.Setenv("TMPDIR", tmpDir)
+			}
+			checkBackendSocketIsAgentOwned(t)
+		})
+	}
+}
+
+// redirectFixture is a provisioned PHP tenant whose backend socket the tests
+// try to redirect.
+type redirectFixture struct {
+	socketDir string
+	backend   string
+	tenant    *provisioner.TenantInfo
+	launcher  *runtime.FakeLauncher
+	jail      string
+}
+
+func provisionRedirectFixture(t *testing.T) redirectFixture {
+	t.Helper()
+	// TMPDIR can exceed the unix socket path limit (including on macOS).
+	// Keep the socket fixture short regardless of the test's temporary root.
+	base, err := os.MkdirTemp("/tmp", "gap")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, os.RemoveAll(base)) })
+	require.NoError(t, os.Chmod(base, 0o755))
+	socketDir := filepath.Join(base, "run")
+	require.NoError(t, os.Mkdir(socketDir, 0o755))
+	require.NoError(t, os.Chmod(socketDir, 0o755))
+
+	dir := t.TempDir()
+	launcher := runtime.NewFakeLauncher()
+	launcher.SetSandboxed(true)
+	p := runtime.NewProvisioner(multiPHPDefs(), socketDir, filepath.Join(dir, "runtime"),
+		filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
+	tenant := multiPHPTenant(t, dir, provisioner.DomainInfo{Name: "a.com"})
+	if os.Geteuid() == tenant.UID {
+		tenant.UID++
+		tenant.GID++
+	}
+	t.Cleanup(func() { _, err := p.Deprovision(context.Background(), tenant); require.NoError(t, err) })
+	_, err = p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+
+	backend, err := provisioner.TenantSocketPath(socketDir, tenant, "")
+	require.NoError(t, err)
+	return redirectFixture{
+		socketDir: socketDir,
+		backend:   backend,
+		tenant:    tenant,
+		launcher:  launcher,
+		jail:      filepath.Join(dir, "runtime", "alice", "nsjail.cfg"),
+	}
+}
+
+func checkBackendSocketIsAgentOwned(t *testing.T) {
+	t.Helper()
+	fx := provisionRedirectFixture(t)
+
+	vhost, err := nginx.RenderVHost(fx.tenant, fx.tenant.Domains[0], fx.socketDir, t.TempDir())
+	require.NoError(t, err)
+	require.Contains(t, vhost, "fastcgi_pass unix:"+fx.backend+";",
+		"nginx is pointed at the name inside the tenant's socket directory")
+
+	wantGID := fx.tenant.GID
+	if os.Geteuid() != 0 {
+		wantGID = os.Getegid()
+	}
+	dirInfo, err := os.Lstat(filepath.Dir(fx.backend))
+	require.NoError(t, err)
+	require.True(t, dirInfo.IsDir())
+	dirStat := dirInfo.Sys().(*syscall.Stat_t)
+	assert.Equal(t, os.Geteuid(), int(dirStat.Uid), "the agent, not the tenant, owns the socket directory")
+	assert.NotEqual(t, fx.tenant.UID, int(dirStat.Uid))
+	assert.Equal(t, wantGID, int(dirStat.Gid))
+	assert.Equal(t, os.FileMode(0o710), dirInfo.Mode().Perm(), "group may traverse but never list or write")
+
+	sockInfo, err := os.Lstat(fx.backend)
+	require.NoError(t, err)
+	require.Equal(t, os.ModeSocket, sockInfo.Mode().Type(), "the backend name is a real socket, not a link")
+	assert.Equal(t, os.Geteuid(), int(sockInfo.Sys().(*syscall.Stat_t).Uid))
+	assert.Equal(t, os.FileMode(0o660), sockInfo.Mode().Perm())
+
+	req := fx.launcher.LastRequest()
+	require.Len(t, req.ExtraFiles, 1, "the runtime gets the agent's listener as fd 3")
+	listener := req.ExtraFiles[0]
+	raw, err := listener.SyscallConn()
+	require.NoError(t, err)
+	var flags int
+	var flagsErr error
+	require.NoError(t, raw.Control(func(fd uintptr) { flags, flagsErr = unix.FcntlInt(fd, unix.F_GETFL, 0) }))
+	require.NoError(t, flagsErr)
+	assert.Zero(t, flags&unix.O_NONBLOCK, "php-fpm workers treat EAGAIN from accept as fatal")
+
+	conn, err := net.Dial("unix", fx.backend)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	_, err = conn.Write([]byte("x"))
+	require.NoError(t, err)
+	var accepted int
+	var acceptErr error
+	require.NoError(t, raw.Control(func(fd uintptr) { accepted, _, acceptErr = unix.Accept(int(fd)) }))
+	require.NoError(t, acceptErr, "a connect to nginx's backend name reaches the descriptor the runtime serves")
+	buf := make([]byte, 1)
+	n, err := unix.Read(accepted, buf)
+	require.NoError(t, unix.Close(accepted))
+	require.NoError(t, err)
+	assert.Equal(t, "x", string(buf[:n]))
+
+	jail, err := os.ReadFile(fx.jail)
+	require.NoError(t, err)
+	assert.Contains(t, string(jail), "pass_fd: 3")
+	assert.NotContains(t, string(jail), `src: "`+fx.socketDir, "no socket directory is mounted into the jail")
+	assert.NotContains(t, string(jail), `dst: "`+fx.socketDir, "no socket directory is mounted into the jail")
+	assert.Contains(t, string(jail), `envar: "FPM_SOCKETS=`+fx.backend+`=3"`)
 }

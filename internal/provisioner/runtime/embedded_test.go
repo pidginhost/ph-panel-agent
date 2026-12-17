@@ -281,3 +281,44 @@ func TestLoadLayeredIncludesOperatorDir(t *testing.T) {
 		t.Errorf("ruby binary = %q", v.Binary)
 	}
 }
+
+// Earlier agents wrote their stock python and node definitions to the
+// on-disk layer, where they bind the socket path the agent now owns. An
+// unmodified stock copy must not shadow the builtin one, or every python and
+// node tenant would stop at the listen contract after an upgrade; a file the
+// operator changed is still theirs.
+func TestStaleStockDefinitionsYieldToBuiltin(t *testing.T) {
+	for _, name := range []string{"python.yaml", "node.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			stale, err := os.ReadFile(filepath.Join("testdata", "stale-stock", name))
+			require.NoError(t, err)
+			builtin, err := builtinDefinitionsFS.ReadFile("builtin/" + name)
+			require.NoError(t, err)
+
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), stale, 0o644))
+			defs, err := LoadLayered(dir)
+			require.NoError(t, err)
+			for _, def := range defs {
+				for i := range def.Versions {
+					assert.NoError(t, CheckListenContract(&def.Versions[i]), "%s %s", def.Name, def.Versions[i].ID)
+				}
+			}
+
+			written, err := EnsureBuiltinDefinitionsOnDisk(dir)
+			require.NoError(t, err)
+			assert.Contains(t, written, filepath.Join(dir, name))
+			got, err := os.ReadFile(filepath.Join(dir, name))
+			require.NoError(t, err)
+			assert.Equal(t, builtin, got, "an unmodified stock copy is upgraded on disk")
+
+			custom := append(append([]byte(nil), stale...), "# operator note\n"...)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), custom, 0o644))
+			_, err = EnsureBuiltinDefinitionsOnDisk(dir)
+			require.NoError(t, err)
+			got, err = os.ReadFile(filepath.Join(dir, name))
+			require.NoError(t, err)
+			assert.Equal(t, custom, got, "an operator's own definition is never rewritten")
+		})
+	}
+}

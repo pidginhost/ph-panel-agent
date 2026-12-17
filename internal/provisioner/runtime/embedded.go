@@ -1,7 +1,9 @@
 package runtime
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +22,28 @@ import (
 //
 //go:embed builtin/*.yaml
 var builtinDefinitionsFS embed.FS
+
+// staleStockDefinitions maps the SHA-256 of every python and node definition
+// file earlier agents wrote to the on-disk layer to its file name. Those
+// copies bind the socket path, which the agent now owns. An unmodified copy
+// is the old stock file, not an operator override, so it yields to the
+// builtin definition when loaded and is replaced on disk at bootstrap.
+var staleStockDefinitions = map[string]string{
+	"f7b3e4a1dc7fea03f8c40da0570491aced9c788c09095e889d88880d01d9bc6b": "python.yaml",
+	"b644f33d9272652b6cc43125cc110cd3682333e359d784c0012b701a38631c1f": "python.yaml",
+	"fcfacc66f19f2b205dfb9d6495b1678069b7d1c0867cd7ce2b9cd1f6abaa40a5": "python.yaml",
+	"b6c72f5d79bc9e5e177e8e8b2fa98232d655e6b62d67f8bff6fe7efb6102e9a2": "python.yaml",
+	"9eb9a555c79e908602831e11c91db4ae68ed053d4ba3dffc65728e3c548fb63a": "python.yaml",
+	"2907f94a4d435db76309b00af520c278dad4ca7f8ec234ae0e8c3633ed4e3d91": "node.yaml",
+	"aacfff73f6fb212c80faaea13bfc7d22104bf57eb21cbd52e378cbc4e670f4d4": "node.yaml",
+}
+
+// isStaleStockDefinition reports whether data is an unmodified stock copy of
+// the definition file name that an earlier agent wrote.
+func isStaleStockDefinition(name string, data []byte) bool {
+	sum := sha256.Sum256(data)
+	return staleStockDefinitions[hex.EncodeToString(sum[:])] == name
+}
 
 // BuiltinDefinitions parses the embedded YAMLs and returns them
 // keyed by Definition.Name. Used as a last-resort fallback when the
@@ -97,8 +121,12 @@ func mergeDir(dst map[string]*Definition, path string, requireDir bool) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
 			continue
 		}
-		def, lerr := LoadDefinition(filepath.Join(path, e.Name()))
-		if lerr != nil || def == nil || def.Name == "" {
+		data, rerr := os.ReadFile(filepath.Join(path, e.Name())) // #nosec G304 -- runtime definition layer under the agent's configured dir
+		if rerr != nil || isStaleStockDefinition(e.Name(), data) {
+			continue
+		}
+		var def *Definition
+		if err := yaml.Unmarshal(data, &def); err != nil || def == nil || def.Name == "" {
 			continue
 		}
 		existing, ok := dst[def.Name]
@@ -126,8 +154,9 @@ func mergeDir(dst map[string]*Definition, path string, requireDir bool) {
 // EnsureBuiltinDefinitionsOnDisk materialises the embedded runtime
 // YAMLs at dir when dir is empty or missing. Existing files are left
 // alone so an operator's customised runtime def survives an agent
-// upgrade. Idempotent: a second call after the dir is populated is
-// a no-op.
+// upgrade, except an unmodified stock copy an earlier agent wrote,
+// which is upgraded to the current builtin. Idempotent: a second call
+// after the dir is populated is a no-op.
 //
 // Returns the list of file paths actually written (empty when dir
 // already had content) so callers can log what landed.
@@ -155,14 +184,20 @@ func EnsureBuiltinDefinitionsOnDisk(dir string) ([]string, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
 			continue
 		}
+		dst := filepath.Join(dir, e.Name())
 		if have[e.Name()] {
-			continue
+			current, err := os.ReadFile(dst) // #nosec G304 -- dst is a builtin file name under the agent's runtime definitions dir
+			if err != nil {
+				return written, fmt.Errorf("read %s: %w", dst, err)
+			}
+			if !isStaleStockDefinition(e.Name(), current) {
+				continue
+			}
 		}
 		body, err := builtinDefinitionsFS.ReadFile("builtin/" + e.Name())
 		if err != nil {
 			return written, fmt.Errorf("read embedded %s: %w", e.Name(), err)
 		}
-		dst := filepath.Join(dir, e.Name())
 		if err := os.WriteFile(dst, body, 0644); err != nil { // #nosec G306 -- runtime defs are world-readable
 			return written, fmt.Errorf("write %s: %w", dst, err)
 		}
