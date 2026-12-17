@@ -241,10 +241,12 @@ reconciliation, before probing and again after a reply. Setting `type: none`
 skips the protocol probe. The socket must still belong to the pool.
 
 Once a process has answered, the agent skips further probes while that process
-keeps running so busy workers can finish their requests. A failed check stops
-the pool, removes its socket and returns an error. Canceling a recheck leaves
-the pool running. A process that restarts during a check must pass its own
-check before the agent reports recovery.
+keeps running so busy workers can finish their requests. A restarted process
+that does not answer in time is reported as not ready but keeps running: it
+may be busy with the requests queued while it was down. A wrong answer or a
+replaced socket stops the pool, removes its socket and returns an error.
+Canceling a recheck leaves the pool running. A process that restarts during a
+check must pass its own check before the agent reports recovery.
 
 ## Socket Isolation
 

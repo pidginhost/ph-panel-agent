@@ -65,6 +65,38 @@ func TestReconcileRequiresCurrentRuntimeToAnswer(t *testing.T) {
 	}
 }
 
+// A process restarted after a crash inherits the backlog queued while it was
+// down, so it can be too busy to answer the first probe. Reconciliation then
+// reports the pool as not ready, but keeps it serving: killing it would drop
+// every queued request and start the same cycle again.
+func TestRestartedBusyPoolKeepsRunning(t *testing.T) {
+	dir := shortTempDir(t)
+	socketDir := sharedSocketDir(t, dir)
+	path := filepath.Join(socketDir, "alice", "alice.sock")
+	launcher := newServingLauncher(t, path, false)
+	p := runtime.NewProvisioner(nodeSocketDefs(runtime.HealthCheckDef{Type: "socket_connect", Timeout: "250ms"}),
+		socketDir, filepath.Join(dir, "runtime"), filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
+	tenant := nodeTenant(t, dir, 5001, 5001)
+	ctx := context.Background()
+	t.Cleanup(func() { _, err := p.Deprovision(ctx, tenant); assert.NoError(t, err) })
+	_, err := p.Provision(ctx, tenant)
+	require.NoError(t, err)
+	fd := launcher.base.LastRequest().ExtraFiles[0]
+
+	launcher.silent = true
+	launcher.base.LastProcess().SimulateExit(errors.New("crash"))
+	require.Eventually(t, func() bool { return launcher.base.Launches() == 2 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		_, err = p.Provision(ctx, tenant)
+		return err == nil || !strings.Contains(err.Error(), "is restarting")
+	}, 3*time.Second, 10*time.Millisecond)
+	require.ErrorContains(t, err, "not ready", "the pool is reported until it answers")
+	assert.False(t, launcher.base.LastProcess().Killed(), "a busy restarted pool keeps serving its queue")
+	_, err = fd.Stat()
+	assert.NoError(t, err)
+	assert.FileExists(t, path)
+}
+
 func TestCanceledReconcileKeepsVerifiedPool(t *testing.T) {
 	dir := shortTempDir(t)
 	socketDir := sharedSocketDir(t, dir)

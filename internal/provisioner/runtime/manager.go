@@ -669,7 +669,10 @@ func (p *Provisioner) startPool(
 			if err := existing.checkReady(ctx, plan, generation); err != nil {
 				// Cancellation and a concurrent restart say nothing about
 				// the next child's health. Keep the listener and its queue.
-				if errors.Is(err, ctx.Err()) || existing.sv.runningGeneration() != generation {
+				// Neither does silence: a restarted process can be busy with
+				// the backlog queued while it was down.
+				if errors.Is(err, ctx.Err()) || errors.Is(err, errPoolNoAnswer) ||
+					existing.sv.runningGeneration() != generation {
 					return false, err
 				}
 				return false, errors.Join(err, p.cleanFailedPool(tenant.ID, plan.key, existing))

@@ -46,7 +46,7 @@ func fastCGIProbe(conn net.Conn) error {
 		return fmt.Errorf("read FastCGI probe reply: %w", err)
 	}
 	if header[0] != fcgiVersion1 || header[1] != fcgiGetValuesResult || binary.BigEndian.Uint16(header[2:4]) != 0 {
-		return errors.New("unexpected FastCGI reply")
+		return fmt.Errorf("unexpected FastCGI reply: %w", errUnexpectedReply)
 	}
 	// The management record may be empty. Consume all advertised content
 	// and padding before accepting it, bounded by the wire length fields.
@@ -73,7 +73,7 @@ func httpProbe(conn net.Conn) error {
 		return fmt.Errorf("read HTTP probe reply: %w", err)
 	}
 	if !httpStatusLine.Match(line) {
-		return errors.New("unexpected HTTP probe reply")
+		return fmt.Errorf("unexpected HTTP probe reply: %w", errUnexpectedReply)
 	}
 	return nil
 }
@@ -86,6 +86,13 @@ func probeFor(version *VersionDef) readinessProbe {
 	}
 	return httpProbe
 }
+
+// errUnexpectedReply means a process answered, but not as the pool's runtime.
+var errUnexpectedReply = errors.New("not the runtime's protocol")
+
+// errPoolNoAnswer means nothing answered before the timeout. A pool whose
+// workers are all busy looks the same, so it is not proof the pool is dead.
+var errPoolNoAnswer = errors.New("no answer")
 
 // waitForPool waits until the runtime behind socketPath answers probe or
 // timeout passes, then requires socketPath to still be the pool's listener.
@@ -101,6 +108,9 @@ func waitForPool(ctx context.Context, socketPath string, timeout time.Duration, 
 		if lastErr == nil {
 			return listener.verify(socketPath)
 		}
+		if errors.Is(lastErr, errUnexpectedReply) {
+			return fmt.Errorf("socket %s: %w", socketPath, lastErr)
+		}
 		retry := time.NewTimer(250 * time.Millisecond)
 		select {
 		case <-retry.C:
@@ -109,7 +119,7 @@ func waitForPool(ctx context.Context, socketPath string, timeout time.Duration, 
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return fmt.Errorf("wait for socket %s: %w", socketPath, ctxErr)
 			}
-			return fmt.Errorf("socket %s not ready after %s: %w", socketPath, timeout, lastErr)
+			return fmt.Errorf("socket %s not ready after %s: %w", socketPath, timeout, errors.Join(errPoolNoAnswer, lastErr))
 		}
 	}
 }

@@ -65,6 +65,8 @@ type servingLauncher struct {
 	path          string
 	reply         []byte
 	replaceSocket bool
+	// silent processes never accept, like a pool whose workers are all busy.
+	silent bool
 
 	mu        sync.Mutex
 	listeners []net.Listener
@@ -109,7 +111,9 @@ func (l *servingLauncher) Start(ctx context.Context, req runtime.LaunchRequest) 
 	l.listeners = append(l.listeners, served...)
 	l.mu.Unlock()
 	for _, s := range served {
-		go serve(s, l.reply)
+		if !l.silent {
+			go serve(s, l.reply)
+		}
 	}
 	return &servingProcess{Process: proc, listeners: served}, nil
 }
