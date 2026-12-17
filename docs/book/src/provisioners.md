@@ -77,8 +77,8 @@ Manages application sandboxes and process supervision:
 - **Direct launcher** (macOS, or Linux without nsjail): no jail; a root agent runs the runtime as the tenant's uid and gid or refuses the launch.
 - **Process supervision** — starts, monitors, and restarts runtime processes with exponential backoff from 1 to 60 seconds. After five failures in a row the supervisor reports the runtime degraded and stops restarting it until the next reconcile pass. A run that stays up for 60 seconds or more starts a new count.
 - **Config rendering** — generates runtime-specific configs (PHP-FPM pool, gunicorn, node) from templates.
-- **Health checks**: per-runtime health verification (socket connect, HTTP probe). A socket check also requires the socket to be owned by the tenant.
-- **Socket isolation**: each tenant's sockets live in its own `<socket_dir>/<username>/` directory (tenant-owned `0750`), the only socket location bound into its jail. See [Socket isolation](runtimes.md#socket-isolation).
+- **Health checks**: the runtime must answer a protocol probe on its socket (FastCGI for php-fpm, HTTP otherwise), and the socket must still be the one the agent bound.
+- **Socket isolation**: the agent binds each pool's socket in `<socket_dir>/<username>/` (agent-owned `0710`, tenant group) and passes the listener to the runtime; no socket directory is mounted into a jail. See [Socket isolation](runtimes.md#socket-isolation).
 
 **Supported runtimes:**
 

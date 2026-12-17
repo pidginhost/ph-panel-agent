@@ -106,7 +106,7 @@ func TestRuntimeTeardownAcceptsReservedUsername(t *testing.T) {
 func TestRenderNsjailConfigRefusesRootMaps(t *testing.T) {
 	for _, ids := range [][2]int{{0, 5001}, {5001, 0}, {-1, 5001}} {
 		_, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
-			TenantName: "alice", UID: ids[0], GID: ids[1], HomeDir: "/home/alice", TenantSocketDir: "/run/phpanel/alice",
+			TenantName: "alice", UID: ids[0], GID: ids[1], HomeDir: "/home/alice",
 		})
 		require.Error(t, err, "uid=%d gid=%d", ids[0], ids[1])
 	}

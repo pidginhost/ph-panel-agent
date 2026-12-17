@@ -92,7 +92,7 @@ tools:
 package-deb: build-linux
 	@VERSION=$$(printf '%s' "$(VERSION)" | sed 's/^v//'); \
 	PKGDIR=dist/deb-amd64; \
-	mkdir -p $$PKGDIR/DEBIAN $$PKGDIR/usr/share/phpanel-agent $$PKGDIR/usr/lib/systemd/system; \
+	mkdir -p $$PKGDIR/DEBIAN $$PKGDIR/usr/share/phpanel-agent $$PKGDIR/usr/lib/systemd/system $$PKGDIR/usr/lib/phpanel; \
 	sed -e "s/^Version:.*/Version: $$VERSION/" \
 	    deployments/packaging/deb/control > $$PKGDIR/DEBIAN/control; \
 	cp deployments/packaging/deb/postinst $$PKGDIR/DEBIAN/postinst; \
@@ -106,6 +106,7 @@ package-deb: build-linux
 	cp deployments/packaging/install-agent-runtime.sh $$PKGDIR/usr/share/phpanel-agent/install-agent-runtime.sh; \
 	chmod 755 $$PKGDIR/usr/share/phpanel-agent/install-agent-runtime.sh; \
 	cp deployments/systemd/*.service $$PKGDIR/usr/lib/systemd/system/; \
+	install -m 0644 deployments/packaging/node-socket-wrapper.js $$PKGDIR/usr/lib/phpanel/node-socket-wrapper.js; \
 	dpkg-deb --build $$PKGDIR dist/phpanel-agent_$${VERSION}_amd64.deb
 
 # Clean build artifacts

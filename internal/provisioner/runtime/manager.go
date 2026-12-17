@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -119,7 +118,13 @@ type poolEntry struct {
 	sv         *Supervisor
 	confPath   string // generated fpm pool conf ("" when none)
 	socketPath string
-	jailPath   string
+	// listener is the socket the agent bound at socketPath and passed to
+	// the runtime; it stays open across supervisor restarts.
+	listener *poolListener
+	jailPath string
+	// Only the child that answered the probe may skip it on reconcile.
+	// Zero means probing was disabled. Protected by the tenant operation lock.
+	probedGeneration uint64
 	// jailDirty survives failed reconciles until this supervisor is replaced.
 	// Its child may have read any intermediate config during a crash restart.
 	jailDirty bool
@@ -370,18 +375,12 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 		return fail("lookup_user", fmt.Errorf("tenant %s: %w", tenant.Username, err))
 	}
 
-	// 3b. Prepare the tenant's private socket directory. It is the only
-	// socket location bound into the jail, so the jailed runtime cannot
-	// bind any other tenant's socket name.
-	tenantSocketDir, err := p.prepareTenantSocketDir(tenant.Username, uid, gid)
+	// 3b. Prepare the tenant's socket directory. The agent owns it and binds
+	// every pool socket in it, so the tenant can never replace the name
+	// nginx proxies to; the runtime gets the listening descriptor instead.
+	socketGID, err := p.prepareTenantSocketDir(tenant.Username, gid)
 	if err != nil {
 		return fail("socket_dir", err)
-	}
-	socketOwners := []int{uid}
-	if !p.launcher.Sandboxed() && os.Geteuid() != 0 {
-		// Without nsjail a root agent drops the runtime to the tenant, and
-		// an unprivileged agent runs it as itself.
-		socketOwners = append(socketOwners, os.Geteuid())
 	}
 	account := tenantcmd.Credential{UID: uid, GID: gid}
 
@@ -399,7 +398,6 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 			UID:               uid,
 			GID:               gid,
 			HomeDir:           tenant.HomeDir,
-			TenantSocketDir:   tenantSocketDir,
 			RuntimeBinary:     plans[i].spec.Binary,
 			SeccompPolicyFile: seccompPath,
 			UseCoreScheduling: p.useCoreScheduling,
@@ -500,7 +498,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	var errs []error
 	errs = append(errs, poolErrs...)
 	for _, plan := range plans {
-		changed, err := p.startPool(ctx, tenant, tenantCgroup, plan, filesChanged[plan.key], socketOwners, account)
+		changed, err := p.startPool(ctx, tenant, tenantCgroup, plan, filesChanged[plan.key], socketGID, account)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -616,7 +614,7 @@ func (p *Provisioner) startPool(
 	tenantCgroup string,
 	plan poolPlan,
 	filesChanged bool,
-	socketOwners []int,
+	socketGID int,
 	account tenantcmd.Credential,
 ) (bool, error) {
 	spec := plan.spec
@@ -658,18 +656,33 @@ func (p *Provisioner) startPool(
 	existing := p.supervisors[tenant.ID][plan.key]
 	p.mu.Unlock()
 	if existing != nil && !existing.sv.IsStopped() && !filesChanged && !existing.jailDirty &&
-		existing.sv.IsRunning() && launchRequestEqual(existing.sv.Request(), launchReq) {
-		if spec.HealthCheck.Type == "socket_connect" {
-			if err := verifySocketOwner(spec.SocketPath, socketOwners); err != nil {
-				return false, errors.Join(fmt.Errorf("runtime socket identity for pool %s: %w", plan.key, err),
-					p.cleanFailedPool(tenant.ID, plan.key, existing))
+		existing.socketPath == spec.SocketPath && launchRequestEqual(existing.sv.Request(), launchReq) {
+		select {
+		case <-existing.sv.Done():
+			// Restarts exhausted. Replace the stopped pool below.
+		default:
+			generation := existing.sv.runningGeneration()
+			if generation == 0 {
+				// Keep the listener and queued connections through crash backoff.
+				return false, fmt.Errorf("runtime pool %s is restarting", plan.key)
 			}
+			if err := existing.checkReady(ctx, plan, generation); err != nil {
+				// Cancellation and a concurrent restart say nothing about
+				// the next child's health. Keep the listener and its queue.
+				// Neither does silence: a restarted process can be busy with
+				// the backlog queued while it was down.
+				if errors.Is(err, ctx.Err()) || errors.Is(err, errPoolNoAnswer) ||
+					existing.sv.runningGeneration() != generation {
+					return false, err
+				}
+				return false, errors.Join(err, p.cleanFailedPool(tenant.ID, plan.key, existing))
+			}
+			return false, existing.confirmGeneration(plan.key, generation)
 		}
-		return false, nil
 	}
 
 	if existing != nil {
-		if err := stopSupervisor(existing.sv); err != nil {
+		if err := stopPoolEntry(existing); err != nil {
 			return false, fmt.Errorf("stop existing supervisor for pool %s: %w", plan.key, err)
 		}
 		if err := p.removeReplacedPoolArtifacts(existing, plan); err != nil {
@@ -678,19 +691,36 @@ func (p *Provisioner) startPool(
 		p.deletePoolEntryIf(tenant.ID, plan.key, existing)
 	}
 
-	if !p.launcher.Sandboxed() && os.Geteuid() == 0 && plan.version.ConfigTemplate == "php-fpm-pool.conf.tmpl" {
+	if !p.launcher.Sandboxed() && os.Geteuid() == 0 && plan.version.ConfigTemplate == phpFPMPoolTemplate {
 		if err := archiveRootPHPLog(tenant.HomeDir); err != nil {
 			return false, fmt.Errorf("prepare direct PHP log for pool %s: %w", plan.key, err)
 		}
 	}
 
+	var listener *poolListener
+	if spec.SocketPath != "" {
+		var err error
+		listener, err = openPoolListener(p.socketDir, tenant.Username, spec.SocketPath, socketGID)
+		if err != nil {
+			return false, fmt.Errorf("open socket for pool %s: %w", plan.key, err)
+		}
+		launchReq.ExtraFiles = []*os.File{listener.file}
+	}
+
 	tenantID, username, runtimeName, version := tenant.ID, tenant.Username, tenant.Runtime.Runtime, plan.version.ID
-	onDegraded := func() { p.markDegraded(tenantID, username, runtimeName, version) }
+	onDegraded := func() {
+		// No process or future launch can use this listener. Release its
+		// backlog now. stopPoolEntry joins this callback before cleanup.
+		if err := listener.Close(); err != nil {
+			slog.Error("close degraded pool listener", "tenant", tenantID, "pool", plan.key, "error", err)
+		}
+		p.markDegraded(tenantID, username, runtimeName, version)
+	}
 	sv := NewSupervisor(p.launcher, onDegraded, tenantID, username, runtimeName, version, launchReq)
 	if len(plan.patterns) > 0 {
 		sv.SetOrphanPatterns(plan.patterns)
 	}
-	entry := &poolEntry{sv: sv, socketPath: spec.SocketPath, jailPath: plan.jailPath}
+	entry := &poolEntry{sv: sv, socketPath: spec.SocketPath, listener: listener, jailPath: plan.jailPath}
 	if len(spec.GeneratedFiles) > 0 {
 		entry.confPath = spec.GeneratedFiles[0].Path
 	}
@@ -704,7 +734,7 @@ func (p *Provisioner) startPool(
 
 	go func() { // #nosec G118 -- supervisor runs for the tenant's lifetime; request-scoped ctx would cancel on response return
 		if err := sv.Start(context.Background()); err != nil {
-			slog.Warn("supervisor exited", "tenant", tenant.ID, "pool", plan.key, "error", err)
+			slog.Warn("supervisor exited", "tenant", tenantID, "pool", plan.key, "error", err)
 		}
 	}()
 
@@ -718,7 +748,8 @@ func (p *Provisioner) startPool(
 		cleanupErr := p.cleanFailedPool(tenant.ID, plan.key, entry)
 		return false, errors.Join(fmt.Errorf("runtime launch canceled: %w", ctx.Err()), cleanupErr)
 	}
-	if !sv.IsRunning() {
+	generation := sv.runningGeneration()
+	if generation == 0 {
 		cleanupErr := p.cleanFailedPool(tenant.ID, plan.key, entry)
 		return false, errors.Join(
 			fmt.Errorf("runtime failed to start for %s %s", tenant.Runtime.Runtime, plan.version.ID),
@@ -727,26 +758,57 @@ func (p *Provisioner) startPool(
 	}
 	p.emitRuntimeProgress(tenant, "provision", "launch", "completed", "runtime supervisor launched", nil)
 
-	// Wait for health check (socket connect).
-	if spec.SocketPath != "" && spec.HealthCheck.Type == "socket_connect" {
+	if spec.HealthCheck.Type == "socket_connect" {
 		p.emitRuntimeProgress(tenant, "provision", "health_check", "started", "waiting for runtime socket", nil)
-
-		timeout := 10 * time.Second
-		if spec.HealthCheck.Timeout != "" {
-			if parsed, err := time.ParseDuration(spec.HealthCheck.Timeout); err == nil {
-				timeout = parsed
-			}
-		}
-		if err := waitForSocket(ctx, spec.SocketPath, timeout, socketOwners); err != nil {
-			cleanupErr := p.cleanFailedPool(tenant.ID, plan.key, entry)
-			return false, errors.Join(
-				fmt.Errorf("runtime health check failed for %s %s: %w", tenant.Runtime.Runtime, plan.version.ID, err),
-				cleanupErr,
-			)
-		}
+	}
+	if err := entry.checkReady(ctx, plan, generation); err != nil {
+		return false, errors.Join(err, p.cleanFailedPool(tenant.ID, plan.key, entry))
+	}
+	if err := entry.confirmGeneration(plan.key, generation); err != nil {
+		return false, err
+	}
+	if spec.HealthCheck.Type == "socket_connect" {
 		p.emitRuntimeProgress(tenant, "provision", "health_check", "completed", "runtime socket ready", nil)
 	}
 	return true, nil
+}
+
+// checkReady validates the name even when protocol checks are disabled.
+// Never send a probe to a replacement socket.
+func (entry *poolEntry) checkReady(ctx context.Context, plan poolPlan, generation uint64) error {
+	spec := plan.spec
+	if err := entry.listener.verify(spec.SocketPath); err != nil {
+		return fmt.Errorf("runtime socket identity for pool %s: %w", plan.key, err)
+	}
+	if spec.HealthCheck.Type != "socket_connect" {
+		entry.probedGeneration = 0
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("check runtime pool %s: %w", plan.key, err)
+	}
+	// Busy workers may leave probes queued. Reuse a successful answer only
+	// while the same process is serving this listener.
+	if entry.probedGeneration != generation {
+		timeout, err := time.ParseDuration(spec.HealthCheck.Timeout)
+		if err != nil {
+			timeout = 10 * time.Second
+		}
+		if err := waitForPool(ctx, spec.SocketPath, timeout, probeFor(plan.version), entry.listener); err != nil {
+			return fmt.Errorf("runtime health check failed for pool %s: %w", plan.key, err)
+		}
+	}
+	entry.probedGeneration = generation
+	return nil
+}
+
+// A reply racing a restart cannot prove readiness for the replacement.
+// Leave its listener in place and retry on the next reconciliation.
+func (entry *poolEntry) confirmGeneration(key string, generation uint64) error {
+	if entry.sv.runningGeneration() != generation {
+		return fmt.Errorf("runtime pool %s is restarting", key)
+	}
+	return nil
 }
 
 func stopSupervisor(sv *Supervisor) error {
@@ -756,8 +818,21 @@ func stopSupervisor(sv *Supervisor) error {
 	return sv.WaitStopped()
 }
 
-func (p *Provisioner) cleanFailedPool(tenantID, key string, entry *poolEntry) error {
+// stopPoolEntry stops a pool's supervisor, then releases the agent's
+// listening socket. A pool whose process could not be stopped keeps it, since
+// that process may still be serving it.
+func stopPoolEntry(entry *poolEntry) error {
 	if err := stopSupervisor(entry.sv); err != nil {
+		return err
+	}
+	if err := entry.listener.Close(); err != nil {
+		return fmt.Errorf("close socket %s: %w", entry.socketPath, err)
+	}
+	return nil
+}
+
+func (p *Provisioner) cleanFailedPool(tenantID, key string, entry *poolEntry) error {
+	if err := stopPoolEntry(entry); err != nil {
 		return err
 	}
 	if entry.socketPath != "" {
@@ -882,7 +957,7 @@ func (p *Provisioner) stopConflictingPoolOwners(tenant *provisioner.TenantInfo, 
 
 	var errs []error
 	for key, entry := range conflicting {
-		if err := stopSupervisor(entry.sv); err != nil {
+		if err := stopPoolEntry(entry); err != nil {
 			errs = append(errs, fmt.Errorf("stop pool %s before artifact handoff for tenant %s: %w", key, tenant.ID, err))
 			continue
 		}
@@ -942,7 +1017,7 @@ func (p *Provisioner) stopStalePools(tenant *provisioner.TenantInfo, plans []poo
 
 	var errs []error
 	for key, entry := range stale {
-		if err := stopSupervisor(entry.sv); err != nil {
+		if err := stopPoolEntry(entry); err != nil {
 			errs = append(errs, fmt.Errorf("stop stale pool %s for tenant %s: %w", key, tenant.ID, err))
 			continue
 		}
@@ -969,14 +1044,12 @@ func (p *Provisioner) sweepStalePoolFiles(tenant *provisioner.TenantInfo, config
 			keepFiles[generated.Path] = true
 		}
 	}
-	// Desired socket names are not sufficient reason to preserve an inode:
-	// after an agent restart there is no in-memory owner, and the new master
-	// must bind that same name. Preserve only sockets backed by a live tracked
-	// supervisor; replacement cleanup handles those later if needed.
+	// A tracked pool owns the name even while its supervisor backs off.
+	// Replacement cleanup removes it after joining the supervisor.
 	keepSockets := make(map[string]bool, len(plans))
 	p.mu.Lock()
 	for _, entry := range p.supervisors[tenant.ID] {
-		if entry.socketPath != "" && !entry.sv.IsStopped() && entry.sv.IsRunning() {
+		if entry.socketPath != "" {
 			keepSockets[entry.socketPath] = true
 		}
 	}
@@ -1101,7 +1174,7 @@ func (p *Provisioner) Deprovision(_ context.Context, tenant *provisioner.TenantI
 	pools := p.supervisors[tenant.ID]
 	p.mu.Unlock()
 	for key, entry := range pools {
-		if err := stopSupervisor(entry.sv); err != nil {
+		if err := stopPoolEntry(entry); err != nil {
 			errs = append(errs, fmt.Errorf("stop supervisor %s for %s: %w", key, tenant.Username, err))
 			allSupervisorsStopped = false
 			continue
@@ -1173,7 +1246,7 @@ func (p *Provisioner) Suspend(_ context.Context, tenant *provisioner.TenantInfo)
 	var errs []error
 	allSupervisorsStopped := true
 	for key, entry := range pools {
-		if err := stopSupervisor(entry.sv); err != nil {
+		if err := stopPoolEntry(entry); err != nil {
 			errs = append(errs, fmt.Errorf("stop supervisor %s for %s: %w", key, tenant.Username, err))
 			allSupervisorsStopped = false
 			continue
@@ -1274,40 +1347,6 @@ func (p *Provisioner) resolveSeccomp(profile string) (string, error) {
 	return path, nil
 }
 
-// waitForSocket polls until a Unix socket becomes connectable or timeout, then
-// requires the socket to be owned by one of owners. A connectable socket with
-// any other owner fails at once: it is not a slow start but a listener that is
-// not the tenant's pool.
-func waitForSocket(ctx context.Context, socketPath string, timeout time.Duration, owners []int) error {
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	dialer := net.Dialer{Timeout: 500 * time.Millisecond}
-	for {
-		conn, err := dialer.DialContext(waitCtx, "unix", socketPath)
-		if err == nil {
-			if closeErr := conn.Close(); closeErr != nil {
-				return fmt.Errorf("close health check connection to %s: %w", socketPath, closeErr)
-			}
-			return verifySocketOwner(socketPath, owners)
-		}
-		retry := time.NewTimer(250 * time.Millisecond)
-		select {
-		case <-retry.C:
-		case <-waitCtx.Done():
-			if !retry.Stop() {
-				select {
-				case <-retry.C:
-				default:
-				}
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return fmt.Errorf("wait for socket %s: %w", socketPath, ctxErr)
-			}
-			return fmt.Errorf("socket %s not ready after %s", socketPath, timeout)
-		}
-	}
-}
-
 func (p *Provisioner) emitRuntimeProgress(tenant *provisioner.TenantInfo, operation, step, status, message string, err error) {
 	if p.emitter == nil || tenant == nil {
 		return
@@ -1387,8 +1426,8 @@ func (p *Provisioner) clearDegraded(tenant *provisioner.TenantInfo, requireRunni
 	return nil
 }
 
-// poolsRunning reports whether tenantID has supervised pools and every one
-// of them has a live process.
+// poolsRunning checks every pool again before reporting recovery. A process
+// can restart while a sibling is being provisioned.
 func (p *Provisioner) poolsRunning(tenantID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1397,7 +1436,8 @@ func (p *Provisioner) poolsRunning(tenantID string) bool {
 		return false
 	}
 	for _, entry := range pools {
-		if entry.sv.IsStopped() || !entry.sv.IsRunning() {
+		generation := entry.sv.runningGeneration()
+		if entry.sv.IsStopped() || generation == 0 || (entry.probedGeneration != 0 && entry.probedGeneration != generation) {
 			return false
 		}
 	}
