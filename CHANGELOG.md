@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Static accounts now receive updated disk limits while suspended.
-
+- Static sites keep their preferred hostname when the agent upgrades before the panel.
 - Agent settings given through environment variables are no longer readable by tenant processes while the agent works in tenant files.
 - Tenants can no longer copy root-only files or other tenants' files into their own backups by swapping folders for links mid-backup.
 - Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.

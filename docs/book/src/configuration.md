@@ -344,6 +344,9 @@ provisioners:
 profile: "static"
 ```
 
+The agent reads a static site's preferred hostname from the domain. It also
+accepts the older site setting from 1.6.0 during an upgrade.
+
 A suspended static account stays locked when its disk or inode limits change.
 The agent applies the new limits after verifying the account identity. If the
 quota backend fails, the agent logs the error and retries during reconciliation.
