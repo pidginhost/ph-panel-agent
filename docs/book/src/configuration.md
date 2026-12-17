@@ -531,9 +531,10 @@ Earlier releases logged `migration staging sweep failed`; adjust any log alert
 that matches the old text.
 
 `socket_dir` is the root of the tenant runtime sockets. Host bootstrap keeps it
-root-owned `0755`; each tenant's sockets live in a tenant-owned `0750`
-subdirectory named after the tenant, which is the only socket location mounted
-into that tenant's jail. See [Socket isolation](runtimes.md#socket-isolation).
+root-owned `0755`; each tenant's sockets live in an agent-owned `0710`
+subdirectory named after the tenant, in the tenant's group. The agent binds
+every socket there and passes it to the runtime, so no socket location is
+mounted into a jail. See [Socket isolation](runtimes.md#socket-isolation).
 
 Core normally pushes plan-derived `ResourceLimits` for every tenant, and that
 block is authoritative. These node defaults are used only as a fallback when a

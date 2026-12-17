@@ -577,6 +577,17 @@ func (s *provisioningService) SetRuntimes(_ context.Context, req *agentv1.SetRun
 		if rd.GetVersion() == "" {
 			return nil, status.Errorf(codes.InvalidArgument, "runtime entry %d (%q) requires a version", i, rd.GetName())
 		}
+		// The agent binds every pool socket and passes it to the runtime, so
+		// a definition that binds the socket path itself could never start.
+		if err := runtime.CheckListenContract(&runtime.VersionDef{
+			ID:         rd.GetVersion(),
+			Binary:     rd.GetBinary(),
+			Args:       rd.GetArgs(),
+			SocketType: rd.GetSocketType(),
+			Env:        rd.GetEnv(),
+		}); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "runtime entry %d (%q): %v", i, rd.GetName(), err)
+		}
 	}
 
 	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- runtime defs are world-readable plain YAML

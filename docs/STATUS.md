@@ -29,6 +29,16 @@ per tenant at provision time) or the tenant is not launched. A runtime that
 declares no profile has no seccomp policy by design. The direct launcher
 fallback remains for macOS/development or explicitly accepted Linux risk; a
 root agent runs the runtime there as the tenant's uid and gid or refuses it.
+The agent binds every runtime socket in a tenant directory the tenant cannot
+write and passes the listener to the runtime, so a tenant cannot point its
+vhost backend at another socket (`TestTenantCannotRedirectItsBackendSocket`).
+Runtime jails get a generated read-only `/etc` (own account, host name
+resolution, an allowlist of host paths) instead of the host `/etc`. Tenant
+cron jobs, wp-cli, git, app setup scripts and database clients still run
+outside a jail as the tenant, with the host `/etc`; the agent's children see
+only their own processes (`ProtectProc=invisible`), cron jobs the host
+`/proc`. Jailed processes still see host-wide `/proc/net` socket tables
+(shared network namespace).
 
 With system provisioning enabled, startup requires verified tenant listener
 protection. Missing nftables support or an ineffective input chain stops
@@ -102,7 +112,7 @@ Orchestrator order: system, cron, runtime, web, dns, ssl, db, mail
 | SSL | Custom certs and ACME (HTTP-01, DNS-01 for Knot and Cloudflare), persisted issuance retries and alerts, background renewal | SHIPPED |
 | DNS (Knot) | Zones, records, clustering (primary/secondary, TSIG, XFR-over-TLS), DNSSEC lifecycle, secondary zone expiry and empty-zone events to the panel; unknown health preserves alerts and failed enqueues retry; zone deletion serializes its purge and thaws after cancellation; SOA MNAME from the panel's published nameserver (invalid value fails only that zone) and a 14-day SOA expire, rewritten on agent-managed primary SOAs only | SHIPPED |
 | Database | MariaDB and PostgreSQL, safe escaping, tenant DB/user creation, bounded SQL execution; reserved server names refused, no name another tenant records, no adoption of existing unrecorded objects | SHIPPED |
-| Mail | Postfix virtual maps, Dovecot, OpenDKIM (verify), rspamd (DKIM signing on every mail node, optional spam filtering), Sieve, mailbox archive, queue management; mailbox cleanup survives failed applies and restarts; DKIM signing covers catch-all-only domains, follows validated mailbox and alias maps and requires matching envelope, From and login domains; envelope senders limited to the tenant's own domains on submission and sendmail; domains the panel marks unverified get no local delivery, forwarders, sender permissions, MTA-STS or DKIM while their mailboxes stay; Sieve nonempty envelope senders stay on the mailbox; vacation ignores inherited user email aliases through an empty setting accepted by Dovecot 2.3 and 2.4; conflicting domain claims fail before publication, including forwarder-only tenants; rspamd bootstrap retries failed config activation; spam-off disables default network modules, including client reverse DNS | SHIPPED |
+| Mail | Postfix virtual maps, Dovecot, OpenDKIM (verify), rspamd (DKIM signing on every mail node, optional spam filtering), Sieve, mailbox archive, queue management; mailbox cleanup survives failed applies and restarts; DKIM signing covers catch-all-only domains, follows validated mailbox and alias maps and requires matching envelope, From and login domains; envelope senders limited to the tenant's own domains on submission and sendmail; domains the panel marks unverified get no local delivery, forwarders, sender permissions, MTA-STS or DKIM while their mailboxes stay; Sieve nonempty envelope senders stay on the mailbox; vacation ignores inherited user email aliases through an empty setting accepted by Dovecot 2.3 and 2.4; conflicting domain claims fail before publication, including forwarder-only tenants; rspamd bootstrap retries failed config activation; spam-off disables default network modules, including client reverse DNS; forwarded mail from other servers leaves with an SRS sender on the node hostname (postsrsd, debian family), hosted senders unchanged | SHIPPED |
 | Cron | Tenant cron scheduling and cleanup; percent signs and repeated backslashes survive Debian cron and Cronie; output mail disabled | SHIPPED |
 
 **Static profile.** A dedicated Debian or Ubuntu node with `profile: static`
@@ -180,27 +190,6 @@ patroni, haproxy, keepalived), usage reporters (`internal/usage`), DAV storage
 
 Outstanding items are shared with the panel, deprioritized, or open gaps
 pinned by a test:
-
-- **Open gap: runtime socket names.** nginx reaches each tenant runtime
-  through `<socket_dir>/<username>/<pool>.sock`, a name inside the
-  tenant-owned socket directory, and a unix connect follows a symlink at that
-  name. A tenant can point its own vhost's backend at any socket the web
-  server's groups can open, another tenant's php-fpm pool included, which
-  would run the tenant's scripts under that pool's uid wherever that uid can
-  read them. The runtime health check refuses a swapped socket only at
-  provision and reconcile time. The worst target, a distro php-fpm pool
-  running as the web server user (in every tenant group), is closed: host
-  bootstrap and every reconcile pass stop, disable and mask every distro
-  php-fpm unit, the platform masks a php-fpm package's unit before installing it, and
-  `--validate-bootstrap` fails while one is active or transitioning. Failed
-  isolation blocks startup or tenant changes in that reconcile pass. A redirect to another
-  tenant's pool, or to any other socket the web server's groups can open,
-  remains. Closing it means the agent opens each listening socket in a
-  root-owned directory and hands it to the runtime (php-fpm `FPM_SOCKETS`,
-  nsjail descriptor passing, and the gunicorn and node equivalents), which is
-  more than a small fix. Pinned by
-  `TestKnownGapTenantCanRedirectItsBackendSocket`
-  (`internal/provisioner/web/nginx`).
 
 - **DNS clustering (phases 2A and 2B) is implemented and passed lab
   acceptance on 2026-11-16.** The cluster applier (`ApplyDNSCluster`,

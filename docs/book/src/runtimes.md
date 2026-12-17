@@ -65,7 +65,7 @@ versions:
 | `versions[].config_template` | no | Generated config template name. `php-fpm-pool.conf.tmpl` is supported today. |
 | `versions[].nsjail_profile` | no | Relative seccomp policy file under `runtimes.nsjail_profiles_dir`. |
 | `versions[].env` | no | Environment variables for the runtime process. Values may use runtime template placeholders. See [Runtime Environment](#runtime-environment). |
-| `versions[].health_check` | no | Launch health check. `socket_connect` waits for the Unix socket; `none` skips it. |
+| `versions[].health_check` | no | `socket_connect` requires each new process to answer on its socket (see [Health Checks](#health-checks)). `none` skips the probe. |
 
 The static runtime uses `socket_type: none` and does not launch a process:
 
@@ -88,12 +88,17 @@ The agent renders Go `text/template` placeholders in `args`, `socket_path`, and
 | `{{.Username}}` | Tenant system username. |
 | `{{.HomeDir}}` | Tenant home directory. |
 | `{{.Entrypoint}}` | Tenant runtime entrypoint from panel state. Required for Node.js and Python. |
-| `{{.SocketDir}}` | The tenant's private socket directory, `<socket_dir>/<username>` (usually `/run/phpanel/<username>`). |
-| `{{.SocketPath}}` | Socket path for this pool inside the tenant socket directory: `<username>.sock` for the default PHP pool and for single-process runtimes, `<username>.php-<version>.sock` for MultiPHP override pools. |
+| `{{.ListenFD}}` | The descriptor number of the pool's listening socket, always `3`. A unix runtime serves this descriptor (see [Socket isolation](#socket-isolation)). |
+| `{{.SocketDir}}` | The tenant's socket directory, `<socket_dir>/<username>` (usually `/run/phpanel/<username>`). Only valid in `socket_path`. |
+| `{{.SocketPath}}` | Socket path for this pool inside the tenant socket directory: `<username>.sock` for the default PHP pool and for single-process runtimes, `<username>.php-<version>.sock` for MultiPHP override pools. Only valid in `socket_path`. |
 | `{{.Workers}}` | Worker count, default `2`, overridden by tenant runtime setting `workers`. |
 | `{{.RuntimeConfigDir}}` | Per-tenant generated runtime config directory. |
 | `{{.FpmConfigPath}}` | Generated PHP-FPM pool config path. |
 | `{{index .Settings "key"}}` | Tenant runtime setting lookup. |
+
+A definition whose `args` or `env` use `{{.SocketDir}}` or `{{.SocketPath}}`
+is refused both at `SetRuntimes` and at pool rendering, even if the reference
+is in an inactive branch. Serve `{{.ListenFD}}` instead.
 
 Tenant-provided runtime environment values override definition-level values
 with the same key. The final environment is rendered in stable key order so
@@ -121,7 +126,8 @@ Tenant env is untrusted and is checked before anything is written or started:
 - `LD_*` (any case) and `GCONV_PATH` are refused, since they make the dynamic
   loader or glibc load a shared object;
 - values may not contain NUL, CR, or LF and are at most 4096 bytes;
-- at most 64 variables.
+- at most 64 variables;
+- `PHPANEL_LISTEN_FD` and `FPM_SOCKETS` are refused, since the agent sets them.
 
 The direct launcher (macOS development, or Linux without nsjail when
 `runtimes.require_nsjail` is off) has no jail: the runtime binary is the
@@ -222,48 +228,84 @@ bootstrap; failures are visible as `runtime_progress` events with
 
 ## Health Checks
 
-`socket_connect` waits for the pool's Unix socket to accept connections, then
-requires the socket to be a real socket (not a symlink) owned by the tenant's
-uid. Without nsjail an unprivileged agent runs the runtime as itself, so that
-non-root agent's uid is also accepted there. A root-owned socket is rejected,
-including for direct launches and unchanged supervisors. A connectable socket
-with any other owner fails the check at once instead of waiting out the
-timeout. The timeout defaults to ten seconds
-when not set. A failed health check stops the new supervisor, removes the
-socket name, and returns an error to the caller. Reconciliation also rechecks
-the socket type and owner before keeping an unchanged supervisor; a substituted
-listener fails provisioning and stops that pool.
+`socket_connect` checks a pool at launch. After a crash, the next reconciliation
+checks the replacement process even though it uses the same socket. Enabling
+the check on a running pool also requires a reply on the next reconciliation.
+The timeout defaults to ten seconds. php-fpm must return a complete FastCGI
+management reply to `FCGI_GET_VALUES`. Other runtimes must answer a malformed
+request line with an HTTP status line. Accepting a connection alone does not
+count.
 
-Use `type: none` for runtimes that do not launch a long-running process.
+The agent verifies socket identity, owner, group and permissions on every
+reconciliation. It repeats these checks before each retry, after a reply and
+at timeout. Setting `type: none` skips the protocol probe. The socket must
+still belong to the pool.
+
+Once a process has answered, the agent skips further probes while that process
+keeps running so busy workers can finish their requests. A restarted process
+that does not answer in time is reported as not ready but keeps running.
+It may be busy with requests queued while it was down. The agent checks again
+on the next reconciliation. A wrong answer or a replaced socket stops the
+pool, removes its socket and returns an error. Closing the connection partway
+through a reply counts as a wrong answer.
+Canceling a recheck leaves the pool running. A process that restarts during a
+check must pass its own check before the agent reports recovery.
 
 ## Socket Isolation
 
-Every socketed runtime listens in a private per-tenant directory,
-`<socket_dir>/<username>/`, and nginx proxies to the same path. Both sides
-resolve it through `provisioner.TenantSocketPath`, so they cannot disagree.
+nginx reaches every socketed runtime at `<socket_dir>/<username>/<pool>.sock`.
+Both sides resolve that path through `provisioner.TenantSocketPath`, so they
+cannot disagree. The agent, not the runtime, binds the socket:
 
 | Path | Owner | Mode | Who creates entries |
 |---|---|---:|---|
 | `<socket_dir>` (default `/run/phpanel`) | root | `0755` | the agent only |
-| `<socket_dir>/<username>` | tenant:tenant | `0750` | the tenant only |
+| `<socket_dir>/<username>` | root, tenant group | `0710` | the agent only |
+| `<socket_dir>/<username>/<pool>.sock` | root, tenant group | `0660` | the agent only |
 
-The nsjail config binds only `<socket_dir>/<username>` into the tenant's jail,
-never the shared directory, so a jailed process cannot bind another tenant's
-socket name, even while that name is free during a restart or crash loop. The
-web server reaches the directory through its membership in the tenant group.
-Before each launch the runtime provisioner replaces anything at the directory
-name that is not a directory owned by the tenant (for example a symlink or a
-directory another tenant planted while the shared directory was writable), and
-resets the owner and mode through a descriptor opened with `O_NOFOLLOW`. It
-refuses to launch while the shared directory is writable by anyone but the
-agent. Bootstrap rejects noncanonical paths (including trailing slashes) and
-symlinks at the shared directory before changing ownership or permissions.
-Cleanup applies the same shared-directory checks and walks tenant socket
-entries through `O_NOFOLLOW` directory descriptors: a leftover directory symlink
-is removed itself, never followed. Nonempty directories at socket names are
-removed safely so they cannot block a later restart or teardown. Enumeration
-errors fail reconciliation instead of silently skipping cleanup. Deprovision
-removes the tenant's socket directory.
+Before each launch the agent binds the pool's socket in the tenant directory
+and passes the listening descriptor to the runtime as file descriptor 3. The
+runtime never sees a socket directory: nsjail passes the descriptor
+(`pass_fd`) and mounts no socket path into the jail. The tenant cannot remove,
+rename, or replace a name in its socket directory, so it cannot point its own
+vhost's backend at another tenant's pool or at any other socket the web server
+can open. The web server reaches the socket through its membership in the
+tenant group, which grants traversal but not listing or writing.
+
+Each runtime serves the passed descriptor:
+
+| Runtime | How it serves descriptor 3 |
+|---|---|
+| php-fpm | The agent sets `FPM_SOCKETS=<socket path>=3`; the pool's `listen` line names the same path, so php-fpm adopts the descriptor instead of binding. |
+| gunicorn | `--bind fd://{{.ListenFD}}` in the definition's `args`. |
+| node | The definition preloads `/usr/lib/phpanel/node-socket-wrapper.js`, shipped in the agent package. The application's first `listen()` call serves the descriptor, whatever port or path it names. |
+
+Every unix runtime also gets `PHPANEL_LISTEN_FD=3` in its environment. An
+operator definition for another server must serve that descriptor.
+
+The listener stays open while the supervisor restarts a crashed runtime, so
+connections can queue. Reconciliation reports a restart in progress and
+leaves the queue intact. If the supervisor gives up, the agent closes the
+listener. The next reconciliation starts a new pool. Replacing, stopping,
+suspending or deleting a pool closes its listener and removes the socket.
+The agent refuses to launch while the shared directory is writable by anyone
+but the agent, and before binding replaces anything at the tenant directory
+name that is not its own directory, resetting the owner and mode through a
+descriptor opened with `O_NOFOLLOW`. Bootstrap rejects noncanonical paths
+(including trailing slashes) and symlinks at the shared directory before
+changing ownership or permissions. Cleanup applies the same shared-directory
+checks and walks tenant socket entries through `O_NOFOLLOW` directory
+descriptors: a leftover directory symlink is removed itself, never followed.
+Enumeration errors fail reconciliation instead of silently skipping cleanup.
+Deprovision removes the tenant's socket directory.
+
+Agents before this release let each tenant own its socket directory and bind
+its own socket. On upgrade the first reconcile replaces each tenant-owned
+directory with the agent-owned one and restarts every pool on the new socket.
+Unmodified python and node definitions that earlier agents wrote to the
+definitions directory are replaced with the current ones; a definition the
+operator changed that still binds the socket path is refused until it serves
+`{{.ListenFD}}`.
 
 ### Migration From The Shared Directory
 
@@ -274,7 +316,8 @@ pool listened directly in it. On an upgraded node:
    removes entries named after a tenant that the tenant does not own: sockets or
    per-tenant directories owned by another uid, entries for accounts that no
    longer exist, and any non-socket at a socket name. Sockets the named tenant
-   owns stay, because nginx still routes to them. Compatibility symlinks are
+   owns stay, because nginx still routes to them, and so does a tenant
+   directory the agent owns with mode `0710`. Compatibility symlinks are
    kept only if root owns them, the tenant account still exists, and the target
    is exactly `<username>/<socket-name>`; ownership alone is not trusted.
 2. The first reconcile moves each pool into the tenant directory. Once the pool
@@ -309,6 +352,22 @@ tenant is not launched without its seccomp filter. With `require_nsjail` unset
 (development or explicitly accepted risk), a missing or invalid profile is
 tolerated and the rendered config skips the seccomp block while keeping
 namespace and cgroup confinement.
+
+The jail's `/etc` is generated: the tenant's own account, the host's name
+resolution files and a read-only allowlist of host paths. See
+[Jail /etc](security.md#jail-etc). A runtime that reads another file under
+`/etc` must have it added to that allowlist.
+
+The agent copies nonempty `/etc/hosts` and `/etc/resolv.conf` into each
+jail. Missing files stay absent. Each source, including the target of a
+resolver symlink, must be a world-readable regular file of at most 256 KiB.
+Otherwise provisioning stops before replacing the running pool. Direct
+launches use the host resolver without taking these copies.
+
+On RHEL, the jail includes the system crypto policy back ends. A Remi
+PHP-FPM pool also gets read-only access to its version's `root/usr`,
+`php.ini` and `php.d`. Other Remi versions and host pool definitions stay
+outside the jail.
 
 ### Core Scheduling
 

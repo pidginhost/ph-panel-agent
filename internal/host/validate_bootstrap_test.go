@@ -44,7 +44,7 @@ func TestValidateBootstrapUbuntuFullStack(t *testing.T) {
 	registerValidationSuccessCommands(exec, t, []string{
 		"nftables", "quota", "curl", "restic", "gnupg", "cron", "nginx", "logrotate", "knot", "knot-dnsutils",
 		"mariadb-server", "mariadb-client", "postgresql", "postgresql-client",
-		"postfix", "openssl", "opendkim", "opendkim-tools",
+		"postfix", "openssl", "opendkim", "opendkim-tools", "postsrsd",
 		"dovecot-imapd", "dovecot-pop3d", "dovecot-lmtpd", "dovecot-sieve",
 		"rspamd", "redis-server", "php8.4-fpm",
 		"libnginx-mod-http-modsecurity", "modsecurity-crs",
@@ -789,6 +789,8 @@ func TestRequiredPackagesUsesRHELNames(t *testing.T) {
 		"postgresql-client",
 		"dovecot-imapd",
 		"redis-server",
+		// postsrsd is a Debian-family package; RHEL nodes run without SRS.
+		"postsrsd",
 	} {
 		if stringSliceContains(got, wrong) {
 			t.Fatalf("did not expect Debian package %q in RHEL package set %v", wrong, got)
@@ -1474,6 +1476,51 @@ func TestValidateMailHostRequiresSuspensionMaps(t *testing.T) {
 			require.Len(t, checks, 1)
 			assert.Equal(t, tc.wantStatus, checks[0].Status, checks[0].Detail)
 			assert.Contains(t, checks[0].Detail, tc.wantDetail)
+		})
+	}
+}
+
+// Once main.cf routes senders through postsrsd, a stopped daemon defers
+// inbound mail, so validation checks its unit as well.
+func TestValidateMailHostChecksPostsrsdWhenSRSIsOn(t *testing.T) {
+	base := "virtual_mailbox_domains = x\nvirtual_mailbox_maps = x\nvirtual_alias_maps = x\n" + suspensionMainCF
+	for _, tc := range []struct {
+		name       string
+		mainCF     string
+		wantStatus BootstrapValidationStatus
+		wantChecks bool
+	}{
+		{name: "srs off", mainCF: base, wantStatus: ValidationStatusPass},
+		{name: "srs 1.x", mainCF: base + "sender_canonical_maps = regexp:/etc/phpanel/mail/srs_exclude, tcp:127.0.0.1:10001\n",
+			wantStatus: ValidationStatusFail, wantChecks: true},
+		{name: "srs 2.x", mainCF: base + "sender_canonical_maps = regexp:/etc/phpanel/mail/srs_exclude, socketmap:unix:phpanel-srs/srs:forward\n",
+			wantStatus: ValidationStatusFail, wantChecks: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeMailHostFixture(t, root, tc.mainCF)
+			writeValidationFile(t, root, dovecotConfFile, dovecotSnippetV24)
+			exec := platform.NewMockExecutor()
+			exec.RegisterFunc("systemctl", func(args []string) (platform.CmdResult, error) {
+				if args[len(args)-1] == "postsrsd" && args[0] == "is-active" {
+					return platform.CmdResult{ExitCode: 3, Stderr: "inactive"}, nil
+				}
+				return platform.CmdResult{}, nil
+			})
+			var checks []BootstrapValidationCheck
+			validateMailHost(context.Background(), BootstrapValidationOptions{Root: root}, exec, validationConfig(),
+				func(name string, status BootstrapValidationStatus, detail string) {
+					checks = append(checks, BootstrapValidationCheck{Name: name, Status: status, Detail: detail})
+				})
+			require.Len(t, checks, 1)
+			assert.Equal(t, tc.wantStatus, checks[0].Status, checks[0].Detail)
+			checked := false
+			for _, rec := range exec.History() {
+				if rec.Command == "systemctl" && rec.Args[len(rec.Args)-1] == "postsrsd" {
+					checked = true
+				}
+			}
+			assert.Equal(t, tc.wantChecks, checked)
 		})
 	}
 }
