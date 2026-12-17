@@ -68,6 +68,15 @@ a release.
 
 ## Bootstrap (first boot)
 
+For a dedicated static node, start with a clean Ubuntu or Debian host.
+In PH Panel 1.6.0, select **Static** in **Nodes** and use the panel installer.
+It writes `profile: "static"` and the bootstrap settings. Keep the generated
+configuration. After enrollment, run `phpanel-agent --validate-bootstrap`
+and check that the heartbeat reports both `static_sites_v1` and
+`node_profile_static_v1` before assigning accounts.
+
+### Manual configuration
+
 On first boot, the agent registers with PH Panel Core to obtain mTLS certificates:
 
 1. Create the configuration file:
@@ -149,7 +158,12 @@ PH Panel Core can trigger a hot-patch update via the `UpdateService.TriggerUpdat
 
 ## Prerequisites
 
-The agent expects these services to be installed and managed externally:
+The [static profile](configuration.md) requires nginx 1.21.1 or later.
+Publish the site's DNS records with an external DNS provider. Dedicated
+static nodes skip Knot DNS, databases, mail and nsjail. A node using this
+profile cannot roll back to an agent older than 1.6.0.
+
+For regular hosting, the prerequisites depend on the enabled services.
 
 - **Nginx** — web server (the agent generates and reloads vhost configs)
 - **Knot DNS** — authoritative DNS (the agent manages zones via `knotc`)

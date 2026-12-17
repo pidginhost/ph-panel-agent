@@ -61,24 +61,93 @@ phpanel_build_version() {
 	git describe --tags --always --dirty 2>/dev/null || echo dev
 }
 
+# Gregorian month length for a decimal year and month.
+phpanel_month_days() {
+	case "$2" in
+	2)
+		if [ "$(($1 % 400 == 0 || ($1 % 4 == 0 && $1 % 100 != 0)))" -eq 1 ]; then
+			echo 29
+		else
+			echo 28
+		fi
+		;;
+	4 | 6 | 9 | 11) echo 30 ;;
+	1 | 3 | 5 | 7 | 8 | 10 | 12) echo 31 ;;
+	*) return 1 ;;
+	esac
+}
+
+# phpanel_utc_stamp prints CI_COMMIT_TIMESTAMP as YYYYMMDDhhmmss in UTC.
+# Package images do not all have git or a date that reads offsets.
+phpanel_utc_stamp() {
+	timestamp=$1
+	case "$timestamp" in *Z) timestamp=${timestamp%Z}+00:00 ;; esac
+	case "$timestamp" in
+	[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9][+-][0-9][0-9]:[0-9][0-9]) ;;
+	*) return 1 ;;
+	esac
+	IFS='-T:+' read -r y mo d h mi sec oh om <<EOF || return 1
+$timestamp
+EOF
+	# A leading 1 keeps fields such as 08 from reading as octal.
+	y=$((1$y - 10000))
+	mo=$((1$mo - 100))
+	d=$((1$d - 100))
+	h=$((1$h - 100))
+	mi=$((1$mi - 100))
+	sec=$((1$sec - 100))
+	oh=$((1$oh - 100))
+	om=$((1$om - 100))
+	last=$(phpanel_month_days "$y" "$mo") || return 1
+	[ "$y" -ge 1 ] && [ "$d" -ge 1 ] && [ "$d" -le "$last" ] &&
+		[ "$h" -le 23 ] && [ "$mi" -le 59 ] && [ "$sec" -le 59 ] &&
+		[ "$oh" -le 23 ] && [ "$om" -le 59 ] || return 1
+
+	# The offset is less than one day, so only an adjacent date is possible.
+	offset=$((oh * 60 + om))
+	case "$timestamp" in *T*-*) offset=$((-offset)) ;; esac
+	minutes=$((h * 60 + mi - offset))
+	if [ "$minutes" -lt 0 ]; then
+		minutes=$((minutes + 1440))
+		d=$((d - 1))
+		if [ "$d" -eq 0 ]; then
+			mo=$((mo - 1))
+			if [ "$mo" -eq 0 ]; then
+				mo=12
+				y=$((y - 1))
+			fi
+			d=$(phpanel_month_days "$y" "$mo") || return 1
+		fi
+	elif [ "$minutes" -ge 1440 ]; then
+		minutes=$((minutes - 1440))
+		d=$((d + 1))
+		if [ "$d" -gt "$last" ]; then
+			d=1
+			mo=$((mo + 1))
+			if [ "$mo" -eq 13 ]; then
+				mo=1
+				y=$((y + 1))
+			fi
+		fi
+	fi
+	[ "$y" -ge 1 ] && [ "$y" -le 9999 ] || return 1
+	printf '%04d%02d%02d%02d%02d%02d\n' "$y" "$mo" "$d" "$((minutes / 60))" "$((minutes % 60))" "$sec"
+}
+
 # phpanel_dev_version gives an untagged build its package version from its
-# commit time (CI_COMMIT_TIMESTAMP, in UTC: GitLab writes +00:00) and short
-# SHA. The time comes first, so dpkg and rpm order development builds by
-# commit; a hash alone orders them at random.
+# commit time (CI_COMMIT_TIMESTAMP, converted to UTC) and short SHA. The time
+# comes first, so dpkg and rpm order development builds by commit; a hash
+# alone orders them at random.
 phpanel_dev_version() {
-	case "$1" in
-	[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z) ;;
-	[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]+00:00) ;;
-	*)
+	if ! stamp=$(phpanel_utc_stamp "$1"); then
 		printf 'invalid commit timestamp: %s\n' "$1" >&2
 		return 1
-		;;
-	esac
+	fi
 	case "$2" in
 	"" | *[!0-9a-f]*)
 		printf 'invalid commit SHA: %s\n' "$2" >&2
 		return 1
 		;;
 	esac
-	printf '0.0.0+git%s.%s\n' "$(printf '%s' "$1" | cut -c1-19 | tr -d ':T-')" "$2"
+	printf '0.0.0+git%s.%s\n' "$stamp" "$2"
 }

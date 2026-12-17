@@ -35,6 +35,11 @@ import (
 // worker that answers anything at all. PHPANEL_FILE_WORKER_PEAK_FILE receives
 // the worker's peak memory in bytes once the operation ended.
 func TestMain(m *testing.M) {
+	// The worker starts with a fixed environment; let these test switches
+	// through to it.
+	workerEnvKeys = append(workerEnvKeys, "PHPANEL_FILE_WORKER_TEST", "PHPANEL_FILE_WORKER_PIDFILE",
+		"PHPANEL_FILE_WORKER_STDERR_BYTES", "PHPANEL_FILE_WORKER_READY", "PHPANEL_FILE_WORKER_STALL",
+		"PHPANEL_FILE_WORKER_ORPHAN_PIDFILE", "PHPANEL_FILE_WORKER_REPLY_FILE", "PHPANEL_FILE_WORKER_PEAK_FILE")
 	if os.Getenv("PHPANEL_FILE_WORKER_TEST") != "1" {
 		os.Exit(m.Run())
 	}
@@ -202,4 +207,23 @@ func TestWorkerClientExtractCpanelDocroot(t *testing.T) {
 	cancel()
 	_, err = worker.ExtractCpanelDocroot(ctx, &TenantInfo{HomeDir: base, UID: 65534, GID: 65534}, bytes.NewReader(archive.Bytes()), "homedir/public_html", "public_html")
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// The worker runs as the tenant, whose own processes can read its
+// environment, so it starts with a fixed environment rather than the agent's.
+func TestWorkerCommandStartsWithMinimalEnvironment(t *testing.T) {
+	t.Setenv("PHPANEL_TEST_AGENT_SECRET", "agent-only-value")
+	t.Setenv("LANG", "C.UTF-8")
+	tenant := &TenantInfo{HomeDir: t.TempDir(), UID: os.Geteuid(), GID: os.Getegid()}
+	if os.Geteuid() == 0 {
+		tenant.UID, tenant.GID = 65534, 65534
+	}
+	cmd, err := (&WorkerClient{executable: "/bin/true"}).command(t.Context(), tenant, "browse")
+	require.NoError(t, err)
+	require.NotNil(t, cmd.Env, "a nil environment inherits the agent's")
+	assert.Contains(t, cmd.Env, "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+	assert.Contains(t, cmd.Env, "LANG=C.UTF-8")
+	for _, kv := range cmd.Env {
+		assert.NotContains(t, kv, "agent-only-value")
+	}
 }

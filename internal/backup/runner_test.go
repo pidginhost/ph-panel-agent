@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -104,6 +105,8 @@ func TestInitRepo_RunsInitWhenAbsent(t *testing.T) {
 
 func TestBackup_DumpsThenSnapshots(t *testing.T) {
 	r, mock, clients, stage := newRecordingRunner(t)
+	// Restic reads the home directly, as for a non-root agent.
+	r.WithSourceViewForTest("", nil)
 
 	// The tenant's mariadb-dump writes a small body (contents do not matter,
 	// just that the runner moves on to restic afterward).
@@ -703,4 +706,73 @@ func TestWholeAndGranularRestoresShareSpaceAdmission(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	close(release)
 	require.Error(t, <-result)
+}
+
+// A root agent's restic reads the tenant home only through the agent's
+// read-only, no-symlink view of it; everything else about the call stays.
+func TestBackup_ReadsHomeThroughSourceView(t *testing.T) {
+	const agent = "/usr/bin/phpanel-agent"
+	r, mock, _, stage := newRecordingRunner(t)
+	r.WithSourceViewForTest(agent, nil)
+	var viewArgs []string
+	mock.RegisterFunc(agent, func(args []string) (platform.CmdResult, error) {
+		viewArgs = args
+		return resticBackupOK(args[3:])
+	})
+
+	res, step, err := r.Backup(context.Background(), backup.TenantSpec{
+		ID: "tenant-1", Username: "alice", HomeDir: "/home/alice/", RetentionClass: "daily",
+	})
+	require.NoError(t, err, "step=%s", step)
+	assert.Equal(t, backupSnapshotID, res.SnapshotID)
+	require.GreaterOrEqual(t, len(viewArgs), 4)
+	assert.Equal(t, []string{backup.SourceViewFlag, "/home/alice", "--", "backup"}, viewArgs[:4])
+	assert.Equal(t, []string{"/home/alice", filepath.Join(stage, "alice")}, viewArgs[len(viewArgs)-2:],
+		"restic must name the home by the same path the view is mounted on")
+	for _, call := range mock.History() {
+		if call.Command == agent {
+			assert.True(t, slices.Contains(call.Env, "RESTIC_PASSWORD=deadbeef-passphrase"), "the view hands restic its environment")
+			continue
+		}
+		require.NotEmpty(t, call.Args)
+		assert.NotEqual(t, "backup", call.Args[0], "restic backup must not read the home directly")
+	}
+}
+
+// A backup without a home holds only the stage, which the agent owns, so it
+// needs no view.
+func TestBackup_WithoutHomeRunsResticDirectly(t *testing.T) {
+	r, mock, _, _ := newRecordingRunner(t)
+	r.WithSourceViewForTest("", errors.New("no source view on this system"))
+	mock.RegisterFunc("restic", resticBackupOK)
+
+	_, step, err := r.Backup(context.Background(), backup.TenantSpec{ID: "tenant-1", Username: "alice", RetentionClass: "daily"})
+	require.NoError(t, err, "step=%s", step)
+}
+
+// A root agent that cannot build the view refuses to read the home at all.
+func TestBackup_RefusesHomeWithoutSourceView(t *testing.T) {
+	r, mock, _, _ := newRecordingRunner(t)
+	r.WithSourceViewForTest("", errors.New("no source view on this system"))
+	mock.RegisterFunc("restic", resticBackupOK)
+
+	_, _, err := r.Backup(context.Background(), backup.TenantSpec{ID: "tenant-1", Username: "alice", HomeDir: "/home/alice", RetentionClass: "daily"})
+	require.ErrorContains(t, err, "no source view on this system")
+	assert.Empty(t, mock.History(), "nothing may run once the view is unavailable")
+}
+
+func TestBackup_RejectsUnsafeHomeDir(t *testing.T) {
+	for _, home := range []string{"home/alice", "/", "/home", "/home/", "/etc/alice", "/home/../etc", "/srv/home/alice"} {
+		t.Run(home, func(t *testing.T) {
+			r, mock, clients, _ := newRecordingRunner(t)
+			r.WithSourceViewForTest("/usr/bin/phpanel-agent", nil)
+			_, _, err := r.Backup(context.Background(), backup.TenantSpec{
+				ID: "tenant-1", Username: "alice", HomeDir: home, RetentionClass: "daily",
+				Databases: []backup.DatabaseRef{{Name: "alice_wp", Engine: "mariadb", Username: "alice_wp", Password: "tenant-secret"}},
+			})
+			require.ErrorContains(t, err, "unsafe tenant home dir")
+			assert.Empty(t, mock.History(), "restic must not run")
+			assert.Empty(t, clients.snapshot(), "nothing may be dumped for a backup that cannot run")
+		})
+	}
 }
