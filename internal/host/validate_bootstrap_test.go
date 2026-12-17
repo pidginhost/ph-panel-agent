@@ -1493,7 +1493,7 @@ func TestValidateMailHostChecksPostsrsdWhenSRSIsOn(t *testing.T) {
 		{name: "srs off", mainCF: base, wantStatus: ValidationStatusPass},
 		{name: "srs 1.x", mainCF: base + "sender_canonical_maps = regexp:/etc/phpanel/mail/srs_exclude, tcp:127.0.0.1:10001\n",
 			wantStatus: ValidationStatusFail, wantChecks: true},
-		{name: "srs 2.x", mainCF: base + "sender_canonical_maps = regexp:/etc/phpanel/mail/srs_exclude, socketmap:unix:srs:forward\n",
+		{name: "srs 2.x", mainCF: base + "sender_canonical_maps = regexp:/etc/phpanel/mail/srs_exclude, socketmap:unix:phpanel-srs/srs:forward\n",
 			wantStatus: ValidationStatusFail, wantChecks: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

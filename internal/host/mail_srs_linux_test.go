@@ -47,16 +47,24 @@ func TestSRSLiveE2E(t *testing.T) {
 
 	srs, ok := postmapQuery(t, "alice@ext.example", maps.probe)
 	require.True(t, ok)
-	require.True(t, strings.HasPrefix(srs, "SRS0="), srs)
-	require.True(t, strings.HasSuffix(srs, "@"+domain), srs)
+	require.True(t, strings.HasPrefix(srs, "SRS0="))
+	require.True(t, strings.HasSuffix(srs, "@"+domain))
 	back, ok := postmapQuery(t, srs, reverse)
 	require.True(t, ok)
 	assert.Equal(t, "alice@ext.example", back)
 
 	// SRS0=HHHH=TT=ext.example=alice@host: change the hash.
 	parts := strings.SplitN(srs, "=", 3)
+	require.Len(t, parts, 3)
+	require.Len(t, parts[1], 4)
 	hash := []byte(parts[1])
-	hash[0] ^= 1
+	// Keep the address syntactically valid even when the hash starts
+	// with A. Flipping its low bit would introduce another @.
+	if hash[0] == '0' {
+		hash[0] = '1'
+	} else {
+		hash[0] = '0'
+	}
 	forged := parts[0] + "=" + string(hash) + "=" + parts[2]
 	_, ok = postmapQuery(t, forged, reverse)
 	assert.False(t, ok, "a tampered SRS address must not reverse")
@@ -71,7 +79,7 @@ func TestSRSLiveE2E(t *testing.T) {
 	require.NoError(t, exec.CommandContext(ctx, "postfix", "reload").Run())
 	time.Sleep(2 * time.Second)
 	assert.Equal(t, "250", smtpRCPT(t, srs), "a bounce to a valid SRS address is accepted")
-	assert.Equal(t, "5", smtpRCPT(t, forged)[:1], "a forged SRS address is refused")
+	assert.Equal(t, "550", smtpRCPT(t, forged), "a forged SRS address is refused")
 }
 
 func postconfValue(t *testing.T, key string) string {
@@ -85,6 +93,10 @@ func postmapQuery(t *testing.T, key, table string) (string, bool) {
 	t.Helper()
 	out, err := exec.Command("postmap", "-q", key, table).Output()
 	if err != nil {
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit)
+		require.Equal(t, 1, exit.ExitCode(), "postmap lookup failed")
+		require.Zero(t, len(exit.Stderr), "postmap reported a lookup error")
 		return "", false
 	}
 	return strings.TrimSpace(string(out)), true
@@ -96,7 +108,7 @@ func smtpRCPT(t *testing.T, rcpt string) string {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", "127.0.0.1:25", 10*time.Second)
 	require.NoError(t, err)
-	defer conn.Close()
+	defer func() { assert.NoError(t, conn.Close()) }()
 	require.NoError(t, conn.SetDeadline(time.Now().Add(30*time.Second)))
 	r := bufio.NewReader(conn)
 	reply := func() string {
@@ -105,7 +117,8 @@ func smtpRCPT(t *testing.T, rcpt string) string {
 			l, err := r.ReadString('\n')
 			require.NoError(t, err)
 			line = l
-			if len(l) < 4 || l[3] != '-' {
+			require.GreaterOrEqual(t, len(l), 4)
+			if l[3] != '-' {
 				break
 			}
 		}

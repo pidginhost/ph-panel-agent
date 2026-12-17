@@ -1022,6 +1022,11 @@ table:
   are `platform.TenantBlockedTCPPorts`; a test checks them against the milter
   ports host bootstrap renders. Existing nodes get the rule on the next
   reconcile.
+- Tenant processes cannot connect to the postsrsd 1.x tables on
+  127.0.0.1 ports 10001 and 10002. These ports remain available on
+  remote hosts. PostSRSd 2.x uses a socket in the Postfix spool at
+  `phpanel-srs/srs`. Before each start, systemd restricts the directory
+  to root and the Postfix group.
 - Per-uid rules are applied during provisioning and removed during
   deprovisioning.
 - Each per-uid rule is installed only when it is not already in its chain, so
@@ -1215,17 +1220,19 @@ such as `SRS0=HHHH=TT=example.org=alice@<hostname>`.
 
 The agent owns `sender_canonical_maps`, `sender_canonical_classes`,
 `recipient_canonical_maps`, `recipient_canonical_classes` and
-`lmtp_generic_maps` in `main.cf`. Bootstrap sets them only after a lookup
-through postsrsd returns an SRS address. If postsrsd is missing, the
-hostname is not a fully qualified name or the lookup fails, it removes them
-and logs a warning, and forwarded mail keeps its original sender. While
-they are set, bootstrap validation checks that `postsrsd` is enabled and
-active, and a systemd drop-in restarts it on failure: while it is down,
-Postfix defers inbound mail. RHEL nodes run without SRS.
+`lmtp_generic_maps` in `main.cf`. Bootstrap checks that postsrsd rewrites
+a sender to the node hostname and restores the original address. If setup
+or either lookup fails, bootstrap removes the settings and logs a warning.
+Forwarded mail then keeps its original sender. Bootstrap retries an
+interrupted service update on the next start. While the settings are active,
+bootstrap validation checks that `postsrsd` is enabled and running. Systemd
+restarts it on failure. Postfix defers inbound mail during that outage.
+RHEL nodes run without SRS.
 
 The secret that signs SRS addresses is `/etc/postsrsd.secret` (`0600 root`,
 the path the distro AppArmor profile allows). Bootstrap keeps an existing
-secret and creates one only when it is missing or empty. Anyone who reads it
+secret and creates one only when it is missing or empty. It refuses links,
+unexpected owners, oversized files and malformed primary keys. Anyone who reads it
 can relay mail through the node. For the SRS domain to pass SPF, publish
 `v=spf1 a -all` (or the node addresses) on the node hostname; the panel's
 preflight warns when that record is missing. Bounces return to the node

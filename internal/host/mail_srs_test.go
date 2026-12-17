@@ -1,6 +1,7 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -21,6 +22,8 @@ func TestPostsrsdMajor(t *testing.T) {
 		{"ii 1.10-2.1build1", 1},
 		{"ii 2.0.11-1", 2},
 		{"ii 1:2.4.1-1~bpo13+1", 2},
+		{"hi 1.10-2.2", 1},
+		{"iiR 1.10-2.2", 0},
 		{"rc 1.10-2.2", 0},
 		{"ii 3.0.0-1", 0},
 		{"ii ", 0},
@@ -53,7 +56,7 @@ func TestPostsrsdConfigNamesTheNodeAsSRSDomain(t *testing.T) {
 		// 2.0 rewrites its own domain unless it is listed as local.
 		`domains = { "mx1.example.net" }`,
 		`secrets-file = "/etc/postsrsd.secret"`,
-		`socketmap = unix:/var/spool/postfix/srs`,
+		`socketmap = unix:/var/spool/postfix/phpanel-srs/srs`,
 		`original-envelope = embedded`,
 		`unprivileged-user = "postsrsd"`,
 	} {
@@ -72,9 +75,9 @@ func TestSRSPostfixSettingsRewriteEnvelopesOnly(t *testing.T) {
 	}, v1)
 
 	v2 := srsPostfixSettings(srsMapsFor(2))
-	assert.Equal(t, "regexp:/etc/phpanel/mail/srs_exclude, socketmap:unix:srs:forward", v2[0][1])
-	assert.Equal(t, "socketmap:unix:srs:reverse", v2[2][1])
-	assert.Equal(t, "socketmap:unix:srs:reverse", v2[4][1])
+	assert.Equal(t, "regexp:/etc/phpanel/mail/srs_exclude, socketmap:unix:phpanel-srs/srs:forward", v2[0][1])
+	assert.Equal(t, "socketmap:unix:phpanel-srs/srs:reverse", v2[2][1])
+	assert.Equal(t, "socketmap:unix:phpanel-srs/srs:reverse", v2[4][1])
 	for i, kv := range v1 {
 		assert.Equal(t, srsPostfixKeys[i], kv[0])
 	}
@@ -91,6 +94,7 @@ type srsFake struct {
 	calls    [][]string
 	version  string
 	hostname string
+	reverse  string
 	probe    func(attempt int) ([]byte, error)
 	probes   int
 	failOn   string
@@ -112,6 +116,12 @@ func (f *srsFake) run(_ context.Context, name string, args ...string) ([]byte, e
 	case name == "postconf" && len(args) == 2 && args[0] == "-h" && args[1] == "myhostname":
 		return []byte(f.hostname + "\n"), nil
 	case name == "postmap" && args[0] == "-q":
+		if strings.HasPrefix(strings.ToLower(args[1]), "srs0") {
+			if f.reverse != "" {
+				return []byte(f.reverse), nil
+			}
+			return []byte("probe@example.org\n"), nil
+		}
 		f.probes++
 		return f.probe(f.probes)
 	}
@@ -129,16 +139,18 @@ func (f *srsFake) commands() []string {
 func withSRSFake(t *testing.T, f *srsFake) {
 	t.Helper()
 	dir := t.TempDir()
-	origCmd, origPaths, origDelay := hostCommandOutput, srsFiles, srsProbeDelay
-	hostCommandOutput = f.run
+	require.NoError(t, os.WriteFile(filepath.Join(dir, loginSendersMap), []byte("alpha\talpha,@alpha.example\n"), 0600))
+	origCmd, origPaths, origDelay := srsCommand, srsFiles, srsProbeDelay
+	srsCommand = f.run
 	srsFiles = srsPaths{
+		mailDir:  dir,
 		keyFile:  filepath.Join(dir, "postsrsd.secret"),
 		v1Config: filepath.Join(dir, "default-postsrsd"),
 		v2Config: filepath.Join(dir, "postsrsd.conf"),
 		dropIn:   filepath.Join(dir, "postsrsd.service.d", "phpanel.conf"),
 	}
 	srsProbeDelay = 0
-	t.Cleanup(func() { hostCommandOutput, srsFiles, srsProbeDelay = origCmd, origPaths, origDelay })
+	t.Cleanup(func() { srsCommand, srsFiles, srsProbeDelay = origCmd, origPaths, origDelay })
 }
 
 func srsOK(int) ([]byte, error) {
@@ -168,6 +180,9 @@ func TestEnsureSRSEnablesRewritingAfterAWorkingLookup(t *testing.T) {
 	require.NotEqual(t, -1, probe, cmds)
 	require.NotEqual(t, -1, set, cmds)
 	assert.Less(t, probe, set)
+	reverse := indexOf(cmds, "postmap -q SRS0=HHHH=TT=example.org=probe@mx1.example.net tcp:127.0.0.1:10002")
+	assert.Less(t, probe, reverse)
+	assert.Less(t, reverse, set)
 	assert.Less(t, indexOf(cmds, "systemctl enable postsrsd"), probe)
 	assert.NotEqual(t, -1, indexOf(cmds, "systemctl restart postsrsd"), "a new config is loaded by a restart")
 	assert.Equal(t, -1, indexOf(cmds, "postconf -X"))
@@ -189,7 +204,7 @@ func TestEnsureSRSEnablesRewritingAfterAWorkingLookup(t *testing.T) {
 func TestEnsureSRSWaitsForTheDaemon(t *testing.T) {
 	f := &srsFake{version: "ii 2.0.11-1", hostname: "mx1.example.net", probe: func(n int) ([]byte, error) {
 		if n < 3 {
-			return []byte("postmap: warning: connect to /var/spool/postfix/srs: No such file"), errors.New("exit status 1")
+			return []byte("postmap: warning: connect to /var/spool/postfix/phpanel-srs/srs: No such file"), errors.New("exit status 1")
 		}
 		return srsOK(n)
 	}}
@@ -198,9 +213,12 @@ func TestEnsureSRSWaitsForTheDaemon(t *testing.T) {
 	require.NoError(t, ensureSRS(context.Background()))
 	assert.Equal(t, 3, f.probes)
 	cmds := f.commands()
-	assert.NotEqual(t, -1, indexOf(cmds, "postmap -q probe@example.org socketmap:unix:/var/spool/postfix/srs:forward"))
-	assert.NotEqual(t, -1, indexOf(cmds, "postconf -e sender_canonical_maps=regexp:/etc/phpanel/mail/srs_exclude, socketmap:unix:srs:forward"))
+	assert.NotEqual(t, -1, indexOf(cmds, "postmap -q probe@example.org socketmap:unix:/var/spool/postfix/phpanel-srs/srs:forward"))
+	assert.NotEqual(t, -1, indexOf(cmds, "postconf -e sender_canonical_maps=regexp:/etc/phpanel/mail/srs_exclude, socketmap:unix:phpanel-srs/srs:forward"))
 	assert.FileExists(t, srsFiles.v2Config)
+	unit, err := os.ReadFile(srsFiles.dropIn)
+	require.NoError(t, err)
+	assert.Contains(t, string(unit), "ExecStartPre=/usr/bin/install -d -o root -g postfix -m 0750 /var/spool/postfix/phpanel-srs")
 }
 
 func TestEnsureSRSWithdrawsRewritingWhenUnavailable(t *testing.T) {
@@ -214,6 +232,14 @@ func TestEnsureSRSWithdrawsRewritingWhenUnavailable(t *testing.T) {
 		}},
 		"wrong domain": {version: "ii 1.10-2.2", hostname: "mx1.example.net", probe: func(int) ([]byte, error) {
 			return []byte("SRS0=HHHH=TT=example.org=probe@example.org\n"), nil
+		}},
+		"bad response": {version: "ii 1.10-2.2", hostname: "mx1.example.net", probe: func(int) ([]byte, error) {
+			return []byte("srs0junk@mx1.example.net"), nil
+		}},
+		"wrong reverse": {version: "ii 1.10-2.2", hostname: "mx1.example.net", probe: srsOK, reverse: "different@example.org"},
+		"no reverse":    {version: "ii 1.10-2.2", hostname: "mx1.example.net", probe: srsOK, failOn: "postmap -q SRS0="},
+		"IP hostname": {version: "ii 1.10-2.2", hostname: "192.0.2.1", probe: func(int) ([]byte, error) {
+			return []byte("SRS0=HHHH=TT=example.org=probe@192.0.2.1"), nil
 		}},
 		"start fails": {version: "ii 1.10-2.2", hostname: "mx1.example.net", probe: srsOK, failOn: "systemctl restart postsrsd"},
 	} {
@@ -236,7 +262,9 @@ func TestEnsureSRSReportsAFailedWithdrawal(t *testing.T) {
 func TestEnsurePostsrsdSecret(t *testing.T) {
 	withSRSFake(t, &srsFake{})
 
-	require.NoError(t, ensurePostsrsdSecret())
+	changed, err := ensurePostsrsdSecret()
+	require.NoError(t, err)
+	assert.True(t, changed)
 	info, err := os.Stat(srsFiles.keyFile)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
@@ -247,16 +275,20 @@ func TestEnsurePostsrsdSecret(t *testing.T) {
 	// An existing secret is kept: rewriting it would void every SRS
 	// address already handed out.
 	require.NoError(t, os.Chmod(srsFiles.keyFile, 0o644))
-	require.NoError(t, ensurePostsrsdSecret())
+	changed, err = ensurePostsrsdSecret()
+	require.NoError(t, err)
+	assert.False(t, changed)
 	again, err := os.ReadFile(srsFiles.keyFile)
 	require.NoError(t, err)
-	assert.Equal(t, first, again)
+	assert.True(t, bytes.Equal(first, again), "must preserve the signing secret")
 	info, err = os.Stat(srsFiles.keyFile)
 	require.NoError(t, err)
 	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm(), "a readable secret lets anyone forge bounce addresses")
 
 	require.NoError(t, os.WriteFile(srsFiles.keyFile, []byte("\n"), 0o600))
-	require.NoError(t, ensurePostsrsdSecret())
+	changed, err = ensurePostsrsdSecret()
+	require.NoError(t, err)
+	assert.True(t, changed)
 	replaced, err := os.ReadFile(srsFiles.keyFile)
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, len(strings.TrimSpace(string(replaced))), 40)
@@ -265,5 +297,110 @@ func TestEnsurePostsrsdSecret(t *testing.T) {
 	target := filepath.Join(t.TempDir(), "elsewhere")
 	require.NoError(t, os.WriteFile(target, []byte("x"), 0o600))
 	require.NoError(t, os.Symlink(target, srsFiles.keyFile))
-	require.ErrorContains(t, ensurePostsrsdSecret(), "symlink")
+	_, err = ensurePostsrsdSecret()
+	require.ErrorContains(t, err, "symlink")
+}
+
+func TestSRSBootstrapPreparesExclusionsBeforeTenantReconcile(t *testing.T) {
+	f := &srsFake{version: "ii 1.10-2.2", hostname: "mx1.example.net", probe: srsOK}
+	withSRSFake(t, f)
+	dir := filepath.Dir(srsFiles.keyFile)
+	path := filepath.Join(dir, srsExcludeMap)
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	require.NoError(t, ensureSRS(context.Background()))
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, `/^(.*@alpha\.example)$/ $1`+"\n", string(got))
+
+	require.NoError(t, os.Remove(filepath.Join(dir, loginSendersMap)))
+	f.calls = nil
+	require.NoError(t, ensureSRS(context.Background()))
+	assert.NotEqual(t, -1, indexOf(f.commands(), "postconf -X"))
+	assert.Equal(t, -1, indexOf(f.commands(), "postconf -e"))
+}
+
+func TestSRSRetriesActivationAfterFailure(t *testing.T) {
+	for _, step := range []string{"daemon-reload", "enable postsrsd", "restart postsrsd"} {
+		t.Run(step, func(t *testing.T) {
+			f := &srsFake{version: "ii 2.0.11-1", hostname: "mx1.example.net", probe: srsOK, failOn: "systemctl " + step}
+			withSRSFake(t, f)
+			require.NoError(t, ensureSRS(context.Background()))
+			require.NotEqual(t, -1, indexOf(f.commands(), "postconf -X"))
+			f.calls, f.failOn = nil, ""
+			require.NoError(t, ensureSRS(context.Background()))
+			assert.Contains(t, f.commands(), "systemctl daemon-reload")
+			assert.Contains(t, f.commands(), "systemctl restart postsrsd")
+			assert.NotEqual(t, -1, indexOf(f.commands(), "postconf -e"))
+		})
+	}
+}
+
+func TestSRSReloadsRegeneratedSecret(t *testing.T) {
+	f := &srsFake{version: "ii 1.10-2.2", hostname: "mx1.example.net", probe: srsOK}
+	withSRSFake(t, f)
+	require.NoError(t, ensureSRS(context.Background()))
+	require.NoError(t, os.Remove(srsFiles.keyFile))
+	f.calls = nil
+	require.NoError(t, ensureSRS(context.Background()))
+	assert.Contains(t, f.commands(), "systemctl restart postsrsd")
+}
+
+func TestSRSRejectsUnsafeSecret(t *testing.T) {
+	for _, kind := range []string{"hard link", "oversize", "empty first line", "nul"} {
+		t.Run(kind, func(t *testing.T) {
+			withSRSFake(t, &srsFake{})
+			_, err := ensurePostsrsdSecret()
+			require.NoError(t, err)
+			switch kind {
+			case "hard link":
+				require.NoError(t, os.Link(srsFiles.keyFile, srsFiles.keyFile+".link"))
+			case "oversize":
+				require.NoError(t, os.Truncate(srsFiles.keyFile, 1<<20))
+			case "empty first line":
+				require.NoError(t, os.WriteFile(srsFiles.keyFile, []byte("\ninvalid\n"), 0600))
+			case "nul":
+				require.NoError(t, os.WriteFile(srsFiles.keyFile, []byte("\x00invalid\n"), 0600))
+			}
+			_, err = ensurePostsrsdSecret()
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestSRSWithdrawsOldMapsAfterFailedUpdate(t *testing.T) {
+	f := &srsFake{version: "ii 2.0.11-1", hostname: "mx1.example.net", probe: srsOK, failOn: "postconf -e"}
+	withSRSFake(t, f)
+	require.ErrorContains(t, ensureSRS(context.Background()), "postconf -e")
+	assert.Contains(t, f.commands(), "postconf -X "+strings.Join(srsPostfixKeys, " "))
+}
+
+func TestSRSProbeUsesExternalDomain(t *testing.T) {
+	f := &srsFake{
+		version: "ii 1.10-2.2", hostname: "example.org",
+		probe: func(int) ([]byte, error) {
+			return []byte("SRS0=HHHH=TT=example.net=probe@example.org"), nil
+		},
+		reverse: "probe@example.net",
+	}
+	withSRSFake(t, f)
+	require.NoError(t, ensureSRS(context.Background()))
+	assert.Contains(t, f.commands(), "postmap -q probe@example.net tcp:127.0.0.1:10001")
+	assert.NotEqual(t, -1, indexOf(f.commands(), "postconf -e"))
+}
+
+func TestSRSReadsLookupResultsFromStdout(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "postmap"), []byte(`#!/bin/sh
+echo "postmap: warning: temporary connection failure" >&2
+case "$2" in
+probe@example.org) echo "SRS0=HHHH=TT=example.org=probe@mx1.example.net" ;;
+SRS0=*) echo "probe@example.org" ;;
+*) exit 1 ;;
+esac
+`), 0700))
+	t.Setenv("PATH", dir)
+	old := srsProbeDelay
+	srsProbeDelay = 0
+	t.Cleanup(func() { srsProbeDelay = old })
+	require.NoError(t, probePostsrsd(context.Background(), srsMapsFor(1), "mx1.example.net"))
 }

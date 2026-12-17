@@ -512,7 +512,7 @@ func TestDebianProvider_AddNftablesRule(t *testing.T) {
 	assert.True(t, added, "a rule that was not in the chain is a real change")
 
 	history := mock.History()
-	require.Len(t, history, 6)
+	require.Len(t, history, 8)
 	assert.Equal(t, "nft", history[0].Command)
 	assert.Equal(t, []string{"-a", "list", "chain", "inet", "phpanel", "output"}, history[0].Args)
 	assert.Equal(t, []string{
@@ -541,7 +541,8 @@ func TestDebianProvider_AddNftablesRule_AlreadyExists(t *testing.T) {
 		Stdout: `  meta skuid 1001 ct state new drop comment "phpanel-uid-1001" # handle 42` + "\n" +
 			`  meta skuid 1001 ip daddr 169.254.0.0/16 drop comment "phpanel-uid-1001-metadata" # handle 43` + "\n" +
 			`  meta skuid 1001 ip6 daddr { fe80::/10, fd00:ec2::254 } drop comment "phpanel-uid-1001-metadata-v6" # handle 44` + "\n" +
-			`  meta skuid 1001 tcp dport { 25, 8891, 11332-11334 } drop comment "phpanel-uid-1001-mail" # handle 45` + "\n",
+			`  meta skuid 1001 tcp dport { 25, 8891, 11332-11334 } drop comment "phpanel-uid-1001-mail" # handle 45` + "\n" +
+			`  meta skuid 1001 ip daddr 127.0.0.1 tcp dport { 10001, 10002 } drop comment "phpanel-uid-1001-srs" # handle 46` + "\n",
 	}, nil)
 
 	p := platform.NewDebianProvider("debian", "12", mock)
@@ -552,7 +553,7 @@ func TestDebianProvider_AddNftablesRule_AlreadyExists(t *testing.T) {
 
 	// Only the list calls, no add call
 	history := mock.History()
-	require.Len(t, history, 3)
+	require.Len(t, history, 4)
 	assert.Equal(t, "nft", history[0].Command)
 	assert.Equal(t, []string{"-a", "list", "chain", "inet", "phpanel", "output"}, history[0].Args)
 	assert.Equal(t, []string{"-a", "list", "chain", "inet", "phpanel", "output"}, history[1].Args)

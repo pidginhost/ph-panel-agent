@@ -1,18 +1,25 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/mail"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
 )
 
@@ -48,11 +55,15 @@ RestartSec=2s
 `
 
 const (
+	srsSocketDir         = "phpanel-srs"
+	srsSocket            = srsSocketDir + "/srs"
+	postfixSpool         = "/var/spool/postfix/"
 	postsrsdV1ConfigFile = "/etc/default/postsrsd"
 	postsrsdV2ConfigFile = "/etc/postsrsd.conf"
 )
 
 type srsPaths struct {
+	mailDir string
 	// keyFile holds the SRS secret, at the path the distro AppArmor
 	// profile lets postsrsd 1.x read; elsewhere an enforcing host denies it.
 	keyFile  string
@@ -64,6 +75,7 @@ type srsPaths struct {
 // srsFiles and srsProbeDelay are variables so tests can redirect them.
 var (
 	srsFiles = srsPaths{
+		mailDir:  mailDataDir,
 		keyFile:  "/etc/postsrsd.secret",
 		v1Config: postsrsdV1ConfigFile,
 		v2Config: postsrsdV2ConfigFile,
@@ -88,12 +100,14 @@ type srsMaps struct {
 // the 2.x socket relative to it.
 func srsMapsFor(major int) srsMaps {
 	if major == 1 {
-		return srsMaps{forward: "tcp:127.0.0.1:10001", reverse: "tcp:127.0.0.1:10002", probe: "tcp:127.0.0.1:10001"}
+		forward := "tcp:127.0.0.1:" + strconv.Itoa(platform.SRSForwardPort)
+		reverse := "tcp:127.0.0.1:" + strconv.Itoa(platform.SRSReversePort)
+		return srsMaps{forward: forward, reverse: reverse, probe: forward}
 	}
 	return srsMaps{
-		forward: "socketmap:unix:srs:forward",
-		reverse: "socketmap:unix:srs:reverse",
-		probe:   "socketmap:unix:/var/spool/postfix/srs:forward",
+		forward: "socketmap:unix:" + srsSocket + ":forward",
+		reverse: "socketmap:unix:" + srsSocket + ":reverse",
+		probe:   "socketmap:unix:" + postfixSpool + srsSocket + ":forward",
 	}
 }
 
@@ -116,7 +130,7 @@ func srsPostfixSettings(m srsMaps) [][2]string {
 // off.
 func postsrsdMajor(status string) int {
 	fields := strings.Fields(status)
-	if len(fields) != 2 || !strings.HasPrefix(fields[0], "ii") {
+	if len(fields) != 2 || (fields[0] != "ii" && fields[0] != "hi") {
 		return 0
 	}
 	version := fields[1]
@@ -143,18 +157,18 @@ SRS_SEPARATOR="="
 SRS_SECRET=%q
 SRS_HASHLENGTH="4"
 SRS_HASHMIN="4"
-SRS_FORWARD_PORT="10001"
-SRS_REVERSE_PORT="10002"
+SRS_FORWARD_PORT="%d"
+SRS_REVERSE_PORT="%d"
 RUN_AS="postsrsd"
 SRS_LISTEN_ADDR="127.0.0.1"
 CHROOT="/var/lib/postsrsd"
-`, domain, srsFiles.keyFile)
+`, domain, srsFiles.keyFile, platform.SRSForwardPort, platform.SRSReversePort)
 	}
 	// 2.0 rewrites its own domain unless it is also listed as local.
 	return srsFiles.v2Config, fmt.Sprintf(`# Managed by phpanel-agent. Re-applied on every agent start.
 srs-domain = %q
 domains = { %q }
-socketmap = unix:/var/spool/postfix/srs
+socketmap = unix:`+postfixSpool+srsSocket+`
 keep-alive = 30
 original-envelope = embedded
 secrets-file = %q
@@ -167,46 +181,79 @@ chroot-dir = "/var/lib/postsrsd"
 `, domain, domain, srsFiles.keyFile)
 }
 
+// Only stdout carries a lookup result. Postmap can warn on stderr and
+// still succeed after a retry. Avoid echoing its diagnostics or signed
+// addresses in bootstrap logs.
+var srsCommand = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return exec.CommandContext(ctx, name, args...).Output() // #nosec G204 -- constant executables and controlled lookup arguments
+}
+
 // ensureSRS configures postsrsd and points Postfix at it once a lookup
 // through it works. Anything short of that removes the SRS settings, so a
 // daemon that cannot run never defers inbound mail; forwarded mail then
-// keeps its original sender, as before. Only a failed removal is an error.
+// keeps its original sender, as before. Report Postfix edit failures.
 func ensureSRS(ctx context.Context) error {
 	maps, err := startPostsrsd(ctx)
 	if err != nil {
 		slog.Warn("host bootstrap: SRS disabled; forwarded mail keeps its original envelope sender and may fail SPF",
 			"error", err)
-		args := append([]string{"-X"}, srsPostfixKeys...)
-		if out, err := hostCommandOutput(ctx, "postconf", args...); err != nil {
-			return fmt.Errorf("postconf -X SRS settings: %w (%s)", err, strings.TrimSpace(string(out)))
-		}
-		return nil
+		return withdrawSRS(ctx)
 	}
 	args := []string{"-e"}
 	for _, kv := range srsPostfixSettings(maps) {
 		args = append(args, kv[0]+"="+kv[1])
 	}
-	if out, err := hostCommandOutput(ctx, "postconf", args...); err != nil {
-		return fmt.Errorf("postconf -e SRS settings: %w (%s)", err, strings.TrimSpace(string(out)))
+	if _, err := srsCommand(ctx, "postconf", args...); err != nil {
+		// After a version change the previous settings can still point
+		// to a table that no longer exists.
+		return errors.Join(fmt.Errorf("postconf -e SRS settings: %w", err), withdrawSRS(ctx))
+	}
+	return nil
+}
+
+func withdrawSRS(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	args := append([]string{"-X"}, srsPostfixKeys...)
+	if _, err := srsCommand(ctx, "postconf", args...); err != nil {
+		return fmt.Errorf("postconf -X SRS settings: %w", err)
 	}
 	return nil
 }
 
 func startPostsrsd(ctx context.Context) (srsMaps, error) {
-	out, _ := hostCommandOutput(ctx, "dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Version}", "postsrsd")
+	out, err := srsCommand(ctx, "dpkg-query", "-W", "-f=${db:Status-Abbrev} ${Version}", "postsrsd")
+	if err != nil {
+		return srsMaps{}, fmt.Errorf("query postsrsd package: %w", err)
+	}
 	major := postsrsdMajor(string(out))
 	if major == 0 {
 		return srsMaps{}, fmt.Errorf("no supported postsrsd package installed (%s)", strings.TrimSpace(string(out)))
 	}
-	out, err := hostCommandOutput(ctx, "postconf", "-h", "myhostname")
+	out, err = srsCommand(ctx, "postconf", "-h", "myhostname")
 	if err != nil {
 		return srsMaps{}, fmt.Errorf("postconf -h myhostname: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	domain := strings.ToLower(strings.TrimSpace(string(out)))
-	if !sitefs.ValidDomain(domain) || !strings.Contains(domain, ".") {
+	if _, err := netip.ParseAddr(domain); err == nil || !sitefs.ValidDomain(domain) || !strings.Contains(domain, ".") {
 		return srsMaps{}, fmt.Errorf("myhostname %q is not a fully qualified domain name", domain)
 	}
-	if err := ensurePostsrsdSecret(); err != nil {
+	if err := mail.PrepareSRSExclusions(srsFiles.mailDir); err != nil {
+		return srsMaps{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(srsFiles.dropIn), 0755); err != nil { // #nosec G301 -- systemd unit drop-in directory
+		return srsMaps{}, fmt.Errorf("mkdir %s: %w", filepath.Dir(srsFiles.dropIn), err)
+	}
+
+	// Record work before publication. Matching bytes on a later pass do
+	// not prove systemd loaded the drop-in or the daemon read its secret.
+	pending := srsFiles.dropIn + ".pending"
+	newMarker, err := writeIfChanged(pending, []byte("pending\n"), 0600)
+	if err != nil {
+		return srsMaps{}, fmt.Errorf("record postsrsd activation: %w", err)
+	}
+	secretChanged, err := ensurePostsrsdSecret()
+	if err != nil {
 		return srsMaps{}, err
 	}
 	path, body := postsrsdConfig(major, domain)
@@ -214,36 +261,53 @@ func startPostsrsd(ctx context.Context) (srsMaps, error) {
 	if err != nil {
 		return srsMaps{}, fmt.Errorf("write %s: %w", path, err)
 	}
-	if err := os.MkdirAll(filepath.Dir(srsFiles.dropIn), 0755); err != nil { // #nosec G301 -- systemd unit drop-in directory
-		return srsMaps{}, fmt.Errorf("mkdir %s: %w", filepath.Dir(srsFiles.dropIn), err)
+	unit := postsrsdUnitDropIn
+	if major == 2 {
+		// postsrsd makes its socket world-writable. Restrict traversal
+		// before every start, including when systemd restarts it on boot.
+		unit += "ExecStartPre=/usr/bin/install -d -o root -g postfix -m 0750 " + postfixSpool + srsSocketDir + "\n"
 	}
-	unitChanged, err := writeIfChanged(srsFiles.dropIn, []byte(postsrsdUnitDropIn), 0644)
+	unitChanged, err := writeIfChanged(srsFiles.dropIn, []byte(unit), 0644)
 	if err != nil {
 		return srsMaps{}, fmt.Errorf("write %s: %w", srsFiles.dropIn, err)
 	}
 	steps := [][]string{{"enable", "postsrsd"}, {"start", "postsrsd"}}
-	if unitChanged {
-		steps = append([][]string{{"daemon-reload"}}, steps...)
-	}
-	if configChanged || unitChanged {
-		steps[len(steps)-1] = []string{"restart", "postsrsd"}
+	if !newMarker || configChanged || unitChanged || secretChanged {
+		steps = [][]string{{"daemon-reload"}, {"enable", "postsrsd"}, {"restart", "postsrsd"}}
 	}
 	for _, args := range steps {
-		if out, err := hostCommandOutput(ctx, "systemctl", args...); err != nil {
-			return srsMaps{}, fmt.Errorf("systemctl %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		if _, err := srsCommand(ctx, "systemctl", args...); err != nil {
+			return srsMaps{}, fmt.Errorf("systemctl %s: %w", strings.Join(args, " "), err)
 		}
 	}
 	maps := srsMapsFor(major)
-	if err := probePostsrsd(ctx, maps.probe, domain); err != nil {
+	if err := probePostsrsd(ctx, maps, domain); err != nil {
 		return srsMaps{}, err
+	}
+	if err := os.Remove(pending); err != nil {
+		return srsMaps{}, fmt.Errorf("clear postsrsd activation: %w", err)
+	}
+	if err := syncDir(filepath.Dir(pending)); err != nil {
+		return srsMaps{}, fmt.Errorf("sync postsrsd activation: %w", err)
 	}
 	return maps, nil
 }
 
-// probePostsrsd rewrites a sample address through the daemon, waiting for
-// a restarted daemon to bind its socket.
-func probePostsrsd(ctx context.Context, table, domain string) error {
-	var last string
+// probePostsrsd checks both lookups before Postfix depends on them. Bound
+// the whole wait separately from bootstrap so a stuck postmap leaves time
+// to withdraw old settings. Never include a signed address in diagnostics.
+func probePostsrsd(ctx context.Context, maps srsMaps, domain string) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	reverse := maps.reverse
+	if strings.HasPrefix(maps.probe, "socketmap:") {
+		reverse = strings.TrimSuffix(maps.probe, "forward") + "reverse"
+	}
+	external := "example.org"
+	if domain == external {
+		external = "example.net"
+	}
+	sender := "probe@" + external
 	for attempt := 0; attempt < srsProbeAttempts; attempt++ {
 		if attempt > 0 {
 			select {
@@ -252,51 +316,70 @@ func probePostsrsd(ctx context.Context, table, domain string) error {
 			case <-time.After(srsProbeDelay):
 			}
 		}
-		out, err := hostCommandOutput(ctx, "postmap", "-q", "probe@example.org", table)
-		got := strings.ToLower(strings.TrimSpace(string(out)))
-		if err == nil && strings.HasPrefix(got, "srs0") && strings.HasSuffix(got, "@"+domain) {
+		out, err := srsCommand(ctx, "postmap", "-q", sender, maps.probe)
+		got := strings.TrimSpace(string(out))
+		if err != nil || !strings.HasPrefix(got, "SRS0=") ||
+			!strings.HasSuffix(got, "="+external+"=probe@"+domain) || strings.ContainsAny(got, "\r\n\x00") {
+			continue
+		}
+		back, err := srsCommand(ctx, "postmap", "-q", got, reverse)
+		if err == nil && strings.TrimSpace(string(back)) == sender {
 			return nil
 		}
-		last = got
-		if err != nil {
-			last = fmt.Sprintf("%v (%s)", err, got)
-		}
 	}
-	return fmt.Errorf("postsrsd lookup through %s did not rewrite to %s: %s", table, domain, last)
+	return fmt.Errorf("postsrsd forward and reverse lookup failed for %s", domain)
 }
 
 // ensurePostsrsdSecret keeps an existing secret, since replacing it voids
 // every SRS address already handed out, and creates one when the package
 // left none. The secret signs bounce addresses: anyone who reads it can
 // relay through the node, so it is kept 0600.
-func ensurePostsrsdSecret() error {
-	info, err := os.Lstat(srsFiles.keyFile)
+func ensurePostsrsdSecret() (bool, error) {
+	file, err := os.OpenFile(srsFiles.keyFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	switch {
-	case err == nil && info.Mode()&os.ModeSymlink != 0:
-		return fmt.Errorf("%s is a symlink; refusing to use it as the SRS secret", srsFiles.keyFile)
-	case err == nil && !info.Mode().IsRegular():
-		return fmt.Errorf("%s is not a regular file", srsFiles.keyFile)
+	case errors.Is(err, syscall.ELOOP):
+		return false, fmt.Errorf("%s is a symlink; refusing to use it as the SRS secret", srsFiles.keyFile)
 	case err == nil:
-		body, err := os.ReadFile(srsFiles.keyFile)
+		defer file.Close()
+		info, err := file.Stat()
 		if err != nil {
-			return fmt.Errorf("read %s: %w", srsFiles.keyFile, err)
+			return false, fmt.Errorf("stat SRS secret: %w", err)
 		}
-		if strings.TrimSpace(string(body)) != "" {
-			if err := os.Chmod(srsFiles.keyFile, 0600); err != nil {
-				return fmt.Errorf("chmod %s: %w", srsFiles.keyFile, err)
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !info.Mode().IsRegular() || !ok || st.Nlink != 1 || int(st.Uid) != os.Geteuid() {
+			return false, errors.New("SRS secret must be a single-link regular file owned by the agent")
+		}
+		if info.Mode().Perm() != 0600 {
+			if err := file.Chmod(0600); err != nil {
+				return false, fmt.Errorf("chmod SRS secret: %w", err)
 			}
-			return nil
+		}
+		// Allow a list of rotation keys, but never read an unbounded file.
+		const maxSize = 64 << 10
+		body, err := io.ReadAll(io.LimitReader(file, maxSize+1))
+		if err != nil {
+			return false, fmt.Errorf("read SRS secret: %w", err)
+		}
+		if len(body) > maxSize || bytes.IndexByte(body, 0) >= 0 {
+			return false, errors.New("oversized or malformed SRS secret")
+		}
+		if len(bytes.TrimSpace(body)) != 0 {
+			first, _, _ := bytes.Cut(body, []byte("\n"))
+			if len(bytes.TrimSpace(first)) == 0 {
+				return false, errors.New("empty primary SRS secret")
+			}
+			return false, nil
 		}
 	case !errors.Is(err, os.ErrNotExist):
-		return fmt.Errorf("stat %s: %w", srsFiles.keyFile, err)
+		return false, fmt.Errorf("open SRS secret: %w", err)
 	}
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
-		return fmt.Errorf("generate SRS secret: %w", err)
+		return false, fmt.Errorf("generate SRS secret: %w", err)
 	}
 	secret := base64.StdEncoding.EncodeToString(raw) + "\n"
 	if err := atomicWrite(srsFiles.keyFile, []byte(secret), 0600); err != nil {
-		return fmt.Errorf("write %s: %w", srsFiles.keyFile, err)
+		return false, fmt.Errorf("write %s: %w", srsFiles.keyFile, err)
 	}
-	return nil
+	return true, nil
 }

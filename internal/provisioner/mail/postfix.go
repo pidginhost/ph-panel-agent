@@ -138,6 +138,19 @@ const (
 	srsExcludeMapFile = "srs_exclude"
 )
 
+// PrepareSRSExclusions restores the regexp table from the published sender
+// policy at bootstrap, before the first tenant pass can rebuild aggregates.
+func PrepareSRSExclusions(dir string) error {
+	senders, err := os.ReadFile(filepath.Join(dir, loginSenderMapFile)) // #nosec G304 -- managed aggregate directory
+	if err != nil {
+		return fmt.Errorf("read sender policy: %w", err)
+	}
+	if _, err := atomicWriteFile(filepath.Join(dir, srsExcludeMapFile), []byte(renderSRSExclude(string(senders))), 0644); err != nil {
+		return fmt.Errorf("publish SRS exclusions: %w", err)
+	}
+	return nil
+}
+
 // renderSRSExclude turns the aggregate login_senders map into a Postfix
 // regexp table that returns every sender some tenant may use unchanged.
 // The identity result ends the canonical lookup before postsrsd, so mail
