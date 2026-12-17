@@ -36,7 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MariaDB tenant logins can no longer see the statements other tenants are running.
 - PostgreSQL tenant databases now accept connections only from their own logins, not from every role on the server.
 - Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
-- Requests now wait while a crashed site application restarts, and recovery is reported only once it answers.
+- Requests can wait while a crashed site application restarts, and the agent reports recovery only after a complete, valid reply.
 - Node.js applications now start with the built-in runtime definition instead of failing at launch.
 
 ## [1.5.0] - 2026-12-09

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"regexp"
 	"time"
 )
@@ -42,8 +43,8 @@ func fastCGIProbe(conn net.Conn) error {
 		return fmt.Errorf("send FastCGI probe: %w", err)
 	}
 	header := make([]byte, fcgiHeaderLen)
-	if _, err := io.ReadFull(conn, header); err != nil {
-		return fmt.Errorf("read FastCGI probe reply: %w", err)
+	if n, err := io.ReadFull(conn, header); err != nil {
+		return fmt.Errorf("read FastCGI probe reply: %w", replyReadError(n, err))
 	}
 	if header[0] != fcgiVersion1 || header[1] != fcgiGetValuesResult || binary.BigEndian.Uint16(header[2:4]) != 0 {
 		return fmt.Errorf("unexpected FastCGI reply: %w", errUnexpectedReply)
@@ -52,7 +53,7 @@ func fastCGIProbe(conn net.Conn) error {
 	// and padding before accepting it, bounded by the wire length fields.
 	size := int64(binary.BigEndian.Uint16(header[4:6])) + int64(header[6])
 	if _, err := io.CopyN(io.Discard, conn, size); err != nil {
-		return fmt.Errorf("read FastCGI probe body: %w", err)
+		return fmt.Errorf("read FastCGI probe body: %w", replyReadError(len(header), err))
 	}
 	return nil
 }
@@ -70,12 +71,22 @@ func httpProbe(conn net.Conn) error {
 	// include application-controlled response bytes in an error.
 	line, err := bufio.NewReader(conn).ReadSlice('\n')
 	if err != nil {
-		return fmt.Errorf("read HTTP probe reply: %w", err)
+		return fmt.Errorf("read HTTP probe reply: %w", replyReadError(len(line), err))
 	}
 	if !httpStatusLine.Match(line) {
 		return fmt.Errorf("unexpected HTTP probe reply: %w", errUnexpectedReply)
 	}
 	return nil
+}
+
+// A peer that closes mid-reply or exceeds the line limit sent a malformed
+// answer. An empty close is retryable, and our own deadline can interrupt
+// an otherwise valid reply.
+func replyReadError(received int, err error) error {
+	if received == 0 || errors.Is(err, os.ErrDeadlineExceeded) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", errUnexpectedReply, err)
 }
 
 // probeFor picks the readiness probe for a pool: FastCGI for php-fpm pools,
@@ -102,9 +113,11 @@ var errPoolNoAnswer = errors.New("no answer")
 func waitForPool(ctx context.Context, socketPath string, timeout time.Duration, probe readinessProbe, listener *poolListener) error {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var lastErr error
 	for {
-		lastErr = probeOnce(waitCtx, socketPath, probe)
+		lastErr := probeOnce(waitCtx, socketPath, probe)
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("wait for socket %s: %w", socketPath, err)
+		}
 		if lastErr == nil {
 			return listener.verify(socketPath)
 		}
@@ -119,6 +132,13 @@ func waitForPool(ctx context.Context, socketPath string, timeout time.Duration, 
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return fmt.Errorf("wait for socket %s: %w", socketPath, ctxErr)
 			}
+		}
+		// Silence only protects the original listener. Check again before
+		// dialing a retry or leaving the pool running after a timeout.
+		if err := listener.verify(socketPath); err != nil {
+			return err
+		}
+		if waitCtx.Err() != nil {
 			return fmt.Errorf("socket %s not ready after %s: %w", socketPath, timeout, errors.Join(errPoolNoAnswer, lastErr))
 		}
 	}

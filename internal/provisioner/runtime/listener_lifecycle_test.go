@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -29,19 +31,29 @@ func TestRecoveryRequiresCurrentChildReply(t *testing.T) {
 	_, err = p.Provision(ctx, tenant)
 	require.NoError(t, err)
 	entry := p.supervisors[tenant.ID][singlePoolKey]
-	runtimeServing(t, entry.listener, httpBadRequest)
+	first, err := net.FileListener(entry.listener.file)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = first.Close() })
+	serveReplies(t, first, httpBadRequest)
 	p.defs["node"].Versions[0].HealthCheck = HealthCheckDef{Type: "socket_connect", Timeout: "1s"}
 	_, err = p.Provision(ctx, tenant)
 	require.NoError(t, err)
 
 	p.markDegraded(tenant.ID, tenant.Username, "node", "22")
 	launcher := p.launcher.(*FakeLauncher)
+	require.NoError(t, first.Close())
 	launcher.LastProcess().SimulateExit(errors.New("crash"))
 	require.Eventually(t, func() bool {
 		return launcher.Launches() == 2 && entry.sv.IsRunning()
 	}, 5*time.Second, 10*time.Millisecond)
 	require.NoError(t, p.clearDegraded(tenant, true, "recovered"))
 	assert.Equal(t, []string{EventRuntimeDegraded}, events.types())
+	_, err = p.Provision(ctx, tenant)
+	require.ErrorIs(t, err, errPoolNoAnswer)
+	assert.Equal(t, []string{EventRuntimeDegraded}, events.types())
+	require.True(t, entry.sv.IsRunning())
+
+	runtimeServing(t, entry.listener, httpBadRequest)
 	_, err = p.Provision(ctx, tenant)
 	require.NoError(t, err)
 	assert.Equal(t, []string{EventRuntimeDegraded, EventRuntimeRecovered}, events.types())
@@ -105,9 +117,11 @@ func TestProbeRejectsIncompleteResponses(t *testing.T) {
 		reply []byte
 	}{
 		{"HTTP prefix", httpProbe, []byte("HTTP/")},
+		{"oversized status line", httpProbe, make([]byte, 8192)},
 		{"bad status", httpProbe, []byte("HTTP/1.1 xyz Bad Request\r\n")},
 		{"missing line ending", httpProbe, []byte("HTTP/1.1 400 Bad Request")},
 		{"wrong request id", fastCGIProbe, []byte{1, 10, 0, 1, 0, 0, 0, 0}},
+		{"short header", fastCGIProbe, []byte{1, 10, 0}},
 		{"missing values", fastCGIProbe, []byte{1, 10, 0, 0, 0, 18, 0, 0}},
 		{"missing padding", fastCGIProbe, []byte{1, 10, 0, 0, 0, 0, 6, 0}},
 	} {
@@ -116,9 +130,49 @@ func TestProbeRejectsIncompleteResponses(t *testing.T) {
 			serveReplies(t, listenUnix(t, path), tc.reply)
 			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 			defer cancel()
-			require.Error(t, probeOnce(ctx, path, tc.probe))
+			require.ErrorIs(t, probeOnce(ctx, path, tc.probe), errUnexpectedReply)
 		})
 	}
+}
+
+func TestUnansweredProbeRequiresOriginalListener(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+	}{
+		{"before retry", time.Second},
+		{"at timeout", 100 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, path := testPoolListener(t)
+			attempts := 0
+			probe := func(net.Conn) error {
+				attempts++
+				if attempts == 1 {
+					require.NoError(t, os.Remove(path))
+					listenUnix(t, path)
+				}
+				return io.EOF
+			}
+			err := waitForPool(t.Context(), path, tc.timeout, probe, l)
+			require.ErrorContains(t, err, "not the pool's listener")
+			assert.NotErrorIs(t, err, errPoolNoAnswer)
+			assert.Equal(t, 1, attempts, "do not probe the replacement")
+		})
+	}
+}
+
+func TestCanceledProbeDoesNotBlameRuntime(t *testing.T) {
+	l, path := testPoolListener(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	probe := func(net.Conn) error {
+		cancel()
+		return errUnexpectedReply
+	}
+	err := waitForPool(ctx, path, time.Second, probe, l)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.NotErrorIs(t, err, errUnexpectedReply)
 }
 
 func TestListenerVerifiesSocketAccess(t *testing.T) {

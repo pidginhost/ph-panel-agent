@@ -237,14 +237,17 @@ request line with an HTTP status line. Accepting a connection alone does not
 count.
 
 The agent verifies socket identity, owner, group and permissions on every
-reconciliation, before probing and again after a reply. Setting `type: none`
-skips the protocol probe. The socket must still belong to the pool.
+reconciliation. It repeats these checks before each retry, after a reply and
+at timeout. Setting `type: none` skips the protocol probe. The socket must
+still belong to the pool.
 
 Once a process has answered, the agent skips further probes while that process
 keeps running so busy workers can finish their requests. A restarted process
-that does not answer in time is reported as not ready but keeps running: it
-may be busy with the requests queued while it was down. A wrong answer or a
-replaced socket stops the pool, removes its socket and returns an error.
+that does not answer in time is reported as not ready but keeps running.
+It may be busy with requests queued while it was down. The agent checks again
+on the next reconciliation. A wrong answer or a replaced socket stops the
+pool, removes its socket and returns an error. Closing the connection partway
+through a reply counts as a wrong answer.
 Canceling a recheck leaves the pool running. A process that restarts during a
 check must pass its own check before the agent reports recovery.
 
