@@ -556,6 +556,7 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 			CPUPeriodUS:         t.Limits.CpuPeriodUs,
 			MemoryMaxBytes:      t.Limits.MemoryMaxBytes,
 			RedisMaxMemoryBytes: t.Limits.RedisMaxMemoryBytes,
+			PageCacheMaxBytes:   t.Limits.PageCacheMaxBytes,
 			IOReadBPS:           t.Limits.IoReadBps,
 			IOWriteBPS:          t.Limits.IoWriteBps,
 			PidsMax:             t.Limits.PidsMax,
@@ -653,6 +654,7 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 		di.DirectoryIndexMode = d.GetDirectoryIndexMode()
 		di.PHPVersion = d.GetPhpVersion()
 		di.WAFMode = d.GetWafMode()
+		di.PageCache = d.GetPageCache()
 		di.SOAMName = d.GetSoaMname()
 		if site := d.GetStaticSite(); site != nil {
 			di.StaticSite = &provisioner.StaticSiteInfo{

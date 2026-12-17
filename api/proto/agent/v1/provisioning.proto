@@ -307,6 +307,12 @@ message ResourceLimits {
   // Per-tenant php-fpm pm.max_children ceiling. Zero keeps the
   // built-in default (10). Sourced from plan.max_entry_procs.
   uint32 max_entry_procs = 15;
+
+  // Per-tenant page cache ceiling in bytes (nginx max_size). The cache
+  // lives outside the tenant home and is not charged to disk_quota_bytes.
+  // Zero turns the page cache off for every domain. Sourced from
+  // plan.page_cache_mb.
+  uint64 page_cache_max_bytes = 16;
 }
 
 enum MailSpamFilterMode {
@@ -383,6 +389,13 @@ message Domain {
   // SiteService deploys whatever the account's runtime. document_root must
   // then be sites/<site>/current.
   StaticSite static_site = 19;
+  // Field 20 is reserved for domain verification.
+  // Per-domain page cache: nginx caches anonymous GET and HEAD responses
+  // of the PHP runtime in a per-tenant zone sized by
+  // ResourceLimits.page_cache_max_bytes. Ignored when that is zero, for
+  // static sites and for non-PHP runtimes. Subdomains follow their parent
+  // domain (longest suffix match on the FQDN).
+  bool page_cache = 21;
 }
 
 message HotlinkProtection {

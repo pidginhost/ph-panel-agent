@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Each GitHub release now includes its release notes, packages, binaries and signed checksums, and release candidates are marked as prereleases.
 - A domain can be served as a static site: archives are published as versions, with an optional `pidgin.toml` for redirects, headers and client-side routing, and an earlier version can be made live again.
 - Every PHP version now has the imagick, redis, igbinary, soap, gmp and sqlite3 extensions, and each node reports which ones load.
+- PHP domains can turn on a page cache that serves anonymous visitors without running PHP, and its pages can be purged per domain or address.
 
 ### Changed
 

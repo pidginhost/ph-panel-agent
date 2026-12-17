@@ -1,0 +1,28 @@
+syntax = "proto3";
+
+package agent.v1;
+
+option go_package = "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1";
+
+// CacheService empties a tenant's nginx page cache. Entries are only
+// deleted; nginx fetches a fresh copy from PHP on the next request.
+service CacheService {
+  // PurgePageCache deletes cached pages. With no domains and no urls it
+  // empties the tenant's whole cache.
+  rpc PurgePageCache(PurgePageCacheRequest) returns (PurgePageCacheResponse);
+}
+
+message PurgePageCacheRequest {
+  string tenant_id = 1;
+  // Hostnames whose pages are deleted, each with every name below it
+  // (example.com also purges www.example.com).
+  repeated string domains = 2;
+  // Absolute http or https URLs deleted one by one, for both schemes and
+  // for GET and HEAD.
+  repeated string urls = 3;
+}
+
+message PurgePageCacheResponse {
+  // Cache entries deleted.
+  uint32 removed = 1;
+}

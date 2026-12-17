@@ -1005,6 +1005,7 @@ func run(configPath string) (err error) {
 	svc := &server.Services{File: fileSvc, Log: logSvc, Update: updateSvc, DNS: dnsSvc, Database: dbSvc, Mail: mailSvc, DAV: davSvc, WebmailImport: importSvc, ClusterBootstrap: clusterBootstrapSvc, Migration: migrationSvc, CSM: csmSvc}
 	if nginxProv != nil {
 		svc.Site = startStaticSites(workers, cfg, store, nginxProv, fileWorker, issueQueue, quotaBackend.DiskLimitMB)
+		svc.Cache = server.NewCacheService(store, nginxProv)
 	}
 
 	// App store and engine — wired into both ProvisioningService (SetApps) and

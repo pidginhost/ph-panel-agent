@@ -48,15 +48,22 @@ type appInstallerService struct {
 	appEngine *apps.Engine
 	sharedDB  sharedDBEnsurer
 	jobs      *installJobs
+	// wpUpdate runs the WordPress update; tests replace it.
+	wpUpdate func(context.Context, apps.UpdateRequest) (*apps.UpdateResult, error)
+	// pageCache, when set, is emptied after a WordPress update so visitors
+	// do not get pages rendered by the old code.
+	pageCache PageCachePurger
 }
 
 func newAppInstallerService(store *state.Store, plat platform.Platform, homeBase string) *appInstallerService {
+	wp := apps.NewWordPressInstaller()
 	return &appInstallerService{
 		store:    store,
 		tenants:  tenantcmd.Resolver{Lookup: plat},
 		homeBase: homeBase,
-		wp:       apps.NewWordPressInstaller(),
+		wp:       wp,
 		jobs:     newInstallJobs(store),
+		wpUpdate: wp.Update,
 	}
 }
 
@@ -191,7 +198,7 @@ func (s *appInstallerService) UpdateWordPress(ctx context.Context, req *agentv1.
 		return nil, status.Errorf(codes.FailedPrecondition, "tenant %s: %v", req.TenantId, err)
 	}
 
-	result, err := s.wp.Update(ctx, apps.UpdateRequest{
+	result, err := s.wpUpdate(ctx, apps.UpdateRequest{
 		Tenant:       tenant,
 		DocumentRoot: cleaned,
 	})
@@ -200,6 +207,13 @@ func (s *appInstallerService) UpdateWordPress(ctx context.Context, req *agentv1.
 			Success: false,
 			Message: fmt.Sprintf("update failed: %v", err),
 		}, nil
+	}
+	// The whole account: the request names a directory, not the hosts
+	// serving it. Pages expire on their own if the purge fails.
+	if s.pageCache != nil {
+		if _, err := s.pageCache.PurgePageCache(username, nil, nil); err != nil {
+			slog.Warn("page cache purge after WordPress update failed", "tenant", username, "error", err)
+		}
 	}
 	return &agentv1.UpdateWordPressResponse{
 		Success: true,

@@ -32,6 +32,7 @@ type Provisioner struct {
 	logrotateDir string
 	modsecDir    string
 	domlogsDir   string
+	pageCacheDir string
 	// staticDir holds the rules file of each static site; staticACMEBase
 	// the challenge directory of each static domain (see solver).
 	sharedRequestZone bool
@@ -65,7 +66,8 @@ func NewProvisioner(configDir, socketDir, certDir string, plat platform.Platform
 		configDir: configDir, socketDir: socketDir, certDir: certDir,
 		suspendedDir: defaultSuspendedDir, logrotateDir: defaultLogrotateDir,
 		modsecDir: DefaultModsecDir, domlogsDir: domlogs.DefaultBaseDir,
-		staticDir: DefaultStaticDir, staticACMEBase: solver.StaticWebrootBase,
+		pageCacheDir: DefaultPageCacheDir,
+		staticDir:    DefaultStaticDir, staticACMEBase: solver.StaticWebrootBase,
 		static:   newStaticState(),
 		platform: plat,
 		checkIDs: platform.CheckTenantIDs,
@@ -185,6 +187,13 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	p.staticRulesAccepted(tenant.Username, pass.current)
 	result := pass.result
 
+	// nginx no longer loads a zone for a cache that was turned off.
+	if !provisioner.TenantPageCache(tenant) {
+		if err := p.removeTenantPageCache(tenant.Username); err != nil {
+			return result, err
+		}
+	}
+
 	// Remove stale htpasswd and error page files only once nginx validated
 	// the vhosts that stopped naming them: a reverted vhost still does.
 	// Challenge directories follow the same rule.
@@ -252,7 +261,12 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 		return nil, fmt.Errorf("write tenant zone config: %w", err)
 	}
 	p.markReloadPending(tenantZoneChanged)
-	supportingConfigChanged := sharedConfigChanged || tenantZoneChanged
+	pageCacheChanged, err := p.writeTenantPageCacheConfig(change, tenant)
+	if err != nil {
+		return nil, err
+	}
+	p.markReloadPending(pageCacheChanged)
+	supportingConfigChanged := sharedConfigChanged || tenantZoneChanged || pageCacheChanged
 
 	formerSites, err := p.removeDroppedVHosts(change, tenant, result)
 	if err != nil {
@@ -744,7 +758,11 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 	if err != nil {
 		return nil, err
 	}
-	if tenantZoneRemoved {
+	pageCacheRemoved, err := change.Remove(pageCacheConfigPath(p.configDir, tenant.Username))
+	if err != nil {
+		return nil, fmt.Errorf("remove page cache config: %w", err)
+	}
+	if tenantZoneRemoved || pageCacheRemoved {
 		p.markReloadPending(true)
 		if result.Changed == 0 {
 			result.Changed++
@@ -770,6 +788,10 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 		return result, err
 	}
 	if err := p.cleanupErrorPageFiles(tenant, nil); err != nil {
+		return result, err
+	}
+
+	if err := p.removeTenantPageCache(tenant.Username); err != nil {
 		return result, err
 	}
 

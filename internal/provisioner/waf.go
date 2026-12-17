@@ -41,18 +41,7 @@ func SubdomainWAFMode(t *TenantInfo, subName string) (string, error) {
 	if t == nil {
 		return "", fmt.Errorf("resolve subdomain WAF mode: tenant is nil")
 	}
-	subNameFolded := canonicalDomainName(subName)
-	best := -1
-	bestLen := 0
-	for i := range t.Domains {
-		name := canonicalDomainName(t.Domains[i].Name)
-		if name == "" || !strings.HasSuffix(subNameFolded, "."+name) {
-			continue
-		}
-		if len(name) > bestLen {
-			best, bestLen = i, len(name)
-		}
-	}
+	best := parentDomainIndex(t, subName)
 	if best < 0 {
 		return WAFModeOff, nil
 	}

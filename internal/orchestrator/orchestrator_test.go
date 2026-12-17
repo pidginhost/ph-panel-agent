@@ -532,6 +532,33 @@ func TestOrchestratorMapsDomainWAFMode(t *testing.T) {
 	assert.Empty(t, webProv.tenants[0].Domains[2].WAFMode)
 }
 
+func TestOrchestratorMapsPageCache(t *testing.T) {
+	webProv := &recordingProvisioner{name: "web"}
+	reg := provisioner.NewRegistry()
+	reg.Register(webProv)
+	orch := orchestrator.New(reg, "/home", false, true, false)
+
+	_, err := orch.Sync(context.Background(), nil, &agentv1.DesiredState{
+		Tenants: []*agentv1.Tenant{{
+			Id:       "t1",
+			Username: "alice",
+			Status:   "active",
+			Limits:   &agentv1.ResourceLimits{PageCacheMaxBytes: 64 << 20},
+			Domains: []*agentv1.Domain{
+				{Name: "cached.com", PageCache: true},
+				{Name: "open.com"},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, webProv.tenants, 1)
+	got := webProv.tenants[0]
+	assert.Equal(t, uint64(64<<20), got.Limits.PageCacheMaxBytes)
+	require.Len(t, got.Domains, 2)
+	assert.True(t, got.Domains[0].PageCache)
+	assert.False(t, got.Domains[1].PageCache)
+}
+
 func TestOrchestratorMapsStaticSite(t *testing.T) {
 	webProv := &recordingProvisioner{name: "web"}
 	reg := provisioner.NewRegistry()

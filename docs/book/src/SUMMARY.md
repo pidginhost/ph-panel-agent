@@ -8,6 +8,7 @@
 - [Configuration](configuration.md)
 - [Runtime Templates](runtimes.md)
 - [Web Application Firewall](waf.md)
+- [Page Cache](page-cache.md)
 - [Deployment](deployment.md)
 - [Bootstrap](bootstrap.md)
 - [DNS Clustering](dns-clustering.md)
