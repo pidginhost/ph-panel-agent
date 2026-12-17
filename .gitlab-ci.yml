@@ -92,7 +92,7 @@ workflow:
 # hook test replaces a running binary, which only Linux refuses.
 scripts:
   stage: check
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   interruptible: true
   tags:
     - kubernetes
@@ -114,7 +114,7 @@ lint:
   stage: check
   # Pinned to match Makefile GOLANGCI_LINT_VERSION; :latest drifts the
   # lint gate under us on every upstream release.
-  image: golangci/golangci-lint:v2.15.0@sha256:fbfcfd12a6f8d7f1b97b3362ca80fc2a244d46863148c73cb88e7793af96c481
+  image: golangci/golangci-lint:v2.16.0@sha256:8e228091f8898f4c47250baee41ec2a45efe3a4e8d34872a3d041b05ce86ff93
   interruptible: true
   tags:
     - kubernetes
@@ -258,7 +258,7 @@ test:pg:
 
 release:notes:
   stage: check
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   interruptible: true
   tags:
     - kubernetes
@@ -277,7 +277,7 @@ release:notes:
 # Checks what the GitHub mirror would publish from a throwaway repository.
 mirror:test:
   stage: check
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   interruptible: true
   tags:
     - kubernetes
@@ -366,7 +366,7 @@ build:
 
 package:deb:
   stage: package
-  image: ubuntu:26.04@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+  image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
   tags:
     - kubernetes
   needs:
@@ -387,6 +387,7 @@ package:deb:
         mkdir -p "${PKGDIR}/DEBIAN"
         mkdir -p "${PKGDIR}/usr/share/phpanel-agent"
         mkdir -p "${PKGDIR}/usr/lib/systemd/system"
+        mkdir -p "${PKGDIR}/usr/lib/phpanel"
 
         sed -e "s/^Version:.*/Version: ${DEB_VERSION}/" \
             -e "s/^Architecture:.*/Architecture: ${arch}/" \
@@ -405,6 +406,7 @@ package:deb:
         cp deployments/packaging/install-agent-runtime.sh "${PKGDIR}/usr/share/phpanel-agent/install-agent-runtime.sh"
         chmod 755 "${PKGDIR}/usr/share/phpanel-agent/install-agent-runtime.sh"
         cp deployments/systemd/*.service "${PKGDIR}/usr/lib/systemd/system/"
+        install -m 0644 deployments/packaging/node-socket-wrapper.js "${PKGDIR}/usr/lib/phpanel/node-socket-wrapper.js"
 
         DEB_FILE="${BINARY_NAME}_${DEB_VERSION}_${arch}.deb"
         dpkg-deb --build "${PKGDIR}" "dist/${DEB_FILE}"
@@ -457,6 +459,7 @@ package:rpm:
         cp deployments/packaging/install-agent-runtime.sh "$TOP/SOURCES/"
         cp deployments/systemd/phpanel-agent.service "$TOP/SOURCES/"
         cp deployments/systemd/phpanel-agent-rollback.service "$TOP/SOURCES/"
+        cp deployments/packaging/node-socket-wrapper.js "$TOP/SOURCES/"
         sed "s/^Version:.*/Version:        ${RPM_VERSION}/" \
           deployments/packaging/rpm/phpanel-agent.spec > "$TOP/SPECS/phpanel-agent.spec"
         rpmbuild -bb --define "_topdir $TOP" --target "$rpmarch" "$TOP/SPECS/phpanel-agent.spec"
@@ -480,7 +483,7 @@ package:rpm:
 publish:
   stage: publish
   resource_group: agent-package-registry
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   needs:
@@ -564,7 +567,7 @@ publish:
 cleanup:packages:
   stage: cleanup
   resource_group: agent-package-registry
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   needs:
@@ -662,7 +665,7 @@ release:
 
 pages:
   stage: deploy
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   script:
@@ -688,7 +691,7 @@ pages:
 
 deploy:github:
   stage: github
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   resource_group: github-mirror
@@ -710,7 +713,7 @@ deploy:github:
 # release.sh refuses to publish anything that matches the mirror denylist.
 release:github:
   stage: github
-  image: alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
   tags:
     - kubernetes
   resource_group: github-mirror

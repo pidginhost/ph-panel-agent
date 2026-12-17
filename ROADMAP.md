@@ -75,11 +75,6 @@ the shared Postgres pool/proxy layer in front of the shipped Patroni HA.
 Left open once the 2026-10-06 audit fixes land. Named here rather than
 half-built:
 
-- Runtime socket redirect: a tenant can point its vhost backend at another
-  tenant's pool socket. The real fix opens each listening socket in a
-  root-owned directory and passes it to the runtime as a file descriptor
-  (php-fpm `FPM_SOCKETS`, nsjail descriptor passing, gunicorn and node
-  equivalents). Pinned by `TestKnownGapTenantCanRedirectItsBackendSocket`.
 - DNS clustering: the agent applies cluster snapshots, but the panel does
   not send them yet (phase 2B). Account moves between nodes, TSIG key and
   address rotation, and publisher retirement (phases 2C and 2D) are still

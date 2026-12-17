@@ -123,14 +123,15 @@ by the kernel.
 ### Runtime sockets
 
 nginx reaches each tenant runtime through a Unix socket in
-`<socket_dir>/<username>/`, a tenant-owned `0750` directory that only that
-tenant can create entries in and that the web server traverses through the
-tenant group. The shared `<socket_dir>` is root-owned `0755` and is not mounted
-into any jail; only the tenant's own directory is. A tenant therefore cannot
-bind another tenant's socket name to receive that tenant's requests, and the
-launch health check rejects a socket that is a symlink or is not owned by the
-tenant. Reconciliation checks the socket identity again even when the supervisor
-is unchanged. Socket cleanup validates the shared directory and uses directory
+`<socket_dir>/<username>/`, an agent-owned `0710` directory in the tenant's
+group that the web server traverses through that group. The agent binds every
+socket there and passes the listening descriptor to the runtime; no socket
+directory is mounted into any jail. A tenant can neither bind another tenant's
+socket name to receive its requests nor replace its own backend name with a
+link to another tenant's pool, so it cannot run its scripts under another
+pool's uid. The launch health check requires the runtime to answer a protocol
+probe and the name to still hold the agent's own socket. Reconciliation checks
+the socket identity again even when the supervisor is unchanged. Socket cleanup validates the shared directory and uses directory
 descriptors without following symlinks, including during suspend and deletion.
 See [Socket isolation](runtimes.md#socket-isolation) for the layout and the
 migration from the earlier shared directory. Bootstrap validates both
@@ -180,8 +181,9 @@ Run it on distro validation hosts with nsjail on `PATH`, cgroup v2
 mounted at `/sys/fs/cgroup`, and writable `/home` and `/run`. The test
 creates temporary numeric tenant homes, launches a copied helper through
 `NsjailLauncher`, and fails if that helper can read another tenant home,
-open a raw socket, call `ptrace`, mount a filesystem, `chroot`, or bind a
-socket anywhere but its own tenant socket directory.
+open a raw socket, call `ptrace`, mount a filesystem, `chroot`, or bind any
+socket name in the socket directory, and that it receives the pool's listener
+as descriptor 3.
 
 ### cgroups v2
 
@@ -232,6 +234,10 @@ File operations run in a separate subprocess (the `--file-op` worker) that:
    serves is cancelled, so aborted transfers cannot pile up processes or
    descriptors in the root agent. Its stderr is drained while it runs and
    kept only up to a fixed size.
+5. Starts with a fixed environment: a fixed `PATH`, the locale and time zone,
+   and the Go runtime settings. Other agent variables, such as configuration
+   given through the environment, never reach it, because the tenant's own
+   processes can read the environment of a process running as the tenant.
 
 This defense-in-depth approach means that even if a vulnerability is found in file handling code, the attacker is confined to the tenant's home directory with the tenant's permissions.
 
@@ -612,6 +618,20 @@ tenant identity into root. Extraction uses `os.Root` to confine paths to the
 tenant home, validates the gzip trailer before success, and replaces files by
 rename so retries can overwrite read-only files without following existing
 file symlinks or modifying hard-link targets.
+
+### Backups
+
+`restic backup` runs as root and reads the tenant home by path. A tenant
+process could swap a directory for a symlink between restic listing it and
+opening a file in it, and so copy `/etc/shadow` or another tenant's files into
+its own snapshot, then download it. The agent therefore starts restic through
+itself (`--backup-source-view`): in a private mount namespace it binds the home
+onto itself recursively, sets it read-only and `nosymfollow`, checks both flags
+with `statfs` and fails closed, then executes restic. The kernel then refuses
+every symlink below the home as a path component, so a swapped entry fails
+with `ELOOP` and the backup fails. The bind never reaches the host's mount
+table. Only `restic backup` reads tenant paths; restore, browse, size checks
+and downloads read the repository. A root agent off Linux refuses home backups.
 
 ### Backup restores
 

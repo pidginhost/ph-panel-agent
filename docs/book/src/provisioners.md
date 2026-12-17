@@ -77,8 +77,8 @@ Manages application sandboxes and process supervision:
 - **Direct launcher** (macOS, or Linux without nsjail): no jail; a root agent runs the runtime as the tenant's uid and gid or refuses the launch.
 - **Process supervision** — starts, monitors, and restarts runtime processes with exponential backoff from 1 to 60 seconds. After five failures in a row the supervisor reports the runtime degraded and stops restarting it until the next reconcile pass. A run that stays up for 60 seconds or more starts a new count.
 - **Config rendering** — generates runtime-specific configs (PHP-FPM pool, gunicorn, node) from templates.
-- **Health checks**: per-runtime health verification (socket connect, HTTP probe). A socket check also requires the socket to be owned by the tenant.
-- **Socket isolation**: each tenant's sockets live in its own `<socket_dir>/<username>/` directory (tenant-owned `0750`), the only socket location bound into its jail. See [Socket isolation](runtimes.md#socket-isolation).
+- **Health checks**: the runtime must answer a protocol probe on its socket (FastCGI for php-fpm, HTTP otherwise), and the socket must still be the one the agent bound.
+- **Socket isolation**: the agent binds each pool's socket in `<socket_dir>/<username>/` (agent-owned `0710`, tenant group) and passes the listener to the runtime; no socket directory is mounted into a jail. See [Socket isolation](runtimes.md#socket-isolation).
 
 **Supported runtimes:**
 
@@ -395,6 +395,18 @@ Manages Knot DNS zones and records via the `knotc` command-line tool:
   does not rewrite the zone on every sync. A zone's CAA records now take part
   in the sync, so CAA records added outside the panel are removed like any
   other unmanaged record.
+- **TXT records** use zone file syntax when the first character after any
+  spaces or tabs is `"`. Separate quoted strings or bare words with blanks.
+  The agent accepts `\"`, `\\` and `\DDD` escapes. It rejects unquoted comments
+  and parentheses, missing closing quotes and line breaks in zone file text.
+  Otherwise the input is plain text. Leading and trailing blanks are part
+  of the value. Quotes, backslashes and bytes outside printable ASCII are
+  escaped for Knot.
+  In both forms, the agent splits each string into chunks of at most 255
+  bytes (RFC 1035 section 3.3.14). If the result exceeds 65535 bytes including
+  quotes, escapes and separators, the sync fails before the record transaction
+  starts. The agent compares records in the form `knotc zone-read` prints.
+  A record previously split into words is replaced on the next sync.
 - **Protected records** — SOA, apex NS, and `_acme-challenge` TXT records are excluded from sync (managed by the system / ACME provisioner respectively).
 - **Trailing dots** — Knot uses FQDN with trailing dots; the provisioner handles normalization.
 - **Zone health** — exposes Knot zone role, serial, next-event, expiry

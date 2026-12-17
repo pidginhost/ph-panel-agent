@@ -831,7 +831,7 @@ func TestRuntimeLifecyclePreservesSharedStateWhenProcessStopFails(t *testing.T) 
 
 			_, err := p.Provision(context.Background(), tenant)
 			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(socketPath, []byte("live socket"), 0644))
+			require.FileExists(t, socketPath, "the agent bound the pool's listener")
 
 			err = tt.run(p, tenant)
 			require.ErrorContains(t, err, "kill denied")

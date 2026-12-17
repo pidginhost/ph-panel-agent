@@ -34,9 +34,10 @@ import (
 )
 
 // TestMain runs the file worker when the live tests start this binary as
-// one, with the arguments and the descriptor the agent gives its own.
+// one, with the arguments and the descriptor the agent gives its own. The
+// worker's environment is fixed, so the arguments mark it.
 func TestMain(m *testing.M) {
-	if os.Getenv("PHPANEL_FILE_WORKER_TEST") != "1" {
+	if len(os.Args) < 2 || os.Args[1] != "--file-op" {
 		os.Exit(m.Run())
 	}
 	flags := flag.NewFlagSet("file-worker-test", flag.ExitOnError)
@@ -157,7 +158,6 @@ func newLiveNode(t *testing.T) *liveNode {
 // a folder only root can enter.
 func liveWorker(t *testing.T) *files.WorkerClient {
 	t.Helper()
-	t.Setenv("PHPANEL_FILE_WORKER_TEST", "1")
 	// A binary built with -race sleeps for a second before it exits, and the
 	// switches of a group run one after the other.
 	t.Setenv("GORACE", strings.TrimSpace(os.Getenv("GORACE")+" atexit_sleep_ms=0"))

@@ -460,10 +460,35 @@ func (w *WorkerClient) command(ctx context.Context, tenant *TenantInfo, op strin
 	cmdArgs := []string{"--file-op", op, "--file-base-dir", tenant.HomeDir}
 	cmdArgs = append(cmdArgs, args...)
 	cmd := exec.CommandContext(ctx, w.executable, cmdArgs...) // #nosec G204 -- executable is the agent's own binary, cmdArgs is agent-assembled
+	cmd.Env = workerEnv()
 	if cred != nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: cred}
 	}
 	return cmd, nil
+}
+
+// workerPath is the worker's PATH. The worker runs no programs; this only
+// keeps its environment well formed.
+const workerPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+// workerEnvKeys are the agent variables a worker keeps: locale, time zone
+// and, as the worker is the agent binary, the Go runtime's own settings. The
+// worker runs as the tenant, whose processes can read its environment, so
+// nothing else of the agent's, where a configuration overlay may hold
+// secrets, reaches it.
+var workerEnvKeys = []string{
+	"LANG", "LC_ALL", "TZ",
+	"GODEBUG", "GOGC", "GOMEMLIMIT", "GOMAXPROCS", "GOTRACEBACK", "GORACE", "GOCOVERDIR",
+}
+
+func workerEnv() []string {
+	env := []string{"PATH=" + workerPath}
+	for _, key := range workerEnvKeys {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
 }
 
 // workerCredential decides what the worker subprocess runs as. It is written

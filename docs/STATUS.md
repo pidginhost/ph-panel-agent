@@ -29,6 +29,9 @@ per tenant at provision time) or the tenant is not launched. A runtime that
 declares no profile has no seccomp policy by design. The direct launcher
 fallback remains for macOS/development or explicitly accepted Linux risk; a
 root agent runs the runtime there as the tenant's uid and gid or refuses it.
+The agent binds every runtime socket in a tenant directory the tenant cannot
+write and passes the listener to the runtime, so a tenant cannot point its
+vhost backend at another socket (`TestTenantCannotRedirectItsBackendSocket`).
 
 With system provisioning enabled, startup requires verified tenant listener
 protection. Missing nftables support or an ineffective input chain stops
@@ -49,6 +52,13 @@ CREATE and UPDATE preserve an existing tenant's status when the status is empty.
 Removals run for suspended tenants and status flips. Rejected web removals
 keep certificates, and failed database drops keep existing admissions.
 Invalid certificate removal names leave files and issuance retry state unchanged.
+
+`restic backup` reads each tenant home through a read-only, `nosymfollow`
+bind in a private mount namespace, so a tenant cannot swap a directory for a
+symlink and pull root-only or other tenants' files into its snapshot. The
+2026-12-16 audit item about restores writing into the home as root was
+already closed: every restore writes the home through the tenant file worker
+since 2026-09-24. Live test: `PHPANEL_BACKUP_VIEW_E2E`.
 
 Backup results return full IDs accepted by whole-tenant restore and forget.
 Legacy short backup IDs are resolved within the tenant's
@@ -173,27 +183,6 @@ patroni, haproxy, keepalived), usage reporters (`internal/usage`), DAV storage
 
 Outstanding items are shared with the panel, deprioritized, or open gaps
 pinned by a test:
-
-- **Open gap: runtime socket names.** nginx reaches each tenant runtime
-  through `<socket_dir>/<username>/<pool>.sock`, a name inside the
-  tenant-owned socket directory, and a unix connect follows a symlink at that
-  name. A tenant can point its own vhost's backend at any socket the web
-  server's groups can open, another tenant's php-fpm pool included, which
-  would run the tenant's scripts under that pool's uid wherever that uid can
-  read them. The runtime health check refuses a swapped socket only at
-  provision and reconcile time. The worst target, a distro php-fpm pool
-  running as the web server user (in every tenant group), is closed: host
-  bootstrap and every reconcile pass stop, disable and mask every distro
-  php-fpm unit, the platform masks a php-fpm package's unit before installing it, and
-  `--validate-bootstrap` fails while one is active or transitioning. Failed
-  isolation blocks startup or tenant changes in that reconcile pass. A redirect to another
-  tenant's pool, or to any other socket the web server's groups can open,
-  remains. Closing it means the agent opens each listening socket in a
-  root-owned directory and hands it to the runtime (php-fpm `FPM_SOCKETS`,
-  nsjail descriptor passing, and the gunicorn and node equivalents), which is
-  more than a small fix. Pinned by
-  `TestKnownGapTenantCanRedirectItsBackendSocket`
-  (`internal/provisioner/web/nginx`).
 
 - **Dedicated addresses: remaining gaps.** Outbound connections of tenant
   scripts other than mail (PHP `curl`, git) still leave from the node's

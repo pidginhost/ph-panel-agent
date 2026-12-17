@@ -45,16 +45,16 @@ type Supervisor struct {
 	req         LaunchRequest
 	maxFailures int
 
-	mu       sync.Mutex
-	proc     Process
-	running  bool
-	failures int
-	stopCh   chan struct{}
-	stopped  bool
-	backoff  *backoff
-	stopOnce sync.Once
-	stopMu   sync.Mutex
-	killed   bool
+	mu         sync.Mutex
+	proc       Process
+	generation uint64 // successful launches, including crash restarts
+	failures   int
+	stopCh     chan struct{}
+	stopped    bool
+	backoff    *backoff
+	stopOnce   sync.Once
+	stopMu     sync.Mutex
+	killed     bool
 	// shutdownErr records cleanup failure for a process returned after Stop
 	// had already observed no current process. Stop itself cannot report that
 	// asynchronous error, so lifecycle callers retrieve it through WaitStopped.
@@ -169,7 +169,7 @@ func (s *Supervisor) Start(ctx context.Context) error {
 			return err
 		}
 		s.proc = proc
-		s.running = true
+		s.generation++
 		s.mu.Unlock()
 
 		// A process is up; release any Started() waiter so the caller's
@@ -183,7 +183,6 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		waitErr := proc.Wait()
 
 		s.mu.Lock()
-		s.running = false
 		s.proc = nil
 
 		if s.stopped {
@@ -363,9 +362,18 @@ func (s *Supervisor) Request() LaunchRequest { return s.req }
 
 // IsRunning returns whether a child process is currently alive.
 func (s *Supervisor) IsRunning() bool {
+	return s.runningGeneration() != 0
+}
+
+// runningGeneration identifies the current child, or zero during backoff
+// and after exit. PIDs can be reused and the failure count can reset.
+func (s *Supervisor) runningGeneration() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.running
+	if s.proc == nil {
+		return 0
+	}
+	return s.generation
 }
 
 // IsStopped reports whether Stop has disabled the supervision loop. A

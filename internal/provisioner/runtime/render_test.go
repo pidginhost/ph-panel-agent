@@ -178,7 +178,11 @@ func TestRenderLaunchSpecDeterministicallyOverridesDefinitionEnv(t *testing.T) {
 
 	spec, err := runtime.RenderLaunchSpec(tenant, def, version, "/run/phpanel", "/etc/phpanel/runtime")
 	require.NoError(t, err)
-	assert.Equal(t, []string{"APP_ENV=tenant", "A_VAR=first", "Z_VAR=last"}, spec.Env)
+	assert.Equal(t, []string{
+		"APP_ENV=tenant", "A_VAR=first",
+		"FPM_SOCKETS=/run/phpanel/alice/alice.sock=3", "PHPANEL_LISTEN_FD=3",
+		"Z_VAR=last",
+	}, spec.Env)
 
 	require.Len(t, spec.GeneratedFiles, 1)
 	config := string(spec.GeneratedFiles[0].Content)
@@ -193,7 +197,7 @@ func TestRenderLaunchSpecPython(t *testing.T) {
 	def := &runtime.Definition{Name: "python"}
 	version := &runtime.VersionDef{
 		Binary:     "/usr/bin/python3.12",
-		Args:       []string{"-m", "gunicorn", "--bind", "unix:{{.SocketPath}}", "--workers", "{{.Workers}}", "{{.Entrypoint}}"},
+		Args:       []string{"-m", "gunicorn", "--bind", "fd://{{.ListenFD}}", "--workers", "{{.Workers}}", "{{.Entrypoint}}"},
 		SocketType: "unix",
 		SocketPath: "/run/phpanel/{{.Username}}.sock",
 	}
@@ -207,7 +211,10 @@ func TestRenderLaunchSpecPython(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "/usr/bin/python3.12", spec.Binary)
 	assert.Contains(t, spec.Args, "app:app")
-	assert.Contains(t, spec.Args, "unix:/run/phpanel/bob/bob.sock")
+	assert.Contains(t, spec.Args, "fd://3", "gunicorn serves the inherited listener")
+	assert.Equal(t, "/run/phpanel/bob/bob.sock", spec.SocketPath)
+	assert.Contains(t, spec.Env, "PHPANEL_LISTEN_FD=3")
+	assert.NotContains(t, strings.Join(spec.Env, "\n"), "FPM_SOCKETS", "only php-fpm pools read FPM_SOCKETS")
 	assert.Contains(t, spec.Args, "2") // default workers
 }
 
@@ -240,7 +247,7 @@ func TestRenderLaunchSpecNode(t *testing.T) {
 		Args:       []string{"--require", "/usr/lib/phpanel/node-socket-wrapper.js", "{{.Entrypoint}}"},
 		SocketType: "unix",
 		SocketPath: "/run/phpanel/{{.Username}}.sock",
-		Env:        map[string]string{"PHPANEL_SOCKET": "{{.SocketPath}}", "NODE_ENV": "production"},
+		Env:        map[string]string{"NODE_ENV": "production"},
 	}
 	tenant := &provisioner.TenantInfo{
 		Username: "dave",
@@ -251,14 +258,45 @@ func TestRenderLaunchSpecNode(t *testing.T) {
 	spec, err := runtime.RenderLaunchSpec(tenant, def, version, "/run/phpanel", "/etc/phpanel/runtime")
 	require.NoError(t, err)
 	assert.Contains(t, spec.Args, "server.js")
-	// Check env has PHPANEL_SOCKET with rendered path
-	found := false
-	for _, e := range spec.Env {
-		if e == "PHPANEL_SOCKET=/run/phpanel/dave/dave.sock" {
-			found = true
+	assert.Equal(t, []string{"NODE_ENV=production", "PHPANEL_LISTEN_FD=3"}, spec.Env,
+		"the node wrapper listens on the descriptor PHPANEL_LISTEN_FD names")
+}
+
+// A definition that binds the socket path itself cannot work once the agent
+// owns the tenant socket directory, so it is refused before any pool changes.
+func TestRenderLaunchSpecRefusesDefinitionsThatBindTheSocketPath(t *testing.T) {
+	tenant := &provisioner.TenantInfo{
+		Username: "bob",
+		HomeDir:  "/home/bob",
+		Runtime:  provisioner.RuntimeInfo{Runtime: "python", Version: "3.12", Entrypoint: "app:app"},
+	}
+	for name, version := range map[string]*runtime.VersionDef{
+		"gunicorn unix bind": {Args: []string{"--bind", "unix:{{.SocketPath}}"}},
+		"socket dir arg":     {Args: []string{"--bind", "unix:{{.SocketDir}}/app.sock"}},
+		"env socket path":    {Env: map[string]string{"PHPANEL_SOCKET": "{{.SocketPath}}"}},
+		"whole context":      {Args: []string{`{{printf "%v" .}}`}},
+		"via variable":       {Args: []string{"{{$c := .}}{{$c.SocketPath}}"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			version.Binary = "/usr/bin/python3.12"
+			version.SocketType = "unix"
+			_, err := runtime.RenderLaunchSpec(tenant, &runtime.Definition{Name: "python"}, version, "/run/phpanel", "/etc/phpanel/runtime")
+			require.ErrorContains(t, err, "uses the socket path")
+			require.ErrorContains(t, runtime.CheckListenContract(version), "uses the socket path")
+		})
+	}
+}
+
+func TestCheckListenContractAcceptsTheBuiltinDefinitions(t *testing.T) {
+	defs, err := runtime.BuiltinDefinitions()
+	require.NoError(t, err)
+	for name, def := range defs {
+		for i := range def.Versions {
+			assert.NoError(t, runtime.CheckListenContract(&def.Versions[i]), "%s %s", name, def.Versions[i].ID)
 		}
 	}
-	assert.True(t, found, "should have PHPANEL_SOCKET env")
+	// A static runtime has no socket to bind.
+	assert.NoError(t, runtime.CheckListenContract(&runtime.VersionDef{SocketType: "none", Args: []string{"{{.SocketPath}}"}}))
 }
 
 func TestRenderLaunchSpecStatic(t *testing.T) {

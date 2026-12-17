@@ -9,22 +9,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Dedicated static hosting nodes can use `profile: static` to install only the services they need and refuse incompatible accounts.
-- `SiteService.GetAccountState` reports account presence, the applied disk limit, and the domains and suspension state loaded by nginx.
-- Each GitHub release now includes its release notes, packages, binaries and signed checksums, and release candidates are marked as prereleases.
-- A domain can be served as a static site: archives are published as versions, with an optional `pidgin.toml` for redirects, headers and client-side routing, and an earlier version can be made live again.
 - Accounts with a dedicated IP have their sites served on it, with the main domain answering requests for the bare address.
 - Accounts with a dedicated IP send their mail from it when the address has a reverse DNS name.
 
 ### Changed
 
+- Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.
+
+### Fixed
+
+- Agent settings given through environment variables are no longer readable by tenant processes while the agent works in tenant files.
+- Tenants can no longer copy root-only files or other tenants' files into their own backups by swapping folders for links mid-backup.
+- Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
+- Requests now wait while a crashed site application restarts, and recovery is reported only once it answers.
+- Node.js applications now start with the built-in runtime definition instead of failing at launch.
+
+## [1.6.0] - 2026-12-17
+
+Paired with PH Panel 1.6.0. Use the static profile on a new node to host multiple static sites. Existing hosting nodes keep their current profile.
+
+### Added
+
+- Dedicated static hosting nodes can use `profile: static` to install only the services they need and refuse incompatible accounts.
+- `SiteService.GetAccountState` reports account presence, the applied disk limit, and the domains and suspension state loaded by nginx.
+- Each GitHub release now includes its release notes, packages, binaries and signed checksums, and release candidates are marked as prereleases.
+- Static sites support versioned uploads and rollback. An optional `pidgin.toml` configures redirects, headers and client-side routing.
+
+### Changed
+
 - Retrying an incomplete account deletion resumes teardown. The reconciler leaves the account alone until deletion succeeds.
-- Every node with nginx reloads it once after the upgrade, also without static sites: the first time an account is applied, the agent installs a shared nginx file for static sites. Websites stay up during the reload.
+- On the first account update after the upgrade, the agent installs a shared configuration file and reloads nginx once, even on nodes without static sites. Websites stay up during the reload.
 - A failed cleanup of staged uploads is now logged as `staging sweep failed` with its directory, instead of `migration staging sweep failed`.
 - Host certificate and MTA-STS changes check the nginx config with `nginx -t` before they reload nginx.
 
 ### Fixed
 
+- Development packages now build for commits made outside UTC and sort by commit time.
+- TXT records entered without quotes, such as SPF or DMARC, are now served as typed instead of split into words or cut at a semicolon.
 - A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
 - Mail forwarding files can no longer run commands or write files, which let tenants escape their resource limits and suspension.
