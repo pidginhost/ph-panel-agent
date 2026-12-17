@@ -232,6 +232,10 @@ File operations run in a separate subprocess (the `--file-op` worker) that:
    serves is cancelled, so aborted transfers cannot pile up processes or
    descriptors in the root agent. Its stderr is drained while it runs and
    kept only up to a fixed size.
+5. Starts with a fixed environment: a fixed `PATH`, the locale and time zone,
+   and the Go runtime settings. Other agent variables, such as configuration
+   given through the environment, never reach it, because the tenant's own
+   processes can read the environment of a process running as the tenant.
 
 This defense-in-depth approach means that even if a vulnerability is found in file handling code, the attacker is confined to the tenant's home directory with the tenant's permissions.
 

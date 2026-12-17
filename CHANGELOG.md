@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Agent settings given through environment variables are no longer readable by tenant processes while the agent works in tenant files.
 - Tenants can no longer copy root-only files or other tenants' files into their own backups by swapping folders for links mid-backup.
 - A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
