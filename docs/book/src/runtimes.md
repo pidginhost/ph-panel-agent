@@ -65,7 +65,7 @@ versions:
 | `versions[].config_template` | no | Generated config template name. `php-fpm-pool.conf.tmpl` is supported today. |
 | `versions[].nsjail_profile` | no | Relative seccomp policy file under `runtimes.nsjail_profiles_dir`. |
 | `versions[].env` | no | Environment variables for the runtime process. Values may use runtime template placeholders. See [Runtime Environment](#runtime-environment). |
-| `versions[].health_check` | no | Launch health check. `socket_connect` waits until the runtime answers on its socket (see [Health Checks](#health-checks)); `none` skips it. |
+| `versions[].health_check` | no | At launch and reconciliation, `socket_connect` waits until the runtime answers on its socket (see [Health Checks](#health-checks)); `none` skips it. |
 
 The static runtime uses `socket_type: none` and does not launch a process:
 
@@ -97,9 +97,8 @@ The agent renders Go `text/template` placeholders in `args`, `socket_path`, and
 | `{{index .Settings "key"}}` | Tenant runtime setting lookup. |
 
 A definition whose `args` or `env` use `{{.SocketDir}}` or `{{.SocketPath}}`
-is refused, both when the panel pushes it with `SetRuntimes` and when a pool
-is rendered: the agent binds the socket, and a runtime that binds the path
-itself could never start. Serve `{{.ListenFD}}` instead.
+is refused both at `SetRuntimes` and at pool rendering, even if the reference
+is in an inactive branch. Serve `{{.ListenFD}}` instead.
 
 Tenant-provided runtime environment values override definition-level values
 with the same key. The final environment is rendered in stable key order so
@@ -229,19 +228,18 @@ bootstrap; failures are visible as `runtime_progress` events with
 
 ## Health Checks
 
-`socket_connect` waits until the runtime answers on the pool's socket. A
-php-fpm pool must answer a FastCGI management request (`FCGI_GET_VALUES`);
-any other runtime must answer a malformed request line with an HTTP status
-line. A socket that merely accepts connections, such as the kernel's backlog
-on a listener nobody serves, does not pass. The name must then still be the
-agent's own socket: a real socket (not a symlink), owned by the agent, and the
-same socket the agent passed to the runtime. The timeout defaults to ten
-seconds when not set. A failed health check stops the new supervisor, closes
-and removes the socket, and returns an error to the caller. Reconciliation
-checks the socket identity again before keeping an unchanged supervisor; a
-replaced name fails provisioning and stops that pool.
+`socket_connect` checks the pool at launch and on each reconciliation, even
+when its configuration is unchanged. The timeout defaults to ten seconds.
+php-fpm must return a complete FastCGI management reply to `FCGI_GET_VALUES`.
+Other runtimes must answer a malformed request line with an HTTP status line.
+Accepting a connection alone does not count.
 
-Use `type: none` for runtimes that do not launch a long-running process.
+The agent checks the socket identity, owner, group and permissions before
+probing and again after a reply. Setting `type: none` skips the protocol
+probe. The socket must still belong to the pool.
+
+A failed check stops the pool, removes its socket and returns an error.
+Canceling a recheck leaves the existing pool running.
 
 ## Socket Isolation
 
@@ -276,8 +274,10 @@ Every unix runtime also gets `PHPANEL_LISTEN_FD=3` in its environment. An
 operator definition for another server must serve that descriptor.
 
 The listener stays open while the supervisor restarts a crashed runtime, so
-connections queue rather than fail during the restart. It is closed and the
-name removed when the pool is replaced, stopped, suspended or deprovisioned.
+connections can queue. Reconciliation reports a restart in progress and
+leaves the queue intact. If the supervisor gives up, the agent closes the
+listener. The next reconciliation starts a new pool. Replacing, stopping,
+suspending or deleting a pool closes its listener and removes the socket.
 The agent refuses to launch while the shared directory is writable by anyone
 but the agent, and before binding replaces anything at the tenant directory
 name that is not its own directory, resetting the owner and mode through a
@@ -379,7 +379,7 @@ a sibling, the sibling is not started and the incumbent's files remain
 untouched until the catalog is valid again.
 
 A PHP tenant runs one pool per distinct version referenced by its domains and
-subdomains. Unchanged pools are left running across provisions and reconcile
+subdomains. Healthy, unchanged pools keep running across provisions and reconcile
 passes; a pool restarts only when its launch spec, generated pool config, or
 pool-specific jail config actually changed, and pools no longer referenced
 are stopped and their conf, jail, and socket files removed. The default pool

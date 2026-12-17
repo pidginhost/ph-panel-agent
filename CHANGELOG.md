@@ -24,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Unresponsive applications no longer appear ready when the agent rechecks them.
+- Requests waiting for a crashed application survive routine checks while it restarts.
+
 - A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
 - Mail forwarding files can no longer run commands or write files, which let tenants escape their resource limits and suspension.

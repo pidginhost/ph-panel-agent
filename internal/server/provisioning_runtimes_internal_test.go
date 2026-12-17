@@ -68,6 +68,14 @@ func TestSetRuntimesRejectsIncompleteEntriesWithoutReconcile(t *testing.T) {
 			Name: "python", Version: "3.12", Binary: "/usr/bin/python3.12", SocketType: "unix",
 			Args: []string{"-m", "gunicorn", "--bind", "unix:{{.SocketPath}}", "app:app"},
 		}},
+		{name: "conditional socket field", def: &agentv1.RuntimeDef{
+			Name: "node", Version: "24", Binary: "/usr/bin/node", SocketType: "unix",
+			Env: map[string]string{"APP": "{{if .Settings}}{{.SocketPath}}{{end}}"},
+		}},
+		{name: "transformed socket field", def: &agentv1.RuntimeDef{
+			Name: "node", Version: "24", Binary: "/usr/bin/node", SocketType: "unix",
+			Args: []string{"{{len $.SocketDir}}"},
+		}},
 		{name: "env names the socket dir", def: &agentv1.RuntimeDef{
 			Name: "node", Version: "24", Binary: "/usr/bin/node", SocketType: "unix",
 			Env: map[string]string{"PHPANEL_SOCKET": "{{.SocketDir}}/app.sock"},

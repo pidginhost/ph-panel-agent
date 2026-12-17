@@ -1,12 +1,14 @@
 package runtime
 
 import (
-	"bytes"
+	"bufio"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"regexp"
 	"time"
 )
 
@@ -43,11 +45,19 @@ func fastCGIProbe(conn net.Conn) error {
 	if _, err := io.ReadFull(conn, header); err != nil {
 		return fmt.Errorf("read FastCGI probe reply: %w", err)
 	}
-	if header[0] != fcgiVersion1 || header[1] != fcgiGetValuesResult {
-		return fmt.Errorf("unexpected FastCGI reply: version %d type %d", header[0], header[1])
+	if header[0] != fcgiVersion1 || header[1] != fcgiGetValuesResult || binary.BigEndian.Uint16(header[2:4]) != 0 {
+		return errors.New("unexpected FastCGI reply")
+	}
+	// The management record may be empty. Consume all advertised content
+	// and padding before accepting it, bounded by the wire length fields.
+	size := int64(binary.BigEndian.Uint16(header[4:6])) + int64(header[6])
+	if _, err := io.CopyN(io.Discard, conn, size); err != nil {
+		return fmt.Errorf("read FastCGI probe body: %w", err)
 	}
 	return nil
 }
+
+var httpStatusLine = regexp.MustCompile(`^HTTP/1\.[01] [1-5][0-9]{2}( [^\r\n]*)?\r\n$`)
 
 // httpProbe sends a request line no HTTP server accepts. gunicorn and node
 // reject it with a 400 status line from the HTTP parser, before any
@@ -56,12 +66,14 @@ func httpProbe(conn net.Conn) error {
 	if _, err := conn.Write([]byte("PHPANEL-PROBE\r\n\r\n")); err != nil {
 		return fmt.Errorf("send HTTP probe: %w", err)
 	}
-	reply := make([]byte, len("HTTP/"))
-	if _, err := io.ReadFull(conn, reply); err != nil {
+	// ReadSlice bounds the response and requires a complete line. Never
+	// include application-controlled response bytes in an error.
+	line, err := bufio.NewReader(conn).ReadSlice('\n')
+	if err != nil {
 		return fmt.Errorf("read HTTP probe reply: %w", err)
 	}
-	if !bytes.Equal(reply, []byte("HTTP/")) {
-		return fmt.Errorf("unexpected HTTP probe reply %q", reply)
+	if !httpStatusLine.Match(line) {
+		return errors.New("unexpected HTTP probe reply")
 	}
 	return nil
 }

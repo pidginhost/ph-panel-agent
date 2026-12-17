@@ -455,6 +455,7 @@ func TestPHPMultiPoolSuspendStopsAllPools(t *testing.T) {
 	_, err = h.p.Suspend(context.Background(), tenant)
 	require.NoError(t, err)
 	assert.True(t, h.launcher.LastProcess().Killed())
+	assertListenersClosed(t, h.launcher.Requests())
 	for _, socket := range sockets {
 		assert.NoFileExists(t, socket, "suspend must unlink the killed pool's socket before resume")
 	}
@@ -520,6 +521,7 @@ func TestPHPMultiPoolRemovesSocketAfterHealthCheckFailure(t *testing.T) {
 
 	_, err := p.Provision(context.Background(), tenant)
 	require.ErrorContains(t, err, "health check failed")
+	assertListenersClosed(t, launcher.Requests())
 	assert.NoFileExists(t, socketPath, "a failed launch must not leave an inode that blocks the retry")
 }
 
@@ -605,6 +607,7 @@ func TestPHPMultiPoolStopsPathOwnersBeforeDefaultRoleSwap(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, thirdLaunchSawIncumbentsStopped.Load())
 	assert.Equal(t, 4, base.Launches())
+	assertListenersClosed(t, base.Requests()[:2])
 }
 
 func TestPHPMultiPoolRemovesStaleSocketTransferredToNewDefault(t *testing.T) {
@@ -748,6 +751,9 @@ func socketSnapshot(t *testing.T, path string, launcher *runtime.FakeLauncher) p
 	t.Helper()
 	info, err := os.Lstat(path)
 	require.NoError(t, err)
+	// Keep the old inode allocated until the identity comparison. Once the
+	// last name and listener are gone Linux can immediately reuse its number.
+	require.NoError(t, os.Link(path, path+".snapshot"))
 	extra := launcher.LastRequest().ExtraFiles
 	require.Len(t, extra, 1)
 	return poolSocket{path: path, info: info, listener: extra[0]}
@@ -763,4 +769,14 @@ func (s poolSocket) assertReplaced(t *testing.T, msg string) {
 	require.NoError(t, err)
 	assert.Equal(t, os.ModeSocket, info.Mode().Type())
 	assert.False(t, os.SameFile(s.info, info), msg)
+}
+
+func assertListenersClosed(t *testing.T, requests []runtime.LaunchRequest) {
+	t.Helper()
+	require.NotEmpty(t, requests)
+	for _, req := range requests {
+		require.Len(t, req.ExtraFiles, 1)
+		_, err := req.ExtraFiles[0].Stat()
+		assert.ErrorIs(t, err, os.ErrClosed)
+	}
 }

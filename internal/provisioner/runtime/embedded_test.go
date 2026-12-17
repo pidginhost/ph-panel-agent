@@ -322,3 +322,27 @@ func TestStaleStockDefinitionsYieldToBuiltin(t *testing.T) {
 		})
 	}
 }
+
+func TestUpgradeStockLeavesOtherNamesIntact(t *testing.T) {
+	for _, link := range []struct {
+		name   string
+		create func(string, string) error
+	}{
+		{"symlink", os.Symlink},
+		{"hard link", os.Link},
+	} {
+		t.Run(link.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stale, err := os.ReadFile(filepath.Join("testdata", "stale-stock", "node.yaml"))
+			require.NoError(t, err)
+			other := filepath.Join(dir, "original")
+			require.NoError(t, os.WriteFile(other, stale, 0o600))
+			require.NoError(t, link.create(other, filepath.Join(dir, "node.yaml")))
+			_, err = EnsureBuiltinDefinitionsOnDisk(dir)
+			require.NoError(t, err)
+			got, err := os.ReadFile(other)
+			require.NoError(t, err)
+			assert.Equal(t, stale, got)
+		})
+	}
+}

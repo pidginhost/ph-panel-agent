@@ -34,7 +34,7 @@ const listenBacklog = 4096
 // restart reuses the same socket.
 type poolListener struct {
 	file *os.File
-	path string
+	gid  int
 	info fs.FileInfo
 }
 
@@ -42,7 +42,15 @@ type poolListener struct {
 // new listening socket owned by the agent and the tenant group. The
 // descriptor stays in blocking mode: php-fpm workers treat EAGAIN from
 // accept as fatal, and the open file description is shared with them.
-func openPoolListener(socketDir, username, path string, gid int) (_ *poolListener, err error) {
+func openPoolListener(socketDir, username, path string, gid int) (listener *poolListener, err error) {
+	// A directory close can fail after a successful bind. The caller only
+	// takes ownership on success, so release the descriptor on that path too.
+	defer func() {
+		if err != nil && listener != nil {
+			err = errors.Join(err, listener.Close())
+			listener = nil
+		}
+	}()
 	dir, err := provisioner.TenantSocketDir(socketDir, username)
 	if err != nil {
 		return nil, err
@@ -107,7 +115,7 @@ func openPoolListener(socketDir, username, path string, gid int) (_ *poolListene
 	if err := syscall.Listen(fd, listenBacklog); err != nil {
 		return nil, fmt.Errorf("listen on %s: %w", path, err)
 	}
-	return &poolListener{file: file, path: path, info: info}, nil
+	return &poolListener{file: file, gid: gid, info: info}, nil
 }
 
 // checkAgentOwnedSocketDir refuses a tenant socket directory anyone but the
@@ -135,15 +143,15 @@ func (l *poolListener) verify(path string) error {
 	if info.Mode().Type() != fs.ModeSocket {
 		return fmt.Errorf("%s is not a unix socket", path)
 	}
-	uid, err := fileOwnerUID(info)
-	if err != nil {
-		return fmt.Errorf("inspect socket %s: %w", path, err)
-	}
-	if uid != os.Geteuid() {
-		return fmt.Errorf("socket %s is owned by uid %d, not by the agent", path, uid)
-	}
 	if !os.SameFile(info, l.info) {
 		return fmt.Errorf("socket %s is not the pool's listener", path)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() || int(stat.Gid) != l.gid {
+		return fmt.Errorf("socket %s must have the agent owner and group %d", path, l.gid)
+	}
+	if info.Mode().Perm() != poolSocketMode {
+		return fmt.Errorf("socket %s must have mode %04o", path, poolSocketMode)
 	}
 	return nil
 }
