@@ -65,7 +65,7 @@ versions:
 | `versions[].config_template` | no | Generated config template name. `php-fpm-pool.conf.tmpl` is supported today. |
 | `versions[].nsjail_profile` | no | Relative seccomp policy file under `runtimes.nsjail_profiles_dir`. |
 | `versions[].env` | no | Environment variables for the runtime process. Values may use runtime template placeholders. See [Runtime Environment](#runtime-environment). |
-| `versions[].health_check` | no | Launch health check. `socket_connect` waits until the runtime answers on its socket (see [Health Checks](#health-checks)); `none` skips it. |
+| `versions[].health_check` | no | `socket_connect` requires each new process to answer on its socket (see [Health Checks](#health-checks)). `none` skips the probe. |
 
 The static runtime uses `socket_type: none` and does not launch a process:
 
@@ -228,19 +228,23 @@ bootstrap; failures are visible as `runtime_progress` events with
 
 ## Health Checks
 
-`socket_connect` checks a pool when it launches. The timeout defaults to ten
-seconds. php-fpm must return a complete FastCGI management reply to
-`FCGI_GET_VALUES`. Other runtimes must answer a malformed request line with an
-HTTP status line. Accepting a connection alone does not count.
+`socket_connect` checks a pool at launch. After a crash, the next reconciliation
+checks the replacement process even though it uses the same socket. Enabling
+the check on a running pool also requires a reply on the next reconciliation.
+The timeout defaults to ten seconds. php-fpm must return a complete FastCGI
+management reply to `FCGI_GET_VALUES`. Other runtimes must answer a malformed
+request line with an HTTP status line. Accepting a connection alone does not
+count.
 
-The agent checks the socket identity, owner, group and permissions before
-probing and again after a reply. Setting `type: none` skips the protocol
-probe. The socket must still belong to the pool.
+The agent verifies socket identity, owner, group and permissions on every
+reconciliation, before probing and again after a reply. Setting `type: none`
+skips the protocol probe. The socket must still belong to the pool.
 
-Reconciliation checks only the socket identity, owner, group and permissions
-of an unchanged pool, never its protocol: a pool whose workers are all busy
-cannot answer a probe either. A failed check stops the pool, removes its
-socket and returns an error.
+Once a process has answered, the agent skips further probes while that process
+keeps running so busy workers can finish their requests. A failed check stops
+the pool, removes its socket and returns an error. Canceling a recheck leaves
+the pool running. A process that restarts during a check must pass its own
+check before the agent reports recovery.
 
 ## Socket Isolation
 

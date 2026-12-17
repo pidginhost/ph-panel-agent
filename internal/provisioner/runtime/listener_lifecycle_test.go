@@ -10,7 +10,43 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
+
+// A sibling can restart while another pool is still starting. Do not clear
+// the tenant's alert based on a reply from the process that exited.
+func TestRecoveryRequiresCurrentChildReply(t *testing.T) {
+	dir := shortSocketTestDir(t)
+	store, err := state.Open(filepath.Join(dir, "state.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	events := &healthCapture{}
+	p := healthTestProvisioner(t, dir, store, events)
+	tenant := healthTestTenant(t, dir)
+	ctx := context.Background()
+	t.Cleanup(func() { _, err := p.Deprovision(ctx, tenant); assert.NoError(t, err) })
+	_, err = p.Provision(ctx, tenant)
+	require.NoError(t, err)
+	entry := p.supervisors[tenant.ID][singlePoolKey]
+	runtimeServing(t, entry.listener, httpBadRequest)
+	p.defs["node"].Versions[0].HealthCheck = HealthCheckDef{Type: "socket_connect", Timeout: "1s"}
+	_, err = p.Provision(ctx, tenant)
+	require.NoError(t, err)
+
+	p.markDegraded(tenant.ID, tenant.Username, "node", "22")
+	launcher := p.launcher.(*FakeLauncher)
+	launcher.LastProcess().SimulateExit(errors.New("crash"))
+	require.Eventually(t, func() bool {
+		return launcher.Launches() == 2 && entry.sv.IsRunning()
+	}, 5*time.Second, 10*time.Millisecond)
+	require.NoError(t, p.clearDegraded(tenant, true, "recovered"))
+	assert.Equal(t, []string{EventRuntimeDegraded}, events.types())
+	_, err = p.Provision(ctx, tenant)
+	require.NoError(t, err)
+	assert.Equal(t, []string{EventRuntimeDegraded, EventRuntimeRecovered}, events.types())
+	assert.Equal(t, 2, launcher.Launches())
+}
 
 func TestListenerDuringCrashRecovery(t *testing.T) {
 	for _, terminal := range []bool{false, true} {

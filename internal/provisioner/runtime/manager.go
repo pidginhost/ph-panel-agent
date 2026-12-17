@@ -122,6 +122,9 @@ type poolEntry struct {
 	// the runtime; it stays open across supervisor restarts.
 	listener *poolListener
 	jailPath string
+	// Only the child that answered the probe may skip it on reconcile.
+	// Zero means probing was disabled. Protected by the tenant operation lock.
+	probedGeneration uint64
 	// jailDirty survives failed reconciles until this supervisor is replaced.
 	// Its child may have read any intermediate config during a crash restart.
 	jailDirty bool
@@ -658,17 +661,20 @@ func (p *Provisioner) startPool(
 		case <-existing.sv.Done():
 			// Restarts exhausted. Replace the stopped pool below.
 		default:
-			if !existing.sv.IsRunning() {
+			generation := existing.sv.runningGeneration()
+			if generation == 0 {
 				// Keep the listener and queued connections through crash backoff.
 				return false, fmt.Errorf("runtime pool %s is restarting", plan.key)
 			}
-			// Identity only: a pool whose workers are all busy cannot answer a
-			// probe either, and killing it would drop the requests it serves.
-			if err := existing.listener.verify(spec.SocketPath); err != nil {
-				return false, errors.Join(fmt.Errorf("runtime socket identity for pool %s: %w", plan.key, err),
-					p.cleanFailedPool(tenant.ID, plan.key, existing))
+			if err := existing.checkReady(ctx, plan, generation); err != nil {
+				// Cancellation and a concurrent restart say nothing about
+				// the next child's health. Keep the listener and its queue.
+				if errors.Is(err, ctx.Err()) || existing.sv.runningGeneration() != generation {
+					return false, err
+				}
+				return false, errors.Join(err, p.cleanFailedPool(tenant.ID, plan.key, existing))
 			}
-			return false, nil
+			return false, existing.confirmGeneration(plan.key, generation)
 		}
 	}
 
@@ -739,7 +745,8 @@ func (p *Provisioner) startPool(
 		cleanupErr := p.cleanFailedPool(tenant.ID, plan.key, entry)
 		return false, errors.Join(fmt.Errorf("runtime launch canceled: %w", ctx.Err()), cleanupErr)
 	}
-	if !sv.IsRunning() {
+	generation := sv.runningGeneration()
+	if generation == 0 {
 		cleanupErr := p.cleanFailedPool(tenant.ID, plan.key, entry)
 		return false, errors.Join(
 			fmt.Errorf("runtime failed to start for %s %s", tenant.Runtime.Runtime, plan.version.ID),
@@ -751,8 +758,11 @@ func (p *Provisioner) startPool(
 	if spec.HealthCheck.Type == "socket_connect" {
 		p.emitRuntimeProgress(tenant, "provision", "health_check", "started", "waiting for runtime socket", nil)
 	}
-	if err := entry.checkReady(ctx, plan); err != nil {
+	if err := entry.checkReady(ctx, plan, generation); err != nil {
 		return false, errors.Join(err, p.cleanFailedPool(tenant.ID, plan.key, entry))
+	}
+	if err := entry.confirmGeneration(plan.key, generation); err != nil {
+		return false, err
 	}
 	if spec.HealthCheck.Type == "socket_connect" {
 		p.emitRuntimeProgress(tenant, "provision", "health_check", "completed", "runtime socket ready", nil)
@@ -762,20 +772,38 @@ func (p *Provisioner) startPool(
 
 // checkReady validates the name even when protocol checks are disabled.
 // Never send a probe to a replacement socket.
-func (entry *poolEntry) checkReady(ctx context.Context, plan poolPlan) error {
+func (entry *poolEntry) checkReady(ctx context.Context, plan poolPlan, generation uint64) error {
 	spec := plan.spec
 	if err := entry.listener.verify(spec.SocketPath); err != nil {
 		return fmt.Errorf("runtime socket identity for pool %s: %w", plan.key, err)
 	}
 	if spec.HealthCheck.Type != "socket_connect" {
+		entry.probedGeneration = 0
 		return nil
 	}
-	timeout, err := time.ParseDuration(spec.HealthCheck.Timeout)
-	if err != nil {
-		timeout = 10 * time.Second
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("check runtime pool %s: %w", plan.key, err)
 	}
-	if err := waitForPool(ctx, spec.SocketPath, timeout, probeFor(plan.version), entry.listener); err != nil {
-		return fmt.Errorf("runtime health check failed for pool %s: %w", plan.key, err)
+	// Busy workers may leave probes queued. Reuse a successful answer only
+	// while the same process is serving this listener.
+	if entry.probedGeneration != generation {
+		timeout, err := time.ParseDuration(spec.HealthCheck.Timeout)
+		if err != nil {
+			timeout = 10 * time.Second
+		}
+		if err := waitForPool(ctx, spec.SocketPath, timeout, probeFor(plan.version), entry.listener); err != nil {
+			return fmt.Errorf("runtime health check failed for pool %s: %w", plan.key, err)
+		}
+	}
+	entry.probedGeneration = generation
+	return nil
+}
+
+// A reply racing a restart cannot prove readiness for the replacement.
+// Leave its listener in place and retry on the next reconciliation.
+func (entry *poolEntry) confirmGeneration(key string, generation uint64) error {
+	if entry.sv.runningGeneration() != generation {
+		return fmt.Errorf("runtime pool %s is restarting", key)
 	}
 	return nil
 }
@@ -1395,8 +1423,8 @@ func (p *Provisioner) clearDegraded(tenant *provisioner.TenantInfo, requireRunni
 	return nil
 }
 
-// poolsRunning reports whether tenantID has supervised pools and every one
-// of them has a live process.
+// poolsRunning checks every pool again before reporting recovery. A process
+// can restart while a sibling is being provisioned.
 func (p *Provisioner) poolsRunning(tenantID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1405,7 +1433,8 @@ func (p *Provisioner) poolsRunning(tenantID string) bool {
 		return false
 	}
 	for _, entry := range pools {
-		if entry.sv.IsStopped() || !entry.sv.IsRunning() {
+		generation := entry.sv.runningGeneration()
+		if entry.sv.IsStopped() || generation == 0 || (entry.probedGeneration != 0 && entry.probedGeneration != generation) {
 			return false
 		}
 	}
