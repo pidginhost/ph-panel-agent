@@ -112,6 +112,12 @@ make package-deb    # Build .deb (requires dpkg-deb, Linux only)
 make clean          # rm bin/ dist/
 ```
 
+The panel checkout owns the isolated CLI publishing test. From the panel
+root, run `bash scripts/static-site-test/run.sh ../phctl ../phpanel-server-agent`.
+Set `PHCTL_TEST_STATIC_NODE=1` for dedicated nodes. The Linux worker in
+`internal/sites` uses the `phctl_integration` build tag and runs only in the
+test container with the panel fixture.
+
 Run a single test: `go test -v -race -run TestFoo ./internal/somepkg/`
 
 ## Architecture
