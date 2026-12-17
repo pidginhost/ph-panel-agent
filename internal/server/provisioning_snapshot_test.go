@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -47,9 +49,8 @@ func TestBackupSnapshotIDsSupportWholeTenantOperations(t *testing.T) {
 				case "version":
 					return platform.CmdResult{Stdout: "restic 0.14.0 compiled with go1.19 on linux/amd64"}, nil
 				case "backup":
-					body, err := json.Marshal(map[string]string{"message_type": "summary", "snapshot_id": tc.summaryID})
-					require.NoError(t, err)
-					return platform.CmdResult{Stdout: string(body)}, nil
+					assert.NotZero(t, os.Geteuid(), "root must use the source view")
+					return snapshotSummary(t, tc.summaryID), nil
 				}
 				assert.Equal(t, []string{"snapshots", "--json", "--tag", "tenant=tenant-1"}, args)
 				body, err := json.Marshal([]map[string]any{{
@@ -58,12 +59,28 @@ func TestBackupSnapshotIDsSupportWholeTenantOperations(t *testing.T) {
 				require.NoError(t, err)
 				return platform.CmdResult{Stdout: string(body)}, nil
 			})
+			if os.Geteuid() == 0 && runtime.GOOS == "linux" {
+				self, err := os.Executable()
+				require.NoError(t, err)
+				exec.RegisterFunc(self, func(args []string) (platform.CmdResult, error) {
+					require.GreaterOrEqual(t, len(args), 4)
+					require.Equal(t, []string{backup.SourceViewFlag, "/home/alice", "--", "backup"}, args[:4])
+					return snapshotSummary(t, tc.summaryID), nil
+				})
+			}
 			runner := &snapshotBackupRunner{capturingBackupRunner: &capturingBackupRunner{}, producer: backup.NewRunner(cfg, exec, t.TempDir())}
 			svc, _ := newRestoreFixture(t, []*agentv1.Tenant{{Id: "tenant-1", Username: "alice", Status: "suspended"}})
 			svc.withBackupRunner(runner).
 				withRestoreClient(restore.NewCLIClient(cfg, exec), nil, nil)
 			result, err := svc.BackupTenant(t.Context(), &agentv1.BackupTenantRequest{TenantId: "tenant-1"})
 			require.NoError(t, err)
+			if os.Geteuid() == 0 && runtime.GOOS != "linux" {
+				assert.False(t, result.Success)
+				assert.Equal(t, "restic_backup", result.FailedStep)
+				assert.Contains(t, result.Message, "needs Linux mount namespaces")
+				assert.Empty(t, exec.History())
+				return
+			}
 			if tc.wantError {
 				assert.False(t, result.Success)
 				assert.Equal(t, "restic_backup", result.FailedStep)
@@ -85,4 +102,11 @@ func TestBackupSnapshotIDsSupportWholeTenantOperations(t *testing.T) {
 			assert.Equal(t, []string{testSnapshotID}, runner.forgets)
 		})
 	}
+}
+
+func snapshotSummary(t *testing.T, id string) platform.CmdResult {
+	t.Helper()
+	body, err := json.Marshal(map[string]string{"message_type": "summary", "snapshot_id": id})
+	require.NoError(t, err)
+	return platform.CmdResult{Stdout: string(body)}
 }
