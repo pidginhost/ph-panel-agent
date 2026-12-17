@@ -35,7 +35,7 @@ func WithHostAddresses(fn func() []netip.Addr) Option {
 // master.cf entry and, when mail stays on the shared address, why. Postfix
 // binding a missing address would defer every message, and a HELO name
 // without a matching PTR gets mail refused, so both are required.
-func (p *Provisioner) planDedicatedTransport(tenant *provisioner.TenantInfo) (senderRows, entry string, messages []string, err error) {
+func (p *Provisioner) planDedicatedTransport(tenant *provisioner.TenantInfo, unverified map[string]struct{}) (senderRows, entry string, messages []string, err error) {
 	a := tenant.Addresses
 	if a == nil || len(a.IPs) == 0 || (len(tenant.Domains) == 0 && len(tenant.Subdomains) == 0) {
 		return "", "", nil, nil
@@ -70,7 +70,21 @@ func (p *Provisioner) planDedicatedTransport(tenant *provisioner.TenantInfo) (se
 		names[strings.ToLower(n)] = struct{}{}
 		return nil
 	}
+	// A sender map row routes every sender of the domain and claims it on
+	// the node, so a domain the panel has not verified gets none.
+	under := func(n string) bool {
+		n = strings.ToLower(strings.TrimSuffix(n, "."))
+		for d := range unverified {
+			if n == d || strings.HasSuffix(n, "."+d) {
+				return true
+			}
+		}
+		return false
+	}
 	for _, d := range tenant.Domains {
+		if d.MailUnverified {
+			continue
+		}
 		for _, n := range append([]string{d.Name}, d.Aliases...) {
 			if err := add(n); err != nil {
 				return "", "", nil, err
@@ -78,9 +92,15 @@ func (p *Provisioner) planDedicatedTransport(tenant *provisioner.TenantInfo) (se
 		}
 	}
 	for _, s := range tenant.Subdomains {
+		if under(s.Name) {
+			continue
+		}
 		if err := add(s.Name); err != nil {
 			return "", "", nil, err
 		}
+	}
+	if len(names) == 0 {
+		return "", "", messages, nil
 	}
 	sorted := slices.Sorted(maps.Keys(names))
 	var rows strings.Builder

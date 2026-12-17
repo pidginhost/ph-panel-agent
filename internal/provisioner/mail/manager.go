@@ -580,7 +580,7 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 	}
 	// Do not release an address while an unverified account still sends
 	// through it. A verified pass must publish and activate the change.
-	rows, service, _, err := p.planDedicatedTransport(tenant)
+	rows, service, _, err := p.planDedicatedTransport(tenant, unverifiedMailDomains(tenant.Domains))
 	if err != nil {
 		return nil, err
 	}
@@ -957,7 +957,7 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 	if err != nil {
 		return nil, err
 	}
-	senderTransport, smtpTransport, messages, err := p.planDedicatedTransport(tenant)
+	senderTransport, smtpTransport, messages, err := p.planDedicatedTransport(tenant, unverified)
 	if err != nil {
 		return nil, err
 	}

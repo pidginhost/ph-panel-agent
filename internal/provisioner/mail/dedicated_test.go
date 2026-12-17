@@ -286,3 +286,33 @@ func TestDedicatedTransportWithoutDomains(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, master.services)
 }
+
+// The sender map routes every sender of a domain, whoever it is, so an
+// unverified domain must not name the tenant's address nor claim the
+// domain against its verified owner.
+func TestDedicatedTransportSkipsUnverifiedDomains(t *testing.T) {
+	p, _, master, dataDir := newDedicatedMail(t, "198.51.100.10")
+	tenant := dedicatedMailTenant("mx1.example.com", "198.51.100.10")
+	tenant.Domains = append(tenant.Domains, provisioner.DomainInfo{Name: "victim.example", Aliases: []string{"victim.example.org"}, MailUnverified: true})
+	tenant.Subdomains = append(tenant.Subdomains, provisioner.SubdomainInfo{Name: "shop.victim.example"})
+	_, err := p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	rows, err := os.ReadFile(filepath.Join(dataDir, "sender_transport"))
+	require.NoError(t, err)
+	assert.Equal(t, "@blog.example.com\tph_ip_c633640a:\n@example.com\tph_ip_c633640a:\n@example.net\tph_ip_c633640a:\n", string(rows))
+	assert.Len(t, master.services, 1)
+
+	owner := &provisioner.TenantInfo{Username: "bob", HomeDir: "/home/bob", Domains: []provisioner.DomainInfo{{Name: "victim.example"}},
+		Forwarders: []provisioner.EmailForwarderInfo{{Source: "user@victim.example", Destination: "mail@example.org"}}}
+	_, err = p.Provision(t.Context(), owner)
+	require.NoError(t, err, "the verified owner keeps its domain")
+
+	// With only unverified domains left nothing routes through the address.
+	tenant.Domains, tenant.Subdomains = tenant.Domains[1:], tenant.Subdomains[1:]
+	_, err = p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	rows, err = os.ReadFile(filepath.Join(dataDir, "sender_transport"))
+	require.NoError(t, err)
+	assert.Empty(t, string(rows))
+	assert.Empty(t, master.services)
+}
