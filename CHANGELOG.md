@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dedicated static hosting nodes can use `profile: static` to install only the services they need and refuse incompatible accounts.
 - `SiteService.GetAccountState` reports account presence, the applied disk limit, and the domains and suspension state loaded by nginx.
 - Each GitHub release now includes its release notes, packages, binaries and signed checksums, and release candidates are marked as prereleases.
+- Mail forwarded to other providers now passes their SPF checks, and bounces still reach the original sender.
 - A domain can be served as a static site: archives are published as versions, with an optional `pidgin.toml` for redirects, headers and client-side routing, and an earlier version can be made live again.
 
 ### Changed

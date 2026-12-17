@@ -38,6 +38,7 @@ func TestValidateUsername(t *testing.T) {
 		{name: "dovecot", username: "dovecot"},
 		{name: "dovenull", username: "dovenull"},
 		{name: "postfix", username: "postfix"},
+		{name: "postsrsd", username: "postsrsd"},
 		{name: "mail spool owner", username: "vmail"},
 		{name: "postgresql cluster import account", username: platform.ClusterImportAccount},
 		{name: "near the cluster import account", username: platform.ClusterImportAccount + "x", ok: true},
