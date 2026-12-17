@@ -23,7 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- DNS sync now identifies oversized TXT records and ignores malformed TXT values reserved for certificate validation.
 - TXT records entered without quotes, such as SPF or DMARC, are now served as typed instead of split into words or cut at a semicolon.
 - A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
