@@ -27,7 +27,7 @@ func TestTenantCannotReplaceItsBackendSocketName(t *testing.T) {
 
 	for name, script := range map[string]string{
 		"unlink":  `rm -f "$1"`,
-		"symlink": `ln -sfn /nonexistent "$1"`,
+		"symlink": `ln -s /nonexistent "$1.link" && mv -f "$1.link" "$1"`,
 		"rename":  `mv -f "$1" "$1.moved"`,
 		"plant":   `: > "$2/planted"`,
 		"listing": `ls "$2"`,
@@ -51,5 +51,6 @@ func TestTenantCannotReplaceItsBackendSocketName(t *testing.T) {
 	for _, e := range entries {
 		assert.NotEqual(t, "planted", e.Name())
 		assert.NotEqual(t, filepath.Base(fx.backend)+".moved", e.Name())
+		assert.NotEqual(t, filepath.Base(fx.backend)+".link", e.Name())
 	}
 }
