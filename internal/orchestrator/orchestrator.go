@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"google.golang.org/protobuf/encoding/protowire"
+
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
@@ -678,7 +680,7 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 				Placeholder: site.GetPlaceholder(),
 			}
 		}
-		di.CanonicalName = d.GetCanonicalName()
+		di.CanonicalName = domainCanonicalName(d)
 		di.SiteRules = siteRulesInfo(d.GetSiteRules())
 		for _, rule := range d.DirectoryIndexRules {
 			di.DirectoryIndexRules = append(di.DirectoryIndexRules, provisioner.DirectoryIndexRuleInfo{
@@ -1050,4 +1052,27 @@ func siteRulesInfo(r *agentv1.SiteRules) provisioner.SiteRulesInfo {
 		info.FrontControllers = append(info.FrontControllers, provisioner.FrontControllerInfo{Path: fc.GetPath(), Script: fc.GetScript()})
 	}
 	return info
+}
+
+// domainCanonicalName preserves redirects during a rolling upgrade. A 1.6.0
+// panel or a saved desired state from before the upgrade carries the name
+// in the now reserved StaticSite field 5. Current Domain settings take priority.
+func domainCanonicalName(d *agentv1.Domain) string {
+	if d.GetCanonicalName() != "" || d.GetStaticSite() == nil {
+		return d.GetCanonicalName()
+	}
+	wire := d.GetStaticSite().ProtoReflect().GetUnknown()
+	for len(wire) > 0 {
+		number, kind, n := protowire.ConsumeField(wire)
+		if n < 0 {
+			return ""
+		}
+		if number == 5 && kind == protowire.BytesType {
+			_, _, offset := protowire.ConsumeTag(wire)
+			name, _ := protowire.ConsumeString(wire[offset:n])
+			return name
+		}
+		wire = wire[n:]
+	}
+	return ""
 }

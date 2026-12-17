@@ -196,6 +196,13 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 		result.Messages = append(result.Messages, fmt.Sprintf("nftables rule added: uid %d", tenant.UID))
 	}
 
+	p.applyQuota(ctx, tenant, result)
+	return result, nil
+}
+
+// A quota error is retried by reconciliation. Never stop a suspension
+// before the web provisioner has taken the tenant offline.
+func (p *Provisioner) applyQuota(ctx context.Context, tenant *provisioner.TenantInfo, result *provisioner.Result) {
 	// Apply block and/or inode caps when the plan sets any of them.
 	// A plan may cap inodes without capping bytes (or vice versa), so
 	// the guard fires if any of the three is set; the backend leaves an
@@ -214,8 +221,6 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 				tenant.Limits.DiskQuotaBytes, tenant.Limits.InodesSoft, tenant.Limits.InodesHard))
 		}
 	}
-
-	return result, nil
 }
 
 // loadExistingIdentity proves that an existing Unix account was previously
@@ -496,7 +501,11 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 		return nil, err
 	}
 	tenant.UID, tenant.GID = uid, gid
-	return &provisioner.Result{Changed: 1, Messages: []string{"user locked: " + tenant.Username}}, nil
+	result := &provisioner.Result{Changed: 1, Messages: []string{"user locked: " + tenant.Username}}
+	if tenant.Runtime.Runtime == "static" {
+		p.applyQuota(ctx, tenant, result)
+	}
+	return result, nil
 }
 
 // Resume unlocks the verified account and, like Provision, hands its ids to
