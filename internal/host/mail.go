@@ -149,6 +149,9 @@ func postfixSettings(localLoginSenders bool) [][2]string {
 		// and jail, past the listener rule, limits and suspension.
 		{"allow_mail_to_commands", "alias"},
 		{"allow_mail_to_files", "alias"},
+		// Mail from the domains of an account with a dedicated address
+		// leaves through the mail provisioner's transport bound to it.
+		{"sender_dependent_default_transport_maps", "hash:" + mailDataDir + "/" + senderTransportMap},
 	}
 	if localLoginSenders {
 		settings = append(settings, [2]string{"local_login_sender_maps", postfixLocalLoginSenderMaps})
@@ -162,6 +165,7 @@ const (
 	suspendedRecipientsMap = "suspended_recipients"
 	suspendedTransportMap  = "suspended_transport"
 	suspendedLoginsMap     = "suspended_logins"
+	senderTransportMap     = "sender_transport"
 )
 
 // suspendedTransportTable holds the error transport of each
@@ -923,7 +927,7 @@ func mailMapSourceFiles() []string {
 
 // postfixHashMaps are the aggregate maps main.cf reads as hash: tables.
 func postfixHashMaps() []string {
-	return []string{"domains", "mailboxes", "aliases", "uid_map", "gid_map", senderLoginsMap, loginSendersMap, suspendedRecipientsMap, suspendedTransportMap, suspendedLoginsMap}
+	return []string{"domains", "mailboxes", "aliases", "uid_map", "gid_map", senderLoginsMap, loginSendersMap, suspendedRecipientsMap, suspendedTransportMap, suspendedLoginsMap, senderTransportMap}
 }
 
 // ensurePostfixMapDatabases compiles every hash map whose .db is missing.

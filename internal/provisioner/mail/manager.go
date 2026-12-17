@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	stdmail "net/mail"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -63,6 +64,10 @@ type Provisioner struct {
 	// archiveWorker extracts mailbox imports as the mailbox owner. A root
 	// agent refuses imports without one.
 	archiveWorker ArchiveWorker
+
+	// hostAddrs lists the host's interface addresses; nil means
+	// platform.HostAddresses.
+	hostAddrs func() []netip.Addr
 }
 
 // Warning is a mail condition the panel should see. Type is the event type
@@ -305,9 +310,9 @@ func (p *Provisioner) provisionMail(ctx context.Context, tenant *provisioner.Ten
 		return nil, err
 	}
 	if !changed && !reloaded && !kicked && !storageRemoved {
-		return &provisioner.Result{}, nil
+		return &provisioner.Result{Messages: plan.messages}, nil
 	}
-	return &provisioner.Result{Changed: mailChangeCount(tenant)}, nil
+	return &provisioner.Result{Changed: mailChangeCount(tenant), Messages: plan.messages}, nil
 }
 
 // Deprovision wipes the tenant's per-tenant fragments and rebuilds
@@ -625,7 +630,8 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 	}
 	sort.Strings(tenantNames)
 
-	var domains, mailboxes, aliases, passwd, uidMap, gidMap, senderLogins, loginSenders, suspendedRecipients, suspendedTransport, suspendedLogins, ratelimits, spamSettings, mtaSts strings.Builder
+	var domains, mailboxes, aliases, passwd, uidMap, gidMap, senderLogins, loginSenders, suspendedRecipients, suspendedTransport, suspendedLogins, ratelimits, spamSettings, mtaSts, senderTransports, smtpTransports strings.Builder
+	seenSenderTransports := make(map[string]string)
 	seenMailboxes := make(map[string]string)
 	seenAliases := make(map[string]string)
 	seenUIDs := make(map[string]string)
@@ -669,6 +675,10 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 		appendFile(&ratelimits, filepath.Join(dir, tenantRatelimitFile))
 		appendFile(&spamSettings, filepath.Join(dir, tenantSpamSettingsFile))
 		appendFile(&mtaSts, filepath.Join(dir, mtaSTSFragmentFile))
+		if err := appendUniquePostfixMap(&senderTransports, filepath.Join(dir, senderTransportMapFile), senderTransportMapFile, name, seenSenderTransports); err != nil {
+			return false, err
+		}
+		appendFile(&smtpTransports, filepath.Join(dir, smtpTransportsFile))
 	}
 
 	// Forwarding into an incoming-suspended mailbox is withdrawn across the
@@ -730,6 +740,27 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 		return nil
 	}
 
+	// Dedicated transports are added before sender_transport names them
+	// and removed after it stops. master.cf is read only when an account
+	// has or had one.
+	wantTransports := parseTransportEntries(smtpTransports.String())
+	appliedPath := filepath.Join(p.dataDir, smtpTransportsFile)
+	applied, err := os.ReadFile(appliedPath) // #nosec G304 -- dataDir is the agent-managed aggregate directory
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("read %s: %w", appliedPath, err)
+	}
+	var masterTransports map[string][]string
+	if len(wantTransports) > 0 || strings.TrimSpace(string(applied)) != "" {
+		if masterTransports, err = p.masterTransports(ctx); err != nil {
+			return false, err
+		}
+		added, err := p.addTransports(ctx, masterTransports, wantTransports)
+		changed = changed || added
+		if err != nil {
+			return changed, err
+		}
+	}
+
 	// The check_recipient_access, transport_maps and check_sasl_access tables
 	// go live before anything else, so a pass that fails partway never
 	// publishes a mailbox, row or forwarder whose suspension is not yet
@@ -759,8 +790,20 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 		// MTA-STS policy manifest consumed by internal/host. Not a
 		// postfix map, so it is not compiled.
 		{filepath.Join(p.dataDir, mtaSTSFragmentFile), mtaSts.String(), 0644, ""},
-	}, []string{"domains", "mailboxes", "aliases", "uid_map", "gid_map", senderLoginMapFile, loginSenderMapFile}); err != nil {
+		{filepath.Join(p.dataDir, senderTransportMapFile), senderTransports.String(), 0644, ""},
+	}, []string{"domains", "mailboxes", "aliases", "uid_map", "gid_map", senderLoginMapFile, loginSenderMapFile, senderTransportMapFile}); err != nil {
 		return changed, err
+	}
+	if masterTransports != nil {
+		removed, err := p.removeTransports(ctx, masterTransports, wantTransports)
+		changed = changed || removed
+		if err != nil {
+			return changed, err
+		}
+		// Not a Postfix map: the record of what master.cf now holds.
+		if _, err := atomicWriteFile(appliedPath, []byte(smtpTransports.String()), 0644); err != nil {
+			return changed, fmt.Errorf("aggregate %s: %w", appliedPath, err)
+		}
 	}
 	rspamdRatelimitChanged, err := p.writeRspamdRatelimitConfig(ratelimits.String())
 	if err != nil {
@@ -785,6 +828,9 @@ type tenantMailPlan struct {
 	suspendedLogins     string
 	foreign             []foreignMailbox
 	removals            map[string]struct{}
+	senderTransport     string
+	smtpTransport       string
+	messages            []string
 }
 
 // planTenantMail validates the prospective fragments before changing any
@@ -855,7 +901,17 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 	if err != nil {
 		return nil, err
 	}
+	senderTransport, smtpTransport, messages, err := p.planDedicatedTransport(tenant)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.checkMailClaims(tenant.Username, senderTransportMapFile, senderTransport); err != nil {
+		return nil, err
+	}
 	return &tenantMailPlan{
+		senderTransport:     senderTransport,
+		smtpTransport:       smtpTransport,
+		messages:            messages,
 		passwd:              passwd,
 		aliases:             aliases,
 		spamSettings:        spamSettings,
@@ -909,6 +965,12 @@ func writeTenantFragments(td string, tenant *provisioner.TenantInfo, plan *tenan
 		{"mta-sts", func() (bool, error) { return writeMTASTSFragment(td, tenant) }},
 		{"ratelimits", func() (bool, error) { return writeTenantRatelimitFragment(td, tenant) }},
 		{"spam settings", func() (bool, error) { return writeTenantSpamSettingsFragment(td, plan.spamSettings) }},
+		{"smtp transport", func() (bool, error) {
+			return atomicWriteFile(filepath.Join(td, smtpTransportsFile), []byte(plan.smtpTransport), 0644)
+		}},
+		{"sender_transport", func() (bool, error) {
+			return atomicWriteFile(filepath.Join(td, senderTransportMapFile), []byte(plan.senderTransport), 0644)
+		}},
 	}
 	changed := false
 	for _, w := range writes {

@@ -32,6 +32,8 @@ message ServerStatusResponse {
   ResourceUsage resources = 5;
   map<string, ServiceStatus> services = 6;
   uint32 tenant_count = 7;
+  // Global unicast addresses configured on the host's interfaces.
+  repeated string addresses = 8;
 }
 
 message ResourceUsage {

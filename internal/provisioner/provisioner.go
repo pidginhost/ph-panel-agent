@@ -27,6 +27,10 @@ type TenantInfo struct {
 	// agent renders a generic, unbranded page.
 	Branding *TenantBranding
 
+	// Addresses are the account's dedicated IPs; nil means the node's
+	// shared address only.
+	Addresses *TenantAddresses
+
 	Databases     []DatabaseInfo
 	DatabaseUsers []DatabaseUserInfo
 	Emails        []EmailInfo

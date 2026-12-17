@@ -589,6 +589,17 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 		}
 	}
 
+	if a := t.GetAddresses(); len(a.GetIps()) > 0 {
+		// Entry points refuse invalid addresses, so an error here means a
+		// stored state from outside them; the account keeps the shared IP.
+		addrs, err := provisioner.ParseTenantAddresses(a.GetIps(), a.GetHeloName(), a.GetDefaultDomain())
+		if err != nil {
+			slog.Error("ignoring dedicated addresses", "tenant", t.Id, "error", err)
+		} else {
+			info.Addresses = addrs
+		}
+	}
+
 	if t.Runtime != nil {
 		info.Runtime = provisioner.RuntimeInfo{
 			Runtime:    t.Runtime.Runtime,
