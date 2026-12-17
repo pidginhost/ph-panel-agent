@@ -234,6 +234,10 @@ File operations run in a separate subprocess (the `--file-op` worker) that:
    serves is cancelled, so aborted transfers cannot pile up processes or
    descriptors in the root agent. Its stderr is drained while it runs and
    kept only up to a fixed size.
+5. Starts with a fixed environment: a fixed `PATH`, the locale and time zone,
+   and the Go runtime settings. Other agent variables, such as configuration
+   given through the environment, never reach it, because the tenant's own
+   processes can read the environment of a process running as the tenant.
 
 This defense-in-depth approach means that even if a vulnerability is found in file handling code, the attacker is confined to the tenant's home directory with the tenant's permissions.
 
@@ -614,6 +618,20 @@ tenant identity into root. Extraction uses `os.Root` to confine paths to the
 tenant home, validates the gzip trailer before success, and replaces files by
 rename so retries can overwrite read-only files without following existing
 file symlinks or modifying hard-link targets.
+
+### Backups
+
+`restic backup` runs as root and reads the tenant home by path. A tenant
+process could swap a directory for a symlink between restic listing it and
+opening a file in it, and so copy `/etc/shadow` or another tenant's files into
+its own snapshot, then download it. The agent therefore starts restic through
+itself (`--backup-source-view`): in a private mount namespace it binds the home
+onto itself recursively, sets it read-only and `nosymfollow`, checks both flags
+with `statfs` and fails closed, then executes restic. The kernel then refuses
+every symlink below the home as a path component, so a swapped entry fails
+with `ELOOP` and the backup fails. The bind never reaches the host's mount
+table. Only `restic backup` reads tenant paths; restore, browse, size checks
+and downloads read the repository. A root agent off Linux refuses home backups.
 
 ### Backup restores
 

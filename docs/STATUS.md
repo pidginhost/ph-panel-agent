@@ -53,6 +53,13 @@ Removals run for suspended tenants and status flips. Rejected web removals
 keep certificates, and failed database drops keep existing admissions.
 Invalid certificate removal names leave files and issuance retry state unchanged.
 
+`restic backup` reads each tenant home through a read-only, `nosymfollow`
+bind in a private mount namespace, so a tenant cannot swap a directory for a
+symlink and pull root-only or other tenants' files into its snapshot. The
+2026-12-16 audit item about restores writing into the home as root was
+already closed: every restore writes the home through the tenant file worker
+since 2026-09-24. Live test: `PHPANEL_BACKUP_VIEW_E2E`.
+
 Backup results return full IDs accepted by whole-tenant restore and forget.
 Legacy short backup IDs are resolved within the tenant's
 snapshots. Missing or ambiguous matches fail before backup success is reported.
