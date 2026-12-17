@@ -259,8 +259,21 @@ func TestDevVersionFromCommit(t *testing.T) {
 		{name: "offset crosses a day", stamp: "2026-12-17T01:00:13+02:00", sha: "778c3bb6", want: "0.0.0+git20261216230013.778c3bb6"},
 		{name: "offset crosses a year", stamp: "2026-12-31T22:30:00-05:30", sha: "778c3bb6", want: "0.0.0+git20270101040000.778c3bb6"},
 		{name: "offset crosses a leap day", stamp: "2028-03-01T00:15:00+01:00", sha: "778c3bb6", want: "0.0.0+git20280229231500.778c3bb6"},
+		{name: "before Unix epoch", stamp: "1970-01-01T00:00:01+00:30", sha: "eddcf347", want: "0.0.0+git19691231233001.eddcf347"},
+		{name: "leading zeros", stamp: "0800-02-29T08:09:08-00:45", sha: "eddcf347", want: "0.0.0+git08000229085408.eddcf347"},
+		{name: "common century", stamp: "2100-03-01T00:00:00+00:01", sha: "eddcf347", want: "0.0.0+git21000228235900.eddcf347"},
+		{name: "end of leap February", stamp: "2000-02-29T23:59:59-00:01", sha: "eddcf347", want: "0.0.0+git20000301000059.eddcf347"},
 		{name: "malformed offset", stamp: "2026-10-15T07:12:34+3:00", sha: "eddcf347", wantErr: true},
+		{name: "invalid offset hour", stamp: "2026-10-15T07:12:34+24:00", sha: "eddcf347", wantErr: true},
+		{name: "invalid offset minute", stamp: "2026-10-15T07:12:34-00:60", sha: "eddcf347", wantErr: true},
 		{name: "impossible date", stamp: "2026-13-15T07:12:34Z", sha: "eddcf347", wantErr: true},
+		{name: "short month", stamp: "2026-04-31T00:00:00+01:00", sha: "eddcf347", wantErr: true},
+		{name: "non-leap February", stamp: "2026-02-29T07:12:34Z", sha: "eddcf347", wantErr: true},
+		{name: "non-leap century", stamp: "2100-02-29T07:12:34Z", sha: "eddcf347", wantErr: true},
+		{name: "invalid second", stamp: "2026-10-15T07:12:60Z", sha: "eddcf347", wantErr: true},
+		{name: "year zero", stamp: "0000-01-01T00:00:00Z", sha: "eddcf347", wantErr: true},
+		{name: "UTC year underflow", stamp: "0001-01-01T00:00:00+00:01", sha: "eddcf347", wantErr: true},
+		{name: "UTC year overflow", stamp: "9999-12-31T23:59:59-00:01", sha: "eddcf347", wantErr: true},
 		{name: "empty time", stamp: "", sha: "eddcf347", wantErr: true},
 		{name: "empty sha", stamp: "2026-10-15T04:12:34Z", sha: "", wantErr: true},
 		{name: "not a sha", stamp: "2026-10-15T04:12:34Z", sha: "abc/def", wantErr: true},
@@ -270,13 +283,18 @@ func TestDevVersionFromCommit(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			cmd := exec.Command("sh", "-c", ". ./binaries.sh; phpanel_dev_version \"$1\" \"$2\"", "dev-version", tt.stamp, tt.sha)
-			output, err := cmd.CombinedOutput()
+			var stderr bytes.Buffer
+			cmd.Stderr = &stderr
+			output, err := cmd.Output()
 			if tt.wantErr {
 				require.Error(t, err, "invalid input must be rejected: %s", output)
+				assert.Empty(t, output)
+				assert.Contains(t, stderr.String(), "invalid commit")
 				return
 			}
-			require.NoError(t, err, "build dev version: %s", output)
-			assert.Equal(t, tt.want, strings.TrimSpace(string(output)))
+			require.NoError(t, err, "build dev version: %s", &stderr)
+			assert.Empty(t, stderr.String())
+			assert.Equal(t, tt.want+"\n", string(output))
 		})
 	}
 }
