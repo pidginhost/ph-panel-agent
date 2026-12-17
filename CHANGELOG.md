@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- DNS cluster changes on a busy node are no longer reported as failed while the node is still applying them.
+- DNS cluster changes still running at the deadline report progress, and completed changes report their result.
+- Canceling a wait for a DNS cluster change now reports cancellation while the node continues applying the change.
 - Agent settings given through environment variables are no longer readable by tenant processes while the agent works in tenant files.
 - Tenants can no longer copy root-only files or other tenants' files into their own backups by swapping folders for links mid-backup.
 - Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.

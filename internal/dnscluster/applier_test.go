@@ -1311,17 +1311,58 @@ func TestNewerGenerationWaitsForApplyPass(t *testing.T) {
 // An accepted generation keeps applying whatever the caller's deadline, so
 // a reply that comes after it says so rather than failing the call.
 func TestAcceptedGenerationPastDeadlineReportsProgress(t *testing.T) {
+	f := newFixture(t)
+	f.knot.gate = make(chan struct{})
+	req := snapReq(t, 1)
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	// Exercise both the initial acceptance and callers joining the same job.
 	for range 50 {
-		f := newFixture(t)
-		gate := make(chan struct{})
-		f.knot.gate = gate
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
-		resp, err := f.a.Apply(ctx, snapReq(t, 1))
-		cancel()
+		resp, err := f.a.Apply(ctx, req)
 		require.NoError(t, err)
+		require.Equal(t, req.Generation, resp.GetGeneration())
 		require.Equal(t, stProgress, resp.GetState())
-		close(gate)
-		f.waitIdle()
+	}
+	close(f.knot.gate)
+	f.waitIdle()
+	res, err := f.result(req.Generation, "")
+	require.NoError(t, err)
+	assert.Equal(t, stApplied, res.GetState())
+	assert.Equal(t, 1, f.rec.count("knot.apply"))
+}
+
+func TestCancelAcceptedGenerationWait(t *testing.T) {
+	f := newFixture(t)
+	f.knot.gate = make(chan struct{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.onPrereq = cancel // The worker has accepted the generation.
+	resp, err := f.a.Apply(ctx, snapReq(t, 1))
+	assert.Equal(t, codes.Canceled, status.Code(err))
+	assert.Nil(t, resp)
+
+	close(f.knot.gate)
+	f.waitIdle()
+	res, err := f.result(1, "")
+	require.NoError(t, err)
+	assert.Equal(t, stApplied, res.GetState())
+}
+
+func TestAwaitCompletedGenerationPastDeadline(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	for _, state := range []agentv1.DNSClusterApplyState{stApplied, stFailed, stBlocked} {
+		t.Run(state.String(), func(t *testing.T) {
+			// A failure to persist the result can leave this as the only reply.
+			j := &job{gen: 1, done: make(chan struct{}), resp: &agentv1.ApplyDNSClusterResponse{Generation: 1, State: state}}
+			close(j.done)
+			for range 50 {
+				resp, err := f.a.await(ctx, j)
+				require.NoError(t, err)
+				require.Equal(t, state, resp.GetState())
+			}
+		})
 	}
 }
 

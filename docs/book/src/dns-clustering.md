@@ -431,6 +431,13 @@ pins, publishers or addresses. Large snapshots use indexed duplicate checks
 within the existing request size limit. Generation zero cannot create cluster
 results or apply progress; a nonzero snapshot must be accepted first.
 
+Once the node accepts a snapshot, it continues applying it even if the
+caller stops waiting. As the deadline approaches, `ApplyDNSCluster` returns
+the finished result if available or `IN_PROGRESS` while work continues.
+Canceling a pending wait returns `Canceled`. If the RPC times out before a
+reply arrives, check `DNSClusterResult` for the same generation. The first
+result may take a moment to appear.
+
 ## Monitoring
 
 The agent reports DNS cluster status through:
