@@ -65,7 +65,7 @@ versions:
 | `versions[].config_template` | no | Generated config template name. `php-fpm-pool.conf.tmpl` is supported today. |
 | `versions[].nsjail_profile` | no | Relative seccomp policy file under `runtimes.nsjail_profiles_dir`. |
 | `versions[].env` | no | Environment variables for the runtime process. Values may use runtime template placeholders. See [Runtime Environment](#runtime-environment). |
-| `versions[].health_check` | no | At launch and reconciliation, `socket_connect` waits until the runtime answers on its socket (see [Health Checks](#health-checks)); `none` skips it. |
+| `versions[].health_check` | no | Launch health check. `socket_connect` waits until the runtime answers on its socket (see [Health Checks](#health-checks)); `none` skips it. |
 
 The static runtime uses `socket_type: none` and does not launch a process:
 
@@ -228,18 +228,19 @@ bootstrap; failures are visible as `runtime_progress` events with
 
 ## Health Checks
 
-`socket_connect` checks the pool at launch and on each reconciliation, even
-when its configuration is unchanged. The timeout defaults to ten seconds.
-php-fpm must return a complete FastCGI management reply to `FCGI_GET_VALUES`.
-Other runtimes must answer a malformed request line with an HTTP status line.
-Accepting a connection alone does not count.
+`socket_connect` checks a pool when it launches. The timeout defaults to ten
+seconds. php-fpm must return a complete FastCGI management reply to
+`FCGI_GET_VALUES`. Other runtimes must answer a malformed request line with an
+HTTP status line. Accepting a connection alone does not count.
 
 The agent checks the socket identity, owner, group and permissions before
 probing and again after a reply. Setting `type: none` skips the protocol
 probe. The socket must still belong to the pool.
 
-A failed check stops the pool, removes its socket and returns an error.
-Canceling a recheck leaves the existing pool running.
+Reconciliation checks only the socket identity, owner, group and permissions
+of an unchanged pool, never its protocol: a pool whose workers are all busy
+cannot answer a probe either. A failed check stops the pool, removes its
+socket and returns an error.
 
 ## Socket Isolation
 
@@ -379,7 +380,7 @@ a sibling, the sibling is not started and the incumbent's files remain
 untouched until the catalog is valid again.
 
 A PHP tenant runs one pool per distinct version referenced by its domains and
-subdomains. Healthy, unchanged pools keep running across provisions and reconcile
+subdomains. Unchanged pools are left running across provisions and reconcile
 passes; a pool restarts only when its launch spec, generated pool config, or
 pool-specific jail config actually changed, and pools no longer referenced
 are stopped and their conf, jail, and socket files removed. The default pool

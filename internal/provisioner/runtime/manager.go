@@ -662,13 +662,11 @@ func (p *Provisioner) startPool(
 				// Keep the listener and queued connections through crash backoff.
 				return false, fmt.Errorf("runtime pool %s is restarting", plan.key)
 			}
-			if err := existing.checkReady(ctx, plan); err != nil {
-				// A canceled reconcile says nothing about a previously healthy
-				// process. A crash during the probe belongs to the supervisor.
-				if errors.Is(err, ctx.Err()) || !existing.sv.IsRunning() {
-					return false, err
-				}
-				return false, errors.Join(err, p.cleanFailedPool(tenant.ID, plan.key, existing))
+			// Identity only: a pool whose workers are all busy cannot answer a
+			// probe either, and killing it would drop the requests it serves.
+			if err := existing.listener.verify(spec.SocketPath); err != nil {
+				return false, errors.Join(fmt.Errorf("runtime socket identity for pool %s: %w", plan.key, err),
+					p.cleanFailedPool(tenant.ID, plan.key, existing))
 			}
 			return false, nil
 		}
