@@ -91,12 +91,17 @@ func leafSubject(t *testing.T, state tls.ConnectionState) string {
 	return state.PeerCertificates[0].Subject.CommonName
 }
 
+func closeMailConn(t *testing.T, conn net.Conn) {
+	t.Helper()
+	assert.NoError(t, conn.Close())
+}
+
 func imapsCert(t *testing.T, serverName string) tls.ConnectionState {
 	t.Helper()
 	conn, err := tls.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}, "tcp", "127.0.0.1:993",
 		&tls.Config{ServerName: serverName, InsecureSkipVerify: true}) // #nosec G402 -- test reads the presented certificate only
 	require.NoError(t, err)
-	defer conn.Close()
+	defer closeMailConn(t, conn)
 	return conn.ConnectionState()
 }
 
@@ -104,7 +109,7 @@ func smtpCert(t *testing.T, serverName string) tls.ConnectionState {
 	t.Helper()
 	raw, err := net.DialTimeout("tcp", "127.0.0.1:25", 5*time.Second)
 	require.NoError(t, err)
-	defer raw.Close()
+	defer closeMailConn(t, raw)
 	require.NoError(t, raw.SetDeadline(time.Now().Add(10*time.Second)))
 	r := bufio.NewReader(raw)
 	readReply := func() string {

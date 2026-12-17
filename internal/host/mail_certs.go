@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pidginhost/ph-panel-agent/internal/config"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 )
 
 // Each local mail domain gets its own certificate for mail.<domain>, plus
@@ -21,6 +23,7 @@ import (
 // tenant stopped issuing past Let's Encrypt's 100-name limit and showed
 // every co-hosted domain to anyone who connected.
 type mailCertLayout struct {
+	mtaConf    string // nginx policy hosts
 	certDir    string // <domain>.crt and <domain>.key
 	sniMap     string // Postfix tls_server_sni_maps source
 	dovecotSNI string // Dovecot local_name blocks
@@ -31,6 +34,7 @@ type mailCertLayout struct {
 // local_name filter that sets it.
 
 var mailCerts = mailCertLayout{
+	mtaConf:    mtaSTSNginxConfPath,
 	certDir:    "/etc/phpanel/certs/mail",
 	sniMap:     filepath.Join(mailDataDir, "sni_map"),
 	dovecotSNI: filepath.Join(dovecotConfDir, "99-phpanel_sni.conf"),
@@ -80,10 +84,13 @@ func mailCertPaths(dir, domain string) (cert, key string) {
 // domain per line, optionally followed by a status word. Names that are
 // not plain DNS names are skipped, since they end up in file names and in
 // nginx, Postfix and Dovecot configuration.
-func readMailDomains(path string) []string {
+func readMailDomains(path string) ([]string, error) {
 	body, err := os.ReadFile(path) // #nosec G304 -- agent-managed file path, not operator input
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("read mail domains: %w", err)
 	}
 	seen := map[string]struct{}{}
 	var out []string
@@ -102,7 +109,31 @@ func readMailDomains(path string) []string {
 		seen[domain] = struct{}{}
 		out = append(out, domain)
 	}
-	return out
+	return out, nil
+}
+
+// The Postfix table contains domains with mailboxes or forwarders. Local
+// policy hosts can exist before either, so take the union for every reader.
+func readMailCertDomains(path string) ([]string, map[string]bool, error) {
+	domains, err := readMailDomains(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	entries, err := readMTASTSManifest(filepath.Join(filepath.Dir(path), mtaSTSManifestFile))
+	if err != nil {
+		return nil, nil, err
+	}
+	enabled := make(map[string]bool, len(entries))
+	for _, domain := range domains {
+		enabled[domain] = false
+	}
+	for _, e := range entries {
+		if _, ok := enabled[e.Domain]; !ok {
+			domains = append(domains, e.Domain)
+		}
+		enabled[e.Domain] = true
+	}
+	return domains, enabled, nil
 }
 
 // mailCertNames lists the names a domain's certificate should cover.
@@ -218,13 +249,18 @@ func issueMailCerts(ctx context.Context, jobs []mailCertJob, dir string, issue m
 			return installed, errors.Join(append(errs, err)...)
 		}
 		certPEM, keyPEM, err := issue(ctx, job.names)
+		if err == nil {
+			err = validateIssuedPair(certPEM, keyPEM, job.names)
+		}
 		if err == nil && !marked {
 			err = markMailSNIPending(dir)
 			marked = err == nil
 		}
 		if err == nil {
 			cert, key := mailCertPaths(dir, job.domain)
+			unlock := nginx.LockConfigMutation()
 			err = installHostCert(cert, key, certPEM, keyPEM, func() {})
+			unlock()
 		}
 		if err != nil {
 			mailCertFailures[job.domain] = time.Now()
@@ -237,16 +273,30 @@ func issueMailCerts(ctx context.Context, jobs []mailCertJob, dir string, issue m
 	return installed, errors.Join(errs...)
 }
 
+func validateIssuedPair(cert, key []byte, names []string) error {
+	pair, err := tls.X509KeyPair(cert, key)
+	if err != nil || !pairCoversNames(pair, names, 0) {
+		return errors.New("issued pair is invalid or does not cover the requested names")
+	}
+	return nil
+}
+
 // recoverMailCerts finishes installations an earlier pass left pending.
 func recoverMailCerts(dir string) error {
-	pending, err := filepath.Glob(filepath.Join(dir, "*.crt.pending"))
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("list pending mail certificates: %w", err)
 	}
 	var errs []error
-	for _, p := range pending {
-		cert := strings.TrimSuffix(p, ".pending")
-		key := strings.TrimSuffix(cert, ".crt") + ".key"
+	for _, entry := range entries {
+		domain, pending := strings.CutSuffix(entry.Name(), ".crt.pending")
+		if !pending {
+			continue
+		}
+		cert, key := mailCertPaths(dir, domain)
 		if err := markMailSNIPending(dir); err != nil {
 			return err
 		}
@@ -262,6 +312,9 @@ func mailSNIPendingMarker(dir string) string {
 }
 
 func markMailSNIPending(dir string) error {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("mail certs: create directory: %w", err)
+	}
 	return atomicWrite(mailSNIPendingMarker(dir), []byte("pending\n"), 0o600)
 }
 
@@ -314,37 +367,33 @@ func syncMailSNI(ctx context.Context, domains []string, services mailSNIServices
 	}
 	pairs := installedMailCertPairs(dir, domains)
 
-	var reload []string
 	if services.postfix {
 		changed, err := syncPostfixSNI(ctx, pairs, pending)
 		if err != nil {
 			return err
 		}
 		if changed {
-			reload = append(reload, "postfix")
+			if err := reloadMailService(ctx, "postfix"); err != nil {
+				return err
+			}
 		}
 	}
 	if services.dovecot {
-		changed, err := syncDovecotSNI(ctx, pairs, mailSNIDovecotV24(ctx))
-		if err != nil {
+		if err := syncDovecotSNI(ctx, pairs, mailSNIDovecotV24(ctx), pending, true); err != nil {
 			return err
 		}
-		// Dovecot reads the certificate files themselves on reload.
-		if changed || pending {
-			reload = append(reload, "dovecot")
-		}
 	}
-	for _, svc := range reload {
-		if out, err := hostCommandOutput(ctx, "systemctl", "try-reload-or-restart", svc); err != nil {
-			return fmt.Errorf("mail certs: reload %s: %w (%s)", svc, err, strings.TrimSpace(string(out)))
-		}
-	}
-	if pending {
-		if err := os.Remove(mailSNIPendingMarker(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("mail certs: clear pending reload: %w", err)
-		}
+	if err := os.Remove(mailSNIPendingMarker(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("mail certs: clear pending reload: %w", err)
 	}
 	return pruneMailCerts(dir, domains)
+}
+
+func reloadMailService(ctx context.Context, service string) error {
+	if _, err := hostCommandOutput(ctx, "systemctl", "try-reload-or-restart", service); err != nil {
+		return fmt.Errorf("mail certs: reload %s: %w", service, err)
+	}
+	return nil
 }
 
 func mailSNIIsPending(dir string) (bool, error) {
@@ -363,65 +412,80 @@ func mailSNIIsPending(dir string) (bool, error) {
 // database, so a renewal needs a rebuild even when the text is the same.
 func syncPostfixSNI(ctx context.Context, pairs []mailCertPair, pending bool) (bool, error) {
 	path := mailCerts.sniMap
-	changed, err := writeIfChanged(path, []byte(renderPostfixSNIMap(pairs)), 0o600)
-	if err != nil {
-		return false, fmt.Errorf("mail certs: write %s: %w", path, err)
+	source := renderPostfixSNIMap(pairs)
+	previous, err := os.ReadFile(path) // #nosec G304 -- managed Postfix map source
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("read Postfix SNI map: %w", err)
 	}
-	_, statErr := os.Lstat(path + ".db")
-	if !changed && !pending && statErr == nil {
-		return false, nil
+	if !pending && string(previous) == source {
+		src, srcErr := os.Lstat(path)
+		db, dbErr := os.Lstat(path + ".db")
+		if srcErr == nil && dbErr == nil && src.Mode().IsRegular() && db.Mode().IsRegular() &&
+			src.Mode().Perm() == 0o600 && db.Mode().Perm() == 0o600 && !db.ModTime().Before(src.ModTime()) {
+			return false, nil
+		}
 	}
-	if out, err := hostCommandOutput(ctx, "postmap", "-F", "hash:"+path); err != nil {
-		return false, fmt.Errorf("mail certs: postmap -F %s: %w (%s)", path, err, strings.TrimSpace(string(out)))
+	// Record work before changing the source. A failed build can leave
+	// an older database beside a source that already matches.
+	if err := markMailSNIPending(mailCerts.certDir); err != nil {
+		return false, err
 	}
-	// The database holds the private keys.
-	if err := os.Chmod(path+".db", 0o600); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := atomicWrite(path, []byte(source), 0o600); err != nil {
+		return false, fmt.Errorf("write Postfix SNI map: %w", err)
+	}
+	if _, err := hostCommandOutput(ctx, "postmap", "-F", "hash:"+path); err != nil {
+		return false, fmt.Errorf("mail certs: postmap -F %s: %w", path, err)
+	}
+	if err := os.Chmod(path+".db", 0o600); err != nil {
 		return false, fmt.Errorf("mail certs: chmod %s.db: %w", path, err)
 	}
-	return true, nil
+	return true, syncDir(filepath.Dir(path))
 }
 
-// syncDovecotSNI writes the local_name blocks and checks the whole
-// configuration with doveconf. A rejected file is put back as it was, so
-// a later Dovecot restart never meets it. doveconf -n accepts a
-// local_name whose files are missing, which stops Dovecot at its next
-// start, so the caller lists only pairs that load.
-func syncDovecotSNI(ctx context.Context, pairs []mailCertPair, useV24 bool) (bool, error) {
+// Check pending publications even when the previous pass wrote the
+// complete snippet. It may have stopped before validation or activation.
+func syncDovecotSNI(ctx context.Context, pairs []mailCertPair, useV24, pending, reload bool) error {
 	path := mailCerts.dovecotSNI
 	conf := renderDovecotSNIConf(pairs, useV24)
 	previous, err := os.ReadFile(path) // #nosec G304 -- agent-managed Dovecot snippet
 	exists := err == nil
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("mail certs: read %s: %w", path, err)
+		return fmt.Errorf("mail certs: read %s: %w", path, err)
 	}
-	if exists && string(previous) == conf {
-		return false, nil
+	changed := !exists || string(previous) != conf
+	if !changed && !pending {
+		return nil
 	}
-	if err := atomicWrite(path, []byte(conf), 0o644); err != nil {
-		return false, fmt.Errorf("mail certs: write %s: %w", path, err)
+	restore := func() error {
+		if !changed {
+			return nil
+		}
+		if exists {
+			return atomicWrite(path, previous, 0o644)
+		}
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return syncDir(filepath.Dir(path))
 	}
-	out, checkErr := hostCommandOutput(ctx, "doveconf", "-n")
-	if checkErr == nil {
-		return true, nil
+	if changed {
+		if err := markMailSNIPending(mailCerts.certDir); err != nil {
+			return err
+		}
+		if err := atomicWrite(path, []byte(conf), 0o644); err != nil {
+			return errors.Join(fmt.Errorf("mail certs: write %s: %w", path, err), restore())
+		}
 	}
-	var restoreErr error
-	if exists {
-		restoreErr = atomicWrite(path, previous, 0o644)
-	} else if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		restoreErr = err
+	// Command diagnostics can contain configuration values.
+	if _, err := hostCommandOutput(ctx, "doveconf", "-n"); err != nil {
+		return errors.Join(fmt.Errorf("mail certs: doveconf rejected %s: %w", path, err), restore())
 	}
-	return false, errors.Join(
-		fmt.Errorf("mail certs: doveconf rejected %s: %w (%s)", path, checkErr, lastLine(out)),
-		restoreErr,
-	)
-}
-
-func lastLine(out []byte) string {
-	text := strings.TrimSpace(string(out))
-	if i := strings.LastIndexByte(text, '\n'); i >= 0 {
-		text = text[i+1:]
+	if reload {
+		if err := reloadMailService(ctx, "dovecot"); err != nil {
+			return errors.Join(err, restore())
+		}
 	}
-	return text
+	return nil
 }
 
 // pruneMailCerts removes the pairs of domains that are no longer hosted
@@ -437,6 +501,36 @@ func pruneMailCerts(dir string, domains []string) error {
 	}
 	if err != nil {
 		return fmt.Errorf("mail certs: read %s: %w", dir, err)
+	}
+	// The host loop calls mail and nginx reconciliation separately. Either
+	// can fail or be interrupted, and an unmanaged service may still have
+	// a snippet on disk. Keep every referenced pair until both are done.
+	for _, marker := range []string{mailSNIPendingMarker(dir), mtaSTSReloadMarker(mailCerts.mtaConf)} {
+		if _, err := os.Lstat(marker); err == nil {
+			return nil
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("check pending reload: %w", err)
+		}
+	}
+	for _, path := range []string{mailCerts.mtaConf, mailCerts.dovecotSNI, mailCerts.sniMap} {
+		body, err := os.ReadFile(path) // #nosec G304 -- managed service configuration paths
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("check mail certificate references: %w", err)
+		}
+		for field := range strings.FieldsSeq(string(body)) {
+			path := strings.Trim(field, "<;")
+			if filepath.Dir(path) == dir && strings.HasSuffix(path, ".crt") {
+				keep[strings.TrimSuffix(filepath.Base(path), ".crt")] = struct{}{}
+			}
+		}
+	}
+	for domain := range mailCertFailures {
+		if _, ok := keep[domain]; !ok {
+			delete(mailCertFailures, domain)
+		}
 	}
 	removed := false
 	var errs []error
@@ -460,7 +554,6 @@ func pruneMailCerts(dir string, domains []string) error {
 			continue
 		}
 		removed = true
-		delete(mailCertFailures, domain)
 	}
 	if removed {
 		errs = append(errs, syncDir(dir))
@@ -486,20 +579,27 @@ func ensureMailDomainCerts(ctx context.Context, jobs []mailCertJob, issue mailCe
 // main.cf names the Postfix map and before the services restart. It does
 // not reload anything: bootstrap restarts the services afterwards.
 func prepareMailSNI(ctx context.Context, domainsFile string, services mailSNIServices, useV24 bool) error {
+	// Bootstrap runs before the certificate loop. Finish interrupted
+	// installations before either service reads the new configuration.
+	if err := recoverMailCerts(mailCerts.certDir); err != nil {
+		return fmt.Errorf("recover mail certificates: %w", err)
+	}
 	pending, err := mailSNIIsPending(mailCerts.certDir)
 	if err != nil {
 		return err
 	}
-	pairs := installedMailCertPairs(mailCerts.certDir, readMailDomains(domainsFile))
+	domains, _, err := readMailCertDomains(domainsFile)
+	if err != nil {
+		return err
+	}
+	pairs := installedMailCertPairs(mailCerts.certDir, domains)
 	if services.postfix {
 		if _, err := syncPostfixSNI(ctx, pairs, pending); err != nil {
 			return err
 		}
 	}
 	if services.dovecot {
-		if _, err := syncDovecotSNI(ctx, pairs, useV24); err != nil {
-			return err
-		}
+		return syncDovecotSNI(ctx, pairs, useV24, pending, false)
 	}
 	return nil
 }

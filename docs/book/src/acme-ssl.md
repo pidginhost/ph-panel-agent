@@ -355,6 +355,8 @@ before it expires. A pass places at most 20 per-domain orders; the rest wait for
 the next pass, every 6 hours. Domains whose last order failed go to the back of
 the queue, then renewals come before new domains. When `mta-sts.<domain>` alone
 does not resolve here, the certificate is issued for `mail.<domain>` only.
+Domains with an enabled policy are included even before their first mailbox
+or forwarder. A read error in either domain list stops certificate cleanup.
 
 Every service picks the certificate by SNI and keeps the host certificate as
 the default for clients that send none:
@@ -368,28 +370,31 @@ the default for clients that send none:
   `/etc/dovecot/conf.d/99-phpanel_sni.conf`, in the 2.3 or 2.4 syntax picked by
   the installed version. The name sorts after `99-phpanel.conf`, which Dovecot
   2.3 otherwise warns about. The file is checked with `doveconf -n` before the
-  reload and put back as it was when the check fails. `doveconf -n` accepts a
-  block whose files are missing, which stops Dovecot at its next start, so only
-  pairs that load are listed.
-- The MTA-STS policy hosts present the domain's certificate (see below).
+  reload and restored if the check or reload fails. Only pairs that load are
+  listed. A missing file passes `doveconf -n` but stops Dovecot at its next
+  start.
+- The MTA-STS policy hosts reload when the certificate chain changes, even
+  when the file names stay the same.
 - The DAV listener presents `<dir>/mail/<domain>.{crt,key}` for a
   `mail.<domain>` server name, where `<dir>` holds its configured certificate.
+  An incomplete, expired or incorrectly named pair falls back to the default.
   The `_caldavs` and `_carddavs` SRV records point clients at `mail.<domain>`.
 
 Postfix and Dovecot reload once per pass, after the configuration changed or a
-pair was replaced. A marker in the certificate directory records an installed
-pair whose reload has not run yet, so an interrupted pass reloads on the next
-one. When a domain leaves the node, its pair is removed only after the services
-stopped referencing it.
+pair was replaced. A marker records pending certificate and
+configuration changes. After an interruption or failed reload, the next pass
+rebuilds the Postfix map and checks Dovecot again before reloading it.
+When a domain leaves the node, its files remain until Postfix, Dovecot and
+nginx have dropped their references and completed their reload commands.
 
 Hosts upgraded from a release that put every mail name on the host certificate
 keep that certificate until its own renewal. Domains without their own
 certificate yet are served from it in the meantime.
 
 During renewal the agent keeps the issued public chain until the matching key
-and certificate are on disk and it has requested the mail service reloads. If
-installation stops after the key changes, the next pass finishes with the same
-certificate before contacting the CA.
+and certificate are on disk. If installation stops after the key changes,
+bootstrap or the next certificate pass finishes with the same certificate
+before contacting the CA.
 
 Every name gets the same check. Let's Encrypt fails an order as a whole, so a
 name whose delegation has not landed yet would otherwise fail its order. Each

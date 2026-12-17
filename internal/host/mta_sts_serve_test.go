@@ -1,6 +1,8 @@
 package host
 
 import (
+	"crypto/sha256"
+	"crypto/tls"
 	"os"
 	"path/filepath"
 	"strings"
@@ -142,7 +144,9 @@ func TestMTASTSServedHostsRequirePolicySANs(t *testing.T) {
 		return mtaSTSServedHosts([]mtaStsEntry{{Domain: domain, Mode: "enforce"}}, filepath.Join(dir, "mail"), certPath, keyPath)
 	}
 
-	assert.Equal(t, []mtaSTSHost{{Domain: "example.com", Cert: certPath, Key: keyPath}}, host("example.com"))
+	pair, err := tls.LoadX509KeyPair(certPath, keyPath)
+	require.NoError(t, err)
+	assert.Equal(t, []mtaSTSHost{{Domain: "example.com", Cert: certPath, Key: keyPath, fingerprint: sha256.Sum256(pair.Certificate[0])}}, host("example.com"))
 	assert.Empty(t, host("missing.example"))
 	_, otherKey := writeTestCert(t, "other.example", nil)
 	assert.Empty(t, mtaSTSServedHosts([]mtaStsEntry{{Domain: "example.com", Mode: "enforce"}}, dir, certPath, otherKey))
@@ -172,7 +176,9 @@ func TestMTASTSServedHostsPreferTheDomainCertificate(t *testing.T) {
 		{Domain: "alpha.example", Mode: "testing"},
 		{Domain: "beta.example", Mode: "testing"},
 	}, mailDir, hostCert, hostKey)
-	assert.Equal(t, []mtaSTSHost{{Domain: "alpha.example", Cert: wantCert, Key: wantKey}}, got)
+	pair, err := tls.LoadX509KeyPair(wantCert, wantKey)
+	require.NoError(t, err)
+	assert.Equal(t, []mtaSTSHost{{Domain: "alpha.example", Cert: wantCert, Key: wantKey, fingerprint: sha256.Sum256(pair.Certificate[0])}}, got)
 }
 
 func TestMTASTSConfRetriesActivation(t *testing.T) {

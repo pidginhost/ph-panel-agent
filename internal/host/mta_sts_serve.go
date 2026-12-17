@@ -2,6 +2,8 @@ package host
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"os"
@@ -29,6 +31,7 @@ const (
 // mtaSTSHost is a policy host and the certificate nginx presents for it.
 type mtaSTSHost struct {
 	Domain, Cert, Key string
+	fingerprint       [sha256.Size]byte
 }
 
 // mtaSTSServedHosts picks a certificate for each enabled policy host: the
@@ -44,11 +47,19 @@ func mtaSTSServedHosts(entries []mtaStsEntry, mailCertDir, hostCert, hostKey str
 		}
 		name := []string{mtaSTSHostPrefix + domain}
 		cert, key := mailCertPaths(mailCertDir, domain)
-		switch {
-		case certCoversAllSANs(cert, key, name, 0):
-			out = append(out, mtaSTSHost{Domain: domain, Cert: cert, Key: key})
-		case certCoversAllSANs(hostCert, hostKey, name, 0):
-			out = append(out, mtaSTSHost{Domain: domain, Cert: hostCert, Key: hostKey})
+		for _, candidate := range []mtaSTSHost{{Domain: domain, Cert: cert, Key: key}, {Domain: domain, Cert: hostCert, Key: hostKey}} {
+			pair, err := tls.LoadX509KeyPair(candidate.Cert, candidate.Key)
+			if err != nil || !pairCoversNames(pair, name, 0) {
+				continue
+			}
+			// A renewal replaces the chain without changing either path.
+			hash := sha256.New()
+			for _, der := range pair.Certificate {
+				hash.Write(der)
+			}
+			hash.Sum(candidate.fingerprint[:0])
+			out = append(out, candidate)
+			break
 		}
 	}
 	return out
@@ -67,6 +78,7 @@ func renderMTASTSNginxConf(hosts []mtaSTSHost, legacyHTTP2 bool) string {
 	var b strings.Builder
 	b.WriteString("# Managed by phpanel-agent. Re-applied on every agent start.\n")
 	for _, h := range hosts {
+		fmt.Fprintf(&b, "# Certificate chain SHA256 %x\n", h.fingerprint)
 		fmt.Fprintf(&b, `server {
 %[5]s
     server_name mta-sts.%[1]s;
@@ -160,17 +172,28 @@ func EnsureMTASTSServing(ctx context.Context, plat platform.Platform) error {
 		return fmt.Errorf("mta-sts policies: %w", err)
 	}
 
+	unlock := nginx.LockConfigMutation()
+	defer unlock()
 	hosts := mtaSTSServedHosts(entries, mailCerts.certDir, hostCertPath, hostKeyPath)
 	conf := renderMTASTSNginxConf(hosts, nginx.LegacyHTTP2())
-	changed, err := reconcileMTASTSConfAt(conf, mtaSTSNginxConfPath)
+	changed, err := reconcileMTASTSConfAt(conf, mailCerts.mtaConf)
 	if err != nil {
 		return err
 	}
 	if changed && plat != nil {
-		if err := reloadNginx(ctx, plat); err != nil {
+		if err := reloadNginxLocked(ctx, plat); err != nil {
 			return fmt.Errorf("mta-sts: reload nginx: %w", err)
 		}
-		return completeMTASTSReload(mtaSTSNginxConfPath)
+		if err := completeMTASTSReload(mailCerts.mtaConf); err != nil {
+			return err
+		}
+		// Mail reconciliation left any pair named by the previous nginx
+		// configuration in place. It is now safe to retire those pairs.
+		domains, _, err := readMailCertDomains(filepath.Join(mailDataDir, "domains"))
+		if err != nil {
+			return err
+		}
+		return pruneMailCerts(mailCerts.certDir, domains)
 	}
 	return nil
 }

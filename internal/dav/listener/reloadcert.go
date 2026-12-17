@@ -2,6 +2,7 @@ package listener
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"os"
@@ -190,7 +191,8 @@ func (r *ReloadingCert) mailCertificate(hello *tls.ClientHelloInfo) *tls.Certifi
 		return nil
 	}
 	certFile := filepath.Join(r.mailDir, domain+".crt")
-	if _, err := os.Lstat(certFile); err != nil {
+	keyFile := filepath.Join(r.mailDir, domain+".key")
+	if !regularMailFile(certFile) || !regularMailFile(keyFile) {
 		r.mailMu.Lock()
 		delete(r.mail, domain)
 		r.mailMu.Unlock()
@@ -201,7 +203,7 @@ func (r *ReloadingCert) mailCertificate(hello *tls.ClientHelloInfo) *tls.Certifi
 	if holder == nil {
 		holder = &ReloadingCert{
 			certFile:     certFile,
-			keyFile:      filepath.Join(r.mailDir, domain+".key"),
+			keyFile:      keyFile,
 			loadKeyPair:  r.loadKeyPair,
 			statModTimes: r.statModTimes,
 		}
@@ -215,7 +217,23 @@ func (r *ReloadingCert) mailCertificate(hello *tls.ClientHelloInfo) *tls.Certifi
 	if err != nil {
 		return nil
 	}
+	leaf := c.Leaf
+	if leaf == nil {
+		leaf, err = x509.ParseCertificate(c.Certificate[0])
+		if err != nil {
+			return nil
+		}
+	}
+	now := time.Now()
+	if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || leaf.VerifyHostname("mail."+domain) != nil {
+		return nil
+	}
 	return c
+}
+
+func regularMailFile(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // mailServerDomain returns <domain> for a mail.<domain> server name made of

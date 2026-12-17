@@ -64,6 +64,7 @@ func withMailCertFake(t *testing.T, f *mailCertFake) mailCertLayout {
 	mailCerts = mailCertLayout{
 		certDir:    filepath.Join(dir, "certs", "mail"),
 		sniMap:     filepath.Join(dir, "mail", "sni_map"),
+		mtaConf:    filepath.Join(dir, "mail", "mta-sts.conf"),
 		dovecotSNI: filepath.Join(dir, "dovecot", "99-phpanel_sni.conf"),
 	}
 	require.NoError(t, os.MkdirAll(mailCerts.certDir, 0o700))
@@ -91,8 +92,12 @@ func installTestMailPair(t *testing.T, domain string, names []string, days int) 
 func TestReadMailDomainsNormalizesAndRejectsUnsafeNames(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "domains")
 	require.NoError(t, os.WriteFile(path, []byte("# c\nAlpha.Example\tOK\nalpha.example OK\n../etc\nbad name\nbeta.example\n"), 0o644))
-	assert.Equal(t, []string{"alpha.example", "beta.example"}, readMailDomains(path))
-	assert.Nil(t, readMailDomains(filepath.Join(t.TempDir(), "missing")))
+	got, err := readMailDomains(path)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alpha.example", "beta.example"}, got)
+	got, err = readMailDomains(filepath.Join(t.TempDir(), "missing"))
+	require.NoError(t, err)
+	assert.Nil(t, got)
 }
 
 func TestRenderPostfixSNIMapListsKeyBeforeChain(t *testing.T) {
@@ -390,4 +395,177 @@ func TestPrepareMailSNICompilesTheMapBeforePostfixReadsIt(t *testing.T) {
 	require.NoError(t, err)
 	_, err = os.Stat(mailCerts.dovecotSNI)
 	assert.True(t, os.IsNotExist(err), "Dovecot is not managed here")
+}
+
+func TestMailSNIRetriesWithdrawals(t *testing.T) {
+	for _, failure := range []string{"postmap -F", "doveconf -n", "systemctl try-reload-or-restart postfix", "systemctl try-reload-or-restart dovecot"} {
+		t.Run(failure, func(t *testing.T) {
+			f := &mailCertFake{}
+			layout := withMailCertFake(t, f)
+			services := mailSNIServices{postfix: true, dovecot: true}
+			installTestMailPair(t, "gone.example", []string{"mail.gone.example"}, 60)
+			cert, key := mailCertPaths(layout.certDir, "gone.example")
+			require.NoError(t, syncMailSNI(t.Context(), []string{"gone.example"}, services))
+			f.failOn = failure
+			err := syncMailSNI(t.Context(), nil, services)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), "boom")
+			assert.FileExists(t, cert)
+			assert.FileExists(t, key)
+			assert.FileExists(t, mailSNIPendingMarker(layout.certDir))
+			f.failOn, f.calls = "", nil
+			require.NoError(t, syncMailSNI(t.Context(), nil, services))
+			assert.Equal(t, 1, f.count("postmap -F"))
+			assert.Equal(t, 1, f.count("doveconf -n"))
+			assert.Equal(t, 1, f.count("systemctl try-reload-or-restart postfix"))
+			assert.Equal(t, 1, f.count("systemctl try-reload-or-restart dovecot"))
+			assert.NoFileExists(t, cert)
+			assert.NoFileExists(t, key)
+		})
+	}
+}
+
+func TestMailSNIRechecksPendingDovecotConfig(t *testing.T) {
+	f := &mailCertFake{}
+	layout := withMailCertFake(t, f)
+	services := mailSNIServices{dovecot: true}
+	require.NoError(t, syncMailSNI(t.Context(), nil, services))
+	require.NoError(t, markMailSNIPending(layout.certDir))
+	f.doveErr, f.calls = true, nil
+	require.Error(t, syncMailSNI(t.Context(), nil, services))
+	assert.Zero(t, f.count("systemctl"))
+	assert.FileExists(t, mailSNIPendingMarker(layout.certDir))
+}
+
+func TestMailSNIBootstrapUsesPolicyDomainsAndRejectsReadErrors(t *testing.T) {
+	f := &mailCertFake{}
+	layout := withMailCertFake(t, f)
+	services := mailSNIServices{postfix: true}
+	installTestMailPair(t, "policy.example", []string{"mail.policy.example", "mta-sts.policy.example"}, 60)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, mtaSTSManifestFile), []byte("policy.example\tenforce\n"), 0o600))
+	require.NoError(t, prepareMailSNI(t.Context(), filepath.Join(dir, "domains"), services, false))
+	body, err := os.ReadFile(layout.sniMap)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), "mail.policy.example ")
+	require.Error(t, prepareMailSNI(t.Context(), dir, services, false))
+}
+
+func TestMailSNIRejectsUnusableLeaf(t *testing.T) {
+	for _, tc := range []struct {
+		name, san string
+		days      int
+	}{
+		{"expired", "mail.alpha.example", -1},
+		{"common name only", "mail.other.example", 60},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			layout := withMailCertFake(t, &mailCertFake{})
+			cert, key := mailCertPaths(layout.certDir, "alpha.example")
+			c, k := testCertPEM(t, "mail.alpha.example", []string{tc.san}, time.Duration(tc.days)*24*time.Hour, true)
+			require.NoError(t, installHostCert(cert, key, c, k, func() {}))
+			assert.Empty(t, installedMailCertPairs(layout.certDir, []string{"alpha.example"}))
+			assert.False(t, certCoversAllSANs(cert, key, []string{"mail.alpha.example"}, 14))
+		})
+	}
+}
+
+func TestMailSNIRejectsWrongOrderBeforeReplacingPair(t *testing.T) {
+	layout := withMailCertFake(t, &mailCertFake{})
+	job := mailCertJob{domain: "alpha.example", names: []string{"mail.alpha.example", "mta-sts.alpha.example"}}
+	installTestMailPair(t, job.domain, job.names, 5)
+	installed, err := issueMailCerts(t.Context(), []mailCertJob{job}, layout.certDir, func(context.Context, []string) ([]byte, []byte, error) {
+		c, k := testCertPEM(t, job.names[0], job.names[:1], 90*24*time.Hour, true)
+		return c, k, nil
+	})
+	require.Error(t, err)
+	assert.Zero(t, installed)
+	cert, key := mailCertPaths(layout.certDir, job.domain)
+	assert.True(t, certCoversAllSANs(cert, key, job.names, 0))
+}
+
+func TestMailSNIKeepsPairsUntilNginxReloads(t *testing.T) {
+	f := &mailCertFake{}
+	layout := withMailCertFake(t, f)
+	installTestMailPair(t, "gone.example", []string{"mail.gone.example", "mta-sts.gone.example"}, 60)
+	cert, key := mailCertPaths(layout.certDir, "gone.example")
+	confPath := layout.mtaConf
+	hosts := mtaSTSServedHosts([]mtaStsEntry{{Domain: "gone.example", Mode: "testing"}}, layout.certDir, "", "")
+	require.NoError(t, os.WriteFile(confPath, []byte(renderMTASTSNginxConf(hosts, false)), 0o600))
+	services := mailSNIServices{postfix: true, dovecot: true}
+	require.NoError(t, syncMailSNI(t.Context(), nil, services))
+	require.FileExists(t, cert)
+	require.FileExists(t, key)
+	changed, err := reconcileMTASTSConfAt("", confPath)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NoError(t, syncMailSNI(t.Context(), nil, services))
+	assert.FileExists(t, cert)
+	assert.FileExists(t, key)
+	require.NoError(t, completeMTASTSReload(confPath))
+	require.NoError(t, syncMailSNI(t.Context(), nil, services))
+	assert.NoFileExists(t, cert)
+	assert.NoFileExists(t, key)
+}
+
+func TestMailSNIRenewalChangesPolicyConfig(t *testing.T) {
+	layout := withMailCertFake(t, &mailCertFake{})
+	names := []string{"mail.alpha.example", "mta-sts.alpha.example"}
+	render := func() string {
+		hosts := mtaSTSServedHosts([]mtaStsEntry{{Domain: "alpha.example", Mode: "testing"}}, layout.certDir, "", "")
+		require.Len(t, hosts, 1)
+		return renderMTASTSNginxConf(hosts, false)
+	}
+	installTestMailPair(t, "alpha.example", names, 5)
+	old := render()
+	assert.Equal(t, old, render())
+	installTestMailPair(t, "alpha.example", names, 90)
+	assert.NotEqual(t, old, render())
+}
+
+func TestMailSNIRestoresSnippetOnReloadFailure(t *testing.T) {
+	f := &mailCertFake{}
+	layout := withMailCertFake(t, f)
+	services := mailSNIServices{dovecot: true}
+	require.NoError(t, syncMailSNI(t.Context(), nil, services))
+	installTestMailPair(t, "alpha.example", []string{"mail.alpha.example"}, 60)
+	f.failOn = "systemctl try-reload-or-restart dovecot"
+	require.Error(t, syncMailSNI(t.Context(), []string{"alpha.example"}, services))
+	conf, err := os.ReadFile(layout.dovecotSNI)
+	require.NoError(t, err)
+	assert.Equal(t, renderDovecotSNIConf(nil, false), string(conf))
+}
+
+func TestMailSNIMissingCompiledMapStopsActivation(t *testing.T) {
+	f := &mailCertFake{}
+	layout := withMailCertFake(t, f)
+	hostCommandOutput = func(context.Context, string, ...string) ([]byte, error) { return nil, nil }
+	require.Error(t, syncMailSNI(t.Context(), nil, mailSNIServices{postfix: true}))
+	assert.FileExists(t, mailSNIPendingMarker(layout.certDir))
+}
+
+func TestMailSNIBootstrapFinishesInterruptedPair(t *testing.T) {
+	f := &mailCertFake{}
+	layout := withMailCertFake(t, f)
+	domains := filepath.Join(t.TempDir(), "domains")
+	require.NoError(t, os.WriteFile(domains, []byte("alpha.example OK\n"), 0o600))
+	cert, key := mailCertPaths(layout.certDir, "alpha.example")
+	c, k := testCertPEM(t, "mail.alpha.example", []string{"mail.alpha.example"}, 90*24*time.Hour, true)
+	require.NoError(t, atomicWrite(cert+".pending", c, 0o600))
+	require.NoError(t, atomicWrite(key, k, 0o600))
+	require.NoError(t, prepareMailSNI(t.Context(), domains, mailSNIServices{postfix: true, dovecot: true}, false))
+	assert.NoFileExists(t, cert+".pending")
+	assert.FileExists(t, mailSNIPendingMarker(layout.certDir))
+	for _, path := range []string{layout.sniMap, layout.dovecotSNI} {
+		body, err := os.ReadFile(path)
+		require.NoError(t, err)
+		assert.Contains(t, string(body), "mail.alpha.example")
+	}
+	assert.Zero(t, f.count("systemctl"))
+}
+
+func TestRecoverMailCertsReportsUnreadableDirectory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mail")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.Error(t, recoverMailCerts(path))
 }

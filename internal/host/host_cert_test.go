@@ -67,7 +67,8 @@ func TestReadMailDomains(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			got := readMailDomains(path)
+			got, err := readMailDomains(path)
+			require.NoError(t, err)
 			if !equalStringSlices(got, tc.want) {
 				t.Errorf("readMailDomains(%q) = %v, want %v", tc.body, got, tc.want)
 			}
@@ -79,7 +80,8 @@ func TestReadMailDomains(t *testing.T) {
 // path doesn't surface as an error — bootstrap on a host with no
 // mail provisioner should still issue a host-only cert.
 func TestReadMailDomains_NonexistentFile(t *testing.T) {
-	got := readMailDomains(filepath.Join(t.TempDir(), "does-not-exist"))
+	got, err := readMailDomains(filepath.Join(t.TempDir(), "does-not-exist"))
+	require.NoError(t, err)
 	if got != nil {
 		t.Errorf("expected nil for missing file, got %v", got)
 	}
@@ -102,7 +104,7 @@ func TestCertCoversAllSANs(t *testing.T) {
 		want   bool
 	}{
 		{"covers everything requested", []string{hostCN, mailA}, true},
-		{"covers via CN even without SAN", []string{hostCN}, true},
+		{"covers the primary SAN", []string{hostCN}, true},
 		{"missing tenant SAN", []string{hostCN, mailA, mailB}, false},
 		{"case-insensitive match", []string{"PHPanel-Test-Agent.Example.net", "Mail.Alpha.Example"}, true},
 		{"empty wanted set: trivially true", []string{}, true},

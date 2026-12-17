@@ -23,6 +23,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/acme/solver"
 	"github.com/pidginhost/ph-panel-agent/internal/config"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 )
 
 // hostCertWebroot is the directory the agent's nginx default vhost
@@ -127,19 +128,43 @@ func hostCertPreconditions(cfg *config.Config, acmeClient *acme.Client) error {
 // next tick. The SNI configuration is published on every pass, even
 // when issuance cannot run.
 func EnsureHostCert(ctx context.Context, cfg *config.Config, plat platform.Platform, acmeClient *acme.Client) error {
-	reload := func() { reloadHostMailServices(ctx) }
-	if err := recoverHostCert(hostCertPath, hostKeyPath, reload); err != nil {
+	if err := recoverManagedCerts(); err != nil {
+		return err
+	}
+	path := filepath.Join(mailDataDir, "domains")
+	domains, enabled, err := readMailCertDomains(path)
+	if err != nil {
+		return err
+	}
+	issueErr := issueHostAndMailCerts(ctx, cfg, plat, acmeClient, domains, enabled)
+	// A batch of orders can outlive a change to the mail maps.
+	domains, _, err = readMailCertDomains(path)
+	if err != nil {
+		return errors.Join(issueErr, err)
+	}
+	return errors.Join(issueErr, syncMailSNI(ctx, domains, mailSNIServicesFor(cfg)))
+}
+
+func recoverManagedCerts() error {
+	unlock := nginx.LockConfigMutation()
+	defer unlock()
+	if _, err := os.Lstat(hostCertPath + ".pending"); err == nil {
+		if err := markMailSNIPending(mailCerts.certDir); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("host cert: check pending installation: %w", err)
+	}
+	if err := recoverHostCert(hostCertPath, hostKeyPath, func() {}); err != nil {
 		return fmt.Errorf("host cert: finish pending installation: %w", err)
 	}
 	if err := recoverMailCerts(mailCerts.certDir); err != nil {
 		return fmt.Errorf("mail certs: finish pending installation: %w", err)
 	}
-	domains := readMailDomains(filepath.Join(mailDataDir, "domains"))
-	issueErr := issueHostAndMailCerts(ctx, cfg, plat, acmeClient, domains, reload)
-	return errors.Join(issueErr, syncMailSNI(ctx, domains, mailSNIServicesFor(cfg)))
+	return nil
 }
 
-func issueHostAndMailCerts(ctx context.Context, cfg *config.Config, plat platform.Platform, acmeClient *acme.Client, domains []string, reload func()) error {
+func issueHostAndMailCerts(ctx context.Context, cfg *config.Config, plat platform.Platform, acmeClient *acme.Client, domains []string, mtaSTS map[string]bool) error {
 	if err := hostCertPreconditions(cfg, acmeClient); err != nil {
 		return err
 	}
@@ -159,16 +184,6 @@ func issueHostAndMailCerts(ctx context.Context, cfg *config.Config, plat platfor
 	if davExcluded != nil {
 		slog.Warn("host cert: dav acme_hostname excluded from cert",
 			"dav", cfg.DAV.ACMEHostname, "error", davExcluded)
-	}
-	// The mail provisioner writes the MTA-STS manifest read here. Each
-	// enabled policy host is a name on its domain's certificate.
-	mtaEntries, err := readMTASTSManifest(filepath.Join(mailDataDir, mtaSTSManifestFile))
-	if err != nil {
-		return fmt.Errorf("host cert: %w", err)
-	}
-	mtaSTS := make(map[string]bool, len(mtaEntries))
-	for _, e := range mtaEntries {
-		mtaSTS[e.Domain] = true
 	}
 	mailNames := mailCertPreflightNames(domains, mtaSTS, mailCerts.certDir)
 
@@ -244,7 +259,7 @@ func issueHostAndMailCerts(ctx context.Context, cfg *config.Config, plat platfor
 	}
 	var errs []error
 	if hostDue {
-		if err := issueHostCert(ctx, hostNames, issue, reload); err != nil {
+		if err := issueHostCert(ctx, hostNames, issue); err != nil {
 			errs = append(errs, err)
 		} else {
 			slog.Info("host cert: issued + installed", "hostname", hostname)
@@ -254,12 +269,22 @@ func issueHostAndMailCerts(ctx context.Context, cfg *config.Config, plat platfor
 	return errors.Join(errs...)
 }
 
-func issueHostCert(ctx context.Context, names []string, issue mailCertIssuer, reload func()) error {
+func issueHostCert(ctx context.Context, names []string, issue mailCertIssuer) error {
 	certPEM, keyPEM, err := issue(ctx, names)
 	if err != nil {
 		return fmt.Errorf("host cert: ACME issue (%d SANs): %w", len(names), err)
 	}
-	if err := installHostCert(hostCertPath, hostKeyPath, certPEM, keyPEM, reload); err != nil {
+	if err := validateIssuedPair(certPEM, keyPEM, names); err != nil {
+		return fmt.Errorf("host cert: %w", err)
+	}
+	// Share activation with the mail batch. One durable marker covers
+	// both the default and SNI certificates until the reloads succeed.
+	if err := markMailSNIPending(mailCerts.certDir); err != nil {
+		return err
+	}
+	unlock := nginx.LockConfigMutation()
+	defer unlock()
+	if err := installHostCert(hostCertPath, hostKeyPath, certPEM, keyPEM, func() {}); err != nil {
 		return fmt.Errorf("host cert: install issued pair: %w", err)
 	}
 	return nil
@@ -682,21 +707,27 @@ func certCoversAllSANs(certPath, keyPath string, wanted []string, minDays int) b
 	if err != nil {
 		return false
 	}
-	cert, err := x509.ParseCertificate(pair.Certificate[0])
-	if err != nil {
+	return pairCoversNames(pair, wanted, minDays)
+}
+
+func pairCoversNames(pair tls.Certificate, wanted []string, minDays int) bool {
+	cert := pair.Leaf
+	if cert == nil {
+		var err error
+		cert, err = x509.ParseCertificate(pair.Certificate[0])
+		if err != nil {
+			return false
+		}
+	}
+	now := time.Now()
+	if now.Before(cert.NotBefore) || !now.Add(time.Duration(minDays)*24*time.Hour).Before(cert.NotAfter) {
 		return false
 	}
-	if minDays > 0 && (cert.Issuer.CommonName == cert.Subject.CommonName ||
-		time.Until(cert.NotAfter) <= time.Duration(minDays)*24*time.Hour) {
+	if minDays > 0 && cert.Issuer.CommonName == cert.Subject.CommonName {
 		return false
 	}
-	have := map[string]struct{}{}
-	have[strings.ToLower(cert.Subject.CommonName)] = struct{}{}
-	for _, n := range cert.DNSNames {
-		have[strings.ToLower(n)] = struct{}{}
-	}
-	for _, w := range wanted {
-		if _, ok := have[strings.ToLower(w)]; !ok {
+	for _, name := range wanted {
+		if !slices.ContainsFunc(cert.DNSNames, func(san string) bool { return strings.EqualFold(name, san) }) {
 			return false
 		}
 	}
