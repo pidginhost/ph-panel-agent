@@ -77,10 +77,10 @@ half-built:
 
 - Tenant code outside a jail: cron jobs (`phpanel-cgexec`), wp-cli, git, app
   setup scripts (`tenantcmd.RunAsTenant`) and database clients
-  (`tenantcmd.Run`) run as the tenant with the host `/etc` and `/proc`. Plan:
-  a per-tenant `tenant.cfg` jail written by the system provisioner, cgexec
-  `--jail`, nsjail instead of sudo in RunAsTenant, the same jail for database
-  clients, then `ProtectProc=invisible` on the agent unit. Jailed cron loses
+  (`tenantcmd.Run`) run as the tenant with the host `/etc`; cron jobs also
+  see the host `/proc`. Plan: a per-tenant `tenant.cfg` jail written by the
+  system provisioner, cgexec `--jail`, nsjail instead of sudo in
+  RunAsTenant, and the same jail for database clients. Jailed cron loses
   local sendmail and PHP `mail()`, as web PHP already has.
 
 - DNS clustering: the agent applies cluster snapshots, but the panel does

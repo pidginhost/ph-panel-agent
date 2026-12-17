@@ -35,9 +35,10 @@ vhost backend at another socket (`TestTenantCannotRedirectItsBackendSocket`).
 Runtime jails get a generated read-only `/etc` (own account, host name
 resolution, an allowlist of host paths) instead of the host `/etc`. Tenant
 cron jobs, wp-cli, git, app setup scripts and database clients still run
-outside a jail as the tenant, with the host `/etc` and `/proc`; jailed
-processes still see host-wide `/proc/net` socket tables (shared network
-namespace).
+outside a jail as the tenant, with the host `/etc`; the agent's children see
+only their own processes (`ProtectProc=invisible`), cron jobs the host
+`/proc`. Jailed processes still see host-wide `/proc/net` socket tables
+(shared network namespace).
 
 With system provisioning enabled, startup requires verified tenant listener
 protection. Missing nftables support or an ineffective input chain stops

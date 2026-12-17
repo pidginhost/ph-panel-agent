@@ -107,6 +107,11 @@ rules (matched on the tenant uid) apply. A jailed process can therefore still
 read `/proc/net/tcp`, `/proc/net/unix` and similar host-wide socket tables,
 including other tenants' socket paths. This is a known limit.
 
+Tenant processes the agent starts outside a jail (file workers, wp-cli, git,
+app setup scripts, database clients) see only their own processes in `/proc`:
+the agent unit sets `ProtectProc=invisible`. The root agent still sees every
+process. Tenant cron jobs run under the cron service and see the host `/proc`.
+
 ### Jail /etc
 
 A jail never sees the host `/etc`. Its `/etc` is a read-only tmpfs holding:
