@@ -160,15 +160,9 @@ func buildRedirect(rr *rawRedirect, idx *lineIndex, at string) (Redirect, error)
 		return fail("from", msg)
 	}
 	r.From = *rr.From
-	to, msg := encodeTo(*rr.To)
+	to, msg := checkRedirectTo(r.From, *rr.To)
 	if msg != "" {
 		return fail("to", msg)
-	}
-	if strings.Contains(to, ":splat") && !strings.HasSuffix(r.From, "*") {
-		return fail("to", "to uses :splat, but from has no * to fill it; end from with /* or remove :splat.")
-	}
-	if leadsBack(r.From, to) {
-		return fail("to", "this redirect leads back to an address its own from matches, which would loop; send it somewhere else.")
 	}
 	r.To = to
 	if rr.Status != nil {
@@ -212,21 +206,14 @@ func buildHeaderRule(rh *rawHeaderRule, idx *lineIndex, at string, names map[str
 		fail := func(msg string) (HeaderRule, error) {
 			return HeaderRule{}, &Error{Line: idx.line("headers", at, "values", name), Message: msg}
 		}
-		switch {
-		case n == maxHeadersPerRule:
-			return fail("a header rule may set at most 20 headers; split it into more rules.")
-		case !headerName(name):
-			return fail(fmt.Sprintf("header name %s may contain only letters, digits and -.", quote(name)))
-		case slices.ContainsFunc(refusedHeaders, func(r string) bool { return strings.EqualFold(r, name) }):
-			return fail(fmt.Sprintf("%s is a header the server sets itself, so pidgin.toml cannot set it.", quote(name)))
-		case seen[lower]:
-			return fail(fmt.Sprintf("header %s appears twice in this rule, in another case; keep one.", quote(name)))
-		case !names[lower] && len(names) == maxHeaderNames:
+		if n == maxHeadersPerRule {
+			return fail(tooManyHeadersMessage)
+		}
+		if msg := checkHeader(name, value, seen); msg != "" {
+			return fail(msg)
+		}
+		if !names[lower] && len(names) == maxHeaderNames {
 			return fail("pidgin.toml may use at most 50 different header names.")
-		case !printableASCII(value):
-			return fail(fmt.Sprintf("the value of header %s must be printable ASCII, without line breaks, tabs or accented letters.", quote(name)))
-		case len(value) > maxValueLen:
-			return fail(fmt.Sprintf("the value of header %s is longer than 2,000 characters.", quote(name)))
 		}
 		seen[lower] = true
 		names[lower] = true

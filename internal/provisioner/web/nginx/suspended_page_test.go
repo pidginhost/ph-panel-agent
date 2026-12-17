@@ -162,3 +162,47 @@ func TestNginxSuspendGenericPageWhenNoBranding(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(conf), "error_page 503 /index.html;")
 }
+
+// An alias, which a canonical name gives any site, stays on the suspension
+// page; dropping it would send its requests to the default vhost.
+func TestNginxSuspendKeepsAliasesOfEverySite(t *testing.T) {
+	configDir := t.TempDir()
+	tenant := &provisioner.TenantInfo{
+		Username: "fay",
+		HomeDir:  t.TempDir(),
+		Domains: []provisioner.DomainInfo{
+			{Name: "fay.example.com", Aliases: []string{"www.fay.example.com"}, CanonicalName: "www.fay.example.com"},
+		},
+	}
+	p := NewProvisioner(configDir, "/run/phpanel", t.TempDir(), nil).WithSuspendedDir(t.TempDir()).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+	_, err := p.Suspend(context.Background(), tenant)
+	require.NoError(t, err)
+	conf, err := os.ReadFile(filepath.Join(configDir, "fay.example.com.conf"))
+	require.NoError(t, err)
+	assert.Contains(t, string(conf), "server_name fay.example.com www.fay.example.com;")
+}
+
+func TestSuspendChecksAllAliasesBeforeWriting(t *testing.T) {
+	for _, alias := range []string{"bad name.example", "*.example"} {
+		t.Run(alias, func(t *testing.T) {
+			config, pages := t.TempDir(), t.TempDir()
+			tenant := &provisioner.TenantInfo{
+				Username: "alice",
+				HomeDir:  t.TempDir(),
+				Domains: []provisioner.DomainInfo{
+					{Name: "first.example"},
+					{Name: "second.example", Aliases: []string{alias}},
+				},
+			}
+			p := NewProvisioner(config, "/run/phpanel", t.TempDir(), nil).
+				WithSuspendedDir(pages).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+			_, err := p.Suspend(t.Context(), tenant)
+			require.ErrorContains(t, err, "alias")
+			for _, dir := range []string{config, pages} {
+				entries, err := os.ReadDir(dir)
+				require.NoError(t, err)
+				assert.Empty(t, entries, dir)
+			}
+		})
+	}
+}

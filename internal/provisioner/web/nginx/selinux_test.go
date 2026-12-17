@@ -251,6 +251,7 @@ func TestProvisionRefusesSymlinkedDocumentRootBeforeRelabel(t *testing.T) {
 			p := NewProvisioner(t.TempDir(), "/run/phpanel", t.TempDir(), plat).
 				WithLogrotateDir(t.TempDir()).
 				WithDomlogsDir(t.TempDir())
+			p.checkIDs = (platform.TenantIDFloor{UID: 1000, GID: selinuxTestTenantGID()}).Check
 
 			_, err := p.Provision(context.Background(), tenant)
 			require.ErrorIs(t, err, tenantfs.ErrSymlink)

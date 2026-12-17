@@ -175,6 +175,37 @@ type DomainInfo struct {
 	// StaticSite, when set, serves the domain as a static site whatever the
 	// tenant's runtime. DocumentRoot must then be StaticDocumentRoot(Site).
 	StaticSite *StaticSiteInfo
+	// CanonicalName is the domain or one of its aliases; the other names
+	// redirect to it. Empty serves all.
+	CanonicalName string
+	// SiteRules are the domain's own headers, denied paths, front
+	// controllers and asset caching. Untrusted panel input; a static site
+	// ignores them.
+	SiteRules SiteRulesInfo
+}
+
+// SiteRulesInfo holds a domain's own rules. Paths are exact or end in "/*".
+type SiteRulesInfo struct {
+	Headers          []SiteHeaderRuleInfo
+	DenyPaths        []string
+	FrontControllers []FrontControllerInfo
+	AssetCache       bool
+}
+
+// SiteHeaderRuleInfo sets response headers for the requests under Path.
+type SiteHeaderRuleInfo struct {
+	Path   string
+	Values []SiteHeaderInfo
+}
+
+// SiteHeaderInfo is one header name with its value.
+type SiteHeaderInfo struct {
+	Name, Value string
+}
+
+// FrontControllerInfo sends requests under Path for missing files to Script.
+type FrontControllerInfo struct {
+	Path, Script string
 }
 
 // StaticSiteInfo marks a domain served as a static site.
@@ -188,8 +219,6 @@ type StaticSiteInfo struct {
 	Site string
 	// Placeholder keeps the site off the tenant's tree before the first deploy.
 	Placeholder bool
-	// CanonicalName is the domain or one of its aliases. Empty serves all.
-	CanonicalName string
 }
 
 // StaticDocumentRoot is the home-relative document root of a static site:

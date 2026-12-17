@@ -828,6 +828,12 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 	if err := validateTenantWAFDomainNames(tenant); err != nil {
 		return nil, err
 	}
+	// Check every name before withdrawing or replacing any vhost.
+	for _, domain := range tenant.Domains {
+		if err := validateAliases(domain); err != nil {
+			return nil, fmt.Errorf("suspend: %w", err)
+		}
+	}
 	// A failed system suspension still withdraws the vhost, but it must
 	// not grant access to an unverified account or rotate files in its home.
 	// System.Suspend publishes IDs only after proving ownership and locking it.
@@ -882,17 +888,9 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 			return nil, fmt.Errorf("write suspended page %s: %w", indexPath, err)
 		}
 
-		// Keep every static alias on its owner's suspension page. Silently
+		// Keep every alias on its owner's suspension page. Silently
 		// dropping a name would send its requests to the default vhost.
-		serverNames := domain.Name
-		if domain.StaticSite != nil {
-			for _, alias := range domain.Aliases {
-				if err := validateHostname(alias); err != nil {
-					return nil, fmt.Errorf("suspended alias %q: %w", alias, err)
-				}
-				serverNames += " " + alias
-			}
-		}
+		serverNames := strings.Join(append([]string{domain.Name}, domain.Aliases...), " ")
 		serverIdentity := "server_name " + serverNames + ";"
 		if p.sharedRequestZone {
 			serverIdentity += "\n    set $ph_account " + tenant.Username + ";"

@@ -250,7 +250,7 @@ func (r *Renewer) checkAndRenewBundle(ctx context.Context, bundleID string, tena
 	// same set of names. The next sync issues a new bundle when it changes.
 	var aliases []string
 	for _, d := range tenant.Domains {
-		if d.GetStaticSite() != nil && slices.Contains(bundle.Domains, d.GetName()) {
+		if slices.Contains(bundle.Domains, d.GetName()) {
 			aliases = append(aliases, d.GetAliases()...)
 		}
 	}
@@ -428,10 +428,8 @@ func renewalWebroots(homeDir string, domains []*agentv1.Domain, bundleDomains []
 			return nil, fmt.Errorf("webroot for %s: %w", d.GetName(), err)
 		}
 		roots[d.GetName()] = root
-		if d.GetStaticSite() != nil {
-			for _, alias := range d.GetAliases() {
-				roots[alias] = root
-			}
+		for _, alias := range d.GetAliases() {
+			roots[alias] = root
 		}
 	}
 	return roots, nil
