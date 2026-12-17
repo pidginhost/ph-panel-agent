@@ -181,16 +181,17 @@ Every built-in PHP version installs the distro's PHP base modules plus
 `mysql`, `pgsql`, `curl`, `mbstring`, `xml`, `zip`, `gd`, `intl` and `bcmath`,
 and the PECL and bundled extensions `imagick`, `redis`, `igbinary`, `soap`,
 `gmp` and `sqlite3` (Debian family). The packages enable each module for every
-SAPI, so every tenant pool loads them; there is no per-tenant choice. OPcache
+SAPI by default. There is no per-tenant choice. OPcache
 ships with the CLI package on 8.3 and 8.4 and is built into 8.5. The heartbeat
-reports which of the six each version loads (see
+reports which of the six have FPM configuration entries (see
 [Node capabilities](control-channel.md#node-capabilities)). `imagick` reads
 ImageMagick's `policy.xml` under `/etc`, which the jail sees read-only.
 
 On-disk copies of the built-in files that an earlier release wrote and nobody
 edited are replaced with the current built-in at startup, so an upgraded node
-installs the new packages. An edited copy stays an operator override and keeps
-its own package list.
+installs the new packages. Edited copies and symbolic links stay operator
+overrides and keep their own package lists. Replacing a built-in copy leaves
+other hard links to the old file unchanged.
 
 When a runtime version declares packages but neither its exact distro nor its
 platform family has an entry, provisioning rejects that version before package

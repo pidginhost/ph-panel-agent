@@ -161,6 +161,13 @@ func (s *appInstallerService) UpdateWordPress(ctx context.Context, req *agentv1.
 		return nil, status.Error(codes.InvalidArgument, "tenant_id is required")
 	}
 
+	// Keep the same account through the update and the purge, even if a
+	// concurrent tenant change would otherwise release the username.
+	unlock, err := s.store.TenantLocks().Lock(ctx, req.TenantId)
+	if err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer unlock()
 	desired, err := orchestrator.LoadDesiredState(s.store)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "load desired state: %v", err)
@@ -210,14 +217,16 @@ func (s *appInstallerService) UpdateWordPress(ctx context.Context, req *agentv1.
 	}
 	// The whole account: the request names a directory, not the hosts
 	// serving it. Pages expire on their own if the purge fails.
+	message := result.Message
 	if s.pageCache != nil {
-		if _, err := s.pageCache.PurgePageCache(username, nil, nil); err != nil {
+		if _, err := s.pageCache.PurgePageCache(ctx, username, nil, nil); err != nil {
 			slog.Warn("page cache purge after WordPress update failed", "tenant", username, "error", err)
+			message += ". Page cache purge failed. Retry the purge to refresh cached pages."
 		}
 	}
 	return &agentv1.UpdateWordPressResponse{
 		Success: true,
-		Message: result.Message,
+		Message: message,
 	}, nil
 }
 

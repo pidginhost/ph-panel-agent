@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // builtinDefinitionsFS bundles the canonical runtime YAML files
@@ -132,7 +134,7 @@ func mergeDir(dst map[string]*Definition, path string, skipStale bool) {
 		}
 		file := filepath.Join(path, e.Name())
 		body, rerr := os.ReadFile(file) // #nosec G304 -- file is a *.yaml entry of the agent's runtime definitions dir
-		if rerr != nil || (skipStale && staleBuiltin(e.Name(), body)) {
+		if rerr != nil || (skipStale && e.Type().IsRegular() && staleBuiltin(e.Name(), body)) {
 			continue
 		}
 		var def *Definition
@@ -181,9 +183,9 @@ func EnsureBuiltinDefinitionsOnDisk(dir string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", dir, err)
 	}
-	have := make(map[string]bool, len(existing))
+	have := make(map[string]os.DirEntry, len(existing))
 	for _, e := range existing {
-		have[e.Name()] = true
+		have[e.Name()] = e
 	}
 	entries, err := builtinDefinitionsFS.ReadDir("builtin")
 	if err != nil {
@@ -195,7 +197,12 @@ func EnsureBuiltinDefinitionsOnDisk(dir string) ([]string, error) {
 			continue
 		}
 		dst := filepath.Join(dir, e.Name())
-		if have[e.Name()] {
+		if entry := have[e.Name()]; entry != nil {
+			// A symlink is an explicit override, even when its target
+			// happens to contain an old built-in definition.
+			if !entry.Type().IsRegular() {
+				continue
+			}
 			current, err := os.ReadFile(dst) // #nosec G304 -- dst is a built-in file name inside the agent's runtime definitions dir
 			if err != nil {
 				return written, fmt.Errorf("read %s: %w", dst, err)
@@ -208,7 +215,7 @@ func EnsureBuiltinDefinitionsOnDisk(dir string) ([]string, error) {
 		if err != nil {
 			return written, fmt.Errorf("read embedded %s: %w", e.Name(), err)
 		}
-		if err := os.WriteFile(dst, body, 0644); err != nil { // #nosec G306 -- runtime defs are world-readable
+		if _, err := provisioner.WriteFileIfChanged(dst, body, 0o644); err != nil {
 			return written, fmt.Errorf("write %s: %w", dst, err)
 		}
 		written = append(written, dst)

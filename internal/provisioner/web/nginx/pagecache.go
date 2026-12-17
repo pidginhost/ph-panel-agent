@@ -2,7 +2,7 @@ package nginx
 
 import (
 	"bytes"
-	"crypto/md5" // #nosec G501 -- nginx names cache files by the MD5 of the key; not used for security
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -11,11 +11,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // DefaultPageCacheDir holds one nginx page cache directory per tenant. It is
@@ -24,30 +25,31 @@ const DefaultPageCacheDir = "/var/cache/nginx/phpanel"
 
 // pageCacheKey is the fastcgi_cache_key of every vhost. Purges parse it, so
 // its fields are separated by a character no host or method contains.
-const pageCacheKey = "$scheme|$request_method|$host|$request_uri"
+const pageCacheKey = "$document_root $scheme|$request_method|$host|$request_uri"
 
 // pageCacheHTTPFile holds the bypass rules shared by every cached vhost.
 const pageCacheHTTPFile = "phpanel-page-cache.conf"
 
 // pageCacheHTTPConfig marks requests the page cache must neither answer nor
 // store: logged-in, commenting, cart and session cookies, admin and API
-// paths, shop pages and any query string. Authorization and methods other
-// than GET and HEAD are handled in the vhost and by fastcgi_cache_methods.
+// paths, shop pages and any query string. The server snapshots the map before
+// try_files changes the decoded URI. Include authorization in the map so
+// even the value "0" produces a true bypass flag.
 const pageCacheHTTPConfig = `# Managed by phpanel-agent. Included in nginx http {} context.
 map $http_cookie $ph_cache_cookie {
     default 0;
     "~*(wordpress_logged_in|wordpress_sec_|wp-postpass|comment_author|woocommerce_items_in_cart|woocommerce_cart_hash|wp_woocommerce_session|edd_items_in_cart|edd_cart|PHPSESSID)" 1;
 }
-map $request_uri $ph_cache_uri {
+map $uri $ph_cache_uri {
     default 0;
-    "~*/(wp-admin/|wp-login\.php|xmlrpc\.php|wp-json/|wp-cron\.php)" 1;
-    "~*/(cart|checkout|my-account)(/|$)" 1;
+    "~*/(wp-login\.php|xmlrpc\.php|wp-cron\.php)" 1;
+    "~*/(wp-admin|wp-json|cart|checkout|my-account)(/|$)" 1;
 }
-map $args $ph_cache_args {
-    default 1;
-    "" 0;
+map $request_uri $ph_cache_args {
+    default 0;
+    "~[?]" 1;
 }
-map "$ph_cache_cookie$ph_cache_uri$ph_cache_args" $ph_cache_skip {
+map "$ph_cache_cookie$ph_cache_uri$ph_cache_args$http_authorization" $ph_cache_skip {
     default 1;
     "000" 0;
 }
@@ -82,25 +84,74 @@ func tenantPageCacheDir(base, username string) (string, error) {
 	return filepath.Join(base, username), nil
 }
 
-// writeTenantPageCacheConfig declares the tenant's cache zone when one of
-// its vhosts uses it and removes the declaration otherwise. nginx creates
-// the tenant directory itself, owned by its worker user; the agent only
-// provides the root-owned base.
-func (p *Provisioner) writeTenantPageCacheConfig(change *ConfigChange, tenant *provisioner.TenantInfo) (bool, error) {
-	path := pageCacheConfigPath(p.configDir, tenant.Username)
-	if !provisioner.TenantPageCache(tenant) {
-		removed, err := change.Remove(path)
-		if err != nil {
-			return false, fmt.Errorf("remove page cache config: %w", err)
-		}
-		return removed, nil
+// The nginx master opens the leaf by name, and the agent removes it as
+// root. Neither operation may go through a link or a writable cache base.
+func (p *Provisioner) pageCacheBase(create bool) (*tenantfs.Dir, error) {
+	base := p.pageCacheDir
+	if !filepath.IsAbs(base) || base == "/" || filepath.Clean(base) != base {
+		return nil, errors.New("invalid page cache base")
 	}
+	parentPath := filepath.Dir(base)
+	anchor := filepath.Dir(parentPath)
+	if create {
+		if err := os.MkdirAll(anchor, 0o755); err != nil { // #nosec G301 -- workers must traverse the system cache directory
+			return nil, fmt.Errorf("create cache parent: %w", err)
+		}
+	}
+	parent, err := tenantfs.OpenRoot(anchor)
+	if err != nil {
+		return nil, err
+	}
+	components := []string{filepath.Base(parentPath), filepath.Base(base)}
+	var dir *tenantfs.Dir
+	if create {
+		dir, err = parent.EnsurePath(0o711, nil, components...)
+	} else {
+		dir, err = parent.OpenPath(components...)
+	}
+	if err = errors.Join(err, parent.Close()); err != nil {
+		return nil, errors.Join(err, dir.Close())
+	}
+	info, err := dir.Stat()
+	if err == nil && (info.UID != os.Geteuid() || info.Mode.Perm()&0o022 != 0) {
+		err = fmt.Errorf("unsafe owner or mode on page cache base %s", base)
+	}
+	if err == nil && create && info.Mode.Perm() != 0o711 {
+		err = dir.Chmod(0o711)
+	}
+	if err != nil {
+		return nil, errors.Join(err, dir.Close())
+	}
+	return dir, nil
+}
+
+func (p *Provisioner) removePageCacheConfig(change *ConfigChange, username string) (bool, error) {
+	removed, err := change.Remove(pageCacheConfigPath(p.configDir, username))
+	if err != nil {
+		return false, fmt.Errorf("remove page cache config: %w", err)
+	}
+	p.markReloadPending(removed)
+	return removed, nil
+}
+
+// nginx creates the tenant directory itself, owned by its worker user.
+func (p *Provisioner) writeTenantPageCacheConfig(change *ConfigChange, tenant *provisioner.TenantInfo) (changed bool, retErr error) {
+	path := pageCacheConfigPath(p.configDir, tenant.Username)
 	dir, err := tenantPageCacheDir(p.pageCacheDir, tenant.Username)
 	if err != nil {
 		return false, err
 	}
-	if err := os.MkdirAll(p.pageCacheDir, 0o711); err != nil { // #nosec G301 -- nginx workers traverse the base to their tenant leaves; listing is denied
-		return false, fmt.Errorf("create page cache base: %w", err)
+	base, err := p.pageCacheBase(true)
+	if err != nil {
+		return false, fmt.Errorf("prepare page cache base: %w", err)
+	}
+	defer func() { retErr = errors.Join(retErr, base.Close()) }()
+	info, err := base.Lstat(tenant.Username)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	if err == nil && !info.IsDir() {
+		return false, fmt.Errorf("invalid page cache directory %s", dir)
 	}
 	conf := fmt.Sprintf("# Managed by phpanel-agent. Included in nginx http {} context.\n"+
 		"fastcgi_cache_path %s levels=1:2 keys_zone=%s:%s max_size=%d inactive=60m use_temp_path=off;\n",
@@ -110,12 +161,20 @@ func (p *Provisioner) writeTenantPageCacheConfig(change *ConfigChange, tenant *p
 
 // removeTenantPageCache deletes the tenant's cached pages. Call it only once
 // nginx no longer loads a zone for the directory.
-func (p *Provisioner) removeTenantPageCache(username string) error {
+func (p *Provisioner) removeTenantPageCache(username string) (retErr error) {
 	dir, err := tenantPageCacheDir(p.pageCacheDir, username)
 	if err != nil {
 		return err
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	base, err := p.pageCacheBase(false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open page cache base: %w", err)
+	}
+	defer func() { retErr = errors.Join(retErr, base.Close()) }()
+	if err := base.RemoveAll(username); err != nil {
 		return fmt.Errorf("remove page cache %s: %w", dir, err)
 	}
 	return nil
@@ -125,91 +184,119 @@ func (p *Provisioner) removeTenantPageCache(username string) error {
 // domains and urls are empty, else the pages of each domain and the names
 // below it, and the given URLs. It returns how many entries it deleted.
 // nginx answers the next request for a deleted entry from PHP.
-func (p *Provisioner) PurgePageCache(username string, domains, urls []string) (int, error) {
-	dir, err := tenantPageCacheDir(p.pageCacheDir, username)
-	if err != nil {
-		return 0, err
+func (p *Provisioner) PurgePageCache(ctx context.Context, username string, domains, urls []string) (removed int, retErr error) {
+	if err := platform.ValidateUsername(username); err != nil {
+		return 0, fmt.Errorf("page cache: %w", err)
 	}
 	hosts := make([]string, 0, len(domains))
 	for _, d := range domains {
-		host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d)), ".")
+		host := strings.TrimSpace(d)
 		if err := validateHostname(host); err != nil {
-			return 0, fmt.Errorf("%w: domain %q: %w", ErrInvalidPurge, d, err)
+			return 0, fmt.Errorf("%w: domain: %w", ErrInvalidPurge, err)
 		}
-		hosts = append(hosts, host)
+		hosts = append(hosts, strings.TrimSuffix(strings.ToLower(host), "."))
 	}
-	names := make(map[string]bool)
+	keys := make(map[string]bool)
 	for _, raw := range urls {
-		keys, err := pageCacheURLKeys(raw)
+		targets, err := pageCacheURLKeys(raw)
 		if err != nil {
 			return 0, err
 		}
-		for _, key := range keys {
-			names[pageCacheFileName(key)] = true
+		for _, key := range targets {
+			keys[key] = true
 		}
 	}
-	all := len(hosts) == 0 && len(names) == 0
-
-	// Only nginx writes below the base, but resolve within it anyway.
-	root, err := os.OpenRoot(dir)
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	base, err := p.pageCacheBase(false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("open page cache base: %w", err)
+	}
+	defer func() { retErr = errors.Join(retErr, base.Close()) }()
+	root, err := base.OpenDir(username)
 	if errors.Is(err, fs.ErrNotExist) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, fmt.Errorf("open page cache: %w", err)
 	}
-	defer func() { _ = root.Close() }()
-
-	removed := 0
-	walkErr := fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			return err
-		}
-		// Finished entries are named by the key's MD5; other names are
-		// nginx temporary files still being written.
-		if !d.Type().IsRegular() || !isPageCacheFileName(d.Name()) {
-			return nil
-		}
-		drop := all || names[d.Name()]
-		if !drop && len(hosts) > 0 {
-			host, err := pageCacheEntryHost(root, path)
+	defer func() { retErr = errors.Join(retErr, root.Close()) }()
+	// Vary variants have different file names but share the same KEY line.
+	// Reuse the read buffer across the walk, including for large keys.
+	head := make([]byte, pageCacheEntryHeadLimit)
+	err = walkPageCache(ctx, root, func(dir *tenantfs.Dir, name string) error {
+		if len(hosts) > 0 || len(keys) > 0 {
+			n, err := readPageCacheHead(dir, name, head)
 			if err != nil {
 				return err
 			}
-			drop = hostMatches(host, hosts)
+			if !keys[pageCacheEntryKey(head[:n])] && !hostMatches(pageCacheKeyHost(head[:n]), hosts) {
+				return nil
+			}
 		}
-		if !drop {
-			return nil
-		}
-		if err := root.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove %s: %w", path, err)
+		if err := dir.Remove(name); err != nil {
+			return err
 		}
 		removed++
 		return nil
 	})
-	if walkErr != nil {
-		return removed, fmt.Errorf("purge page cache: %w", walkErr)
+	if err != nil {
+		return removed, fmt.Errorf("purge page cache: %w", err)
 	}
 	return removed, nil
+}
+
+// Entries can disappear during eviction. Never descend through links, open
+// special files, or count an entry removed by another writer.
+func walkPageCache(ctx context.Context, dir *tenantfs.Dir, visit func(*tenantfs.Dir, string) error) error {
+	names, err := dir.ReadDirNames()
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		info, err := dir.Lstat(name)
+		if err == nil {
+			switch {
+			case info.IsDir():
+				var child *tenantfs.Dir
+				child, err = dir.OpenDir(name)
+				if err == nil {
+					err = errors.Join(walkPageCache(ctx, child, visit), child.Close())
+				}
+			case info.IsRegular() && isPageCacheFileName(name):
+				err = visit(dir, name)
+			}
+		}
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 // pageCacheURLKeys returns the cache keys a URL can be stored under: both
 // schemes and both cached methods, with nginx's lowercase $host.
 func pageCacheURLKeys(raw string) ([]string, error) {
+	// Never echo input or url.Parse errors: a rejected URL may contain
+	// credentials or sensitive query parameters.
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return nil, fmt.Errorf("%w: url %q: %w", ErrInvalidPurge, raw, err)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil ||
+		validateHostname(u.Hostname()) != nil || strings.HasSuffix(u.Host, ":") {
+		return nil, fmt.Errorf("%w: expected an http or https URL with a host", ErrInvalidPurge)
 	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
-		return nil, fmt.Errorf("%w: url %q: need an http or https URL with a host", ErrInvalidPurge, raw)
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, fmt.Errorf("%w: invalid URL port", ErrInvalidPurge)
+		}
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if err := validateHostname(host); err != nil {
-		return nil, fmt.Errorf("%w: url %q: %w", ErrInvalidPurge, raw, err)
-	}
 	var keys []string
 	for _, scheme := range []string{"http", "https"} {
 		for _, method := range []string{"GET", "HEAD"} {
@@ -217,12 +304,6 @@ func pageCacheURLKeys(raw string) ([]string, error) {
 		}
 	}
 	return keys, nil
-}
-
-// pageCacheFileName is the levels=1:2 path nginx stores a key at.
-func pageCacheFileName(key string) string {
-	sum := md5.Sum([]byte(key)) // #nosec G401 -- nginx's cache file naming, not a security use
-	return hex.EncodeToString(sum[:])
 }
 
 func isPageCacheFileName(name string) bool {
@@ -233,43 +314,44 @@ func isPageCacheFileName(name string) bool {
 	return err == nil && strings.ToLower(name) == name
 }
 
-// pageCacheEntryHeadLimit bounds the read of an entry's header. nginx's
-// binary header is well under 1 KiB; the key's host comes right after it.
-const pageCacheEntryHeadLimit = 4096
+// nginx stores the end offset of the cache key in a 16-bit header field.
+const pageCacheEntryHeadLimit = 1 << 16
 
-// pageCacheEntryHost reads the host from the "KEY: " line nginx writes
-// after an entry's binary header. An entry without one matches no host.
-func pageCacheEntryHost(root *os.Root, path string) (string, error) {
-	f, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
-	}
+func readPageCacheHead(dir *tenantfs.Dir, name string, head []byte) (int, error) {
+	f, _, err := dir.OpenFile(name)
 	if err != nil {
-		return "", fmt.Errorf("open %s: %w", path, err)
+		return 0, err
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", fmt.Errorf("stat %s: %w", path, err)
+	// The usual key fits in the first block. Avoid reading response bodies.
+	n, err := io.ReadFull(f, head[:4096])
+	if err == nil && pageCacheEntryKey(head[:n]) == "" {
+		var more int
+		more, err = io.ReadFull(f, head[n:])
+		n += more
 	}
-	if !info.Mode().IsRegular() {
-		return "", nil
-	}
-	head := make([]byte, pageCacheEntryHeadLimit)
-	n, err := io.ReadFull(f, head)
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
-		return "", fmt.Errorf("read %s: %w", path, err)
+		return 0, fmt.Errorf("read %s: %w", name, err)
 	}
-	return pageCacheKeyHost(head[:n]), nil
+	return n, nil
 }
 
-// pageCacheKeyHost extracts the host field of the key line in an entry head.
-func pageCacheKeyHost(head []byte) string {
-	_, rest, ok := bytes.Cut(head, []byte("\nKEY: "))
-	if !ok {
+func pageCacheEntryKey(head []byte) string {
+	_, rest, found := bytes.Cut(head, []byte("\nKEY: "))
+	key, _, complete := bytes.Cut(rest, []byte("\n"))
+	if !found || !complete {
 		return ""
 	}
-	fields := strings.SplitN(string(rest), "|", 4)
+	// ResolveDocumentRoot rejects whitespace. Old entries without the
+	// document root prefix must remain purgeable after an upgrade.
+	if bytes.HasPrefix(key, []byte("/")) {
+		_, key, _ = bytes.Cut(key, []byte(" "))
+	}
+	return string(key)
+}
+
+func pageCacheKeyHost(head []byte) string {
+	fields := strings.SplitN(pageCacheEntryKey(head), "|", 4)
 	if len(fields) < 4 {
 		return ""
 	}

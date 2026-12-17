@@ -19,7 +19,7 @@ const maxPurgeTargets = 100
 
 // PageCachePurger empties a tenant's nginx page cache (nginx.Provisioner).
 type PageCachePurger interface {
-	PurgePageCache(username string, domains, urls []string) (int, error)
+	PurgePageCache(ctx context.Context, username string, domains, urls []string) (int, error)
 }
 
 // CacheService serves CacheService over a tenant's page cache.
@@ -36,13 +36,18 @@ func NewCacheService(store *state.Store, purger PageCachePurger) *CacheService {
 }
 
 // PurgePageCache deletes the requested pages from the tenant's cache.
-func (s *CacheService) PurgePageCache(_ context.Context, req *agentv1.PurgePageCacheRequest) (*agentv1.PurgePageCacheResponse, error) {
+func (s *CacheService) PurgePageCache(ctx context.Context, req *agentv1.PurgePageCacheRequest) (*agentv1.PurgePageCacheResponse, error) {
 	if req.GetTenantId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "tenant_id is required")
 	}
 	if len(req.GetDomains()) > maxPurgeTargets || len(req.GetUrls()) > maxPurgeTargets {
 		return nil, status.Errorf(codes.InvalidArgument, "at most %d domains and %d urls per purge", maxPurgeTargets, maxPurgeTargets)
 	}
+	unlock, err := s.store.TenantLocks().Lock(ctx, req.TenantId)
+	if err != nil {
+		return nil, status.FromContextError(err).Err()
+	}
+	defer unlock()
 	desired, err := orchestrator.LoadDesiredState(s.store)
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "load desired state: %v", err)
@@ -57,7 +62,10 @@ func (s *CacheService) PurgePageCache(_ context.Context, req *agentv1.PurgePageC
 	if username == "" {
 		return nil, status.Errorf(codes.NotFound, "tenant %s not provisioned on this agent", req.GetTenantId())
 	}
-	removed, err := s.purger.PurgePageCache(username, req.GetDomains(), req.GetUrls())
+	removed, err := s.purger.PurgePageCache(ctx, username, req.GetDomains(), req.GetUrls())
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil, status.FromContextError(err).Err()
+	}
 	if errors.Is(err, nginx.ErrInvalidPurge) {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}

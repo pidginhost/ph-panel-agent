@@ -261,12 +261,18 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 		return nil, fmt.Errorf("write tenant zone config: %w", err)
 	}
 	p.markReloadPending(tenantZoneChanged)
-	pageCacheChanged, err := p.writeTenantPageCacheConfig(change, tenant)
-	if err != nil {
-		return nil, err
+	// Publish a zone before its first reference. Keep an existing zone
+	// until the last reference is gone, even on a partial write.
+	cacheEnabled := provisioner.TenantPageCache(tenant)
+	supportingConfigChanged := sharedConfigChanged || tenantZoneChanged
+	if cacheEnabled {
+		changed, err := p.writeTenantPageCacheConfig(change, tenant)
+		if err != nil {
+			return nil, err
+		}
+		p.markReloadPending(changed)
+		supportingConfigChanged = supportingConfigChanged || changed
 	}
-	p.markReloadPending(pageCacheChanged)
-	supportingConfigChanged := sharedConfigChanged || tenantZoneChanged || pageCacheChanged
 
 	formerSites, err := p.removeDroppedVHosts(change, tenant, result)
 	if err != nil {
@@ -406,6 +412,13 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 	// tenant stopped serving.
 	if err := p.removeUnusedStaticRules(change, tenant.Username, formerSites, staticInUse(tenant), result); err != nil {
 		return nil, err
+	}
+	if !cacheEnabled {
+		removed, err := p.removePageCacheConfig(change, tenant.Username)
+		if err != nil {
+			return nil, err
+		}
+		supportingConfigChanged = supportingConfigChanged || removed
 	}
 	if supportingConfigChanged && result.Changed == 0 {
 		result.Changed++
@@ -758,9 +771,9 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 	if err != nil {
 		return nil, err
 	}
-	pageCacheRemoved, err := change.Remove(pageCacheConfigPath(p.configDir, tenant.Username))
+	pageCacheRemoved, err := p.removePageCacheConfig(change, tenant.Username)
 	if err != nil {
-		return nil, fmt.Errorf("remove page cache config: %w", err)
+		return nil, err
 	}
 	if tenantZoneRemoved || pageCacheRemoved {
 		p.markReloadPending(true)
@@ -986,12 +999,22 @@ server {
 		return nil, err
 	}
 
+	removed, err := p.removePageCacheConfig(change, tenant.Username)
+	if err != nil {
+		return nil, err
+	}
+	if removed && result.Changed == 0 {
+		result.Changed++
+	}
 	if p.reloadPending {
 		if err := p.validateAndReload(ctx, change, pendingBefore); err != nil {
 			return result, err
 		}
 		p.reloadPending = false
 		p.NginxReloaded()
+	}
+	if err := p.removeTenantPageCache(tenant.Username); err != nil {
+		return result, err
 	}
 	if err := p.removeStaticACMEDirs(domainNames(tenant.RemovedDomains)); err != nil {
 		return result, err

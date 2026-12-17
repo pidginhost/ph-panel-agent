@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,7 +30,7 @@ type purgeCall struct {
 	domains, urls []string
 }
 
-func (r *recordingPurger) PurgePageCache(username string, domains, urls []string) (int, error) {
+func (r *recordingPurger) PurgePageCache(_ context.Context, username string, domains, urls []string) (int, error) {
 	r.calls = append(r.calls, purgeCall{username, domains, urls})
 	return r.removed, r.err
 }
@@ -100,4 +101,33 @@ func TestUpdateWordPressPurgesPageCache(t *testing.T) {
 			assert.Equal(t, []purgeCall{{username: "alice"}}, purger.calls)
 		})
 	}
+}
+
+func TestCacheServiceCancelledWhileTenantBusy(t *testing.T) {
+	store := seedDesiredState(t, "t1", "alice")
+	unlock, err := store.TenantLocks().Lock(t.Context(), "t1")
+	require.NoError(t, err)
+	defer unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	purger := &recordingPurger{}
+	_, err = NewCacheService(store, purger).PurgePageCache(ctx, &agentv1.PurgePageCacheRequest{TenantId: "t1"})
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Empty(t, purger.calls)
+}
+
+func TestUpdateWordPressReportsPurgeFailure(t *testing.T) {
+	floor, err := platform.HostTenantIDFloor()
+	require.NoError(t, err)
+	svc := newAppInstallerService(seedDesiredState(t, "t1", "alice"), lookupPlatform{uid: floor.UID, gid: floor.GID}, t.TempDir())
+	svc.wpUpdate = func(context.Context, apps.UpdateRequest) (*apps.UpdateResult, error) {
+		return &apps.UpdateResult{Message: "Updated"}, nil
+	}
+	svc.pageCache = &recordingPurger{err: errors.New("disk")}
+	resp, err := svc.UpdateWordPress(t.Context(), &agentv1.UpdateWordPressRequest{TenantId: "t1"})
+	require.NoError(t, err)
+	assert.True(t, resp.Success)
+	assert.Contains(t, resp.Message, "Updated")
+	assert.Contains(t, resp.Message, "purge")
+	assert.NotContains(t, resp.Message, "disk")
 }

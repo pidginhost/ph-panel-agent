@@ -13,12 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SiteService.GetAccountState` reports account presence, the applied disk limit, and the domains and suspension state loaded by nginx.
 - Each GitHub release now includes its release notes, packages, binaries and signed checksums, and release candidates are marked as prereleases.
 - A domain can be served as a static site: archives are published as versions, with an optional `pidgin.toml` for redirects, headers and client-side routing, and an earlier version can be made live again.
-- Every PHP version now has the imagick, redis, igbinary, soap, gmp and sqlite3 extensions, and each node reports which ones load.
-- PHP domains can turn on a page cache that serves anonymous visitors without running PHP, and its pages can be purged per domain or address.
+- Supported systems include more extensions by default and report which ones are configured for each runtime version.
+- Sites can cache public pages for anonymous visitors and clear them by account, domain or address.
 
 ### Changed
 
-- Upgraded nodes now pick up new built-in runtime packages unless the operator edited the runtime definition file.
+- Runtime upgrades preserve local customizations.
 - Retrying an incomplete account deletion resumes teardown. The reconciler leaves the account alone until deletion succeeds.
 - Every node with nginx reloads it once after the upgrade, also without static sites: the first time an account is applied, the agent installs a shared nginx file for static sites. Websites stay up during the reload.
 - A failed cleanup of staged uploads is now logged as `staging sweep failed` with its directory, instead of `migration staging sweep failed`.
@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Private requests and shopping pages bypass the page cache, and clearing an address removes all its cached versions.
+- Customers see a warning if cached pages could not be cleared after a successful site update.
 - A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
 - Mail forwarding files can no longer run commands or write files, which let tenants escape their resource limits and suspension.

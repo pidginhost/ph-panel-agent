@@ -2,6 +2,8 @@ package nginx
 
 import (
 	"context"
+	"crypto/md5" // #nosec G501 -- nginx names cache files by the MD5 of the key; not used for security
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,6 +113,12 @@ func TestPageCacheSkipsStaticSitesAndOtherRuntimes(t *testing.T) {
 	assert.NotContains(t, vhost, "fastcgi_cache")
 }
 
+// pageCacheFileName is the levels=1:2 path nginx stores a key at.
+func pageCacheFileName(key string) string {
+	sum := md5.Sum([]byte(key)) // #nosec G401 -- nginx's cache file naming, not a security use
+	return hex.EncodeToString(sum[:])
+}
+
 func writeCacheEntry(t *testing.T, dir, key string) string {
 	t.Helper()
 	name := pageCacheFileName(key)
@@ -152,7 +160,7 @@ func TestPurgePageCache(t *testing.T) {
 
 	t.Run("domain and the names below it", func(t *testing.T) {
 		p, entries := setup(t)
-		removed, err := p.PurgePageCache("alice", []string{"Example.COM."}, nil)
+		removed, err := p.PurgePageCache(t.Context(), "alice", []string{"Example.COM."}, nil)
 		require.NoError(t, err)
 		assert.Equal(t, 3, removed)
 		assert.False(t, exists(entries["https|GET|example.com|/"]))
@@ -165,7 +173,7 @@ func TestPurgePageCache(t *testing.T) {
 
 	t.Run("single URL for every scheme and method", func(t *testing.T) {
 		p, entries := setup(t)
-		removed, err := p.PurgePageCache("alice", nil, []string{"https://EXAMPLE.com/about/?x=1"})
+		removed, err := p.PurgePageCache(t.Context(), "alice", nil, []string{"https://EXAMPLE.com/about/?x=1"})
 		require.NoError(t, err)
 		assert.Equal(t, 1, removed)
 		assert.False(t, exists(entries["http|HEAD|example.com|/about/?x=1"]))
@@ -174,7 +182,7 @@ func TestPurgePageCache(t *testing.T) {
 
 	t.Run("everything", func(t *testing.T) {
 		p, entries := setup(t)
-		removed, err := p.PurgePageCache("alice", nil, nil)
+		removed, err := p.PurgePageCache(t.Context(), "alice", nil, nil)
 		require.NoError(t, err)
 		assert.Equal(t, 5, removed)
 		assert.True(t, exists(entries["temp"]), "files nginx is writing stay")
@@ -186,7 +194,7 @@ func TestPurgePageCache(t *testing.T) {
 		victim := writeCacheEntry(t, outside, "https|GET|example.com|/secret")
 		require.NoError(t, os.Symlink(filepath.Dir(victim), filepath.Join(p.PageCacheDir(), "alice", "link")))
 		require.NoError(t, os.Symlink(victim, filepath.Join(p.PageCacheDir(), "alice", pageCacheFileName("x"))))
-		_, err := p.PurgePageCache("alice", nil, nil)
+		_, err := p.PurgePageCache(t.Context(), "alice", nil, nil)
 		require.NoError(t, err)
 		assert.True(t, exists(victim))
 		assert.False(t, exists(entries["https|GET|example.com|/"]))
@@ -194,7 +202,7 @@ func TestPurgePageCache(t *testing.T) {
 
 	t.Run("no cache yet", func(t *testing.T) {
 		p := NewProvisioner(t.TempDir(), "/run/phpanel", t.TempDir(), nil).WithPageCacheDir(t.TempDir())
-		removed, err := p.PurgePageCache("alice", nil, nil)
+		removed, err := p.PurgePageCache(t.Context(), "alice", nil, nil)
 		require.NoError(t, err)
 		assert.Zero(t, removed)
 	})
@@ -212,7 +220,7 @@ func TestPurgePageCache(t *testing.T) {
 			{user: "alice", urls: []string{"/relative"}},
 			{user: "alice", urls: []string{"https://user@example.com/"}},
 		} {
-			_, err := p.PurgePageCache(tt.user, tt.domains, tt.urls)
+			_, err := p.PurgePageCache(t.Context(), tt.user, tt.domains, tt.urls)
 			assert.Error(t, err, "%+v", tt)
 		}
 	})

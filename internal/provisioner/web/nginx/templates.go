@@ -217,6 +217,10 @@ server {
     disable_symlinks if_not_owner from={{ .SymlinkCheckFrom }};
 {{- if .IsPHP }}
     index index.php index.html;
+{{- if .PageCacheZone }}
+    # Evaluate the map on the original decoded path before internal redirects.
+    set $ph_cache_bypass $ph_cache_skip;
+{{- end }}
 {{- end }}
     access_log {{ .AccessLogPath }};
     # Per-tenant bandwidth accounting log. One file per tenant
@@ -555,8 +559,8 @@ other codes follow. The 404 pages still apply in @ph_previous. */}}
 {{ .LocationIndent }}    fastcgi_cache {{ .PageCacheZone }};
 {{ .LocationIndent }}    fastcgi_cache_key "{{ pageCacheKey }}";
 {{ .LocationIndent }}    fastcgi_cache_valid 200 301 302 10m;
-{{ .LocationIndent }}    fastcgi_cache_bypass $ph_cache_skip $http_authorization;
-{{ .LocationIndent }}    fastcgi_no_cache $ph_cache_skip $http_authorization;
+{{ .LocationIndent }}    fastcgi_cache_bypass $ph_cache_bypass;
+{{ .LocationIndent }}    fastcgi_no_cache $ph_cache_bypass;
 {{ .LocationIndent }}    fastcgi_cache_use_stale error timeout updating http_500 http_503;
 {{ .LocationIndent }}    fastcgi_cache_background_update on;
 {{ .LocationIndent }}    fastcgi_cache_lock on;

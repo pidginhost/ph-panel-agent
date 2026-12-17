@@ -272,3 +272,29 @@ func TestInstalledPHPExtensionCapabilities(t *testing.T) {
 		require.True(t, validRuntimeCapabilityToken(token), token)
 	}
 }
+
+func TestPHPExtensionCapabilitiesRequireFPMFiles(t *testing.T) {
+	root := t.TempDir()
+	long := "8." + strings.Repeat("1", 50)
+	php := &phpruntime.Definition{Name: "php"}
+	var runtimeCaps []string
+	for _, version := range []string{"8.3", "8.4", "8.5", long} {
+		dir := filepath.Join(root, version, "fpm", "conf.d")
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "20-gmp.ini"), 0o755))
+		require.NoError(t, os.Symlink("missing", filepath.Join(dir, "20-soap.ini")))
+		target := filepath.Join(root, version, "imagick.ini")
+		require.NoError(t, os.WriteFile(target, []byte("extension=imagick.so\n"), 0o644))
+		require.NoError(t, os.Symlink(target, filepath.Join(dir, "20-imagick.ini")))
+		v := phpruntime.VersionDef{ID: version, Binary: "/usr/sbin/php-fpm" + version}
+		switch version {
+		case "8.3":
+			v.SocketType = "none"
+		case "8.4":
+			v.Binary = ""
+		}
+		php.Versions = append(php.Versions, v)
+		runtimeCaps = append(runtimeCaps, runtimeCapability("php", version))
+	}
+	got := installedPHPExtensionCapabilities(map[string]*phpruntime.Definition{"php": php}, runtimeCaps, "debian", root)
+	require.Equal(t, []string{"php-ext-8_5-imagick"}, got)
+}

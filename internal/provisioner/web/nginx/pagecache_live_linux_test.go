@@ -41,6 +41,7 @@ fastcgi_param REDIRECT_STATUS 200;
 // pageCacheScripts answer with a fresh token on every run, so a cached
 // answer is recognisable by its repeated body.
 var pageCacheScripts = map[string]string{
+	"vary.php":              `<?php header("Vary: Accept-Language"); echo "variant ", bin2hex(random_bytes(8));`,
 	"index.php":             `<?php echo "page ", bin2hex(random_bytes(8));`,
 	"setcookie.php":         `<?php setcookie("visited", "1"); echo "cookie ", bin2hex(random_bytes(8));`,
 	"session.php":           `<?php session_start(); echo "session ", bin2hex(random_bytes(8));`,
@@ -80,7 +81,8 @@ func TestPageCacheWithLiveNginx(t *testing.T) {
 	domlogsDir := filepath.Join(root, "domlogs")
 	require.NoError(t, os.MkdirAll(filepath.Join(domlogsDir, "alice"), 0o755))
 	sessions := filepath.Join(root, "sessions")
-	require.NoError(t, os.MkdirAll(sessions, 0o1777))
+	require.NoError(t, os.MkdirAll(sessions, 0o700))
+	require.NoError(t, os.Chmod(sessions, os.ModeSticky|0o777))
 
 	tenant := &provisioner.TenantInfo{
 		Username: "alice",
@@ -190,12 +192,17 @@ php_admin_value[session.save_path] = %s
 		target string
 		header map[string]string
 	}{
-		"logged in":      {"/", map[string]string{"Cookie": "wordpress_logged_in_0123=admin"}},
-		"session cookie": {"/", map[string]string{"Cookie": "a=b; PHPSESSID=abc"}},
-		"cart":           {"/", map[string]string{"Cookie": "woocommerce_items_in_cart=1"}},
-		"password post":  {"/", map[string]string{"Cookie": "wp-postpass_1=x"}},
-		"authorization":  {"/", map[string]string{"Authorization": "Basic YTpi"}},
-		"query string":   {"/?s=term", nil},
+		"logged in":          {"/", map[string]string{"Cookie": "wordpress_logged_in_0123=admin"}},
+		"session cookie":     {"/", map[string]string{"Cookie": "a=b; PHPSESSID=abc"}},
+		"cart":               {"/", map[string]string{"Cookie": "woocommerce_items_in_cart=1"}},
+		"password post":      {"/", map[string]string{"Cookie": "wp-postpass_1=x"}},
+		"authorization":      {"/", map[string]string{"Authorization": "Basic YTpi"}},
+		"authorization zero": {"/", map[string]string{"Authorization": "0"}},
+		"empty query":        {"/?", nil},
+		"REST root":          {"/wp-json", nil},
+		"nested admin":       {"/blog/wp-admin", nil},
+		"encoded checkout":   {"/%63heckout/", nil},
+		"query string":       {"/?s=term", nil},
 	} {
 		for range 2 {
 			status, body := request(http.MethodGet, tt.target, tt.header)
@@ -226,8 +233,20 @@ php_admin_value[session.save_path] = %s
 	_, posted := request(http.MethodPost, "/", nil)
 	assert.NotEqual(t, first, posted)
 
+	// A Vary response has a second file name for another header value.
+	for _, lang := range []string{"en", "ro"} {
+		headers := map[string]string{"Accept-Language": lang}
+		status, _ := request(http.MethodGet, "/vary.php", headers)
+		assert.Equal(t, "MISS", status)
+		status, _ = request(http.MethodGet, "/vary.php", headers)
+		assert.Equal(t, "HIT", status)
+	}
+	variants, err := p.PurgePageCache(t.Context(), "alice", nil, []string{"https://cached.example/vary.php"})
+	require.NoError(t, err)
+	assert.Equal(t, 2, variants)
+
 	// Purges.
-	removed, err := p.PurgePageCache("alice", nil, []string{"http://cached.example/"})
+	removed, err := p.PurgePageCache(t.Context(), "alice", nil, []string{"http://cached.example/"})
 	require.NoError(t, err)
 	assert.Equal(t, 1, removed)
 	status, refreshed := request(http.MethodGet, "/", nil)
@@ -236,14 +255,14 @@ php_admin_value[session.save_path] = %s
 	status, _ = request(http.MethodGet, "/", nil)
 	assert.Equal(t, "HIT", status)
 
-	removed, err = p.PurgePageCache("alice", []string{"cached.example"}, nil)
+	removed, err = p.PurgePageCache(t.Context(), "alice", []string{"cached.example"}, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 2, removed, "/ and /shop/my-account.php")
 	status, _ = request(http.MethodGet, "/", nil)
 	assert.Equal(t, "MISS", status)
 
 	request(http.MethodGet, "/", nil)
-	removed, err = p.PurgePageCache("alice", nil, nil)
+	removed, err = p.PurgePageCache(t.Context(), "alice", nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t, 1, removed)
 	status, _ = request(http.MethodGet, "/", nil)

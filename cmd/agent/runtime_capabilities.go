@@ -97,13 +97,24 @@ func installedPHPExtensionCapabilities(defs map[string]*phpruntime.Definition, r
 		return nil
 	}
 	var caps []string
+	seen := make(map[string]bool)
 	for i := range php.Versions {
-		version := strings.TrimSpace(php.Versions[i].ID)
+		v := &php.Versions[i]
+		if seen[v.ID] {
+			continue
+		}
+		seen[v.ID] = true
+		version := strings.TrimSpace(v.ID)
+		// No-process and custom binaries need not use Debian's FPM ini tree.
+		if v.SocketType == "none" || v.BinaryForPlatform("php", platformID) != "/usr/sbin/php-fpm"+version {
+			continue
+		}
 		// The version names a directory: only a plain major.minor does.
 		if !phpVersionPattern.MatchString(version) || !slices.Contains(runtimeCaps, runtimeCapability("php", version)) {
 			continue
 		}
-		entries, err := os.ReadDir(filepath.Join(confRoot, version, "fpm", "conf.d"))
+		dir := filepath.Join(confRoot, version, "fpm", "conf.d")
+		entries, err := os.ReadDir(dir)
 		if err != nil {
 			continue
 		}
@@ -112,7 +123,12 @@ func installedPHPExtensionCapabilities(defs map[string]*phpruntime.Definition, r
 			if m == nil || !slices.Contains(phpDefaultExtensions, m[1]) {
 				continue
 			}
-			if token := phpExtensionCapability(version, m[1]); !slices.Contains(caps, token) {
+			// Follow phpenmod links, but ignore broken links and non-files.
+			info, err := os.Stat(filepath.Join(dir, entry.Name()))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if token := phpExtensionCapability(version, m[1]); validRuntimeCapabilityToken(token) && !slices.Contains(caps, token) {
 				caps = append(caps, token)
 			}
 		}

@@ -37,7 +37,7 @@ currently serve, as stable lowercase tokens:
 | `node_profile_static_v1` | The agent is running the dedicated static profile. Check `static_sites_v1` too before placing accounts. |
 | `static_sites_v1` | The node serves static sites and `SiteService`: the web provisioner is nginx 1.21.1 or newer on the Debian family. |
 | `runtime-<name>-<version>` | The runtime version supports this platform and its selected binary is executable, or the definition needs no process. Names are lowercased and version dots become underscores: `runtime-php-8_5`, `runtime-python-3_14`. |
-| `php-ext-<version>-<extension>` | A reported PHP version's FPM SAPI enables one of the default extensions (`gmp`, `igbinary`, `imagick`, `redis`, `soap`, `sqlite3`): `php-ext-8_4-imagick`. Debian family only. Sent after the runtime tokens. |
+| `php-ext-<version>-<extension>` | A reported PHP version has an FPM configuration entry for one of the default extensions (`gmp`, `igbinary`, `imagick`, `redis`, `soap`, `sqlite3`): `php-ext-8_4-imagick`. Debian family only. Sent after the runtime tokens. |
 
 Capabilities are host state, not configuration, so they ride the heartbeat
 rather than enrollment: bootstrap installing packages, an operator removing
@@ -58,9 +58,10 @@ The probe checks the exact resolved path without trimming it further.
 Extension tokens come from the links Debian's `phpenmod` keeps in
 `/etc/php/<version>/fpm/conf.d/` (`<priority>-<extension>.ini`), checked only
 for PHP versions that already have a runtime token and a `major.minor` ID.
-Tenant pools run that SAPI, so a token means the extension loads in every
-pool of that version. They follow the runtime tokens in the list, so a panel
-that keeps only the first 32 tokens still sees every runtime.
+The version must select the packaged `/usr/sbin/php-fpm<version>` process.
+Only entries resolving to regular files count. This checks configuration
+without starting PHP or verifying module loading. Extension tokens follow
+the runtime tokens so a limited list gives runtime choices priority.
 
 Static runtimes, definitions with `socket_type: none`, and definitions with an
 empty resolved binary need no process or packages and require no binary check.
