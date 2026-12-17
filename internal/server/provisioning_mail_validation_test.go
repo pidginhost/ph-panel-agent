@@ -154,3 +154,47 @@ func TestForwarderDestinationsReachMailMaps(t *testing.T) {
 		}
 	}
 }
+
+func TestTenantResyncUpdatesMailVerification(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	exec := platform.NewMockExecutor()
+	exec.Register("postmap", platform.CmdResult{}, nil)
+	exec.Register("systemctl", platform.CmdResult{}, nil)
+	reg := provisioner.NewRegistry()
+	reg.Register(mail.NewProvisioner(exec, dataDir))
+	orch := orchestrator.New(reg, t.TempDir(), false, false, false)
+	store, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	require.NoError(t, err)
+	defer store.Close()
+	client, cleanup := startProvisioningClient(t, orch, store, nil)
+	defer cleanup()
+
+	tenant := &agentv1.Tenant{
+		Id: "t1", Username: "alice", Status: "active",
+		Domains:    []*agentv1.Domain{{Name: "own.example", DocumentRoot: "public_html"}},
+		Forwarders: []*agentv1.EmailForwarder{{Source: "@own.example", Destination: "ops@example.net"}},
+	}
+	result, err := client.SyncState(ctx, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{tenant}})
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	for _, unverified := range []bool{true, false} {
+		change, err := client.ApplyChange(ctx, &agentv1.ChangeRequest{
+			TenantId: tenant.Id, Type: agentv1.ChangeType_CREATE,
+			Change: &agentv1.ChangeRequest_Tenant{Tenant: &agentv1.Tenant{
+				Id: tenant.Id, Username: tenant.Username,
+				Domains: []*agentv1.Domain{{Name: "own.example", MailUnverified: unverified}},
+			}},
+		})
+		require.NoError(t, err)
+		require.True(t, change.Success, change.Message)
+		state, err := orchestrator.LoadDesiredState(store)
+		require.NoError(t, err)
+		domain := state.Tenants[0].Domains[0]
+		assert.Equal(t, unverified, domain.MailUnverified)
+		assert.Equal(t, "public_html", domain.DocumentRoot)
+		aliases, err := os.ReadFile(filepath.Join(dataDir, "aliases"))
+		require.NoError(t, err)
+		assert.Equal(t, unverified, len(aliases) == 0)
+	}
+}
