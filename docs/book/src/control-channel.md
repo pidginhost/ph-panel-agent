@@ -36,6 +36,7 @@ currently serve, as stable lowercase tokens:
 | `dns_cluster_v1` | The Knot DNS provisioner is configured, so the agent serves `ApplyDNSCluster`. It does not mean the node is ready for clustering; see [DNS cluster identity](#dns-cluster-identity). |
 | `node_profile_static_v1` | The agent is running the dedicated static profile. Check `static_sites_v1` too before placing accounts. |
 | `static_sites_v1` | The node serves static sites and `SiteService`: the web provisioner is nginx 1.21.1 or newer on the Debian family. |
+| `page_cache_v1` | The web provisioner is nginx and the node is not on the static profile, so it renders per-domain page caches and serves `CacheService`. |
 | `runtime-<name>-<version>` | The runtime version supports this platform and its selected binary is executable, or the definition needs no process. Names are lowercased and version dots become underscores: `runtime-php-8_5`, `runtime-python-3_14`. |
 | `php-ext-<version>-<extension>` | A reported PHP version has an FPM configuration entry for one of the default extensions (`gmp`, `igbinary`, `imagick`, `redis`, `soap`, `sqlite3`): `php-ext-8_4-imagick`. Debian family only. Sent after the runtime tokens. |
 

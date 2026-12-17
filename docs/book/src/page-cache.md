@@ -5,7 +5,10 @@ cache is off until the plan gives the account cache space
 (`ResourceLimits.page_cache_max_bytes`) and the panel turns it on for a domain
 (`Domain.page_cache`). Subdomains follow their parent domain. Static sites and
 accounts on other runtimes are never cached. A static node has no PHP
-accounts and refuses purges with `FAILED_PRECONDITION`.
+accounts and refuses purges with `FAILED_PRECONDITION`. Nodes that can cache
+report `page_cache_v1` in their heartbeat (see
+[Node capabilities](control-channel.md#node-capabilities)); the panel offers
+the cache only on those.
 
 ## Where it lives
 

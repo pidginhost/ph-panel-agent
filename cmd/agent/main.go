@@ -1977,13 +1977,18 @@ const capabilityWAF = "waf"
 // vhosts, a wire contract like capabilityWAF.
 const capabilityStaticSites = "static_sites_v1"
 
+// capabilityPageCache is the heartbeat token for the per-domain page cache
+// and CacheService, a wire contract like capabilityWAF.
+const capabilityPageCache = "page_cache_v1"
+
 // hostCapabilities lists the optional features this node can currently
 // serve. Only the nginx provisioner renders ModSecurity directives, so the
 // WAF capability needs both that provider and a host tree host bootstrap
 // has converged — the same condition the vhost renderer fails closed on.
 // Static sites need that provider too, a node of the Debian family, as SELinux
 // on the others refuses a document root behind a link, and an nginx release
-// that staticSites confirms.
+// that staticSites confirms. The page cache needs only that provider and a
+// profile that serves CacheService.
 //
 // Anything not positively confirmed is left out: the panel offers tenants
 // only what this list contains, so a false positive would surface a control
@@ -2003,6 +2008,9 @@ func hostCapabilities(webProvider, dnsProvider, platformID string, staticProfile
 	}
 	if strings.EqualFold(strings.TrimSpace(dnsProvider), "knot") {
 		caps = append(caps, capabilityDNSCluster)
+	}
+	if isNginx && !staticProfile {
+		caps = append(caps, capabilityPageCache)
 	}
 	return caps
 }
