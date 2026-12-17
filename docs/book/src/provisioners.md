@@ -558,10 +558,14 @@ ifupdown, cloud-init); the agent never changes interfaces, and
   Suspended vhosts listen the same way.
 - **Mail**: when the panel sets `helo_name` (the address's PTR name), the
   mail provisioner adds a `ph_ip_<hex>` smtp transport to `master.cf` bound to
-  the account's addresses with that HELO name, and maps every domain, alias
-  and subdomain of the account to it in `sender_transport`
-  (`sender_dependent_default_transport_maps`). With only one family bound the
-  transport prefers it. An address not on a local interface, or a missing
+  the account's addresses with that HELO name, and maps eligible sender
+  domains to it in `sender_transport` (`sender_dependent_default_transport_maps`).
+  An unverified domain gets no route, even if it also appears under another
+  spelling or as an alias. Aliases follow their domain. Subdomains follow
+  the closest matching domain or alias and lose the route without a parent.
+  An independently verified child domain keeps its own route.
+  With only one family bound the transport prefers it.
+  An address not on a local interface, or a missing
   HELO name, keeps the account's mail on the shared address and the result
   says why; the next reconcile picks up an address added later. The transport
   is added before the map names it and removed after the map drops it.

@@ -37,7 +37,14 @@ func WithHostAddresses(fn func() []netip.Addr) Option {
 // without a matching PTR gets mail refused, so both are required.
 func (p *Provisioner) planDedicatedTransport(tenant *provisioner.TenantInfo, unverified map[string]struct{}) (senderRows, entry string, messages []string, err error) {
 	a := tenant.Addresses
-	if a == nil || len(a.IPs) == 0 || (len(tenant.Domains) == 0 && len(tenant.Subdomains) == 0) {
+	if a == nil || len(a.IPs) == 0 {
+		return "", "", nil, nil
+	}
+	names, err := dedicatedSenderNames(tenant, unverified)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if len(names) == 0 {
 		return "", "", nil, nil
 	}
 	if a.HELOName == "" {
@@ -61,53 +68,73 @@ func (p *Provisioner) planDedicatedTransport(tenant *provisioner.TenantInfo, unv
 	}
 	fields := transportFields(bind, a.HELOName)
 	name := fields[0]
-	names := map[string]struct{}{}
-	add := func(n string) error {
-		n = strings.TrimSuffix(n, ".")
-		if !provisioner.IsDNSName(n) {
-			return fmt.Errorf("sender transport: invalid domain %q", n)
-		}
-		names[strings.ToLower(n)] = struct{}{}
-		return nil
-	}
-	// A sender map row routes every sender of the domain and claims it on
-	// the node, so a domain the panel has not verified gets none.
-	under := func(n string) bool {
-		n = strings.ToLower(strings.TrimSuffix(n, "."))
-		for d := range unverified {
-			if n == d || strings.HasSuffix(n, "."+d) {
-				return true
-			}
-		}
-		return false
-	}
-	for _, d := range tenant.Domains {
-		if d.MailUnverified {
-			continue
-		}
-		for _, n := range append([]string{d.Name}, d.Aliases...) {
-			if err := add(n); err != nil {
-				return "", "", nil, err
-			}
-		}
-	}
-	for _, s := range tenant.Subdomains {
-		if under(s.Name) {
-			continue
-		}
-		if err := add(s.Name); err != nil {
-			return "", "", nil, err
-		}
-	}
-	if len(names) == 0 {
-		return "", "", messages, nil
-	}
 	sorted := slices.Sorted(maps.Keys(names))
 	var rows strings.Builder
 	for _, n := range sorted {
 		fmt.Fprintf(&rows, "@%s\t%s:\n", n, name)
 	}
 	return rows.String(), strings.Join(fields, " ") + "\n", messages, nil
+}
+
+// A sender row claims the whole domain. Resolve duplicate spellings before
+// considering aliases, which cannot override a domain's verification state.
+func dedicatedSenderNames(tenant *provisioner.TenantInfo, unverified map[string]struct{}) (map[string]struct{}, error) {
+	canonical := func(name string) string {
+		return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+	}
+	blocked := maps.Clone(unverified)
+	names := make(map[string]struct{})
+	var aliases []string
+	for _, d := range tenant.Domains {
+		name := canonical(d.Name)
+		if _, skip := unverified[name]; skip {
+			for _, alias := range d.Aliases {
+				blocked[canonical(alias)] = struct{}{}
+			}
+			continue
+		}
+		if !provisioner.IsDNSName(strings.TrimSuffix(d.Name, ".")) {
+			return nil, fmt.Errorf("sender transport: invalid domain %q", d.Name)
+		}
+		names[name] = struct{}{}
+		aliases = append(aliases, d.Aliases...)
+	}
+
+	// Walk DNS labels from the closest match. An independent domain can
+	// own a subtree even when a more distant ancestor is unverified.
+	add := func(raw string, requireParent bool) error {
+		if !provisioner.IsDNSName(strings.TrimSuffix(raw, ".")) {
+			return fmt.Errorf("sender transport: invalid domain %q", raw)
+		}
+		name := canonical(raw)
+		for parent := name; parent != ""; {
+			if _, ok := names[parent]; ok {
+				names[name] = struct{}{}
+				return nil
+			}
+			if _, skip := blocked[parent]; skip {
+				return nil
+			}
+			_, parent, _ = strings.Cut(parent, ".")
+		}
+		if !requireParent {
+			names[name] = struct{}{}
+		}
+		return nil
+	}
+	// An alias belongs to its verified domain. A subdomain needs a
+	// matching parent, which may have left before its own delete event.
+	for _, alias := range aliases {
+		if err := add(alias, false); err != nil {
+			return nil, err
+		}
+	}
+	for _, sub := range tenant.Subdomains {
+		if err := add(sub.Name, true); err != nil {
+			return nil, err
+		}
+	}
+	return names, nil
 }
 
 func transportFields(bind []netip.Addr, helo string) []string {

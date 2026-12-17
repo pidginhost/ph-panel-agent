@@ -316,3 +316,131 @@ func TestDedicatedTransportSkipsUnverifiedDomains(t *testing.T) {
 	assert.Empty(t, string(rows))
 	assert.Empty(t, master.services)
 }
+
+func TestDedicatedTransportDomainVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		domains    []provisioner.DomainInfo
+		subdomains []string
+		want       string
+	}{
+		{
+			name: "unverified duplicate revokes the whole domain",
+			domains: []provisioner.DomainInfo{
+				{Name: "example.com", Aliases: []string{"example.net"}},
+				{Name: "EXAMPLE.COM.", MailUnverified: true},
+			},
+			subdomains: []string{"blog.example.com", "shop.example.net"},
+		},
+		{
+			name: "aliases cannot restore unverified names",
+			domains: []provisioner.DomainInfo{
+				{Name: "example.com", Aliases: []string{"EXAMPLE.NET.", "shop.example.net", "other.example", "notexample.net"}},
+				{Name: "example.net", Aliases: []string{"Other.Example."}, MailUnverified: true},
+			},
+			subdomains: []string{"other.example", "news.OTHER.EXAMPLE.", "blog.example.com"},
+			want:       "@blog.example.com\tph_ip_c633640a:\n@example.com\tph_ip_c633640a:\n@notexample.net\tph_ip_c633640a:\n",
+		},
+		{
+			name: "nearest verified domain",
+			domains: []provisioner.DomainInfo{
+				{Name: "EXAMPLE.COM.", MailUnverified: true},
+				{Name: "team.example.com"},
+			},
+			subdomains: []string{"blog.example.com", "Blog.Team.Example.Com."},
+			want:       "@blog.team.example.com\tph_ip_c633640a:\n@team.example.com\tph_ip_c633640a:\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, master, dir := newDedicatedMail(t, "198.51.100.10")
+			tenant := dedicatedMailTenant("mx1.example.com", "198.51.100.10")
+			tenant.Domains, tenant.Subdomains = tc.domains, nil
+			for _, name := range tc.subdomains {
+				tenant.Subdomains = append(tenant.Subdomains, provisioner.SubdomainInfo{Name: name})
+			}
+			_, err := p.Provision(t.Context(), tenant)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, readMailFile(t, dir, "sender_transport"))
+			assert.Equal(t, tc.want == "", len(master.services) == 0)
+			_, err = p.Provision(t.Context(), &provisioner.TenantInfo{
+				Username: "bob", HomeDir: t.TempDir(), Domains: []provisioner.DomainInfo{{Name: "example.net"}},
+				Forwarders: []provisioner.EmailForwarderInfo{{Source: "info@example.net", Destination: "mail@example.org"}},
+			})
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestDedicatedTransportVerificationLifecycle(t *testing.T) {
+	p, _, master, dir := newDedicatedMail(t, "198.51.100.10")
+	tenant := dedicatedMailTenant("mx1.example.com", "198.51.100.10")
+	tenant.Subdomains = append(tenant.Subdomains, provisioner.SubdomainInfo{Name: "news.example.net"})
+	_, err := p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	initial := readMailFile(t, dir, "sender_transport")
+	require.Contains(t, initial, "@news.example.net")
+	tenant.Domains[0].MailUnverified = true
+	_, err = p.Suspend(t.Context(), tenant)
+	require.ErrorContains(t, err, "account not verified")
+	assert.Equal(t, initial, readMailFile(t, dir, "sender_transport"))
+	_, err = p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	assert.Empty(t, readMailFile(t, dir, "sender_transport"))
+	assert.Empty(t, master.services)
+
+	// A domain deletion can arrive before its subdomain deletions.
+	domains := tenant.Domains
+	tenant.Domains = nil
+	_, err = p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	assert.Empty(t, readMailFile(t, dir, "sender_transport"))
+	assert.Empty(t, master.services)
+	tenant.Domains = domains
+	tenant.Domains[0].MailUnverified = false
+	_, err = p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, initial, readMailFile(t, dir, "sender_transport"))
+}
+
+func TestDedicatedTransportSuspensionWithRetainedMailbox(t *testing.T) {
+	p, _, _, dir := newDedicatedMail(t, "198.51.100.10")
+	tenant := senderClaimTenant(t, "alpha", false)
+	tenant.Addresses = dedicatedMailTenant("mx1.example.com", "198.51.100.10").Addresses
+	tenant.Domains[0].MailUnverified = true
+	tenant.Domains = append(tenant.Domains, provisioner.DomainInfo{Name: "example.com"})
+	_, err := p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	tenant.Domains = tenant.Domains[1:]
+	tenant.Domains[0].Aliases = []string{"ALPHA.EXAMPLE."}
+	tenant.Subdomains = []provisioner.SubdomainInfo{{Name: "blog.alpha.example"}}
+	_, err = p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	assert.Equal(t, "@example.com\tph_ip_c633640a:\n", readMailFile(t, dir, "sender_transport"))
+	tenant.UID, tenant.GID = 0, 0
+	_, err = p.Suspend(t.Context(), tenant)
+	require.NoError(t, err, "suspension must agree with the published plan")
+}
+
+func TestDedicatedTransportNoEligibleSenders(t *testing.T) {
+	for _, helo := range []string{"", "mx1.example.com"} {
+		t.Run("helo="+helo, func(t *testing.T) {
+			p, _, master, _ := newDedicatedMail(t)
+			tenant := dedicatedMailTenant(helo, "198.51.100.10")
+			tenant.Domains[0].MailUnverified = true
+			result, err := p.Provision(t.Context(), tenant)
+			require.NoError(t, err)
+			assert.Empty(t, result.Messages, "no mail to fall back to the shared address")
+			assert.Empty(t, master.services)
+		})
+	}
+}
+
+func TestDedicatedTransportRejectsMalformedSubdomain(t *testing.T) {
+	p, _, master, dir := newDedicatedMail(t, "198.51.100.10")
+	tenant := dedicatedMailTenant("mx1.example.com", "198.51.100.10")
+	tenant.Subdomains[0].Name = "bad name"
+	_, err := p.Provision(t.Context(), tenant)
+	require.ErrorContains(t, err, "invalid domain")
+	assert.Empty(t, master.services)
+	assert.NoDirExists(t, filepath.Join(dir, "tenants", "alice"))
+}

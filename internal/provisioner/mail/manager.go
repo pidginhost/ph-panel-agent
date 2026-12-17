@@ -551,6 +551,20 @@ func removeEntryBelow(base, name string, parents ...string) (bool, error) {
 	return true, nil
 }
 
+// checkRetainedMailboxes adds removed domains without a prior sender grant
+// to unverified. Suspension must compare against the same plan as Provision.
+func (p *Provisioner) checkRetainedMailboxes(tenant *provisioner.TenantInfo, unverified map[string]struct{}) ([]foreignMailbox, error) {
+	published, err := p.publishedMailboxes(tenant.Username)
+	if err != nil {
+		return nil, err
+	}
+	foreign, err := checkMailboxDomains(tenant.Emails, tenant.Domains, published)
+	if err != nil {
+		return nil, fmt.Errorf("validate mailboxes: %w", err)
+	}
+	return p.verifiedForeignMailboxes(tenant.Username, foreign, unverified)
+}
+
 // Suspend leaves mail running: mailboxes stay reachable while a tenant is
 // suspended, so changes to them made meanwhile, a removed mailbox included,
 // apply as in Provision. Resume does not see such a removal again. The
@@ -580,7 +594,13 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 	}
 	// Do not release an address while an unverified account still sends
 	// through it. A verified pass must publish and activate the change.
-	rows, service, _, err := p.planDedicatedTransport(tenant, unverifiedMailDomains(tenant.Domains))
+	unverified := unverifiedMailDomains(tenant.Domains)
+	if tenant.Addresses != nil && len(tenant.Addresses.IPs) != 0 && len(tenant.Emails) != 0 {
+		if _, err := p.checkRetainedMailboxes(tenant, unverified); err != nil {
+			return nil, err
+		}
+	}
+	rows, service, _, err := p.planDedicatedTransport(tenant, unverified)
 	if err != nil {
 		return nil, err
 	}
@@ -887,22 +907,14 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 	if err != nil {
 		return nil, err
 	}
-	published, err := p.publishedMailboxes(tenant.Username)
+	unverified := unverifiedMailDomains(tenant.Domains)
+	foreign, err := p.checkRetainedMailboxes(tenant, unverified)
 	if err != nil {
 		return nil, err
-	}
-	foreign, err := checkMailboxDomains(tenant.Emails, tenant.Domains, published)
-	if err != nil {
-		return nil, fmt.Errorf("validate mailboxes: %w", err)
 	}
 	aliases, err := renderVirtualAliasMap(tenant.Forwarders, tenant.Domains)
 	if err != nil {
 		return nil, fmt.Errorf("validate virtual_alias_maps: %w", err)
-	}
-	unverified := unverifiedMailDomains(tenant.Domains)
-	foreign, err = p.verifiedForeignMailboxes(tenant.Username, foreign, unverified)
-	if err != nil {
-		return nil, err
 	}
 	recipients := tenantRecipientAddresses(tenant, unverified)
 	spamSettings, err := tenantSpamSettingsFragment(tenant, recipients)
