@@ -73,7 +73,13 @@ PHPANEL_BACKUP_S3_E2E=1 \
   PHPANEL_BACKUP_S3_RESTIC_PASSWORD=test-passphrase \
   go test ./internal/backup -run TestResticS3E2E -count=1
 sudo PHPANEL_BACKUP_DB_E2E=1 go test ./internal/backup -run 'TestRestore.*E2E' -count=1
+sudo PHPANEL_BACKUP_VIEW_E2E=1 go test ./internal/backup -run 'Live$' -count=1
 ```
+
+The backup source view test needs restic, `useradd` and a writable `/home`.
+It creates an account and a root-only directory, then runs a tenant process
+that swaps a directory in the home for a link to that directory while
+backups run, and fails if any snapshot holds a root-only file.
 
 Run them only on disposable validation hosts. The 1.0 release matrix is
 Ubuntu 26.04, Ubuntu 24.04, and Debian 13. The bootstrap validator rejects

@@ -613,6 +613,20 @@ tenant home, validates the gzip trailer before success, and replaces files by
 rename so retries can overwrite read-only files without following existing
 file symlinks or modifying hard-link targets.
 
+### Backups
+
+`restic backup` runs as root and reads the tenant home by path. A tenant
+process could swap a directory for a symlink between restic listing it and
+opening a file in it, and so copy `/etc/shadow` or another tenant's files into
+its own snapshot, then download it. The agent therefore starts restic through
+itself (`--backup-source-view`): in a private mount namespace it binds the home
+onto itself recursively, sets it read-only and `nosymfollow`, checks both flags
+with `statfs` and fails closed, then executes restic. The kernel then refuses
+every symlink below the home as a path component, so a swapped entry fails
+with `ELOOP` and the backup fails. The bind never reaches the host's mount
+table. Only `restic backup` reads tenant paths; restore, browse, size checks
+and downloads read the repository. A root agent off Linux refuses home backups.
+
 ### Backup restores
 
 Restores write the tenant home through the same worker. restic runs as root

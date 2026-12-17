@@ -1,13 +1,15 @@
 package backup_test
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/fs"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -84,6 +86,30 @@ func (l liveRepo) snapshots(t *testing.T) []liveSnapshot {
 	var out []liveSnapshot
 	require.NoError(t, json.Unmarshal(l.restic(t, "snapshots", "--json"), &out))
 	return out
+}
+
+// filesHolding lists the regular files in a snapshot whose content holds
+// needle. It reads the snapshot as a tar stream: restoring it would apply
+// metadata the test host may refuse.
+func (l liveRepo) filesHolding(t *testing.T, id, needle string) []string {
+	t.Helper()
+	var found []string
+	archive := tar.NewReader(bytes.NewReader(l.restic(t, "dump", "--archive", "tar", id, "/")))
+	for {
+		header, err := archive.Next()
+		if errors.Is(err, io.EOF) {
+			return found
+		}
+		require.NoError(t, err)
+		if header.Typeflag != tar.TypeReg {
+			continue
+		}
+		body, err := io.ReadAll(archive)
+		require.NoError(t, err)
+		if bytes.Contains(body, []byte(needle)) {
+			found = append(found, header.Name)
+		}
+	}
 }
 
 // restore materialises a snapshot in a root-only temporary directory.
@@ -164,29 +190,6 @@ func newRootSecret(t *testing.T, names ...string) (dir, secret string) {
 	return dir, secret
 }
 
-// filesContaining lists regular files below root whose content holds needle.
-func filesContaining(t *testing.T, root, needle string) []string {
-	t.Helper()
-	var found []string
-	require.NoError(t, filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !entry.Type().IsRegular() {
-			return nil
-		}
-		body, err := os.ReadFile(path) // #nosec G304 -- walks the test's own restore target
-		if err != nil {
-			return err
-		}
-		if bytes.Contains(body, []byte(needle)) {
-			found = append(found, path)
-		}
-		return nil
-	}))
-	return found
-}
-
 func randomHex(t *testing.T) string {
 	t.Helper()
 	b := make([]byte, 16)
@@ -218,7 +221,7 @@ func startRacer(t *testing.T, lt liveTenant) {
 	go func() { exited <- cmd.Wait() }()
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
-		<-exited
+		t.Logf("racer stopped: %v", <-exited)
 	})
 	select {
 	case err := <-exited:
@@ -262,7 +265,7 @@ func TestBackupSymlinkSwapLive(t *testing.T) {
 	require.NotEmpty(t, snapshots, "restic must have written snapshots")
 	leaked := 0
 	for _, snapshot := range snapshots {
-		if found := filesContaining(t, repo.restore(t, snapshot.ID), secret); len(found) > 0 {
+		if found := repo.filesHolding(t, snapshot.ID, secret); len(found) > 0 {
 			leaked++
 			t.Logf("snapshot %s holds %d root-only files, first %s", snapshot.ID, len(found), found[0])
 		}
@@ -305,4 +308,51 @@ func TestBackupKeepsLinksAndModesLive(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, want, string(got), name)
 	}
+}
+
+// Inside the view the kernel refuses a link at any component of a path below
+// the home; outside it the same path leads to the root-only file. The view's
+// mount never reaches the host's mount table.
+func TestSourceViewRefusesLinksLive(t *testing.T) {
+	requireViewE2E(t)
+	repo := newLiveRepo(t)
+	lt := newLiveTenant(t)
+	secretDir, secret := newRootSecret(t, "marker")
+	lt.symlink(t, secretDir, "l")
+	through := filepath.Join(lt.home, "l", "marker")
+
+	self, err := os.Executable()
+	require.NoError(t, err)
+	view := exec.Command(self, backup.SourceViewFlag, lt.home, "--", "backup", "--json", through) // #nosec G204 -- the test's own binary
+	view.Env = repo.env
+	out, err := view.CombinedOutput()
+	require.Error(t, err, "restic must fail to read through the link: %s", out)
+	assert.Contains(t, string(out), "too many levels of symbolic links")
+	assert.NotContains(t, string(out), secret)
+
+	repo.restic(t, "backup", through)
+	snapshots := repo.snapshots(t)
+	require.Len(t, snapshots, 1, "only the direct read may produce a snapshot")
+	assert.NotEmpty(t, repo.filesHolding(t, snapshots[0].ID, secret),
+		"outside the view the link leads to the secret, so the test would notice a view that does nothing")
+
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	require.NoError(t, err)
+	assert.NotContains(t, string(mountinfo), " "+lt.home+" ", "the view's bind must stay in its own namespace")
+}
+
+// The view refuses to start on anything but a real directory at the home.
+func TestSourceViewRefusesLinkedHomeLive(t *testing.T) {
+	requireViewE2E(t)
+	repo := newLiveRepo(t)
+	target := t.TempDir()
+	home := filepath.Join("/home", "phx-e2e-"+randomHex(t)[:8])
+	require.NoError(t, os.Symlink(target, home))
+	t.Cleanup(func() { require.NoError(t, os.Remove(home)) })
+
+	_, step, err := repo.runner.Backup(t.Context(), backup.TenantSpec{ID: "tenant-x", Username: "x", HomeDir: home, RetentionClass: "daily"})
+	require.Error(t, err)
+	assert.Equal(t, "restic_backup", step)
+	assert.Contains(t, err.Error(), "is not a directory")
+	assert.Empty(t, repo.snapshots(t))
 }

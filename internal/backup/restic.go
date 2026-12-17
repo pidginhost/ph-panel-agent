@@ -37,6 +37,12 @@ func (r *Runner) resticEnv() []string {
 // folded into the error on failure so the panel can surface
 // "wrong passphrase" / "bucket missing" without log scraping.
 func (r *Runner) runRestic(ctx context.Context, args ...string) (string, error) {
+	return r.runResticReading(ctx, "", args...)
+}
+
+// runResticReading is runRestic for a restic call that reads the tenant
+// home: a root agent runs it inside the source view of home.
+func (r *Runner) runResticReading(ctx context.Context, home string, args ...string) (string, error) {
 	if !r.cfg.IsConfigured() {
 		return "", errors.New("backup: restic not configured (push SetBackupConfig first)")
 	}
@@ -44,7 +50,11 @@ func (r *Runner) runRestic(ctx context.Context, args ...string) (string, error) 
 	if !ok {
 		return "", errors.New("backup: executor does not support env-injected commands")
 	}
-	res, err := envExec.RunEnv(ctx, r.resticEnv(), "restic", r.restic.Args(ctx, r.exec, args[0], args[1:]...)...)
+	command, cmdArgs := "restic", r.restic.Args(ctx, r.exec, args[0], args[1:]...)
+	if home != "" && r.sourceView != "" {
+		command, cmdArgs = r.sourceView, append([]string{SourceViewFlag, home, "--"}, cmdArgs...)
+	}
+	res, err := envExec.RunEnv(ctx, r.resticEnv(), command, cmdArgs...)
 	if err != nil {
 		return res.Stdout, fmt.Errorf("restic %s: %w (stderr: %s)", args[0], err, strings.TrimSpace(res.Stderr))
 	}

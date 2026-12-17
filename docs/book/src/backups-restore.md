@@ -84,6 +84,15 @@ reload.
 
 ## Home directory
 
+A backup reads the home as root, while the tenant can swap any directory in
+it for a symlink. restic guards only the last component of each path it opens,
+so the agent runs `restic backup` in a private mount namespace where the home
+is a read-only bind of itself that does not follow symlinks. Symlinks are
+still backed up as links. An entry the tenant swaps
+during the backup cannot be read: restic reports it, exits with code 3 and the
+backup fails with step `restic_backup`. The next scheduled backup retries. The
+home must be a real directory under `/home/`; anything else fails the backup.
+
 A restore replaces everything in `/home/<user>` with the snapshot's copy.
 The tenant owns every entry in its home and can swap any of them for a
 symlink at any time, so the agent never writes there as root: it reads the

@@ -45,6 +45,11 @@ type Runner struct {
 	// Both run as the tenant; see prepareHome and applyRestoredHome.
 	checkHome   func(ctx context.Context, cred *tenantcmd.Credential, homeDir string) error
 	restoreHome func(ctx context.Context, cred *tenantcmd.Credential, homeDir string, archive io.Reader) error
+	// sourceView is the agent executable restic backup reads tenant homes
+	// through (see SourceViewFlag); empty runs restic directly.
+	// sourceViewErr refuses home backups where no view can be built.
+	sourceView    string
+	sourceViewErr error
 }
 
 // NewRunner builds a Runner. stageRoot defaults to
@@ -54,15 +59,18 @@ func NewRunner(cfg *backupcfg.Store, exec platform.Executor, stageRootOverride s
 	if root == "" {
 		root = DefaultStageRoot
 	}
+	sourceView, sourceViewErr := sourceViewExecutable()
 	return &Runner{
-		cfg:         cfg,
-		exec:        exec,
-		stageRoot:   root,
-		credential:  tenantcmd.LookupAccount,
-		runClient:   tenantcmd.Run,
-		checkHome:   checkHomeAsTenant,
-		restoreHome: restoreHomeAsTenant,
-		stageFree:   backupcfg.FreeBytes,
+		cfg:           cfg,
+		exec:          exec,
+		stageRoot:     root,
+		credential:    tenantcmd.LookupAccount,
+		runClient:     tenantcmd.Run,
+		checkHome:     checkHomeAsTenant,
+		restoreHome:   restoreHomeAsTenant,
+		stageFree:     backupcfg.FreeBytes,
+		sourceView:    sourceView,
+		sourceViewErr: sourceViewErr,
 	}
 }
 
@@ -96,6 +104,16 @@ func (r *Runner) InitRepo(ctx context.Context) (alreadyInitialised bool, err err
 func (r *Runner) Backup(ctx context.Context, t TenantSpec) (*Result, string, error) {
 	if r.cfg == nil || !r.cfg.IsConfigured() {
 		return nil, "", errors.New("backup: not configured")
+	}
+	home := ""
+	if t.HomeDir != "" {
+		home = filepath.Clean(t.HomeDir)
+		if err := validateTenantHomeDir(home); err != nil {
+			return nil, "", err
+		}
+		if r.sourceViewErr != nil {
+			return nil, "", r.sourceViewErr
+		}
 	}
 	startedAt := time.Now().UTC()
 
@@ -131,13 +149,13 @@ func (r *Runner) Backup(ctx context.Context, t TenantSpec) (*Result, string, err
 		"--tag", "tenant=" + t.ID,
 		"--tag", "retention=" + t.RetentionClass,
 	}
-	if t.HomeDir != "" {
-		args = append(args, t.HomeDir)
+	if home != "" {
+		args = append(args, home)
 	}
 	args = append(args, stageDir)
 
 	r.emitTenantProgress(t, "backup", "restic_backup", ProgressStatusStarted, "Restic backup started")
-	stdout, err := r.runRestic(ctx, args...)
+	stdout, err := r.runResticReading(ctx, home, args...)
 	if err != nil {
 		r.emitTenantProgress(t, "backup", "restic_backup", ProgressStatusFailed, err.Error())
 		return nil, "restic_backup", err
