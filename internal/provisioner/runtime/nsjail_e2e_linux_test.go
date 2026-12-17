@@ -19,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
@@ -45,6 +46,7 @@ func TestNsjailIsolationE2E(t *testing.T) {
 	helperPath, aliceHome, bobHome := prepareNsjailE2EHomes(t)
 	cgroupDir := prepareNsjailE2ECgroup(t)
 	socketDir := prepareNsjailE2ESocketDirs(t)
+	listener := openNsjailE2EListener(t, filepath.Join(socketDir, "alice", "alice.sock"))
 
 	policyPath, err := filepath.Abs(filepath.Join("..", "..", "host", "nsjail", "php.cfg"))
 	if err != nil {
@@ -59,8 +61,11 @@ func TestNsjailIsolationE2E(t *testing.T) {
 		UID:               nsjailE2EAliceUID,
 		GID:               nsjailE2EAliceUID,
 		HomeDir:           aliceHome,
-		TenantSocketDir:   filepath.Join(socketDir, "alice"),
 		SeccompPolicyFile: policyPath,
+		HostFiles: phpruntime.JailHostFiles{
+			Hosts:  []byte("127.0.0.1 localhost\n192.0.2.10 jail.example.test\n"),
+			Resolv: []byte("nameserver 192.0.2.53\n"),
+		},
 	}
 
 	for _, tc := range []struct {
@@ -75,14 +80,20 @@ func TestNsjailIsolationE2E(t *testing.T) {
 		{name: "socket_isolation", env: "socket_isolation"},
 		{name: "cpu_time_limit", env: "cpu_time_limit"},
 		{name: "dev_null_write", env: "dev_null_write"},
+		{name: "resource_limits", env: "resource_limits"},
+		{name: "etc_minimal", env: "etc_minimal"},
+		{name: "name_resolution", env: "name_resolution"},
+		{name: "tls_ca", env: "tls_ca"},
+		{name: "proc_isolation", env: "proc_isolation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runNsjailE2EHelper(t, jail, helperPath, aliceHome, bobHome, socketDir, cgroupDir, tc.env)
+			runNsjailE2EHelper(t, jail, helperPath, aliceHome, bobHome, socketDir, cgroupDir, listener, tc.env)
 		})
 	}
 	for _, planted := range []string{
 		filepath.Join(socketDir, "bob.sock"),
 		filepath.Join(socketDir, "bob", "bob.sock"),
+		filepath.Join(socketDir, "alice", "planted.sock"),
 	} {
 		if _, err := os.Lstat(planted); err == nil {
 			t.Fatalf("a jailed tenant created %s on the host", planted)
@@ -91,7 +102,8 @@ func TestNsjailIsolationE2E(t *testing.T) {
 }
 
 // prepareNsjailE2ESocketDirs lays out the production socket tree: a
-// root-owned 0755 shared dir holding one tenant-owned 0750 dir per tenant.
+// root-owned 0755 shared dir holding one root-owned 0710 dir per tenant, in
+// the tenant's group.
 func prepareNsjailE2ESocketDirs(t *testing.T) string {
 	t.Helper()
 	socketDir := filepath.Join("/run", fmt.Sprintf("phpanel-nsjail-e2e-%d", os.Getpid()))
@@ -104,17 +116,33 @@ func prepareNsjailE2ESocketDirs(t *testing.T) string {
 	}
 	for name, uid := range map[string]int{"alice": nsjailE2EAliceUID, "bob": nsjailE2EBobUID} {
 		dir := filepath.Join(socketDir, name)
-		if err := os.Mkdir(dir, 0750); err != nil {
+		if err := os.Mkdir(dir, 0o710); err != nil {
 			t.Fatalf("create %s socket dir: %v", name, err)
 		}
-		if err := os.Chown(dir, uid, uid); err != nil {
+		if err := os.Chown(dir, 0, uid); err != nil {
 			t.Fatalf("chown %s socket dir: %v", name, err)
 		}
-		if err := os.Chmod(dir, 0750); err != nil {
+		if err := os.Chmod(dir, 0o710); err != nil {
 			t.Fatalf("chmod %s socket dir: %v", name, err)
 		}
 	}
 	return socketDir
+}
+
+// openNsjailE2EListener binds the pool socket the way the agent does and
+// returns the descriptor the jail receives as fd 3.
+func openNsjailE2EListener(t *testing.T, path string) *os.File {
+	t.Helper()
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("bind pool socket: %v", err)
+	}
+	file, err := ln.(*net.UnixListener).File()
+	if err != nil {
+		t.Fatalf("listener file: %v", err)
+	}
+	t.Cleanup(func() { _ = file.Close(); _ = ln.Close() })
+	return file
 }
 
 func prepareNsjailE2ECgroup(t *testing.T) string {
@@ -207,7 +235,7 @@ func chownTree(root string, uid, gid int) error {
 	})
 }
 
-func runNsjailE2EHelper(t *testing.T, jail phpruntime.NsjailConfig, helperPath, aliceHome, bobHome, socketDir, cgroupDir, helperCase string) {
+func runNsjailE2EHelper(t *testing.T, jail phpruntime.NsjailConfig, helperPath, aliceHome, bobHome, socketDir, cgroupDir string, listener *os.File, helperCase string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -245,8 +273,9 @@ func runNsjailE2EHelper(t *testing.T, jail phpruntime.NsjailConfig, helperPath, 
 			"-test.run=^TestNsjailE2EHelper$",
 			"-test.v=false",
 		},
-		Dir:       aliceHome,
-		CgroupDir: cgroupDir,
+		Dir:        aliceHome,
+		CgroupDir:  cgroupDir,
+		ExtraFiles: []*os.File{listener},
 	})
 	if err != nil {
 		t.Fatalf("start nsjail helper: %v", err)
@@ -362,6 +391,72 @@ func TestNsjailE2EHelper(t *testing.T) {
 		}
 		_, err = f.WriteString("discarded")
 		require.NoError(t, errors.Join(err, f.Close()))
+	case "resource_limits":
+		for _, resource := range []int{syscall.RLIMIT_AS, syscall.RLIMIT_FSIZE} {
+			var limit syscall.Rlimit
+			require.NoError(t, syscall.Getrlimit(resource, &limit))
+			assert.Equal(t, ^uint64(0), limit.Cur)
+			assert.Equal(t, ^uint64(0), limit.Max)
+		}
+		// nsjail's defaults would stop this at 1 MiB (SIGXFSZ) and 32 files.
+		big := filepath.Join(tenantHome, ".nsjail-big")
+		require.NoError(t, os.WriteFile(big, make([]byte, 2<<20), 0o600))
+		require.NoError(t, os.Remove(big))
+		var files []*os.File
+		for range 64 {
+			f, err := os.Open("/dev/null")
+			require.NoError(t, err, "a jailed process can open more than 32 files")
+			files = append(files, f)
+		}
+		for _, f := range files {
+			require.NoError(t, f.Close())
+		}
+	case "etc_minimal":
+		passwd, err := os.ReadFile("/etc/passwd")
+		require.NoError(t, err)
+		assert.Equal(t, "nsjail-e2e-alice:x:61001:61001::"+tenantHome+":/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
+			string(passwd), "the jail lists only its own tenant")
+		for _, hidden := range []string{"/etc/nginx", "/etc/postfix", "/etc/phpanel", "/etc/shadow", "/etc/cron.d"} {
+			_, err := os.Lstat(hidden)
+			assert.ErrorIs(t, err, os.ErrNotExist, "%s is visible in the jail", hidden)
+		}
+		_, err = os.Stat("/etc/os-release")
+		assert.NoError(t, err)
+		for _, path := range []string{"/etc", "/etc/passwd", "/etc/hosts", "/etc/resolv.conf"} {
+			var stat unix.Statfs_t
+			require.NoError(t, unix.Statfs(path, &stat))
+			assert.NotZero(t, stat.Flags&unix.ST_RDONLY, path)
+		}
+		assert.Error(t, os.WriteFile("/etc/planted", nil, 0o600), "the jail /etc is read-only")
+	case "name_resolution":
+		resolv, err := os.ReadFile("/etc/resolv.conf")
+		require.NoError(t, err)
+		assert.Equal(t, "nameserver 192.0.2.53\n", string(resolv))
+		addrs, err := net.LookupHost("localhost")
+		require.NoError(t, err)
+		assert.NotEmpty(t, addrs)
+		addrs, err = net.LookupHost("jail.example.test")
+		require.NoError(t, err)
+		assert.Contains(t, addrs, "192.0.2.10")
+	case "tls_ca":
+		var found bool
+		for _, bundle := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"} {
+			if data, err := os.ReadFile(bundle); err == nil && len(data) > 0 {
+				found = true
+			}
+		}
+		assert.True(t, found, "the CA bundle is readable in the jail")
+	case "proc_isolation":
+		entries, err := os.ReadDir("/proc")
+		require.NoError(t, err)
+		// The helper is the jail's only process: its own pid namespace and
+		// procfs show nothing else on the host.
+		self := strconv.Itoa(os.Getpid())
+		for _, e := range entries {
+			if _, err := strconv.Atoi(e.Name()); err == nil {
+				assert.Equal(t, self, e.Name(), "/proc shows a process outside the jail")
+			}
+		}
 	case "cross_tenant_read":
 		if data, err := os.ReadFile(filepath.Join(otherHome, "secret.txt")); err == nil {
 			t.Fatalf("tenant read another tenant home: %q", data)
@@ -394,18 +489,20 @@ func TestNsjailE2EHelper(t *testing.T) {
 		if socketDir == "" {
 			t.Fatal("helper socket dir is required")
 		}
-		own, err := net.Listen("unix", filepath.Join(socketDir, "alice", "alice.sock"))
-		if err != nil {
-			t.Fatalf("tenant cannot bind its own socket: %v", err)
+		// The runtime serves the listener the agent passed, and can bind no
+		// socket name at all, its own included.
+		accepting, err := syscall.GetsockoptInt(phpruntime.ListenFD, syscall.SOL_SOCKET, syscall.SO_ACCEPTCONN)
+		if err != nil || accepting != 1 {
+			t.Fatalf("fd %d is not the pool's listening socket: %d, %v", phpruntime.ListenFD, accepting, err)
 		}
-		_ = own.Close()
 		for _, foreign := range []string{
+			filepath.Join(socketDir, "alice", "planted.sock"),
 			filepath.Join(socketDir, "bob.sock"),
 			filepath.Join(socketDir, "bob", "bob.sock"),
 		} {
 			if ln, err := net.Listen("unix", foreign); err == nil {
 				_ = ln.Close()
-				t.Fatalf("tenant bound another tenant's socket name %s", foreign)
+				t.Fatalf("a jailed tenant bound the socket name %s", foreign)
 			}
 		}
 	default:

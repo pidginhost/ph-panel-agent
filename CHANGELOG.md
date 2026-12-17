@@ -13,12 +13,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.
 - Mail clients and servers connecting to a hosted domain now see a certificate for that domain only, and nodes with many mail domains keep renewing their certificates.
 
 ### Fixed
 
 - Agent settings given through environment variables are no longer readable by tenant processes while the agent works in tenant files.
 - Tenants can no longer copy root-only files or other tenants' files into their own backups by swapping folders for links mid-backup.
+- Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
+- Requests now wait while a crashed site application restarts, and recovery is reported only once it answers.
+- Node.js applications now start with the built-in runtime definition instead of failing at launch.
+- PHP, Python and Node.js sites can now write large files and keep many files open at once.
+- Tenant sites can no longer read other tenants' account names, website settings, mail routing or other host configuration.
+- PHP sites on RHEL servers now start with the PHP version selected for them, with its extensions.
+- Tenant tools the agent runs, such as wp-cli and database clients, can no longer list other users' processes.
+- DNS cluster changes on a busy node are no longer reported as failed while the node is still applying them.
 - Mail policy hosts now serve a renewed certificate right away.
 
 ## [1.6.0] - 2026-12-17

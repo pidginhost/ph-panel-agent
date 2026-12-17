@@ -157,6 +157,32 @@ func TestSweepLegacySocketDirRemovesEntriesTheNamedTenantDoesNotOwn(t *testing.T
 	}
 }
 
+// The runtime provisioner now owns each tenant's socket directory itself, so
+// bootstrap must keep that directory instead of treating it as planted.
+func TestSweepLegacySocketDirKeepsAgentOwnedTenantDirs(t *testing.T) {
+	socketDir := shortHostSocketDir(t)
+	self := os.Geteuid()
+	lookup := func(name string) (int, error) {
+		if name == "bob" {
+			return self + 1, nil
+		}
+		return 0, user.UnknownUserError(name)
+	}
+	bob := filepath.Join(socketDir, "bob")
+	require.NoError(t, os.Mkdir(bob, 0o710))
+	require.NoError(t, os.Chmod(bob, 0o710))
+	gone := filepath.Join(socketDir, "dave")
+	require.NoError(t, os.Mkdir(gone, 0o710))
+	writable := filepath.Join(socketDir, "bob.php-8.3.sock")
+	require.NoError(t, os.Mkdir(writable, 0o777))
+
+	require.NoError(t, sweepLegacySocketDir(socketDir, lookup))
+
+	assert.DirExists(t, bob, "the agent's own tenant socket dir is kept")
+	assert.NoDirExists(t, gone, "a dir for a tenant that no longer exists is removed")
+	assert.NoDirExists(t, writable, "a directory at a socket name is never kept")
+}
+
 func TestSweepLegacySocketDirKeepsEntriesWhenLookupFails(t *testing.T) {
 	socketDir := shortHostSocketDir(t)
 	path := filepath.Join(socketDir, "alice.sock")

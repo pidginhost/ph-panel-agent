@@ -13,6 +13,7 @@ Communicates with PH Panel Core via gRPC + mTLS.
 %install
 mkdir -p %{buildroot}/usr/share/phpanel-agent
 mkdir -p %{buildroot}/usr/lib/systemd/system
+mkdir -p %{buildroot}/usr/lib/phpanel
 cp %{_sourcedir}/phpanel-agent %{buildroot}/usr/share/phpanel-agent/
 cp %{_sourcedir}/phpanel-agent-tool %{buildroot}/usr/share/phpanel-agent/
 cp %{_sourcedir}/phpanel-cgexec %{buildroot}/usr/share/phpanel-agent/
@@ -20,6 +21,7 @@ cp %{_sourcedir}/agent.example.yaml %{buildroot}/usr/share/phpanel-agent/
 cp %{_sourcedir}/install-agent-runtime.sh %{buildroot}/usr/share/phpanel-agent/
 cp %{_sourcedir}/phpanel-agent.service %{buildroot}/usr/lib/systemd/system/
 cp %{_sourcedir}/phpanel-agent-rollback.service %{buildroot}/usr/lib/systemd/system/
+install -m 0644 %{_sourcedir}/node-socket-wrapper.js %{buildroot}/usr/lib/phpanel/node-socket-wrapper.js
 
 %post
 /usr/share/phpanel-agent/install-agent-runtime.sh
@@ -38,3 +40,4 @@ fi
 /usr/share/phpanel-agent/install-agent-runtime.sh
 /usr/lib/systemd/system/phpanel-agent.service
 /usr/lib/systemd/system/phpanel-agent-rollback.service
+/usr/lib/phpanel/node-socket-wrapper.js

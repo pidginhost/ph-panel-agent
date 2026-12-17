@@ -102,6 +102,36 @@ Each tenant's runtime process runs inside an [nsjail](https://nsjail.dev/) sandb
 | UTS | Isolated hostname |
 | IPC | No shared memory or message queues between tenants |
 
+The network namespace is shared with the host so that the tenant firewall
+rules (matched on the tenant uid) apply. A jailed process can therefore still
+read `/proc/net/tcp`, `/proc/net/unix` and similar host-wide socket tables,
+including other tenants' socket paths. This is a known limit.
+
+Tenant processes the agent starts outside a jail (file workers, wp-cli, git,
+app setup scripts, database clients) see only their own processes in `/proc`:
+the agent unit sets `ProtectProc=invisible`. The root agent still sees every
+process. Tenant cron jobs run under the cron service and see the host `/proc`.
+
+### Jail /etc
+
+A jail never sees the host `/etc`. Its `/etc` is a read-only tmpfs holding:
+
+- generated `passwd` and `group` files that list only the tenant's own account
+  and the overflow `nobody` and `nogroup` ids;
+- a generated `nsswitch.conf` that resolves accounts from those files and
+  hosts from `hosts` and DNS;
+- copies of the host `hosts` and `resolv.conf`, taken when the jail config is
+  written. A change on the host rewrites the config and restarts the pool once;
+- the tenant's own runtime config directory (its php-fpm pool file), read-only;
+- a fixed read-only allowlist of host paths runtimes need: the loader cache,
+  `alternatives`, the TLS trust store, the PHP configuration, time zone data,
+  `services`, `protocols`, and optional files such as ImageMagick, fonts,
+  Python, Git and SSH client settings when the host has them.
+
+Other tenants' accounts, nginx vhosts, mail maps, pool files and the rest of
+the host configuration stay outside. A package that adds files to `/etc` stays
+invisible to jails until the allowlist names it.
+
 ### Runtime environment
 
 Runtime env (definition env plus the tenant's) reaches the jailed runtime only
@@ -123,14 +153,15 @@ by the kernel.
 ### Runtime sockets
 
 nginx reaches each tenant runtime through a Unix socket in
-`<socket_dir>/<username>/`, a tenant-owned `0750` directory that only that
-tenant can create entries in and that the web server traverses through the
-tenant group. The shared `<socket_dir>` is root-owned `0755` and is not mounted
-into any jail; only the tenant's own directory is. A tenant therefore cannot
-bind another tenant's socket name to receive that tenant's requests, and the
-launch health check rejects a socket that is a symlink or is not owned by the
-tenant. Reconciliation checks the socket identity again even when the supervisor
-is unchanged. Socket cleanup validates the shared directory and uses directory
+`<socket_dir>/<username>/`, an agent-owned `0710` directory in the tenant's
+group that the web server traverses through that group. The agent binds every
+socket there and passes the listening descriptor to the runtime; no socket
+directory is mounted into any jail. A tenant can neither bind another tenant's
+socket name to receive its requests nor replace its own backend name with a
+link to another tenant's pool, so it cannot run its scripts under another
+pool's uid. The launch health check requires the runtime to answer a protocol
+probe and the name to still hold the agent's own socket. Reconciliation checks
+the socket identity again even when the supervisor is unchanged. Socket cleanup validates the shared directory and uses directory
 descriptors without following symlinks, including during suspend and deletion.
 See [Socket isolation](runtimes.md#socket-isolation) for the layout and the
 migration from the earlier shared directory. Bootstrap validates both
@@ -180,8 +211,9 @@ Run it on distro validation hosts with nsjail on `PATH`, cgroup v2
 mounted at `/sys/fs/cgroup`, and writable `/home` and `/run`. The test
 creates temporary numeric tenant homes, launches a copied helper through
 `NsjailLauncher`, and fails if that helper can read another tenant home,
-open a raw socket, call `ptrace`, mount a filesystem, `chroot`, or bind a
-socket anywhere but its own tenant socket directory.
+open a raw socket, call `ptrace`, mount a filesystem, `chroot`, or bind any
+socket name in the socket directory, and that it receives the pool's listener
+as descriptor 3.
 
 ### cgroups v2
 
