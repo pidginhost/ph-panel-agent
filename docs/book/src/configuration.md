@@ -344,6 +344,10 @@ provisioners:
 profile: "static"
 ```
 
+A suspended static account stays locked when its disk or inode limits change.
+The agent applies the new limits after verifying the account identity. If the
+quota backend fails, the agent logs the error and retries during reconciliation.
+
 The agent provisions Linux users, quotas, nginx and certificates. File access,
 versioned deployments, backups, usage reporting, WAF and CSM remain available.
 CSM uses its own Redis. Hosting features that run customer code are unavailable.
