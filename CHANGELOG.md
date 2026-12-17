@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Development packages now sort by commit time across time zones, including when a date changes at midnight.
+- Development packages now build for commits made outside UTC and sort by commit time.
 - TXT records entered without quotes, such as SPF or DMARC, are now served as typed instead of split into words or cut at a semicolon.
 - A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
