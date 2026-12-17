@@ -17,7 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- DNS cluster changes on a busy node are no longer reported as failed while the node is still applying them.
 - Agent settings given through environment variables are no longer readable by tenant processes while the agent works in tenant files.
 - Tenants can no longer copy root-only files or other tenants' files into their own backups by swapping folders for links mid-backup.
 - Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
@@ -27,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tenant sites can no longer read other tenants' account names, website settings, mail routing or other host configuration.
 - PHP sites on RHEL servers now start with the PHP version selected for them, with its extensions.
 - Tenant tools the agent runs, such as wp-cli and database clients, can no longer list other users' processes.
+- DNS cluster changes on a busy node are no longer reported as failed while the node is still applying them.
 
 ## [1.6.0] - 2026-12-17
 
