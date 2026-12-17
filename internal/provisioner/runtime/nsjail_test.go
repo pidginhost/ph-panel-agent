@@ -229,6 +229,11 @@ func TestRenderNsjailConfigBuildsMinimalEtc(t *testing.T) {
 // A field that would break a passwd or group line is refused, not rendered.
 func TestRenderNsjailConfigRefusesUnsafeAccountFields(t *testing.T) {
 	for name, cfg := range map[string]runtime.NsjailConfig{
+		"etc as home":     {TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/etc"},
+		"etc as config":   {TenantName: "etc", UID: 5001, GID: 5001, HomeDir: "/home/etc", RuntimeConfigDir: "/etc"},
+		"quoted home":     {TenantName: "alice", UID: 5001, GID: 5001, HomeDir: `/home/al"ice`},
+		"quoted name":     {TenantName: `al"ice`, UID: 5001, GID: 5001, HomeDir: "/home/alice"},
+		"overflow name":   {TenantName: "nobody", UID: 5001, GID: 5001, HomeDir: "/home/nobody"},
 		"colon in home":   {TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/al:ice"},
 		"newline in home": {TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/alice\nroot::0:0::/:/bin/sh"},
 		"colon in name":   {TenantName: "al:ice", UID: 5001, GID: 5001, HomeDir: "/home/alice"},
@@ -251,4 +256,54 @@ func TestRenderNsjailConfigSkipsEmptyHostFiles(t *testing.T) {
 	assert.NotContains(t, output, `src_content: ""`)
 	assert.NotContains(t, output, `dst: "/etc/resolv.conf"`)
 	assert.Contains(t, output, `dst: "/etc/hosts"`)
+}
+
+func TestRenderNsjailConfigRejectsForeignRuntimeMount(t *testing.T) {
+	for _, path := range []string{
+		"/etc", "/etc/phpanel/runtime", "/etc/phpanel/runtime/bob",
+		"/etc/phpanel/runtime/../alice", "runtime/alice",
+		"/etc/phpanel/runtime/\"/alice", "/etc/phpanel/runtime/\\/alice",
+	} {
+		t.Run(path, func(t *testing.T) {
+			cfg, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
+				TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/alice",
+				RuntimeConfigDir: path,
+			})
+			require.Error(t, err)
+			assert.Empty(t, cfg)
+		})
+	}
+}
+
+func TestRenderNsjailConfigRHEL(t *testing.T) {
+	for _, tc := range []struct {
+		binary     string
+		collection string
+	}{
+		{"/usr/bin/node", ""},
+		{"/opt/remi/php83/root/usr/sbin/php-fpm", "php83"},
+		{"/opt/remi/php84/root/usr/sbin/php-fpm", "php84"},
+		{"/opt/remi/php85/root/usr/sbin/php-fpm", "php85"},
+		{"/opt/remi/other/root/usr/sbin/php-fpm", ""},
+	} {
+		t.Run(tc.binary, func(t *testing.T) {
+			cfg, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
+				TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/alice",
+				RuntimeBinary: tc.binary,
+			})
+			require.NoError(t, err)
+			bound := func(path string) bool {
+				return strings.Contains(cfg, "src: \""+path+"\"\n  dst: \""+path+"\"\n  is_bind: true\n  rw: false\n")
+			}
+			assert.True(t, bound("/etc/crypto-policies/back-ends"), "OpenSSL includes the system policy")
+			assert.False(t, bound("/opt/remi"))
+			assert.False(t, bound("/etc/opt/remi"))
+			for _, name := range []string{"php83", "php84", "php85", "other"} {
+				want := name == tc.collection
+				assert.Equal(t, want, bound("/opt/remi/"+name+"/root/usr"), name)
+				assert.Equal(t, want, bound("/etc/opt/remi/"+name+"/php.ini"), name)
+				assert.Equal(t, want, bound("/etc/opt/remi/"+name+"/php.d"), name)
+			}
+		})
+	}
 }

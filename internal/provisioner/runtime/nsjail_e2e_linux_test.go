@@ -19,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
@@ -55,17 +56,16 @@ func TestNsjailIsolationE2E(t *testing.T) {
 		t.Fatalf("seccomp profile missing: %v", err)
 	}
 
-	hosts, err := os.ReadFile("/etc/hosts")
-	if err != nil {
-		t.Fatalf("read host /etc/hosts: %v", err)
-	}
 	jail := phpruntime.NsjailConfig{
 		TenantName:        "nsjail-e2e-alice",
 		UID:               nsjailE2EAliceUID,
 		GID:               nsjailE2EAliceUID,
 		HomeDir:           aliceHome,
 		SeccompPolicyFile: policyPath,
-		HostFiles:         phpruntime.JailHostFiles{Hosts: hosts},
+		HostFiles: phpruntime.JailHostFiles{
+			Hosts:  []byte("127.0.0.1 localhost\n192.0.2.10 jail.example.test\n"),
+			Resolv: []byte("nameserver 192.0.2.53\n"),
+		},
 	}
 
 	for _, tc := range []struct {
@@ -392,6 +392,12 @@ func TestNsjailE2EHelper(t *testing.T) {
 		_, err = f.WriteString("discarded")
 		require.NoError(t, errors.Join(err, f.Close()))
 	case "resource_limits":
+		for _, resource := range []int{syscall.RLIMIT_AS, syscall.RLIMIT_FSIZE} {
+			var limit syscall.Rlimit
+			require.NoError(t, syscall.Getrlimit(resource, &limit))
+			assert.Equal(t, ^uint64(0), limit.Cur)
+			assert.Equal(t, ^uint64(0), limit.Max)
+		}
 		// nsjail's defaults would stop this at 1 MiB (SIGXFSZ) and 32 files.
 		big := filepath.Join(tenantHome, ".nsjail-big")
 		require.NoError(t, os.WriteFile(big, make([]byte, 2<<20), 0o600))
@@ -414,13 +420,24 @@ func TestNsjailE2EHelper(t *testing.T) {
 			_, err := os.Lstat(hidden)
 			assert.ErrorIs(t, err, os.ErrNotExist, "%s is visible in the jail", hidden)
 		}
-		_, err = os.Lstat("/etc/os-release")
+		_, err = os.Stat("/etc/os-release")
 		assert.NoError(t, err)
+		for _, path := range []string{"/etc", "/etc/passwd", "/etc/hosts", "/etc/resolv.conf"} {
+			var stat unix.Statfs_t
+			require.NoError(t, unix.Statfs(path, &stat))
+			assert.NotZero(t, stat.Flags&unix.ST_RDONLY, path)
+		}
 		assert.Error(t, os.WriteFile("/etc/planted", nil, 0o600), "the jail /etc is read-only")
 	case "name_resolution":
+		resolv, err := os.ReadFile("/etc/resolv.conf")
+		require.NoError(t, err)
+		assert.Equal(t, "nameserver 192.0.2.53\n", string(resolv))
 		addrs, err := net.LookupHost("localhost")
 		require.NoError(t, err)
 		assert.NotEmpty(t, addrs)
+		addrs, err = net.LookupHost("jail.example.test")
+		require.NoError(t, err)
+		assert.Contains(t, addrs, "192.0.2.10")
 	case "tls_ca":
 		var found bool
 		for _, bundle := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"} {

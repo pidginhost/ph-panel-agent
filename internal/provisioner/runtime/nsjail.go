@@ -8,8 +8,12 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 	"text/template"
+
+	"github.com/pidginhost/ph-panel-agent/internal/platform"
 )
 
 // NsjailConfig holds the parameters for rendering an nsjail config file.
@@ -95,8 +99,8 @@ type jailEtcBind struct {
 	Optional bool
 }
 
-// jailEtcBinds is the whole of the host /etc a jail sees. It is an allowlist:
-// a package that adds files to /etc stays invisible until it is listed here.
+// jailEtcBinds lists the common read-only host paths. Pool-specific mounts
+// are added by jailBinds.
 var jailEtcBinds = []jailEtcBind{
 	{Path: "/etc/ld.so.cache"},
 	{Path: "/etc/alternatives"},
@@ -121,6 +125,39 @@ var jailEtcBinds = []jailEtcBind{
 	{Path: "/etc/python3.13", Optional: true},
 	{Path: "/etc/python3.14", Optional: true},
 	{Path: "/etc/pki", Optional: true},
+	// RHEL OpenSSL includes the system policy from this directory.
+	{Path: "/etc/crypto-policies/back-ends", Optional: true},
+}
+
+var remiFPMPath = regexp.MustCompile("^/opt/remi/(php[0-9]{2})/root/usr/sbin/php-fpm$")
+
+// Mount paths are quoted protobuf fields. Keep their spelling unambiguous
+// and never allow a tenant mount to cover the generated /etc.
+func validJailPath(path string) bool {
+	return filepath.IsAbs(path) && filepath.Clean(path) == path &&
+		path != "/" && path != "/etc" && !strings.ContainsAny(path, "\"\\\x00\r\n")
+}
+
+func jailBinds(cfg NsjailConfig) ([]jailEtcBind, error) {
+	var binds []jailEtcBind
+	if dir := cfg.RuntimeConfigDir; dir != "" {
+		if !validJailPath(dir) || filepath.Base(dir) != cfg.TenantName ||
+			(strings.HasPrefix(dir, "/etc/") && dir != "/etc/phpanel/runtime/"+cfg.TenantName) {
+			return nil, errors.New("invalid tenant runtime config directory")
+		}
+		binds = append(binds, jailEtcBind{Path: dir})
+	}
+	// Remi installs each PHP version outside /usr. Mount only the selected
+	// collection's executable tree and ini files, never the host FPM pools.
+	if match := remiFPMPath.FindStringSubmatch(cfg.RuntimeBinary); match != nil {
+		base := "/etc/opt/remi/" + match[1]
+		binds = append(binds,
+			jailEtcBind{Path: "/opt/remi/" + match[1] + "/root/usr"},
+			jailEtcBind{Path: base + "/php.ini"},
+			jailEtcBind{Path: base + "/php.d"},
+		)
+	}
+	return append(binds, jailEtcBinds...), nil
 }
 
 // jailEtcFile is a generated file in the jail's /etc, its content already
@@ -319,9 +356,9 @@ func RenderNsjailConfig(cfg NsjailConfig) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("render nsjail config for %s: %w", cfg.TenantName, err)
 	}
-	binds := jailEtcBinds
-	if cfg.RuntimeConfigDir != "" {
-		binds = append([]jailEtcBind{{Path: cfg.RuntimeConfigDir}}, binds...)
+	binds, err := jailBinds(cfg)
+	if err != nil {
+		return "", fmt.Errorf("render nsjail config for %s: %w", cfg.TenantName, err)
 	}
 	data := nsjailTemplateData{NsjailConfig: cfg, EnvLines: envLines, ListenFD: ListenFD, EtcFiles: etcFiles, EtcBinds: binds}
 	var buf bytes.Buffer
@@ -335,10 +372,11 @@ func RenderNsjailConfig(cfg NsjailConfig) (string, error) {
 // account files list only the tenant and the overflow ids the user namespace
 // shows for unmapped owners.
 func jailEtcFiles(cfg NsjailConfig) ([]jailEtcFile, error) {
-	for field, value := range map[string]string{"name": cfg.TenantName, "home": cfg.HomeDir} {
-		if value == "" || strings.ContainsAny(value, ":\x00\r\n") {
-			return nil, fmt.Errorf("tenant %s %q cannot be written to a passwd line", field, value)
-		}
+	if err := platform.ValidateUsername(cfg.TenantName); err != nil {
+		return nil, err
+	}
+	if !validJailPath(cfg.HomeDir) || strings.HasPrefix(cfg.HomeDir, "/etc/") || strings.Contains(cfg.HomeDir, ":") {
+		return nil, errors.New("invalid tenant home for jail mount or passwd entry")
 	}
 	passwd := fmt.Sprintf("%s:x:%d:%d::%s:%s\nnobody:x:65534:65534:nobody:/nonexistent:%s\n",
 		cfg.TenantName, cfg.UID, cfg.GID, cfg.HomeDir, jailShell, jailShell)
@@ -368,11 +406,11 @@ const maxJailHostFile = 256 << 10
 
 // readJailHostFiles snapshots the host's hosts and resolv.conf under etcDir.
 // resolv.conf is usually a link to the resolver's stub file, so links are
-// followed; a missing file gives the jail an empty one.
+// followed. Missing files stay absent.
 func readJailHostFiles(etcDir string) (JailHostFiles, error) {
 	read := func(name string) ([]byte, error) {
 		path := filepath.Join(etcDir, name)
-		f, err := os.Open(path) // #nosec G304 -- fixed host configuration file names
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0) // #nosec G304 -- fixed host configuration file names
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
@@ -380,6 +418,15 @@ func readJailHostFiles(etcDir string) (JailHostFiles, error) {
 			return nil, err
 		}
 		defer f.Close()
+		// A snapshot is readable by every tenant. Check the opened target
+		// before using the agent's privileges to read it.
+		info, err := f.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat %s: %w", path, err)
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o004 == 0 {
+			return nil, fmt.Errorf("%s must be a world-readable regular file", path)
+		}
 		data, err := io.ReadAll(io.LimitReader(f, maxJailHostFile+1))
 		if err != nil {
 			return nil, fmt.Errorf("read %s: %w", path, err)
