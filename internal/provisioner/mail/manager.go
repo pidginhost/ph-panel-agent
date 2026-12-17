@@ -258,7 +258,7 @@ func (p *Provisioner) provisionMail(ctx context.Context, tenant *provisioner.Ten
 		return nil, err
 	}
 	p.warnForeignMailboxes(tenant, plan.foreign)
-	sieveChanged, err := p.reconcileAutoresponders(tenant)
+	sieveChanged, err := p.reconcileAutoresponders(tenant, plan.unverified)
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +271,7 @@ func (p *Provisioner) provisionMail(ctx context.Context, tenant *provisioner.Ten
 	if aggregateErr != nil {
 		return nil, aggregateErr
 	}
-	dkimChanged, err := p.ensureDKIMForDomains(tenant)
+	dkimChanged, err := p.ensureDKIMForDomains(plan.mailDomains)
 	if err != nil {
 		return nil, err
 	}
@@ -817,6 +817,9 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 		// submitting user, so both stay world-readable like the other maps.
 		{filepath.Join(p.dataDir, senderLoginMapFile), senderMap, 0644, ""},
 		{filepath.Join(p.dataDir, loginSenderMapFile), loginSenders.String(), 0644, ""},
+		// SRS exclusions: a regexp table, read at Postfix reload, so it
+		// is not compiled.
+		{filepath.Join(p.dataDir, srsExcludeMapFile), renderSRSExclude(loginSenders.String()), 0644, ""},
 		// passwd: 0640 root:dovecot. 0640 root:root — what we used to
 		// write — looks tight but dovecot's auth user is gid `dovecot`
 		// (not root), so it returned "Permission denied" with
@@ -853,6 +856,8 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 }
 
 type tenantMailPlan struct {
+	mailDomains         []string
+	unverified          map[string]struct{}
 	passwd              string
 	aliases             string
 	spamSettings        string
@@ -874,10 +879,6 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 	if err := platform.ValidateUsername(tenant.Username); err != nil {
 		return nil, err
 	}
-	spamSettings, err := tenantSpamSettingsFragment(tenant)
-	if err != nil {
-		return nil, fmt.Errorf("validate spam settings: %w", err)
-	}
 	passwd, err := renderDovecotPasswd(tenant.Emails, tenant.UID, tenant.GID, tenant.HomeDir)
 	if err != nil {
 		return nil, err
@@ -898,10 +899,27 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 	if err != nil {
 		return nil, fmt.Errorf("validate virtual_alias_maps: %w", err)
 	}
+	unverified := unverifiedMailDomains(tenant.Domains)
+	foreign, err = p.verifiedForeignMailboxes(tenant.Username, foreign, unverified)
+	if err != nil {
+		return nil, err
+	}
+	recipients := tenantRecipientAddresses(tenant, unverified)
+	spamSettings, err := tenantSpamSettingsFragment(tenant, recipients)
+	if err != nil {
+		return nil, fmt.Errorf("validate spam settings: %w", err)
+	}
 	if err := p.checkMailClaims(tenant.Username, virtualAliasMapFile, aliases); err != nil {
 		return nil, err
 	}
 	withdrawn := suspendedMailboxes(tenant.Emails, incomingSuspended)
+	// Recipient and transport lookups also apply to remote recipients.
+	for address := range withdrawn {
+		_, domain, _, _ := splitAddress(address)
+		if _, skip := unverified[domain]; skip {
+			delete(withdrawn, address)
+		}
+	}
 	suspendedRecipients := renderSuspendedRecipients(withdrawn)
 	if err := p.checkMailClaims(tenant.Username, suspendedRecipientsMapFile, suspendedRecipients); err != nil {
 		return nil, err
@@ -922,7 +940,7 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 	if err := p.checkMailClaims(tenant.Username, virtualMailboxMapFile, mailboxKeys.String()); err != nil {
 		return nil, err
 	}
-	senderLogins, loginSenders, err := renderSenderMaps(tenant, foreign)
+	senderLogins, loginSenders, err := renderSenderMaps(tenant, foreign, unverified)
 	if err != nil {
 		return nil, err
 	}
@@ -930,6 +948,9 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 		return nil, err
 	}
 	if err := p.checkMailClaims(tenant.Username, loginSenderMapFile, loginSenders); err != nil {
+		return nil, err
+	}
+	if err := p.checkMailboxRouting(tenant, loginSenders, unverified); err != nil {
 		return nil, err
 	}
 	removals, err := planMailboxRemovals(td, tenant, provisioned)
@@ -947,6 +968,8 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 		senderTransport:     senderTransport,
 		smtpTransport:       smtpTransport,
 		messages:            messages,
+		mailDomains:         mailBearingDomains(recipients),
+		unverified:          unverified,
 		passwd:              passwd,
 		aliases:             aliases,
 		spamSettings:        spamSettings,
@@ -996,7 +1019,7 @@ func writeTenantFragments(td string, tenant *provisioner.TenantInfo, plan *tenan
 		}},
 		{"virtual_uid_map", func() (bool, error) { return writeVirtualUIDMap(td, tenant.Emails, tenant.UID) }},
 		{"virtual_gid_map", func() (bool, error) { return writeVirtualGIDMap(td, tenant.Emails, tenant.GID) }},
-		{"domains", func() (bool, error) { return writeDomainsList(td, tenant) }},
+		{"domains", func() (bool, error) { return writeDomainsList(td, tenant, plan.mailDomains) }},
 		{"mta-sts", func() (bool, error) { return writeMTASTSFragment(td, tenant) }},
 		{"ratelimits", func() (bool, error) { return writeTenantRatelimitFragment(td, tenant) }},
 		{"spam settings", func() (bool, error) { return writeTenantSpamSettingsFragment(td, plan.spamSettings) }},
@@ -1109,9 +1132,14 @@ func writeTenantSpamSettingsFragment(td, fragment string) (bool, error) {
 
 // reconcileAutoresponders writes each mailbox's managed sieve scripts
 // and reports whether any of them differed.
-func (p *Provisioner) reconcileAutoresponders(tenant *provisioner.TenantInfo) (bool, error) {
+func (p *Provisioner) reconcileAutoresponders(tenant *provisioner.TenantInfo, unverified map[string]struct{}) (bool, error) {
 	changed := false
 	for _, email := range tenant.Emails {
+		_, domain, _, _ := splitAddress(email.Address)
+		if _, skip := unverified[domain]; skip {
+			// Pause managed replies and redirects without disabling the login.
+			email.OutgoingSuspended = true
+		}
 		wrote, err := p.writeManagedSieveScript(tenant, email)
 		if err != nil {
 			return false, err
@@ -1520,7 +1548,7 @@ type spamThresholds struct {
 	reject         float64
 }
 
-func tenantSpamSettingsFragment(tenant *provisioner.TenantInfo) (string, error) {
+func tenantSpamSettingsFragment(tenant *provisioner.TenantInfo, recipients []string) (string, error) {
 	thresholds, ok := spamModeThresholds(tenant.SpamPolicy.Mode)
 	if !ok {
 		if spamPolicyIsEmpty(tenant.SpamPolicy) {
@@ -1539,7 +1567,6 @@ func tenantSpamSettingsFragment(tenant *provisioner.TenantInfo) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	recipients := tenantRecipientAddresses(tenant)
 	if len(recipients) == 0 {
 		return "", nil
 	}
@@ -1749,7 +1776,7 @@ func spamModeThresholds(mode string) (spamThresholds, bool) {
 	}
 }
 
-func tenantRecipientAddresses(tenant *provisioner.TenantInfo) []string {
+func tenantRecipientAddresses(tenant *provisioner.TenantInfo, unverified map[string]struct{}) []string {
 	seen := map[string]struct{}{}
 	for _, email := range tenant.Emails {
 		addRecipientAddress(seen, email.Address)
@@ -1759,6 +1786,10 @@ func tenantRecipientAddresses(tenant *provisioner.TenantInfo) []string {
 	}
 	recipients := make([]string, 0, len(seen))
 	for address := range seen {
+		_, domain, _ := strings.Cut(address, "@")
+		if _, skip := unverified[domain]; skip {
+			continue
+		}
 		recipients = append(recipients, address)
 	}
 	sort.Strings(recipients)
@@ -1814,43 +1845,19 @@ func rspamdUCLText(raw string) string {
 	}, raw)
 }
 
-// writeDomainsList emits one line per domain owned by the tenant
-// that hosts mail (i.e. has at least one mailbox or forwarder, OR
-// is explicitly tagged for mail by the panel — for now we infer
-// from the presence of mailboxes/forwarders). Postfix reads the
-// aggregate as virtual_mailbox_domains.
-func writeDomainsList(dir string, tenant *provisioner.TenantInfo) (bool, error) {
-	wanted := make(map[string]struct{})
-	remoteDomains := make(map[string]struct{})
+// writeDomainsList publishes only verified, locally routed mail domains.
+func writeDomainsList(dir string, tenant *provisioner.TenantInfo, domains []string) (bool, error) {
+	remote := make(map[string]struct{})
 	for _, d := range tenant.Domains {
 		if strings.EqualFold(strings.TrimSpace(d.MailRouting), provisioner.MailRoutingRemote) {
-			remoteDomains[strings.ToLower(strings.TrimSpace(d.Name))] = struct{}{}
+			remote[strings.ToLower(strings.TrimSpace(d.Name))] = struct{}{}
 		}
 	}
-	for _, e := range tenant.Emails {
-		_, domain, _, ok := splitAddress(e.Address)
-		if !ok {
+	var sb strings.Builder
+	for _, n := range domains {
+		if _, skip := remote[n]; skip {
 			continue
 		}
-		if _, remote := remoteDomains[domain]; !remote {
-			wanted[domain] = struct{}{}
-		}
-	}
-	for _, f := range tenant.Forwarders {
-		if at := strings.LastIndex(f.Source, "@"); at >= 0 && at < len(f.Source)-1 {
-			domain := strings.ToLower(f.Source[at+1:])
-			if _, remote := remoteDomains[domain]; !remote {
-				wanted[domain] = struct{}{}
-			}
-		}
-	}
-	names := make([]string, 0, len(wanted))
-	for d := range wanted {
-		names = append(names, d)
-	}
-	sort.Strings(names)
-	var sb strings.Builder
-	for _, n := range names {
 		// Postfix's virtual_mailbox_domains is a hash:lookup map;
 		// the value just has to be non-empty. "OK" is the
 		// idiomatic placeholder.

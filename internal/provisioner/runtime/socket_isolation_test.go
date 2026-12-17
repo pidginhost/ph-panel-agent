@@ -206,6 +206,31 @@ func TestRuntimeProvisionJailMountsNoSocketDir(t *testing.T) {
 	}
 }
 
+// Each pool's jail sees only its tenant's runtime config directory of the
+// agent's /etc tree, and an account list with only that tenant.
+func TestRuntimeProvisionJailSeesOnlyItsOwnEtc(t *testing.T) {
+	dir := t.TempDir()
+	socketDir := sharedSocketDir(t, dir)
+	launcher := runtime.NewFakeLauncher()
+	launcher.SetSandboxed(true)
+	configBase := filepath.Join(dir, "runtime")
+	p := runtime.NewProvisioner(multiPHPDefs(), socketDir, configBase,
+		filepath.Join(dir, "cgroup"), "", nil, launcher, nil)
+	tenant := multiPHPTenant(t, dir, provisioner.DomainInfo{Name: "a.com"})
+
+	_, err := p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+
+	content, err := os.ReadFile(filepath.Join(configBase, "alice", "nsjail.cfg"))
+	require.NoError(t, err)
+	cfg := string(content)
+	own := filepath.Join(configBase, "alice")
+	assert.Contains(t, cfg, `src: "`+own+`"`)
+	assert.NotContains(t, cfg, `src: "`+configBase+`"`)
+	assert.NotContains(t, cfg, `src: "/etc"`)
+	assert.Contains(t, cfg, fmt.Sprintf(`src_content: "alice:x:%d:%d::%s:`, tenant.UID, tenant.GID, tenant.HomeDir))
+}
+
 func TestRuntimeProvisionPreparesPrivateTenantSocketDir(t *testing.T) {
 	dir := t.TempDir()
 	socketDir := sharedSocketDir(t, dir)

@@ -163,6 +163,19 @@ func tenantMailDomains(domains []provisioner.DomainInfo) map[string]struct{} {
 	return owned
 }
 
+// unverifiedMailDomains returns the tenant's domains, in canonical form,
+// whose ownership the panel has not verified. They carry no local
+// delivery, forwarders, sender permissions or DKIM signing.
+func unverifiedMailDomains(domains []provisioner.DomainInfo) map[string]struct{} {
+	unverified := make(map[string]struct{})
+	for _, d := range domains {
+		if d.MailUnverified {
+			unverified[strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d.Name)), ".")] = struct{}{}
+		}
+	}
+	return unverified
+}
+
 // foreignMailbox is a mailbox on a domain the tenant does not own.
 type foreignMailbox struct {
 	address string
@@ -177,10 +190,9 @@ type foreignMailbox struct {
 // A mailbox in provisioned (the aggregate's published addresses for this
 // tenant) is returned instead of refused. Agents before this check kept a deleted
 // domain's mailboxes, and refusing those after an upgrade would stop the
-// tenant's whole mail pass. They keep working until the panel removes them,
-// and once removed cannot come back on that domain.
-// Such a mailbox keeps its domain local on the node, as before
-// the check; the panel deleting a domain's mailboxes is what clears it.
+// tenant's whole mail pass. They retain storage until the panel removes
+// them. verifiedForeignMailboxes checks prior permissions separately before
+// allowing delivery and sending to continue.
 func checkMailboxDomains(emails []provisioner.EmailInfo, domains []provisioner.DomainInfo, provisioned map[string]struct{}) ([]foreignMailbox, error) {
 	owned := tenantMailDomains(domains)
 	var kept []foreignMailbox
@@ -205,8 +217,11 @@ func checkMailboxDomains(emails []provisioner.EmailInfo, domains []provisioner.D
 // whole render: rows are never dropped or repaired. postmap keeps only the
 // first row of a key, so all destinations of one source share one row,
 // sorted and comma-separated. Sources keep the order they first appear in.
+// Valid forwarders on a domain whose ownership is not verified are left
+// out: the aggregate map applies to every recipient on the node.
 func renderVirtualAliasMap(forwarders []provisioner.EmailForwarderInfo, domains []provisioner.DomainInfo) (string, error) {
 	owned := tenantMailDomains(domains)
+	unverified := unverifiedMailDomains(domains)
 	var sources []string
 	destinations := make(map[string][]string, len(forwarders))
 	for i, f := range forwarders {
@@ -226,6 +241,9 @@ func renderVirtualAliasMap(forwarders []provisioner.EmailForwarderInfo, domains 
 		destination, err := parseForwarderDestination(f.Destination)
 		if err != nil {
 			return "", fmt.Errorf("forwarder destination %q: %w", f.Destination, err)
+		}
+		if _, skip := unverified[domain]; skip {
+			continue
 		}
 		if _, seen := destinations[source]; !seen {
 			sources = append(sources, source)

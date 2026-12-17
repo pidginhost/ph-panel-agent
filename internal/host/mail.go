@@ -733,6 +733,10 @@ func ensureMailHostConfig(ctx context.Context, mailCfg config.MailProvisionerCon
 		if err := applyTransportMaps(ctx); err != nil {
 			return fmt.Errorf("postfix main.cf: %w", err)
 		}
+		// After ensureMailMaps, which creates the srs_exclude table.
+		if err := ensureSRS(ctx); err != nil {
+			return fmt.Errorf("postfix main.cf: %w", err)
+		}
 		if err := ensureSelfSignedHostCert(ctx); err != nil {
 			slog.Warn("host bootstrap: host cert generation failed; postfix/dovecot TLS will not start",
 				"error", err)
@@ -922,7 +926,7 @@ func ensureMailMaps(_ context.Context) error {
 }
 
 func mailMapSourceFiles() []string {
-	return append(postfixHashMaps(), "passwd")
+	return append(postfixHashMaps(), srsExcludeMap, "passwd")
 }
 
 // postfixHashMaps are the aggregate maps main.cf reads as hash: tables.

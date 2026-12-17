@@ -73,7 +73,7 @@ statted or sysfs cannot resolve a valid device (including when `/sys` is absent)
 
 Manages application sandboxes and process supervision:
 
-- **nsjail sandboxing** (Linux) — PID, mount, UTS, IPC namespaces + seccomp + cgroups v2. Each tenant process runs in its own sandbox. Wall-clock and cumulative CPU-time limits are disabled for long-running runtimes; CPU bandwidth remains enforced by the tenant cgroup. The jail's read-only `/dev` tmpfs is mode 755: the tmpfs default 1777 made the kernel refuse every `O_CREAT` open of `/dev/null` (`fopen("/dev/null", "w")`, shell `> /dev/null`) by the tenant. Existing jail configs are updated on the next reconcile, restarting each affected pool once. Unchanged pools keep running on subsequent passes.
+- **nsjail sandboxing** (Linux) — PID, mount, UTS, IPC namespaces + seccomp + cgroups v2. Each tenant process runs in its own sandbox. Wall-clock and cumulative CPU-time limits are disabled for long-running runtimes; CPU bandwidth remains enforced by the tenant cgroup. nsjail's own file size, address space and open file caps (1 MiB, 4 GiB, 32 files) are lifted too: the file limit follows the disk quota, memory the tenant cgroup, and open files the host's hard limit. The jail's read-only `/dev` tmpfs is mode 755: the tmpfs default 1777 made the kernel refuse every `O_CREAT` open of `/dev/null` (`fopen("/dev/null", "w")`, shell `> /dev/null`) by the tenant. Existing jail configs are updated on the next reconcile, restarting each affected pool once. Unchanged pools keep running on subsequent passes.
 - **Direct launcher** (macOS, or Linux without nsjail): no jail; a root agent runs the runtime as the tenant's uid and gid or refuses the launch.
 - **Process supervision** — starts, monitors, and restarts runtime processes with exponential backoff from 1 to 60 seconds. After five failures in a row the supervisor reports the runtime degraded and stops restarting it until the next reconcile pass. A run that stays up for 60 seconds or more starts a new count.
 - **Config rendering** — generates runtime-specific configs (PHP-FPM pool, gunicorn, node) from templates.
@@ -621,6 +621,14 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
   domains after a partial failure until reconciliation withdraws the claim.
   See [Security](security.md#outbound-mail-senders) for the Postfix
   restrictions that read them.
+- **Forwarded senders (SRS)** -- the same pass writes `srs_exclude`, a
+  regexp table that returns every `@<domain>` and kept address in
+  `login_senders` unchanged. Bootstrap builds the table from the published
+  sender policy before enabling SRS. Postfix tries the full address in every
+  table before an `@<domain>` key. The regexp matches the full address so
+  hosted senders keep their envelopes. A change reloads Postfix with the
+  other maps. See
+  [Security](security.md#forwarded-mail-srs).
 - **Mailbox suspension** -- each tenant contributes rows to three more hash
   maps: `suspended_recipients` (`check_recipient_access`) and
   `suspended_transport` (`transport_maps`, the delivery backstop) for its
@@ -710,15 +718,14 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
   checked with `doveconf -n` before Dovecot is reloaded. Operators can rotate
   or remove this credential with `phpanel-agent-tool rotate-dovecot-master`
   and `phpanel-agent-tool remove-dovecot-master`.
-- **DKIM** -- generates one 2048-bit key per domain with a mailbox or
-  forwarder, including a catch-all alone, under the fixed `phpanel` selector.
+- **DKIM** -- generates one 2048-bit key per verified domain with a mailbox
+  or forwarder, including a catch-all alone, under the fixed `phpanel` selector.
   rspamd signs; OpenDKIM only verifies inbound mail.
   rspamd's key map (`/etc/phpanel/mail/dkim/signing_keys`,
-  the `path_map` of its `dkim_signing` module) lists only domains that still
-  have a mailbox or forwarder on the node: a domain that loses its last one,
-  or whose tenant is removed, stops signing but keeps its key, so a re-add
-  publishes the same key. Remote mail routing does not disable signing while
-  a mailbox or forwarder remains. Missing, unreadable or malformed aggregate
+  the `path_map` of its `dkim_signing` module) requires a mailbox or forwarder
+  and a sender permission in `login_senders`. Losing either stops signing.
+  The key stays on disk for reuse. Remote routing still permits signing
+  while a mailbox or forwarder remains. Missing, unreadable or malformed aggregate
   mail maps stop the rebuild before the key map changes. Every pass sets each
   listed key directory to `0750` and key to `0640`, owner `opendkim` (an
   older agent's OpenDKIM signs with it after a rollback) and group `_rspamd`,
@@ -757,6 +764,18 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
 Domains with `mail_routing=remote` remain valid web/DNS resources but are
 omitted from `virtual_mailbox_domains`, so Postfix does not accept inbound mail
 for them locally.
+
+When the panel sets `mail_unverified`, the domain loses local delivery,
+forwarders, sender permissions, DKIM signing and MTA-STS. Its mailboxes
+keep their logins and stored messages. Managed vacation replies and Sieve
+redirects pause. Recipient restrictions and spam settings for these
+mailboxes no longer affect mail sent to the domain elsewhere.
+
+Deleting the domain while keeping its mailboxes does not restore service.
+The legacy exception for a removed domain requires prior sender permission
+in both the tenant and published maps. Another tenant cannot activate a
+domain with retained unverified mailboxes on the same node. Verification
+restores service according to the domain's routing and mailbox settings.
 
 On **deprovision**: removes all virtual map entries and passwd-file entries for the tenant, removes each `<home>/Maildir/<domain>` tree including its managed Sieve scripts without following symlinks, and reloads services. Symlinks at a domain or mailbox entry are unlinked without opening their targets, including when mailbox rows are still present.
 

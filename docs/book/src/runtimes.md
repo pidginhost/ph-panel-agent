@@ -353,6 +353,22 @@ tenant is not launched without its seccomp filter. With `require_nsjail` unset
 tolerated and the rendered config skips the seccomp block while keeping
 namespace and cgroup confinement.
 
+The jail's `/etc` is generated: the tenant's own account, the host's name
+resolution files and a read-only allowlist of host paths. See
+[Jail /etc](security.md#jail-etc). A runtime that reads another file under
+`/etc` must have it added to that allowlist.
+
+The agent copies nonempty `/etc/hosts` and `/etc/resolv.conf` into each
+jail. Missing files stay absent. Each source, including the target of a
+resolver symlink, must be a world-readable regular file of at most 256 KiB.
+Otherwise provisioning stops before replacing the running pool. Direct
+launches use the host resolver without taking these copies.
+
+On RHEL, the jail includes the system crypto policy back ends. A Remi
+PHP-FPM pool also gets read-only access to its version's `root/usr`,
+`php.ini` and `php.d`. Other Remi versions and host pool definitions stay
+outside the jail.
+
 ### Core Scheduling
 
 `runtimes.use_core_scheduling: true` puts every tenant jail in its own Linux
