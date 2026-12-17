@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -32,6 +34,13 @@ type ReloadingCert struct {
 	cached  *tls.Certificate
 	certMod time.Time
 	keyMod  time.Time
+
+	// mailDir holds the agent's per-domain mail pairs, <domain>.crt and
+	// <domain>.key, beside the default pair. A client that asks for
+	// mail.<domain> gets that domain's pair when one exists.
+	mailDir string
+	mailMu  sync.Mutex
+	mail    map[string]*ReloadingCert
 }
 
 // NewReloadingCert loads the initial keypair and returns the holder. A load
@@ -42,6 +51,7 @@ func NewReloadingCert(certFile, keyFile string) (*ReloadingCert, error) {
 		keyFile:      keyFile,
 		loadKeyPair:  tls.LoadX509KeyPair,
 		statModTimes: statFileModTimes,
+		mailDir:      filepath.Join(filepath.Dir(certFile), "mail"),
 	}
 	if _, err := r.reload(); err != nil {
 		return nil, err
@@ -59,12 +69,16 @@ func NewPendingReloadingCert(certFile, keyFile string) *ReloadingCert {
 		keyFile:      keyFile,
 		loadKeyPair:  tls.LoadX509KeyPair,
 		statModTimes: statFileModTimes,
+		mailDir:      filepath.Join(filepath.Dir(certFile), "mail"),
 	}
 }
 
 // GetCertificate is the tls.Config.GetCertificate callback. It reloads when the
 // files changed on disk, otherwise returns the cached certificate.
-func (r *ReloadingCert) GetCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+func (r *ReloadingCert) GetCertificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if c := r.mailCertificate(hello); c != nil {
+		return c, nil
+	}
 	if r.stale() {
 		return r.reload()
 	}
@@ -162,4 +176,65 @@ func (r *ReloadingCert) cachedOrError(err error) (*tls.Certificate, error) {
 		err = errors.New("load TLS certificate")
 	}
 	return nil, err
+}
+
+// mailCertificate returns the pair for a mail.<domain> server name, or nil
+// to use the default. Holders exist only for pairs present on disk, so
+// client-chosen names cannot grow the map.
+func (r *ReloadingCert) mailCertificate(hello *tls.ClientHelloInfo) *tls.Certificate {
+	if r.mailDir == "" || hello == nil {
+		return nil
+	}
+	domain, ok := mailServerDomain(hello.ServerName)
+	if !ok {
+		return nil
+	}
+	certFile := filepath.Join(r.mailDir, domain+".crt")
+	if _, err := os.Lstat(certFile); err != nil {
+		r.mailMu.Lock()
+		delete(r.mail, domain)
+		r.mailMu.Unlock()
+		return nil
+	}
+	r.mailMu.Lock()
+	holder := r.mail[domain]
+	if holder == nil {
+		holder = &ReloadingCert{
+			certFile:     certFile,
+			keyFile:      filepath.Join(r.mailDir, domain+".key"),
+			loadKeyPair:  r.loadKeyPair,
+			statModTimes: r.statModTimes,
+		}
+		if r.mail == nil {
+			r.mail = make(map[string]*ReloadingCert)
+		}
+		r.mail[domain] = holder
+	}
+	r.mailMu.Unlock()
+	c, err := holder.GetCertificate(nil)
+	if err != nil {
+		return nil
+	}
+	return c
+}
+
+// mailServerDomain returns <domain> for a mail.<domain> server name made of
+// DNS labels only, since the domain becomes a file name.
+func mailServerDomain(serverName string) (string, bool) {
+	name := strings.TrimSuffix(strings.ToLower(serverName), ".")
+	domain, ok := strings.CutPrefix(name, "mail.")
+	if !ok || len(name) > 253 || !strings.Contains(domain, ".") {
+		return "", false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", false
+		}
+		for _, c := range label {
+			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+				return "", false
+			}
+		}
+	}
+	return domain, true
 }

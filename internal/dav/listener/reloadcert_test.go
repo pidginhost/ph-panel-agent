@@ -210,3 +210,41 @@ func TestPendingReloadingCertRejectsIncompletePairs(t *testing.T) {
 		})
 	}
 }
+
+// The _caldavs/_carddavs SRV records send clients to mail.<domain>, so
+// DAV presents that domain's pair from the mail/ directory beside its
+// default certificate, and the default for any other name.
+func TestReloadingCertSelectsMailDomainBySNI(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "host.crt"), filepath.Join(dir, "host.key")
+	writeSelfSigned(t, certPath, keyPath, "node1.example.net")
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "mail"), 0o700))
+	writeSelfSigned(t, filepath.Join(dir, "mail", "alpha.example.crt"), filepath.Join(dir, "mail", "alpha.example.key"), "mail.alpha.example")
+
+	r, err := NewReloadingCert(certPath, keyPath)
+	require.NoError(t, err)
+	get := func(name string) string {
+		t.Helper()
+		c, err := r.GetCertificate(&tls.ClientHelloInfo{ServerName: name})
+		require.NoError(t, err)
+		return leafCN(t, c)
+	}
+
+	assert.Equal(t, "mail.alpha.example", get("mail.alpha.example"))
+	assert.Equal(t, "mail.alpha.example", get("MAIL.Alpha.Example"))
+	assert.Equal(t, "node1.example.net", get(""))
+	assert.Equal(t, "node1.example.net", get("mail.beta.example"), "no pair: the default")
+	assert.Equal(t, "node1.example.net", get("alpha.example"))
+	assert.Equal(t, "node1.example.net", get("mail.../host"), "never a path outside the directory")
+
+	// A renewal is picked up, and a removed pair falls back.
+	time.Sleep(10 * time.Millisecond)
+	writeSelfSigned(t, filepath.Join(dir, "mail", "alpha.example.crt"), filepath.Join(dir, "mail", "alpha.example.key"), "mail.alpha.example renewed")
+	future := time.Now().Add(time.Minute)
+	for _, p := range []string{"alpha.example.crt", "alpha.example.key"} {
+		require.NoError(t, os.Chtimes(filepath.Join(dir, "mail", p), future, future))
+	}
+	assert.Equal(t, "mail.alpha.example renewed", get("mail.alpha.example"))
+	require.NoError(t, os.Remove(filepath.Join(dir, "mail", "alpha.example.crt")))
+	assert.Equal(t, "node1.example.net", get("mail.alpha.example"))
+}

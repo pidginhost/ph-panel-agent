@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -101,32 +102,44 @@ func hostCertPreconditions(cfg *config.Config, acmeClient *acme.Client) error {
 
 // EnsureHostCert issues (or renews) the agent's external TLS cert
 // using ACME and lays it down at /etc/phpanel/certs/host.{crt,key}
-// — where postfix and dovecot already look. Idempotent: if a
-// matching cert is already in place AND has more than minDaysLeft
-// validity, we skip re-issuance.
+// — where postfix and dovecot already look. It covers the hostname and
+// the DAV name. Each local mail domain gets its own certificate for
+// mail.<domain> and mta-sts.<domain> in the same pass (mail_certs.go),
+// which the services select by SNI. Idempotent: a certificate that
+// already covers its names with more than 14 days left is kept.
 //
 // The dance:
 //
 //  1. Resolve the hostname (cfg.Bootstrap.HostHostname or
 //     os.Hostname) and verify its A record points at one of our
-//     local IPs. If the public DNS is wrong, ACME will fail with a
-//     much less helpful error inside lego — bail early with a
-//     clear message.
+//     local IPs, together with every tenant name that needs an order.
+//     If the public DNS is wrong, ACME will fail with a much less
+//     helpful error inside lego — bail early with a clear message.
 //  2. Drop the host-vhost nginx config so the challenge URL is
-//     reachable, reload nginx.
+//     reachable for every name, reload nginx.
 //  3. Call acme.Client.Issue with an HTTP-01 webroot solver
-//     pointing at hostCertWebroot.
-//  4. Atomically rotate /etc/phpanel/certs/host.{crt,key}.
-//  5. Reload postfix + dovecot so they pick up the new chain.
+//     pointing at hostCertWebroot, for the host and for each domain.
+//  4. Atomically rotate the pairs.
+//  5. Reload postfix + dovecot so they pick up the new chains.
 //
 // Failure at ACME stage: cert files left untouched (the existing
 // self-signed pair stays in place); the renewer retries on the
-// next tick.
+// next tick. The SNI configuration is published on every pass, even
+// when issuance cannot run.
 func EnsureHostCert(ctx context.Context, cfg *config.Config, plat platform.Platform, acmeClient *acme.Client) error {
 	reload := func() { reloadHostMailServices(ctx) }
 	if err := recoverHostCert(hostCertPath, hostKeyPath, reload); err != nil {
 		return fmt.Errorf("host cert: finish pending installation: %w", err)
 	}
+	if err := recoverMailCerts(mailCerts.certDir); err != nil {
+		return fmt.Errorf("mail certs: finish pending installation: %w", err)
+	}
+	domains := readMailDomains(filepath.Join(mailDataDir, "domains"))
+	issueErr := issueHostAndMailCerts(ctx, cfg, plat, acmeClient, domains, reload)
+	return errors.Join(issueErr, syncMailSNI(ctx, domains, mailSNIServicesFor(cfg)))
+}
+
+func issueHostAndMailCerts(ctx context.Context, cfg *config.Config, plat platform.Platform, acmeClient *acme.Client, domains []string, reload func()) error {
 	if err := hostCertPreconditions(cfg, acmeClient); err != nil {
 		return err
 	}
@@ -138,35 +151,26 @@ func EnsureHostCert(ctx context.Context, cfg *config.Config, plat platform.Platf
 		return fmt.Errorf("host cert: hostname %q is not fully qualified", hostname)
 	}
 
-	// Gather every mail.<tenant-domain> the agent should also
-	// terminate TLS for. The cert covering the MX target needs
-	// to match the hostname external relays connect to; without
-	// these SANs, postfix's smtpd_tls_cert_file presents a chain
-	// for the agent's own hostname and STARTTLS clients log
-	// certificate-mismatch warnings (and some downgrade to plain
-	// or refuse to deliver). DNS-A record for each mail.<domain>
-	// is published by the panel's domain-create / email-create
-	// flow; we trust that and don't re-check here.
-	mailNames := readMailDomainSANs(filepath.Join(mailDataDir, "domains"))
-	// MTA-STS policy hosts terminate TLS on this same host cert, so
-	// the cert must also cover every mta-sts.<domain> the panel has
-	// enabled. The mail provisioner writes the manifest read here.
-	mtaEntries, err := readMTASTSManifest(filepath.Join(mailDataDir, mtaSTSManifestFile))
-	if err != nil {
-		return fmt.Errorf("host cert: %w", err)
-	}
-	mtaSANs := mtaStsCertSANs(mtaEntries)
-	allSANs := append([]string{hostname}, mailNames...)
-	allSANs = append(allSANs, mtaSANs...)
-	// The DAV listener shares this cert; add its public hostname as a SAN so
-	// webmail can verify it. Validation happens here, while the shared DNS
-	// preflight below resolves it alongside every other name exactly once.
-	var davExcluded error
-	allSANs, davExcluded = mergeDAVHostCertSANs(allSANs, cfg, hostname)
+	// The DAV listener shares the host cert; add its public hostname as a
+	// SAN so webmail can verify it. Validation happens here, while the
+	// shared DNS preflight below resolves it alongside every other name
+	// exactly once.
+	hostSANs, davExcluded := hostCertSANList(cfg, hostname)
 	if davExcluded != nil {
 		slog.Warn("host cert: dav acme_hostname excluded from cert",
 			"dav", cfg.DAV.ACMEHostname, "error", davExcluded)
 	}
+	// The mail provisioner writes the MTA-STS manifest read here. Each
+	// enabled policy host is a name on its domain's certificate.
+	mtaEntries, err := readMTASTSManifest(filepath.Join(mailDataDir, mtaSTSManifestFile))
+	if err != nil {
+		return fmt.Errorf("host cert: %w", err)
+	}
+	mtaSTS := make(map[string]bool, len(mtaEntries))
+	for _, e := range mtaEntries {
+		mtaSTS[e.Domain] = true
+	}
+	mailNames := mailCertPreflightNames(domains, mtaSTS, mailCerts.certDir)
 
 	dnsResolver, err := newHostCertDNSResolver()
 	if err != nil {
@@ -174,13 +178,16 @@ func EnsureHostCert(ctx context.Context, cfg *config.Config, plat platform.Platf
 	}
 
 	// Drop the tenant names that cannot answer a challenge yet, so one
-	// undelegated domain cannot fail the order for every other name. All
-	// names, including DAV and the primary hostname, share one bounded
-	// ten-second preflight instead of serially consuming ten seconds each.
-	var sanDropped map[string]error
-	allSANs, sanDropped, err = partitionResolvableSANs(ctx, hostname, allSANs[1:], dnsResolver.verify)
+	// undelegated domain cannot fail an order. All names, including DAV
+	// and the primary hostname, share one bounded ten-second preflight
+	// instead of serially consuming ten seconds each.
+	kept, sanDropped, err := partitionResolvableSANs(ctx, hostname, slices.Concat(hostSANs[1:], mailNames), dnsResolver.verify)
 	if err != nil {
 		return fmt.Errorf("host cert: %w (set the A record before retrying)", err)
+	}
+	resolvable := make(map[string]bool, len(kept))
+	for _, name := range kept {
+		resolvable[name] = true
 	}
 	var davName string
 	if DAVUsesManagedHostCert(cfg) {
@@ -196,19 +203,27 @@ func EnsureHostCert(ctx context.Context, cfg *config.Config, plat platform.Platf
 			"san", name, "error", err)
 	}
 
-	if certCoversAllSANs(hostCertPath, hostKeyPath, allSANs, 14) {
-		slog.Info("host cert: existing cert is recent and covers all SANs, skipping",
-			"hostname", hostname, "mail_sans", len(mailNames), "excluded_sans", len(sanDropped))
+	hostNames := []string{kept[0]}
+	for _, name := range hostSANs[1:] {
+		if n, ok := normalizeHostCertDNSName(name); ok && resolvable[n] {
+			hostNames = append(hostNames, n)
+		}
+	}
+	hostDue := !certCoversAllSANs(hostCertPath, hostKeyPath, hostNames, 14)
+	jobs := planMailCertOrders(domains, mtaSTS, resolvable, mailCerts.certDir, mailCertOrdersPerPass)
+	if !hostDue && len(jobs) == 0 {
+		slog.Info("host cert: existing certs are recent and cover all names, skipping",
+			"hostname", hostname, "mail_domains", len(domains), "excluded_sans", len(sanDropped))
 		return nil
 	}
 
 	if err := os.MkdirAll(hostCertWebroot, 0755); err != nil { // #nosec G301 -- ACME http-01 webroot, must be readable by nginx
 		return fmt.Errorf("host cert: mkdir webroot: %w", err)
 	}
-	// Every SAN after the hostname (mail.<domain> and mta-sts.<domain>)
-	// must appear in the :80 server_name list so the HTTP-01 challenge
-	// for each name routes to the shared webroot.
-	if err := atomicWrite(hostNginxConfPath, []byte(renderHostNginxConf(hostname, allSANs[1:])), 0644); err != nil {
+	// Every name after the hostname (DAV, mail.<domain> and
+	// mta-sts.<domain>) must appear in the :80 server_name list so the
+	// HTTP-01 challenge for each name routes to the shared webroot.
+	if err := atomicWrite(hostNginxConfPath, []byte(renderHostNginxConf(kept[0], hostChallengeNames(hostNames, domains, mtaSTS))), 0644); err != nil {
 		return fmt.Errorf("host cert: write nginx config: %w", err)
 	}
 	if plat != nil {
@@ -217,23 +232,36 @@ func EnsureHostCert(ctx context.Context, cfg *config.Config, plat platform.Platf
 		}
 	}
 
-	// HTTP-01 webroot is the same dir for every name in the cert
-	// — nginx serves any of them out of /var/lib/phpanel/host-acme.
-	// The webroot is agent-owned, so it is its own anchor.
-	webroots := make(map[string]solver.Webroot, len(allSANs))
-	for _, n := range allSANs {
-		webroots[n] = solver.Webroot{Base: hostCertWebroot, Dir: hostCertWebroot}
+	// HTTP-01 webroot is the same dir for every name — nginx serves any
+	// of them out of /var/lib/phpanel/host-acme. The webroot is
+	// agent-owned, so it is its own anchor.
+	issue := func(ctx context.Context, names []string) ([]byte, []byte, error) {
+		webroots := make(map[string]solver.Webroot, len(names))
+		for _, n := range names {
+			webroots[n] = solver.Webroot{Base: hostCertWebroot, Dir: hostCertWebroot}
+		}
+		return acmeClient.Issue(ctx, names, "http-01", solver.NewHTTP01(webroots))
 	}
-	httpSolver := solver.NewHTTP01(webroots)
-	certPEM, keyPEM, err := acmeClient.Issue(ctx, allSANs, "http-01", httpSolver)
-	if err != nil {
-		return fmt.Errorf("host cert: ACME issue (%d SANs): %w", len(allSANs), err)
+	var errs []error
+	if hostDue {
+		if err := issueHostCert(ctx, hostNames, issue, reload); err != nil {
+			errs = append(errs, err)
+		} else {
+			slog.Info("host cert: issued + installed", "hostname", hostname)
+		}
 	}
+	errs = append(errs, ensureMailDomainCerts(ctx, jobs, issue))
+	return errors.Join(errs...)
+}
 
+func issueHostCert(ctx context.Context, names []string, issue mailCertIssuer, reload func()) error {
+	certPEM, keyPEM, err := issue(ctx, names)
+	if err != nil {
+		return fmt.Errorf("host cert: ACME issue (%d SANs): %w", len(names), err)
+	}
 	if err := installHostCert(hostCertPath, hostKeyPath, certPEM, keyPEM, reload); err != nil {
 		return fmt.Errorf("host cert: install issued pair: %w", err)
 	}
-	slog.Info("host cert: issued + installed", "hostname", hostname)
 	return nil
 }
 
@@ -643,47 +671,6 @@ func mapKeys(m map[string]struct{}) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)
-	}
-	return out
-}
-
-// readMailDomainSANs reads /etc/phpanel/mail/domains (the postfix
-// virtual_mailbox_domains source) and returns a sorted list of
-// `mail.<domain>` names — exactly what the panel publishes A
-// records for and what external relays connect to as the MX
-// target. Empty file or missing file returns nil; the caller
-// just gets a host-only SAN list, which is the previous
-// behaviour.
-//
-// File format is one domain per line, optionally followed by a
-// tab + status word ("OK" today). Blank lines and comments
-// (starting with #) are ignored.
-func readMailDomainSANs(path string) []string {
-	body, err := os.ReadFile(path) // #nosec G304 -- agent-managed file path, not operator input
-	if err != nil {
-		return nil
-	}
-	seen := map[string]struct{}{}
-	var out []string
-	for _, line := range strings.Split(string(body), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		// Strip trailing "OK" or other status words after a tab
-		// or whitespace. Domain is the first field.
-		if i := strings.IndexAny(line, " \t"); i > 0 {
-			line = line[:i]
-		}
-		if line == "" {
-			continue
-		}
-		name := "mail." + strings.ToLower(line)
-		if _, dup := seen[name]; dup {
-			continue
-		}
-		seen[name] = struct{}{}
-		out = append(out, name)
 	}
 	return out
 }

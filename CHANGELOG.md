@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Mail clients and servers connecting to a hosted domain now see a certificate for that domain only, and nodes with many mail domains keep renewing their certificates.
 - Retrying an incomplete account deletion resumes teardown. The reconciler leaves the account alone until deletion succeeds.
 - Every node with nginx reloads it once after the upgrade, also without static sites: the first time an account is applied, the agent installs a shared nginx file for static sites. Websites stay up during the reload.
 - A failed cleanup of staged uploads is now logged as `staging sweep failed` with its directory, instead of `migration staging sweep failed`.

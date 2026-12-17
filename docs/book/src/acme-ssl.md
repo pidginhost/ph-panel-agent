@@ -340,23 +340,62 @@ individual bundle records remain desired and are reused until renewal is due,
 preventing repeated CA requests on otherwise converged reconciles.
 
 The separate managed host certificate at `/etc/phpanel/certs/host.crt` covers
-the agent hostname plus local mail and MTA-STS names. If `dav.acme_hostname` is
-configured and resolves to this host, that DAV FQDN is added to the same host
-certificate and the DAV listener hot-reloads the cert/key after renewal.
-Malformed or non-local DAV hostnames are skipped rather than failing renewal for
-the shared host certificate.
+the agent hostname. If `dav.acme_hostname` is configured and resolves to this
+host, that DAV FQDN is added to the same host certificate and the DAV listener
+hot-reloads the cert/key after renewal. Malformed or non-local DAV hostnames are
+skipped rather than failing renewal for the shared host certificate.
+
+## Mail domain certificates
+
+Each local mail domain gets its own certificate for `mail.<domain>`, plus
+`mta-sts.<domain>` when MTA-STS is on, at
+`/etc/phpanel/certs/mail/<domain>.{crt,key}`. The host certificate pass issues
+them through the same `:80` host vhost and webroot, and renews each one 14 days
+before it expires. A pass places at most 20 per-domain orders; the rest wait for
+the next pass, every 6 hours. Domains whose last order failed go to the back of
+the queue, then renewals come before new domains. When `mta-sts.<domain>` alone
+does not resolve here, the certificate is issued for `mail.<domain>` only.
+
+Every service picks the certificate by SNI and keeps the host certificate as
+the default for clients that send none:
+
+- Postfix reads `tls_server_sni_maps = hash:/etc/phpanel/mail/sni_map`. The map
+  lists the key before the chain and is built with `postmap -F`, which copies
+  the files into the database (mode `0600`), so it is rebuilt after every
+  renewal even when its text is unchanged. Bootstrap creates it before main.cf
+  names it.
+- Dovecot reads `local_name mail.<domain>` blocks from
+  `/etc/dovecot/conf.d/99-phpanel_sni.conf`, in the 2.3 or 2.4 syntax picked by
+  the installed version. The name sorts after `99-phpanel.conf`, which Dovecot
+  2.3 otherwise warns about. The file is checked with `doveconf -n` before the
+  reload and put back as it was when the check fails. `doveconf -n` accepts a
+  block whose files are missing, which stops Dovecot at its next start, so only
+  pairs that load are listed.
+- The MTA-STS policy hosts present the domain's certificate (see below).
+- The DAV listener presents `<dir>/mail/<domain>.{crt,key}` for a
+  `mail.<domain>` server name, where `<dir>` holds its configured certificate.
+  The `_caldavs` and `_carddavs` SRV records point clients at `mail.<domain>`.
+
+Postfix and Dovecot reload once per pass, after the configuration changed or a
+pair was replaced. A marker in the certificate directory records an installed
+pair whose reload has not run yet, so an interrupted pass reloads on the next
+one. When a domain leaves the node, its pair is removed only after the services
+stopped referencing it.
+
+Hosts upgraded from a release that put every mail name on the host certificate
+keep that certificate until its own renewal. Domains without their own
+certificate yet are served from it in the meantime.
 
 During renewal the agent keeps the issued public chain until the matching key
 and certificate are on disk and it has requested the mail service reloads. If
 installation stops after the key changes, the next pass finishes with the same
 certificate before contacting the CA.
 
-Every SAN gets the same treatment. Let's Encrypt fails an order as a whole, so a
-tenant domain whose delegation has not landed yet would otherwise take the
-agent's own hostname down with it and leave Postfix and Dovecot on the
-self-signed pair. Each `mail.<domain>` and `mta-sts.<domain>` name is checked
-before the order and dropped, with a warning naming it, when it does not resolve
-to this host. The agent hostname itself is never dropped: if it does not
+Every name gets the same check. Let's Encrypt fails an order as a whole, so a
+name whose delegation has not landed yet would otherwise fail its order. Each
+`mail.<domain>` and `mta-sts.<domain>` name that needs an order, and the DAV
+name, is checked first and dropped, with a warning naming it, when it does not
+resolve to this host. The agent hostname itself is never dropped: if it does not
 resolve, issuance fails outright. Excluded names are picked up automatically on
 a later renewal once their DNS points here. The checks run through a bounded
 worker pool under one 10-second deadline, so the pre-flight duration does not
@@ -401,7 +440,7 @@ When the panel sets a domain's MTA-STS mode to `testing` or `enforce` (RFC 8461)
 How it fits together on the agent:
 
 1. The mail provisioner records each locally-routed mail domain and its mode in `/etc/phpanel/mail/mta-sts` (one `domain<TAB>mode` line; disabled and remote-routed domains are omitted).
-2. `EnsureHostCert` reads that manifest and adds each `mta-sts.<domain>` to the host certificate's SAN list, alongside the `mail.<domain>` SANs. The `:80` host vhost serves the HTTP-01 challenge for every name.
-3. `EnsureMTASTSServing` writes the policy file under `/var/lib/phpanel/mta-sts/<domain>/.well-known/mta-sts.txt` and renders a dedicated `:443` server block (`/etc/nginx/sites-enabled/zz-phpanel-mta-sts.conf`) that presents the host cert and serves only the policy path. The conf is written only once the host cert exists and covers every enabled `mta-sts.<domain>` name, and removed when no domain has MTA-STS enabled or the current host cert cannot validly serve the policy hosts. A pending reload survives an interrupted update. The next pass retries it even when the configuration on disk already matches.
+2. `EnsureHostCert` reads that manifest and adds each `mta-sts.<domain>` to that domain's own certificate, alongside `mail.<domain>`. The `:80` host vhost serves the HTTP-01 challenge for every name.
+3. `EnsureMTASTSServing` writes the policy file under `/var/lib/phpanel/mta-sts/<domain>/.well-known/mta-sts.txt` and renders a dedicated `:443` server block per policy host (`/etc/nginx/sites-enabled/zz-phpanel-mta-sts.conf`) that serves only the policy path. Each block presents the domain's own certificate, or the host certificate while an older one still covers that name. A policy host neither covers is left out until its certificate is issued, and the conf is removed when no policy host can be served. A pending reload survives an interrupted update. The next pass retries it even when the configuration on disk already matches.
 
 The policy advertises `mx: mail.<domain>` and `max_age: 604800` (7 days). Both steps run on the host-cert goroutine — the initial issuance plus the 6-hour renewal tick — so a mode change is picked up on the next tick or an agent restart. `mode: testing` lets senders report TLS failures (via TLS-RPT) without affecting delivery; `mode: enforce` makes senders refuse delivery when the MX TLS does not validate, so only raise a domain to `enforce` after confirming the policy host serves a valid cert.
