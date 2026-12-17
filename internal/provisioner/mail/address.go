@@ -170,7 +170,7 @@ func unverifiedMailDomains(domains []provisioner.DomainInfo) map[string]struct{}
 	unverified := make(map[string]struct{})
 	for _, d := range domains {
 		if d.MailUnverified {
-			unverified[strings.ToLower(strings.TrimSpace(d.Name))] = struct{}{}
+			unverified[strings.TrimSuffix(strings.ToLower(strings.TrimSpace(d.Name)), ".")] = struct{}{}
 		}
 	}
 	return unverified
@@ -190,10 +190,9 @@ type foreignMailbox struct {
 // A mailbox in provisioned (the aggregate's published addresses for this
 // tenant) is returned instead of refused. Agents before this check kept a deleted
 // domain's mailboxes, and refusing those after an upgrade would stop the
-// tenant's whole mail pass. They keep working until the panel removes them,
-// and once removed cannot come back on that domain.
-// Such a mailbox keeps its domain local on the node, as before
-// the check; the panel deleting a domain's mailboxes is what clears it.
+// tenant's whole mail pass. They retain storage until the panel removes
+// them. verifiedForeignMailboxes checks prior permissions separately before
+// allowing delivery and sending to continue.
 func checkMailboxDomains(emails []provisioner.EmailInfo, domains []provisioner.DomainInfo, provisioned map[string]struct{}) ([]foreignMailbox, error) {
 	owned := tenantMailDomains(domains)
 	var kept []foreignMailbox

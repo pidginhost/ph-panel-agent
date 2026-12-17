@@ -1635,7 +1635,13 @@ func mergeTenantFromCreate(dst, src *agentv1.Tenant) {
 	}
 
 	for _, d := range src.Domains {
-		if !containsDomain(dst.Domains, d.Name) {
+		// A resync can revoke or restore mail without carrying the
+		// existing domain's full web and DNS settings.
+		if i := slices.IndexFunc(dst.Domains, func(existing *agentv1.Domain) bool {
+			return existing.Name == d.Name
+		}); i >= 0 {
+			dst.Domains[i].MailUnverified = d.MailUnverified
+		} else {
 			dst.Domains = append(dst.Domains, d)
 		}
 	}
@@ -1669,15 +1675,6 @@ func mergeTenantFromCreate(dst, src *agentv1.Tenant) {
 			dst.CronJobs = append(dst.CronJobs, job)
 		}
 	}
-}
-
-func containsDomain(xs []*agentv1.Domain, name string) bool {
-	for _, x := range xs {
-		if x.Name == name {
-			return true
-		}
-	}
-	return false
 }
 
 func containsDatabase(xs []*agentv1.Database, name string) bool {

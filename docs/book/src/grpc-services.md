@@ -65,8 +65,9 @@ Both serialize per tenant, with each other and with the drift reconciler: a call
 parent domain; enabling on a host without the nginx ModSecurity module fails
 the web provisioning closed.
 `Domain.mail_unverified` is true while the panel has not verified the tenant
-owns the domain: the mail provisioner then gives it no local delivery,
-forwarders, sender permissions, MTA-STS or DKIM key, and keeps its mailboxes.
+owns the domain. The agent withholds local delivery, forwarders, sender
+permissions, MTA-STS and DKIM signing. It keeps mailboxes and existing keys.
+A repeated tenant CREATE refreshes this flag on included domains.
 Older panels leave it false.
 `Domain.soa_mname` is the SOA MNAME (primary nameserver hostname) for the
 domain's zone, with or without a trailing dot. Empty keeps the zone's current
