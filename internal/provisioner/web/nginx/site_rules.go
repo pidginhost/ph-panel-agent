@@ -3,6 +3,7 @@ package nginx
 import (
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
@@ -21,10 +22,12 @@ const (
 	assetCacheControl = "public, max-age=2592000"
 )
 
+// A catch-all redirect can match the empty string. Exclude it explicitly
+// when the normalized path identifies a challenge or internal error page.
 // Server-level rules never touch certificate challenges. Denied paths match
 // $uri, which an error page changes, so they leave the error pages alone too.
 const (
-	redirectGuard = `(?!/\.well-known/acme-challenge/)`
+	redirectGuard = `(?!/\.well-known/acme-challenge/|\z)`
 	denyGuard     = `(?!/\.well-known/acme-challenge/|/__phpanel_errors/)`
 )
 
@@ -80,13 +83,15 @@ func checkSitePath(p string) error {
 	return nil
 }
 
-// renderSiteRules writes the server-level part of a domain's own rules:
-// denied paths, then the rule redirects, then response headers and asset
-// caching. A static site gets only the redirects; its pidgin.toml has the
+// renderSiteRules assigns headers before any return, including a denial or
+// redirect. A static site takes only the redirects. Its pidgin.toml has the
 // rest. The text starts on a new line and is indented for the server block.
-func renderSiteRules(redirects []siteconfig.Redirect, rules provisioner.SiteRulesInfo, staticSite bool) (string, error) {
+func renderSiteRules(redirects []siteconfig.Redirect, rules provisioner.SiteRulesInfo, staticSite bool, hotlink *hotlinkData) (string, error) {
 	var b strings.Builder
 	if !staticSite {
+		if err := writeSiteHeaders(&b, rules, hotlink); err != nil {
+			return "", err
+		}
 		if err := writeSiteDeny(&b, rules.DenyPaths); err != nil {
 			return "", err
 		}
@@ -95,14 +100,9 @@ func renderSiteRules(redirects []siteconfig.Redirect, rules provisioner.SiteRule
 		// These directives run again for an error page, with the same
 		// $request_uri: a denied path would redirect instead of showing
 		// its 403 page. $ph_ru is set on every pass.
-		b.WriteString("set $ph_ru $request_uri;\nif ($uri ~ \"^/__phpanel_errors/\") {\n    set $ph_ru \"\";\n}\n")
+		b.WriteString("set $ph_ru $request_uri;\nif ($uri ~ \"^/(?:__phpanel_errors|\\.well-known/acme-challenge)/\") {\n    set $ph_ru \"\";\n}\n")
 		if err := writeRedirects(&b, redirects, "$ph_ru", redirectGuard); err != nil {
 			return "", siteRuleError(err)
-		}
-	}
-	if !staticSite {
-		if err := writeSiteHeaders(&b, rules); err != nil {
-			return "", err
 		}
 	}
 	if b.Len() == 0 {
@@ -142,7 +142,7 @@ func writeSiteDeny(b *strings.Builder, paths []string) error {
 // gets the headers of the address asked for. Cache-Control has its own
 // variable, sent only with successful and redirect answers, so an error is
 // not kept for a month.
-func writeSiteHeaders(b *strings.Builder, rules provisioner.SiteRulesInfo) error {
+func writeSiteHeaders(b *strings.Builder, rules provisioner.SiteRulesInfo, hotlink *hotlinkData) error {
 	if len(rules.Headers) > maxSiteHeaderRules {
 		return fmt.Errorf("a domain may have at most %d header rules", maxSiteHeaderRules)
 	}
@@ -174,11 +174,19 @@ func writeSiteHeaders(b *strings.Builder, rules provisioner.SiteRulesInfo) error
 	for i := range names {
 		fmt.Fprintf(b, "set $ph_h%d \"\";\n", i+1)
 	}
-	if cacheControl {
+	// The shared map supplies the asset default at response time. A
+	// matching explicit header overrides it, even with an empty value.
+	if cacheControl && !rules.AssetCache {
 		b.WriteString("set $ph_site_cc \"\";\n")
 	}
+	b.WriteString("if ($ph_uri ~ \"^/\\.well-known/acme-challenge/\") {\n")
 	if rules.AssetCache {
-		fmt.Fprintf(b, "if ($ph_uri ~* \"\\.(?:%s)\\z\") {\n    set $ph_site_cc \"%s\";\n}\n", staticAssetExtensions, assetCacheControl)
+		b.WriteString("    set $ph_site_cc \"\";\n")
+	}
+	b.WriteString("    break;\n}\n")
+	if rules.AssetCache && hotlink != nil {
+		// Shared caches cannot repeat the location's referer check.
+		fmt.Fprintf(b, "if ($uri ~* \"\\.(%s)$\") {\n    set $ph_site_cc \"\";\n}\n", hotlink.ExtAlternation)
 	}
 	if err := writeHeaderRules(b, checked, slots, "$ph_site_cc"); err != nil {
 		return siteRuleError(err)
@@ -237,6 +245,9 @@ func prepareFrontControllers(in []provisioner.FrontControllerInfo, protected []p
 	if root == "" {
 		root = "/index.php"
 	}
+	// Hotlink checks run in a regex location. Its last matching prefix
+	// must select the deepest controller regardless of panel order.
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i].PrefixPath) < len(out[j].PrefixPath) })
 	return root, out, nil
 }
 

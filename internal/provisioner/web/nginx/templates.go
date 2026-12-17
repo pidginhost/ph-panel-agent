@@ -259,6 +259,15 @@ server {
 {{- range .IPRules }}
     {{ .Action }} {{ .CIDR }};
 {{- end }}
+{{- if and .Hotlink .FrontControllers }}
+    # The hotlink regex wins over a folder's plain prefix location.
+    set $ph_front {{ .RootScript }};
+{{- range .FrontControllers }}
+    if ($uri ~ "{{ folderPattern .PrefixPath }}") {
+        set $ph_front {{ .Script }};
+    }
+{{- end }}
+{{- end }}
 {{- .SiteRules }}
 {{- if .IsStaticSite }}
 {{- template "staticServer" . }}
@@ -479,7 +488,7 @@ server {
 {{- else if .IsStatic }}
 {{ .LocationIndent }}    try_files $uri =404;
 {{- else if .IsPHP }}
-{{ .LocationIndent }}    try_files $uri $uri/ {{ .RootScript }}?$args;
+{{ .LocationIndent }}    try_files $uri $uri/ {{ if .FrontControllers }}$ph_front{{ else }}{{ .RootScript }}{{ end }}?$args;
 {{- else }}
 {{ .LocationIndent }}    try_files $uri @backend;
 {{- end }}
@@ -645,6 +654,7 @@ var tmpl = template.Must(template.New("vhost").Funcs(template.FuncMap{
 		data.LocationIndent += "    "
 		return data
 	},
+	"folderPattern":         func(prefix string) string { return "^" + regexp.QuoteMeta(prefix) },
 	"phpPath":               phpRequestPath.MatchString,
 	"dotPath":               func(path string) bool { return strings.Contains(path, "/.") },
 	"hotlinkPath":           hotlinkExtension,
@@ -811,12 +821,8 @@ func vhostDocumentRoot(tenant *provisioner.TenantInfo, domain provisioner.Domain
 	if len(domlogs.AccessLogName(domain.Name)) > maxFileNameLen {
 		return "", fmt.Errorf("server name %q is too long for its log file name", domain.Name)
 	}
-	for _, alias := range domain.Aliases {
-		// Aliases share the server-name grammar. Wildcards are not a
-		// supported alias form, so "*." is refused with the rest.
-		if err := validateHostname(alias); err != nil {
-			return "", fmt.Errorf("server alias %q of %s: %w", alias, domain.Name, err)
-		}
+	if err := validateAliases(domain); err != nil {
+		return "", err
 	}
 	if name := domain.CanonicalName; name != "" && name != domain.Name && !slices.Contains(domain.Aliases, name) {
 		return "", fmt.Errorf("canonical name %q of %s is not one of its names", name, domain.Name)
@@ -831,6 +837,15 @@ func vhostDocumentRoot(tenant *provisioner.TenantInfo, domain provisioner.Domain
 		}
 	}
 	return docRoot, nil
+}
+
+func validateAliases(domain provisioner.DomainInfo) error {
+	for _, alias := range domain.Aliases {
+		if err := validateHostname(alias); err != nil {
+			return fmt.Errorf("server alias %q of %s: %w", alias, domain.Name, err)
+		}
+	}
+	return nil
 }
 
 // validateStaticDocumentRoot keeps a static site's vhost on its own tree: the
@@ -918,15 +933,20 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
-	siteRules, err := renderSiteRules(ruleRedirects, domain.SiteRules, domain.StaticSite != nil)
-	if err != nil {
-		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
+	// A shared cache cannot enforce the origin's address restrictions.
+	rules := domain.SiteRules
+	if len(domain.IPAccessRules) != 0 {
+		rules.AssetCache = false
 	}
-	rootRedirect, redirects := splitRootRedirect(redirects)
 	hotlink, err := prepareHotlink(domain.HotlinkProtection)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
+	siteRules, err := renderSiteRules(ruleRedirects, rules, domain.StaticSite != nil, hotlink)
+	if err != nil {
+		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
+	}
+	rootRedirect, redirects := splitRootRedirect(redirects)
 	ipRules, err := prepareIPRules(domain.IPAccessRules)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)

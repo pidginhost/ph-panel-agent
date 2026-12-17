@@ -189,24 +189,30 @@ it. No rule touches `/.well-known/acme-challenge/`.
   redirect cannot also preserve the path. Other redirects keep their exact or
   prefix locations.
 - **Denied paths** (`site_rules.deny_paths`) answer `403` before any redirect,
-  with the domain's 403 page if it has one. `/*` is refused: a password or the
-  IP access rules close a whole site.
+  with the domain's 403 page if it has one, even with a catch-all
+  redirect. Use a password or IP restrictions to close a whole site.
+  The agent refuses `/*`.
 - **Headers** (`site_rules.headers`) are set on every answer for the paths
   they name, from the decoded path of the original request, so an error page
-  gets the headers of the address asked for. A later rule's value wins. A
-  header the application also sends is sent twice. `Cache-Control` is sent
-  only with successful and redirect answers.
+  gets the headers of the address asked for. Redirects and denials keep
+  those headers too. A later rule's value wins. If the application also
+  sends the header, it appears twice. Only successful responses and
+  redirects receive `Cache-Control`.
 - **Asset caching** (`site_rules.asset_cache`) sends
   `Cache-Control: public, max-age=2592000` for scripts, styles, images,
-  fonts and media. A header rule for `Cache-Control` overrides it.
+  fonts and media served directly as files. This default skips application
+  responses, redirects, authenticated requests, hotlink-protected files
+  and sites with IP access rules. An explicit `Cache-Control` header
+  overrides the default.
 - **Front controllers** (`site_rules.front_controllers`, PHP sites only):
   requests for missing files in the folder go to its script, as WordPress in
   a subfolder expects. Path `/` changes the script of the whole site, which is
-  `/index.php` by default. Protected folders and directory listing rules
-  inside such a folder fall back to its script. A front controller at or
-  inside a protected folder is refused, because its location would bypass
-  the password. Paths and scripts may hold letters, digits and `- . _ ~ /`;
-  scripts end in `.php`.
+  `/index.php` by default. Protected folders, folders with listing
+  disabled and requests that pass hotlink checks use the deepest matching
+  folder's script. Enabling directory listing suppresses the folder fallback.
+  The agent refuses a front controller at or inside a protected folder to
+  preserve password protection. Paths and scripts may hold letters, digits
+  and `- . _ ~ /`. Scripts end in `.php`.
 
 The optional `canonical_name` on a domain must be the domain or one of its
 aliases. Other names redirect to that address with HTTP 301, keeping the path
@@ -214,7 +220,8 @@ and query. The redirect targets HTTPS once a certificate is present. Every
 name serves the HTTP-01 challenge directly, with the same symlink guard as
 the site. The domain's ACME certificate includes its aliases, and a custom
 certificate must cover them too. A suspended account keeps every alias on
-its suspension page.
+its suspension page. The agent checks all aliases before replacing any
+site with that page.
 
 ### Static sites
 
@@ -249,8 +256,8 @@ Before the first deployment, `placeholder: true` serves an uncached bilingual
 404 page. The agent ignores the account's files and site rules until the
 panel clears the flag. A placeholder cannot have a release ID.
 
-A static site takes its headers and denied paths from its `pidgin.toml`
-and ignores the domain's `site_rules`. The domain's redirects still apply.
+A static site takes its headers from `pidgin.toml` and ignores the
+domain's `site_rules`, including denied paths. Domain redirects still apply.
 
 - **Serving**: a page is found by its exact name, by its name plus `.html`, or as
   a folder with an `index.html`. Names starting with a dot, other than

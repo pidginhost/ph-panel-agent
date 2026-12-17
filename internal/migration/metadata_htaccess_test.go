@@ -66,6 +66,7 @@ func TestFilterMetadataOmitsOversizeHtaccessBody(t *testing.T) {
 	big := strings.Repeat("#", htaccessMaxBytes+1)
 	src := buildArchive(t, []tarEntry{
 		{"cpmove-bob/homedir/public_html/.htaccess", big},
+		{"cpmove-bob/homedir/etc/.htaccess", big},
 		{"cpmove-bob/homedir/public_html/ok/.htaccess", "Options -Indexes\n"},
 	})
 
@@ -76,6 +77,9 @@ func TestFilterMetadataOmitsOversizeHtaccessBody(t *testing.T) {
 	require.Equal(t, filteredEntry{omitted: htaccessOmittedTooLarge}, got["cpmove-bob/homedir/public_html/.htaccess"],
 		"an oversize file keeps its name and is marked, so the panel can say it was not checked")
 	require.Equal(t, filteredEntry{body: "Options -Indexes\n"}, got["cpmove-bob/homedir/public_html/ok/.htaccess"])
+	etc := got["cpmove-bob/homedir/etc/.htaccess"]
+	require.Equal(t, htaccessOmittedTooLarge, etc.omitted)
+	require.Zero(t, len(etc.body), "config entries must respect the same omission limits")
 }
 
 func TestFilterMetadataOmitsHtaccessBodiesPastTheCount(t *testing.T) {
@@ -125,4 +129,20 @@ func TestFilterMetadataDropsAForgedOmittedMark(t *testing.T) {
 	var out bytes.Buffer
 	require.NoError(t, FilterMetadata(bytes.NewReader(buf.Bytes()), &out))
 	require.Equal(t, filteredEntry{body: body}, readFiltered(t, out.Bytes())["cpmove-bob/homedir/public_html/.htaccess"])
+}
+
+func TestFilterMetadataBoundsOmissionRecords(t *testing.T) {
+	src := buildArchive(t, []tarEntry{
+		{"homedir/.htaccess", strings.Repeat("#", htaccessMaxBytes+1)},
+	})
+	// A PAX header, its padded record and the file header, then two end blocks.
+	for _, blocks := range []int64{4, 5} {
+		var out bytes.Buffer
+		err := filterMetadata(bytes.NewReader(src), &out, blocks*metadataHeaderBytes)
+		if blocks == 4 {
+			require.Equal(t, codes.ResourceExhausted, status.Code(err))
+		} else {
+			require.NoError(t, err)
+		}
+	}
 }

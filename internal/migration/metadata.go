@@ -21,13 +21,30 @@ import (
 // must not be asked to buffer it.
 const metadataLimitBytes = 64 << 20
 
-// metadataHeaderBytes is what one emitted entry costs before its body. A tar
-// header is one 512-byte block, plus the name again in a PAX extended header
-// when it is too long for the fixed field. Counting it matters because a
-// database dump contributes a name and no body at all: without this an archive
-// naming a few million dumps produces an unbounded header-only tar that the
-// panel still has to buffer.
 const metadataHeaderBytes = 512
+
+// metadataWriter counts the uncompressed tar, including PAX records,
+// padding and end blocks. A header alone cannot predict what tar.Writer emits.
+type metadataWriter struct {
+	dst            io.Writer
+	limit, written int64
+}
+
+func (w *metadataWriter) check(size int64) error {
+	if size > w.limit-w.written {
+		return status.Errorf(codes.ResourceExhausted, "metadata exceeds %d bytes", w.limit)
+	}
+	return nil
+}
+
+func (w *metadataWriter) Write(p []byte) (int, error) {
+	if err := w.check(int64(len(p))); err != nil {
+		return 0, err
+	}
+	n, err := w.dst.Write(p)
+	w.written += int64(n)
+	return n, err
+}
 
 const metadataChunkBytes = 64 << 10
 
@@ -64,10 +81,10 @@ func filterMetadata(src io.Reader, dst io.Writer, limit int64) error {
 	defer gzr.Close() //nolint:errcheck
 
 	gzw := gzip.NewWriter(dst)
-	tw := tar.NewWriter(gzw)
+	budget := &metadataWriter{dst: gzw, limit: limit}
+	tw := tar.NewWriter(budget)
 	tr := tar.NewReader(gzr)
 
-	var written int64
 	htaccessFiles := 0
 	for {
 		hdr, err := tr.Next()
@@ -81,7 +98,7 @@ func filterMetadata(src io.Reader, dst io.Writer, limit int64) error {
 			continue
 		}
 
-		keepBody := isConfigEntry(hdr.Name)
+		var keepBody bool
 		omitted := ""
 		if isHtaccessEntry(hdr.Name) {
 			htaccessFiles++
@@ -93,6 +110,8 @@ func filterMetadata(src io.Reader, dst io.Writer, limit int64) error {
 			default:
 				keepBody = true
 			}
+		} else {
+			keepBody = isConfigEntry(hdr.Name)
 		}
 		keepName := keepBody || omitted != "" || isDumpEntry(hdr.Name)
 		if !keepName {
@@ -109,21 +128,12 @@ func filterMetadata(src io.Reader, dst io.Writer, limit int64) error {
 		if omitted != "" {
 			out.PAXRecords = map[string]string{htaccessOmittedPAXKey: omitted}
 			out.Format = tar.FormatPAX
-			written += metadataHeaderBytes
 		}
-		// Every emitted entry is charged its header and its name, not only its
-		// body, so the budget bounds the whole filtered tar rather than the
-		// config bodies alone.
-		written += metadataHeaderBytes + int64(len(hdr.Name))
 		if keepBody {
 			out.Size = hdr.Size
-			written += hdr.Size
-		}
-		if written > limit {
-			// Coded, because this travels back out of ExtractMetadata through
-			// the pipe and is a refusal the panel has to act on rather than
-			// retry.
-			return status.Errorf(codes.ResourceExhausted, "metadata exceeds %d bytes", limit)
+			if err := budget.check(out.Size); err != nil {
+				return err
+			}
 		}
 		if err := tw.WriteHeader(&out); err != nil {
 			return fmt.Errorf("write metadata header %s: %w", hdr.Name, err)

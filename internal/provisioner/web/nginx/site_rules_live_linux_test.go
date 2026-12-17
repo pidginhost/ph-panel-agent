@@ -31,10 +31,14 @@ func TestSiteRulesServedByLiveNginx(t *testing.T) {
 	require.NoError(t, os.Chmod(dir, 0o755))
 	home := filepath.Join(dir, "home")
 	docRoot := filepath.Join(home, "public_html")
-	for _, sub := range []string{"private", "docs", "pages"} {
+	for _, sub := range []string{"private", "docs", "pages", ".well-known/acme-challenge", "blog"} {
 		require.NoError(t, os.MkdirAll(filepath.Join(docRoot, sub), 0o755))
 	}
-	for name, body := range map[string]string{"index.html": "home", "style.css": "css", "private/x.txt": "secret", "pages/a.html": "page"} {
+	for name, body := range map[string]string{
+		".well-known/acme-challenge/token.css": "challenge",
+		"blog/app.php":                         "script", "index.html": "home", "style.css": "css",
+		"private/x.txt": "secret", "pages/a.html": "page", "blog/photo.jpg": "photo",
+	} {
 		require.NoError(t, os.WriteFile(filepath.Join(docRoot, name), []byte(body), 0o644))
 	}
 	pages := filepath.Join(dir, "errors")
@@ -49,6 +53,8 @@ func TestSiteRulesServedByLiveNginx(t *testing.T) {
 			{SourcePath: "/docs/*", TargetURL: "https://example.org/manual/:splat", StatusCode: 308},
 			{SourcePath: "/old", TargetURL: "/pages/a.html"},
 			{SourcePath: "/private/*", TargetURL: "/"},
+			{SourcePath: "/legacy/*", TargetURL: "https://example.org/:splat"},
+			{SourcePath: "/old.css", TargetURL: "/style.css"},
 		},
 		SiteRules: provisioner.SiteRulesInfo{
 			Headers: []provisioner.SiteHeaderRuleInfo{
@@ -71,7 +77,47 @@ func TestSiteRulesServedByLiveNginx(t *testing.T) {
 	for _, name := range []string{"client_body", "proxy", "fastcgi", "uwsgi", "scgi"} {
 		fmt.Fprintf(&conf, "%s_temp_path %s;\n", name, filepath.Join(dir, name))
 	}
-	conf.WriteString(vhost + "\n}\n")
+	conf.WriteString(vhost)
+	catchAll := d
+	catchAll.Name = "all.example"
+	catchAll.Redirects = []provisioner.HTTPRedirectInfo{{SourcePath: "/*", TargetURL: "https://example.org/:splat"}}
+	catchAll.SiteRules.Headers = append(catchAll.SiteRules.Headers, provisioner.SiteHeaderRuleInfo{
+		Path: "/private/*", Values: []provisioner.SiteHeaderInfo{{Name: "X-Original", Value: "private"}},
+	})
+	all, err := renderVHostFull(tenant, catchAll, VHostDirs{DomlogsDir: domlogsDir, SocketDir: dir},
+		nil, []errorPageData{{StatusCode: 403, FileName: "403.html"}}, pages)
+	require.NoError(t, err)
+	conf.WriteString(all)
+	// A missing file with a media extension must still reach the subfolder
+	// app after the referer check. Only that script exists.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fastcgi_params"), nil, 0o644))
+	d.Name = "php.example"
+	d.HotlinkProtection = &provisioner.HotlinkProtectionInfo{Enabled: true, ProtectedExtensions: []string{"jpg"}, AllowEmptyReferer: true}
+	d.SiteRules.FrontControllers = []provisioner.FrontControllerInfo{{Path: "/blog", Script: "/blog/app.php"}}
+	tenant.Runtime = provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"}
+	dirs := VHostDirs{ConfigDir: dir, SocketDir: dir, CertDir: t.TempDir(), DomlogsDir: domlogsDir}
+	php, err := RenderVHostWithDirs(tenant, d, dirs)
+	require.NoError(t, err)
+	conf.WriteString(php)
+	d.Name = "app.example"
+	tenant.Runtime = provisioner.RuntimeInfo{Runtime: "node"}
+	app, err := RenderVHostWithDirs(tenant, d, dirs)
+	require.NoError(t, err)
+	sock, err := vhostSocketPath(tenant, d, dir)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(sock), 0o755))
+	listener, err := net.Listen("unix", sock)
+	require.NoError(t, err)
+	server := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("dynamic"))
+	})}
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		assert.NoError(t, server.Close())
+		assert.ErrorIs(t, <-done, http.ErrServerClosed)
+	})
+	conf.WriteString(app + "\n}\n")
 	confPath := filepath.Join(dir, "nginx.conf")
 	require.NoError(t, os.WriteFile(confPath, []byte(conf.String()), 0o644))
 
@@ -104,10 +150,10 @@ func TestSiteRulesServedByLiveNginx(t *testing.T) {
 		StatusCode int
 		Header     http.Header
 	}
-	get := func(path string) (answer, string) {
+	request := func(host, path string) (answer, string) {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1"+path, nil)
 		require.NoError(t, err)
-		req.Host = "rules.example"
+		req.Host = host
 		resp, err := client.Do(req)
 		require.NoError(t, err)
 		defer resp.Body.Close()
@@ -116,14 +162,25 @@ func TestSiteRulesServedByLiveNginx(t *testing.T) {
 		return answer{resp.StatusCode, resp.Header}, body.String()
 	}
 
+	get := func(path string) (answer, string) { return request("rules.example", path) }
 	resp, body := get("/private/x.txt")
 	assert.Equal(t, http.StatusForbidden, resp.StatusCode, "a denied path wins over its redirect")
 	assert.Equal(t, "custom forbidden", body, "the domain's own 403 page is served")
 	assert.Equal(t, "SAMEORIGIN", resp.Header.Get("X-Frame-Options"))
 
+	resp, body = request("all.example", "/private/x.txt")
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	assert.Equal(t, "custom forbidden", body)
+	assert.Equal(t, "private", resp.Header.Get("X-Original"))
+	resp, _ = request("all.example", "/")
+	assert.Equal(t, "https://example.org/", resp.Header.Get("Location"))
+
 	resp, _ = get("/docs/a/b?q=1")
 	assert.Equal(t, http.StatusPermanentRedirect, resp.StatusCode)
+	assert.Equal(t, "SAMEORIGIN", resp.Header.Get("X-Frame-Options"))
 	assert.Equal(t, "https://example.org/manual/a/b?q=1", resp.Header.Get("Location"))
+	resp, _ = get("/docs?q=1")
+	assert.Equal(t, "https://example.org/manual/?q=1", resp.Header.Get("Location"))
 	resp, _ = get("/old?x=1")
 	assert.Equal(t, http.StatusMovedPermanently, resp.StatusCode)
 	assert.Equal(t, "http://rules.example/pages/a.html?x=1", resp.Header.Get("Location"))
@@ -144,4 +201,32 @@ func TestSiteRulesServedByLiveNginx(t *testing.T) {
 	resp, _ = get("/index.html")
 	assert.Empty(t, resp.Header.Get("Cache-Control"))
 	assert.Empty(t, resp.Header.Get("X-Note"))
+
+	for _, path := range []string{"/.well-known/acme-challenge/token.css", "/legacy/../.well-known/acme-challenge/token.css"} {
+		resp, body = get(path)
+		assert.Equal(t, "challenge", body, path)
+		assert.Empty(t, resp.Header.Get("X-Frame-Options"), path)
+		assert.Empty(t, resp.Header.Get("Cache-Control"), path)
+	}
+	resp, _ = get("/old.css")
+	assert.Equal(t, http.StatusMovedPermanently, resp.StatusCode)
+	assert.Empty(t, resp.Header.Get("Cache-Control"))
+	resp, _ = request("php.example", "/private/missing")
+	assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	assert.Equal(t, "SAMEORIGIN", resp.Header.Get("X-Frame-Options"), "no custom error page")
+	for _, path := range []string{"/blog/missing", "/blog/missing.jpg"} {
+		resp, _ = request("php.example", path)
+		assert.Equal(t, http.StatusBadGateway, resp.StatusCode, "FastCGI socket absent for %s", path)
+	}
+	for _, tc := range []struct{ path, cache string }{
+		{"/blog/photo.jpg", ""},
+		{"/style.css", "public, max-age=2592000"},
+	} {
+		resp, _ = request("php.example", tc.path)
+		assert.Equal(t, http.StatusOK, resp.StatusCode, tc.path)
+		assert.Equal(t, tc.cache, resp.Header.Get("Cache-Control"), tc.path)
+	}
+	resp, body = request("app.example", "/profile.json")
+	assert.Equal(t, "dynamic", body)
+	assert.Empty(t, resp.Header.Get("Cache-Control"), "an application response is not a static asset")
 }

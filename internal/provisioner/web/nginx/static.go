@@ -36,6 +36,12 @@ geo $ph_hashed {
 geo $ph_cc_file {
     default "";
 }
+# Only cache files served directly without authentication. A missing asset can reach PHP or
+# another application, whose answer may be private.
+map "$status:$upstream_addr:$remote_user:$uri" $ph_site_cc {
+    default "";
+    "~*^(?:200|206|304):::/.*\.(?:` + staticAssetExtensions + `)\z" "` + assetCacheControl + `";
+}
 map "$status:$ph_hashed" $ph_cc_auto {
     default "no-cache";
     "~^(?:200|206|304):1$" "public, max-age=31536000, immutable";
@@ -112,6 +118,9 @@ func headerSlots(rules []siteconfig.HeaderRule, source string) ([]string, map[st
 	var names []string
 	for _, rule := range rules {
 		for _, h := range rule.Values {
+			if len(h.Name) > maxStaticToken {
+				return nil, nil, &siteconfig.Error{Line: rule.Line, Message: "header name is too long for the web server."}
+			}
 			if !staticHeaderName(h.Name) {
 				return nil, nil, &siteconfig.Error{Line: rule.Line, Message: fmt.Sprintf("header name %s may contain only letters, digits and -.", quoteName(h.Name))}
 			}

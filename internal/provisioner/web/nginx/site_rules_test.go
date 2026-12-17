@@ -28,10 +28,10 @@ func TestSiteRedirectsWithWildcardsAndPaths(t *testing.T) {
 	}
 	vhost, err := renderWithSiteRules(t, "php", d)
 	require.NoError(t, err)
-	assert.Contains(t, vhost, `    if ($ph_ru ~ "^(?!/\.well-known/acme-challenge/)/docs(?:[/\x5c]+(?<ph_s>[^?]*))?(?:\?|$)") {
+	assert.Contains(t, vhost, `    if ($ph_ru ~ "^(?!/\.well-known/acme-challenge/|\z)/docs(?:[/\x5c]+(?<ph_s>[^?]*))?(?:\?|$)") {
         return 308 "/manual/${ph_s}$is_args$args";
     }`)
-	assert.Contains(t, vhost, `    if ($ph_ru ~ "^(?!/\.well-known/acme-challenge/)/old(?:\?|$)") {
+	assert.Contains(t, vhost, `    if ($ph_ru ~ "^(?!/\.well-known/acme-challenge/|\z)/old(?:\?|$)") {
         return 301 "/new$is_args$args";
     }`)
 	assert.Contains(t, vhost, "location = /exact {\n        return 301 https://example.org/x;", "an exact redirect to a URL keeps its location")
@@ -75,19 +75,20 @@ func TestSiteHeadersDenyAndAssetCache(t *testing.T) {
 		DenyPaths:  []string{"/private/*", "/backup.zip"},
 		AssetCache: true,
 	}
+	assert.Contains(t, staticSitesHTTPConfig, `"~*^(?:200|206|304):::/.*\.(?:`+staticAssetExtensions+`)\z" "public, max-age=2592000";`)
 	d.Redirects = []provisioner.HTTPRedirectInfo{{SourcePath: "/private/*", TargetURL: "/"}}
 	for _, runtime := range []string{"php", "node", "static"} {
 		vhost, err := renderWithSiteRules(t, runtime, d)
 		require.NoError(t, err, runtime)
 		want := []string{
-			"    if ($uri ~ \"^(?!/\\.well-known/acme-challenge/|/__phpanel_errors/)/private(?:/|\\z)\") {\n        return 403;\n    }",
-			"    if ($uri ~ \"^(?!/\\.well-known/acme-challenge/|/__phpanel_errors/)/backup\\.zip\\z\") {\n        return 403;\n    }",
 			"    if ($ph_uri = \"\") {\n        set $ph_uri $uri;\n    }",
-			"    set $ph_h1 \"\";\n    set $ph_h2 \"\";\n    set $ph_site_cc \"\";",
-			"    if ($ph_uri ~* \"\\.(?:" + staticAssetExtensions + ")\\z\") {\n        set $ph_site_cc \"public, max-age=2592000\";\n    }",
+			"    set $ph_h1 \"\";\n    set $ph_h2 \"\";",
+			"    if ($ph_uri ~ \"^/\\.well-known/acme-challenge/\") {\n        set $ph_site_cc \"\";\n        break;\n    }",
 			"    if ($ph_uri ~ \"^(?:/|\\z)\") {\n        set $ph_h1 \"SAMEORIGIN\";\n    }",
 			"    if ($ph_uri ~ \"^/downloads(?:/|\\z)\") {\n        set $ph_site_cc \"no-store\";\n        set $ph_h2 \"noindex \\\"${ph_dollar}x\\\"\";\n    }",
 			"    add_header X-Frame-Options $ph_h1 always;\n    add_header X-Robots-Tag $ph_h2 always;\n    add_header Cache-Control $ph_site_cc;",
+			"    if ($uri ~ \"^(?!/\\.well-known/acme-challenge/|/__phpanel_errors/)/private(?:/|\\z)\") {\n        return 403;\n    }",
+			"    if ($uri ~ \"^(?!/\\.well-known/acme-challenge/|/__phpanel_errors/)/backup\\.zip\\z\") {\n        return 403;\n    }",
 		}
 		last := -1
 		for _, w := range want {
@@ -108,11 +109,33 @@ func TestSiteHeadersDenyAndAssetCache(t *testing.T) {
 	assert.NotContains(t, vhost, "return 403;")
 }
 
+func TestSiteAssetCacheExcludesRestrictedResponses(t *testing.T) {
+	// Authenticated requests and IP-restricted sites must never opt in
+	// to shared caches just because an address ends in an asset extension.
+	assert.Contains(t, staticSitesHTTPConfig, `map "$status:$upstream_addr:$remote_user:$uri" $ph_site_cc`)
+	d := siteRulesDomain()
+	d.SiteRules.AssetCache = true
+	d.IPAccessRules = []provisioner.IPAccessRuleInfo{{Action: "deny", CIDR: "192.0.2.0/24"}}
+	vhost, err := renderWithSiteRules(t, "php", d)
+	require.NoError(t, err)
+	assert.NotContains(t, vhost, "add_header Cache-Control")
+
+	d.SiteRules.Headers = []provisioner.SiteHeaderRuleInfo{{
+		Path: "/private/*", Values: []provisioner.SiteHeaderInfo{{Name: "Cache-Control", Value: "no-store"}},
+	}}
+	vhost, err = renderWithSiteRules(t, "php", d)
+	require.NoError(t, err)
+	assert.Contains(t, vhost, `set $ph_site_cc "";`)
+	assert.Contains(t, vhost, `set $ph_site_cc "no-store";`)
+	assert.Contains(t, vhost, "add_header Cache-Control $ph_site_cc;")
+}
+
 func TestSiteHeadersRefused(t *testing.T) {
 	for _, rule := range []provisioner.SiteHeaderRuleInfo{
 		{Path: "/*", Values: []provisioner.SiteHeaderInfo{{Name: "Set-Cookie", Value: "a=b"}}},
 		{Path: "/*", Values: []provisioner.SiteHeaderInfo{{Name: "X-A", Value: "a\nb"}}},
 		{Path: "/*", Values: []provisioner.SiteHeaderInfo{{Name: "X A", Value: "b"}}},
+		{Path: "/*", Values: []provisioner.SiteHeaderInfo{{Name: strings.Repeat("X", maxStaticToken+1), Value: "b"}}},
 		{Path: "/*"},
 		{Path: "relative", Values: []provisioner.SiteHeaderInfo{{Name: "X-A", Value: "b"}}},
 	} {
