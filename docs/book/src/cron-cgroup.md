@@ -42,8 +42,8 @@ segments keep the command in one argument after either daemon parses it.
 The file sets `MAILTO=""`: the agent has no tenant contact address,
 and an unset `MAILTO` would mail every tenant job's output to root.
 Each file is root-owned with mode `0600`, which Debian cron and Cronie both
-accept, because tenant commands often carry credentials and every tenant jail
-sees the host `/etc`. The next pass replaces files with the wrong owner,
+accept, because tenant commands often carry credentials and tenant cron jobs
+run outside a jail, with the host `/etc`. The next pass replaces files with the wrong owner,
 group, permissions or link count even if the commands are unchanged. It also
 removes the tenant's temporary copy left by an interrupted legacy write,
 including on suspension or removal.

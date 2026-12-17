@@ -102,6 +102,31 @@ Each tenant's runtime process runs inside an [nsjail](https://nsjail.dev/) sandb
 | UTS | Isolated hostname |
 | IPC | No shared memory or message queues between tenants |
 
+The network namespace is shared with the host so that the tenant firewall
+rules (matched on the tenant uid) apply. A jailed process can therefore still
+read `/proc/net/tcp`, `/proc/net/unix` and similar host-wide socket tables,
+including other tenants' socket paths. This is a known limit.
+
+### Jail /etc
+
+A jail never sees the host `/etc`. Its `/etc` is a read-only tmpfs holding:
+
+- generated `passwd` and `group` files that list only the tenant's own account
+  and the overflow `nobody` and `nogroup` ids;
+- a generated `nsswitch.conf` that resolves accounts from those files and
+  hosts from `hosts` and DNS;
+- copies of the host `hosts` and `resolv.conf`, taken when the jail config is
+  written. A change on the host rewrites the config and restarts the pool once;
+- the tenant's own runtime config directory (its php-fpm pool file), read-only;
+- a fixed read-only allowlist of host paths runtimes need: the loader cache,
+  `alternatives`, the TLS trust store, the PHP configuration, time zone data,
+  `services`, `protocols`, and optional files such as ImageMagick, fonts,
+  Python, Git and SSH client settings when the host has them.
+
+Other tenants' accounts, nginx vhosts, mail maps, pool files and the rest of
+the host configuration stay outside. A package that adds files to `/etc` stays
+invisible to jails until the allowlist names it.
+
 ### Runtime environment
 
 Runtime env (definition env plus the tenant's) reaches the jailed runtime only

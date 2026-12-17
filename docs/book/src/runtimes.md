@@ -353,6 +353,11 @@ tenant is not launched without its seccomp filter. With `require_nsjail` unset
 tolerated and the rendered config skips the seccomp block while keeping
 namespace and cgroup confinement.
 
+The jail's `/etc` is generated: the tenant's own account, the host's name
+resolution files and a read-only allowlist of host paths. See
+[Jail /etc](security.md#jail-etc). A runtime that reads another file under
+`/etc` must have it added to that allowlist.
+
 ### Core Scheduling
 
 `runtimes.use_core_scheduling: true` puts every tenant jail in its own Linux

@@ -66,20 +66,13 @@ func TestRenderNsjailConfigMounts(t *testing.T) {
 	output, err := runtime.RenderNsjailConfig(cfg)
 	require.NoError(t, err)
 
-	// Verify critical mounts. /etc is bind-mounted whole rather than
-	// allowlisting individual files: PHP / runtime libs need
-	// /etc/nsswitch.conf, /etc/hosts, /etc/services, /etc/php/,
-	// /etc/mime.types, /etc/timezone, /etc/localtime, etc., and
-	// allowlisting each one is a maintenance nightmare. The whole-
-	// /etc mount transitively covers /etc/resolv.conf and
-	// /etc/ssl/certs (the two files the runtime actually needs for
-	// DNS + TLS); files that contain secrets (/etc/shadow,
-	// /etc/opendkim/keys/) are mode 0640 root:* and stay unreadable
-	// because the tenant uid mapping is identity (tenant uid !=
-	// root inside the namespace).
+	// Verify critical mounts. /etc is generated (see
+	// TestRenderNsjailConfigBuildsMinimalEtc); the runtime still gets the
+	// TLS trust store and the dynamic loader cache from the host.
 	assert.Contains(t, output, `src: "/usr"`)
 	assert.Contains(t, output, `src: "/lib"`)
-	assert.Contains(t, output, `src: "/etc"`)
+	assert.Contains(t, output, `src: "/etc/ssl"`)
+	assert.Contains(t, output, `src: "/etc/ld.so.cache"`)
 	assert.Contains(t, output, `src: "/dev/null"`)
 	assert.Contains(t, output, `src: "/dev/urandom"`)
 	assert.Contains(t, output, `fstype: "tmpfs"`) // /tmp
@@ -182,4 +175,80 @@ func TestRenderNsjailConfigDevIsNotSticky(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Contains(t, output, "mount {\n  dst: \"/dev\"\n  fstype: \"tmpfs\"\n  options: \"mode=755\"\n  rw: false\n}")
+}
+
+// The jail gets a generated /etc: only the tenant's own account, the host's
+// name resolution, and the read-only files runtimes need. Other tenants'
+// accounts, vhosts, mail maps and pool configs stay outside.
+func TestRenderNsjailConfigBuildsMinimalEtc(t *testing.T) {
+	output, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
+		TenantName:       "alice",
+		UID:              5001,
+		GID:              5001,
+		HomeDir:          "/home/alice",
+		RuntimeConfigDir: "/etc/phpanel/runtime/alice",
+		HostFiles: runtime.JailHostFiles{
+			Hosts:  []byte("127.0.0.1 localhost\n192.0.2.10 db.example.test\n"),
+			Resolv: []byte("nameserver 192.0.2.53\n"),
+		},
+	})
+	require.NoError(t, err)
+
+	assert.NotRegexp(t, `(?m)^\s*src: "/etc"$`, output, "the host /etc is never mounted")
+	assert.Regexp(t, `(?s)mount \{\s*dst: "/etc"\s*fstype: "tmpfs"[^}]*rw: false`, output)
+
+	content := func(dst string) string {
+		m := regexp.MustCompile(`(?s)mount \{\s*dst: "` + regexp.QuoteMeta(dst) + `"\s*src_content: "((?:[^"\\]|\\.)*)"`).FindStringSubmatch(output)
+		require.NotNil(t, m, "no generated %s", dst)
+		return m[1]
+	}
+	assert.Equal(t, `alice:x:5001:5001::/home/alice:/usr/sbin/nologin\012nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\012`, content("/etc/passwd"))
+	assert.Equal(t, `alice:x:5001:\012nogroup:x:65534:\012`, content("/etc/group"))
+	assert.Contains(t, content("/etc/nsswitch.conf"), `hosts: files dns`)
+	assert.Equal(t, `127.0.0.1 localhost\012192.0.2.10 db.example.test\012`, content("/etc/hosts"))
+	assert.Equal(t, `nameserver 192.0.2.53\012`, content("/etc/resolv.conf"))
+
+	bind := func(path string, mandatory bool) {
+		t.Helper()
+		block := regexp.MustCompile(`(?s)mount \{\s*src: "` + regexp.QuoteMeta(path) + `"\s*dst: "` + regexp.QuoteMeta(path) + `"\s*is_bind: true\s*rw: false\s*(mandatory: false\s*)?\}`).FindStringSubmatch(output)
+		require.NotNil(t, block, "no read-only bind of %s", path)
+		assert.Equal(t, !mandatory, block[1] != "", "mandatory flag of %s", path)
+	}
+	bind("/etc/phpanel/runtime/alice", true)
+	bind("/etc/ld.so.cache", true)
+	bind("/etc/alternatives", true)
+	bind("/etc/ssl", true)
+	bind("/etc/php", false)
+	bind("/etc/localtime", false)
+	assert.Contains(t, output, `src: "../usr/lib/os-release"`)
+	for _, leak := range []string{`"/etc/nginx"`, `"/etc/postfix"`, `"/etc/phpanel/runtime"`, `"/etc/phpanel"`} {
+		assert.NotContains(t, output, "src: "+leak)
+	}
+}
+
+// A field that would break a passwd or group line is refused, not rendered.
+func TestRenderNsjailConfigRefusesUnsafeAccountFields(t *testing.T) {
+	for name, cfg := range map[string]runtime.NsjailConfig{
+		"colon in home":   {TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/al:ice"},
+		"newline in home": {TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/alice\nroot::0:0::/:/bin/sh"},
+		"colon in name":   {TenantName: "al:ice", UID: 5001, GID: 5001, HomeDir: "/home/alice"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := runtime.RenderNsjailConfig(cfg)
+			require.Error(t, err)
+		})
+	}
+}
+
+// nsjail takes an empty src_content for no content at all and fails the
+// mount, so a host file that is missing or empty is left out of the jail.
+func TestRenderNsjailConfigSkipsEmptyHostFiles(t *testing.T) {
+	output, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
+		TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/alice",
+		HostFiles: runtime.JailHostFiles{Hosts: []byte("127.0.0.1 localhost\n")},
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, output, `src_content: ""`)
+	assert.NotContains(t, output, `dst: "/etc/resolv.conf"`)
+	assert.Contains(t, output, `dst: "/etc/hosts"`)
 }
