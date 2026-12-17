@@ -175,6 +175,23 @@ Exact distro keys take precedence over family keys:
 | `rhel` | AlmaLinux/RHEL-family package providers. |
 | `<distro>-<version>` | One detected distro release, for example `debian-13`, `ubuntu-26.04`, or `almalinux-10`. |
 
+### PHP extensions
+
+Every built-in PHP version installs the distro's PHP base modules plus
+`mysql`, `pgsql`, `curl`, `mbstring`, `xml`, `zip`, `gd`, `intl` and `bcmath`,
+and the PECL and bundled extensions `imagick`, `redis`, `igbinary`, `soap`,
+`gmp` and `sqlite3` (Debian family). The packages enable each module for every
+SAPI, so every tenant pool loads them; there is no per-tenant choice. OPcache
+ships with the CLI package on 8.3 and 8.4 and is built into 8.5. The heartbeat
+reports which of the six each version loads (see
+[Node capabilities](control-channel.md#node-capabilities)). `imagick` reads
+ImageMagick's `policy.xml` under `/etc`, which the jail sees read-only.
+
+On-disk copies of the built-in files that an earlier release wrote and nobody
+edited are replaced with the current built-in at startup, so an upgraded node
+installs the new packages. An edited copy stays an operator override and keeps
+its own package list.
+
 When a runtime version declares packages but neither its exact distro nor its
 platform family has an entry, provisioning rejects that version before package
 installation or process launch. This prevents a fleet-wide catalog entry from
@@ -191,7 +208,7 @@ The built-in Python catalog follows the first-release distro matrix:
 The AlmaLinux 10 definition retains Python 3.12 with `python3-gunicorn`
 from EPEL, but RHEL-family release validation is deferred beyond 1.0.
 
-Existing on-disk runtime definitions override the built-ins. On Ubuntu 24.04,
+Edited on-disk runtime definitions override the built-ins. On Ubuntu 24.04,
 if an older Python 3.12 definition lacks an Ubuntu package mapping, add
 `ubuntu-24.04: [python3.12, python3.12-venv, python3-pip, python3-gunicorn]`
 under that version's `packages` and restart the agent. Preserve any local

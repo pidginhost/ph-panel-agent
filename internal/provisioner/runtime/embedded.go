@@ -1,7 +1,9 @@
 package runtime
 
 import (
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +22,41 @@ import (
 //
 //go:embed builtin/*.yaml
 var builtinDefinitionsFS embed.FS
+
+// previousBuiltinSHA256 holds the SHA-256 of every earlier release of each
+// built-in file. Bootstrap materialised those bytes; a copy still equal to
+// one of them was never edited, so it is upgraded rather than kept as an
+// operator override. Add the outgoing hash whenever a built-in file changes.
+var previousBuiltinSHA256 = map[string][]string{
+	"php.yaml": {
+		"c46d4008bfd2f180ae23a6b1c6779cbd603cb838dc65958a9e346ec63c2e3d0b",
+		"3bec2926e9d11566a5791a9c2aa96d2c58e8368fbeb4188d33ed129d17f68516",
+		"ba9d0e00a9c61978af85e1b1e266c222f08c2c13854374e7447d6fad5cbe0dce",
+		"781e8903fbf60e4e8c8d55e6abc37a53f2efc48af5759b5b999cf38042a3897a",
+		"773b74c0621047da22b214429b929c20dad37502e1f8337a497541871d80d898",
+	},
+	"python.yaml": {
+		"b6c72f5d79bc9e5e177e8e8b2fa98232d655e6b62d67f8bff6fe7efb6102e9a2",
+		"fcfacc66f19f2b205dfb9d6495b1678069b7d1c0867cd7ce2b9cd1f6abaa40a5",
+		"b644f33d9272652b6cc43125cc110cd3682333e359d784c0012b701a38631c1f",
+		"f7b3e4a1dc7fea03f8c40da0570491aced9c788c09095e889d88880d01d9bc6b",
+	},
+	"node.yaml": {
+		"2907f94a4d435db76309b00af520c278dad4ca7f8ec234ae0e8c3633ed4e3d91",
+	},
+}
+
+// staleBuiltin reports whether body is an unedited copy of an earlier
+// release of the built-in file name.
+func staleBuiltin(name string, body []byte) bool {
+	sum := sha256.Sum256(body)
+	for _, previous := range previousBuiltinSHA256[name] {
+		if previous == hex.EncodeToString(sum[:]) {
+			return true
+		}
+	}
+	return false
+}
 
 // BuiltinDefinitions parses the embedded YAMLs and returns them
 // keyed by Definition.Name. Used as a last-resort fallback when the
@@ -74,31 +111,32 @@ func LoadLayered(dir string) (map[string]*Definition, error) {
 	}
 
 	if dir != "" {
-		mergeDir(defs, dir, false)                           // SSH overrides (top-level *.yaml)
-		mergeDir(defs, filepath.Join(dir, "operator"), true) // admin-UI layer
+		mergeDir(defs, dir, true)                             // SSH overrides (top-level *.yaml)
+		mergeDir(defs, filepath.Join(dir, "operator"), false) // admin-UI layer
 	}
 	return defs, nil
 }
 
 // mergeDir reads every *.yaml in path (non-recursive) and folds
-// those defs into dst. requireDir=false silently ignores a missing
-// directory (typical for the operator layer on a fresh agent);
-// requireDir=true would surface that as an error but isn't used
-// today because both override layers are optional.
-func mergeDir(dst map[string]*Definition, path string, requireDir bool) {
+// those defs into dst. A missing directory is an empty layer. With
+// skipStale, files that are unedited copies of an earlier built-in
+// release are skipped: they are not operator overrides.
+func mergeDir(dst map[string]*Definition, path string, skipStale bool) {
 	entries, err := os.ReadDir(path)
 	if err != nil {
-		if !requireDir && os.IsNotExist(err) {
-			return
-		}
 		return
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
 			continue
 		}
-		def, lerr := LoadDefinition(filepath.Join(path, e.Name()))
-		if lerr != nil || def == nil || def.Name == "" {
+		file := filepath.Join(path, e.Name())
+		body, rerr := os.ReadFile(file) // #nosec G304 -- file is a *.yaml entry of the agent's runtime definitions dir
+		if rerr != nil || (skipStale && staleBuiltin(e.Name(), body)) {
+			continue
+		}
+		var def *Definition
+		if err := yaml.Unmarshal(body, &def); err != nil || def == nil || def.Name == "" {
 			continue
 		}
 		existing, ok := dst[def.Name]
@@ -126,8 +164,9 @@ func mergeDir(dst map[string]*Definition, path string, requireDir bool) {
 // EnsureBuiltinDefinitionsOnDisk materialises the embedded runtime
 // YAMLs at dir when dir is empty or missing. Existing files are left
 // alone so an operator's customised runtime def survives an agent
-// upgrade. Idempotent: a second call after the dir is populated is
-// a no-op.
+// upgrade, unless they are unedited copies of an earlier release,
+// which are replaced. Idempotent: a second call after the dir is
+// populated is a no-op.
 //
 // Returns the list of file paths actually written (empty when dir
 // already had content) so callers can log what landed.
@@ -155,14 +194,20 @@ func EnsureBuiltinDefinitionsOnDisk(dir string) ([]string, error) {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".yaml") {
 			continue
 		}
+		dst := filepath.Join(dir, e.Name())
 		if have[e.Name()] {
-			continue
+			current, err := os.ReadFile(dst) // #nosec G304 -- dst is a built-in file name inside the agent's runtime definitions dir
+			if err != nil {
+				return written, fmt.Errorf("read %s: %w", dst, err)
+			}
+			if !staleBuiltin(e.Name(), current) {
+				continue
+			}
 		}
 		body, err := builtinDefinitionsFS.ReadFile("builtin/" + e.Name())
 		if err != nil {
 			return written, fmt.Errorf("read embedded %s: %w", e.Name(), err)
 		}
-		dst := filepath.Join(dir, e.Name())
 		if err := os.WriteFile(dst, body, 0644); err != nil { // #nosec G306 -- runtime defs are world-readable
 			return written, fmt.Errorf("write %s: %w", dst, err)
 		}

@@ -219,3 +219,56 @@ func TestIsExecutableFile(t *testing.T) {
 	require.False(t, isExecutableFile(dir), "a directory is not a runtime binary")
 	require.False(t, isExecutableFile(filepath.Join(dir, "missing")))
 }
+
+// The heartbeat reports which default extensions each installed PHP
+// version's FPM SAPI loads. The panel shows tenants that list, so the
+// token encoding is a wire contract like runtimeCapability.
+func TestPHPExtensionCapabilityToken(t *testing.T) {
+	require.Equal(t, "php-ext-8_5-imagick", phpExtensionCapability("8.5", "imagick"))
+	require.Equal(t, "php-ext-8_3-sqlite3", phpExtensionCapability(" 8.3 ", "sqlite3"))
+}
+
+func TestInstalledPHPExtensionCapabilities(t *testing.T) {
+	root := t.TempDir()
+	enable := func(version string, names ...string) {
+		dir := filepath.Join(root, version, "fpm", "conf.d")
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+		for _, name := range names {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), nil, 0o644))
+		}
+	}
+	// phpenmod links mods-available/<ext>.ini as <priority>-<ext>.ini.
+	enable("8.5", "20-imagick.ini", "25-redis.ini", "20-igbinary.ini", "20-soap.ini", "20-gmp.ini", "20-sqlite3.ini", "10-opcache.ini", "20-pdo_sqlite.ini")
+	// Only some extensions installed for 8.4; a disabled one keeps no link.
+	enable("8.4", "20-soap.ini", "20-imagick.ini.dpkg-old", "imagick.ini", "20-x-redis.ini")
+	// 8.3 has conf.d but its binary is gone: it is not a runtime here.
+	enable("8.3", "20-imagick.ini")
+
+	defs := map[string]*phpruntime.Definition{
+		"php": {Name: "php", Versions: []phpruntime.VersionDef{
+			{ID: "8.5", Binary: "/usr/sbin/php-fpm8.5"},
+			{ID: "8.4", Binary: "/usr/sbin/php-fpm8.4"},
+			{ID: "8.3", Binary: "/usr/sbin/php-fpm8.3"},
+			{ID: "../8.5", Binary: "/usr/sbin/php-fpm8.5"},
+		}},
+		"python": {Name: "python", Versions: []phpruntime.VersionDef{{ID: "8.5", Binary: "/usr/bin/python3"}}},
+	}
+	runtimeCaps := []string{"runtime-php-8_5", "runtime-php-8_4", "runtime-python-8_5"}
+
+	require.Equal(t, []string{
+		"php-ext-8_4-soap",
+		"php-ext-8_5-gmp",
+		"php-ext-8_5-igbinary",
+		"php-ext-8_5-imagick",
+		"php-ext-8_5-redis",
+		"php-ext-8_5-soap",
+		"php-ext-8_5-sqlite3",
+	}, installedPHPExtensionCapabilities(defs, runtimeCaps, "debian", root))
+
+	// Remi keeps its ini files elsewhere; RHEL hosts report none.
+	require.Nil(t, installedPHPExtensionCapabilities(defs, runtimeCaps, "rhel", root))
+	require.Nil(t, installedPHPExtensionCapabilities(nil, runtimeCaps, "debian", root))
+	for _, token := range installedPHPExtensionCapabilities(defs, runtimeCaps, "debian", root) {
+		require.True(t, validRuntimeCapabilityToken(token), token)
+	}
+}

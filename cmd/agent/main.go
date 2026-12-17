@@ -1132,7 +1132,11 @@ func run(configPath string) (err error) {
 			if rtProv == nil || plat == nil {
 				return nil
 			}
-			return installedRuntimeCapabilities(rtProv.Definitions(), plat.String(), plat.ID(), isExecutableFile)
+			defs := rtProv.Definitions()
+			caps := installedRuntimeCapabilities(defs, plat.String(), plat.ID(), isExecutableFile)
+			// After the runtime tokens: a panel that truncates a long
+			// list keeps the ones that gate tenant choices.
+			return append(caps, installedPHPExtensionCapabilities(defs, caps, plat.ID(), phpConfRoot)...)
 		}
 		var dnsIdentity control.DNSClusterIdentityProvider
 		if dnsApplier != nil {

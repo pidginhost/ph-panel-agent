@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sort"
@@ -279,5 +281,62 @@ func TestLoadLayeredIncludesOperatorDir(t *testing.T) {
 	}
 	if v.Binary != "/usr/bin/ruby3.3" {
 		t.Errorf("ruby binary = %q", v.Binary)
+	}
+}
+
+// An unedited copy an earlier release materialised is not an operator
+// override: it must not hide the packages and settings of the current
+// built-in definition, and bootstrap refreshes it on disk.
+func TestStaleBuiltinCopyIsUpgraded(t *testing.T) {
+	stale := []byte("name: php\nversions:\n  - id: \"8.3\"\n    binary: /usr/sbin/php-fpm8.3\n    packages:\n      debian: [php8.3-fpm]\n")
+	sum := sha256.Sum256(stale)
+	saved := previousBuiltinSHA256
+	previousBuiltinSHA256 = map[string][]string{"php.yaml": {hex.EncodeToString(sum[:])}}
+	t.Cleanup(func() { previousBuiltinSHA256 = saved })
+
+	dir := filepath.Join(t.TempDir(), "runtimes")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "php.yaml"), stale, 0o644))
+
+	defs, err := LoadLayered(dir)
+	require.NoError(t, err)
+	builtin, err := BuiltinDefinitions()
+	require.NoError(t, err)
+	assert.Equal(t, builtin["php"], defs["php"], "a stale copy must not override the built-in")
+
+	written, err := EnsureBuiltinDefinitionsOnDisk(dir)
+	require.NoError(t, err)
+	assert.Contains(t, written, filepath.Join(dir, "php.yaml"))
+	want, err := builtinDefinitionsFS.ReadFile("builtin/php.yaml")
+	require.NoError(t, err)
+	got, err := os.ReadFile(filepath.Join(dir, "php.yaml"))
+	require.NoError(t, err)
+	assert.Equal(t, string(want), string(got))
+
+	// An edited copy stays the operator's.
+	edited := append(append([]byte(nil), stale...), "# local\n"...)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "php.yaml"), edited, 0o644))
+	written, err = EnsureBuiltinDefinitionsOnDisk(dir)
+	require.NoError(t, err)
+	assert.Empty(t, written)
+	defs, err = LoadLayered(dir)
+	require.NoError(t, err)
+	v83, err := defs["php"].GetVersion("8.3")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"php8.3-fpm"}, v83.Packages["debian"])
+}
+
+// The hashes name earlier releases only: the current copy is never stale.
+func TestPreviousBuiltinHashesAreEarlierReleases(t *testing.T) {
+	for name, sums := range previousBuiltinSHA256 {
+		body, err := builtinDefinitionsFS.ReadFile("builtin/" + name)
+		require.NoError(t, err, name)
+		current := sha256.Sum256(body)
+		for _, sum := range sums {
+			require.Len(t, sum, 64, name)
+			_, err := hex.DecodeString(sum)
+			require.NoError(t, err, name)
+			require.NotEqual(t, hex.EncodeToString(current[:]), sum, name)
+		}
 	}
 }
