@@ -18,13 +18,14 @@ const (
 
 // writeMTASTSFragment records this tenant's MTA-STS-enabled mail
 // domains as "domain<TAB>mode" lines. Only locally-routed domains with
-// mode testing/enforce are written; remote-routed, disabled (none) and
-// unset domains are skipped. An empty (but present) fragment is written
+// mode testing/enforce are written; remote-routed, unverified, disabled
+// (none) and unset domains are skipped. An empty (but present) fragment is written
 // when nothing is enabled so the aggregate rebuild is deterministic.
 func writeMTASTSFragment(td string, tenant *provisioner.TenantInfo) (bool, error) {
+	unverified := unverifiedMailDomains(tenant.Domains)
 	var sb strings.Builder
 	for _, d := range tenant.Domains {
-		if strings.EqualFold(strings.TrimSpace(d.MailRouting), provisioner.MailRoutingRemote) {
+		if d.MailUnverified || strings.EqualFold(strings.TrimSpace(d.MailRouting), provisioner.MailRoutingRemote) {
 			continue
 		}
 		mode := strings.ToLower(strings.TrimSpace(d.MTASTSMode))
@@ -34,6 +35,9 @@ func writeMTASTSFragment(td string, tenant *provisioner.TenantInfo) (bool, error
 		domain, ok := normalizeMTASTSDomain(d.Name)
 		if !ok {
 			return false, fmt.Errorf("invalid mta-sts domain %q", d.Name)
+		}
+		if _, skip := unverified[domain]; skip {
+			continue
 		}
 		fmt.Fprintf(&sb, "%s\t%s\n", domain, mode)
 	}

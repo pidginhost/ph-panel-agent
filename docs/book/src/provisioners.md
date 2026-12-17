@@ -678,15 +678,14 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
   checked with `doveconf -n` before Dovecot is reloaded. Operators can rotate
   or remove this credential with `phpanel-agent-tool rotate-dovecot-master`
   and `phpanel-agent-tool remove-dovecot-master`.
-- **DKIM** -- generates one 2048-bit key per domain with a mailbox or
-  forwarder, including a catch-all alone, under the fixed `phpanel` selector.
+- **DKIM** -- generates one 2048-bit key per verified domain with a mailbox
+  or forwarder, including a catch-all alone, under the fixed `phpanel` selector.
   rspamd signs; OpenDKIM only verifies inbound mail.
   rspamd's key map (`/etc/phpanel/mail/dkim/signing_keys`,
-  the `path_map` of its `dkim_signing` module) lists only domains that still
-  have a mailbox or forwarder on the node: a domain that loses its last one,
-  or whose tenant is removed, stops signing but keeps its key, so a re-add
-  publishes the same key. Remote mail routing does not disable signing while
-  a mailbox or forwarder remains. Missing, unreadable or malformed aggregate
+  the `path_map` of its `dkim_signing` module) requires a mailbox or forwarder
+  and a sender permission in `login_senders`. Losing either stops signing.
+  The key stays on disk for reuse. Remote routing still permits signing
+  while a mailbox or forwarder remains. Missing, unreadable or malformed aggregate
   mail maps stop the rebuild before the key map changes. Every pass sets each
   listed key directory to `0750` and key to `0640`, owner `opendkim` (an
   older agent's OpenDKIM signs with it after a rollback) and group `_rspamd`,
@@ -725,6 +724,18 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
 Domains with `mail_routing=remote` remain valid web/DNS resources but are
 omitted from `virtual_mailbox_domains`, so Postfix does not accept inbound mail
 for them locally.
+
+When the panel sets `mail_unverified`, the domain loses local delivery,
+forwarders, sender permissions, DKIM signing and MTA-STS. Its mailboxes
+keep their logins and stored messages. Managed vacation replies and Sieve
+redirects pause. Recipient restrictions and spam settings for these
+mailboxes no longer affect mail sent to the domain elsewhere.
+
+Deleting the domain while keeping its mailboxes does not restore service.
+The legacy exception for a removed domain requires prior sender permission
+in both the tenant and published maps. Another tenant cannot activate a
+domain with retained unverified mailboxes on the same node. Verification
+restores service according to the domain's routing and mailbox settings.
 
 On **deprovision**: removes all virtual map entries and passwd-file entries for the tenant, removes each `<home>/Maildir/<domain>` tree including its managed Sieve scripts without following symlinks, and reloads services. Symlinks at a domain or mailbox entry are unlinked without opening their targets, including when mailbox rows are still present.
 
