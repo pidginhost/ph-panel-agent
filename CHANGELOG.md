@@ -25,15 +25,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Blocked requests show the site's error page even when all other requests redirect.
-- Redirects and blocked requests keep the custom headers for the requested address.
-- Certificate checks stay clear of site redirects and custom headers.
-- Automatic browser caching excludes application responses, redirects and restricted files.
-- Missing images reach the correct PHP app in a subfolder after the referring site is checked.
-- Excessively long header names are rejected before they can interrupt a site update.
-- Migration previews omit oversized site settings even in account configuration folders.
-- Migration previews stay within their size limit even when many files are omitted.
-- An invalid alias no longer leaves an account partially suspended on the web server.
 - A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
 - Mail forwarding files can no longer run commands or write files, which let tenants escape their resource limits and suspension.
