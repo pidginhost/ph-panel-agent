@@ -43,3 +43,11 @@ func (r *Runner) WithStageFreeBytesForTest(free func(dir string) (uint64, error)
 	r.stageFree = free
 	return r
 }
+
+// WithSourceViewForTest sets the executable restic backup runs through to
+// read the tenant home, and the error that stops it when no view is
+// available. An empty executable with a nil error runs restic directly.
+func (r *Runner) WithSourceViewForTest(executable string, err error) *Runner {
+	r.sourceView, r.sourceViewErr = executable, err
+	return r
+}

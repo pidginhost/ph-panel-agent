@@ -1341,7 +1341,7 @@ func TestStaticNodeSharesRequestZone(t *testing.T) {
 	n.p.WithSharedRequestZone(true).WithSuspendedDir(filepath.Join(n.root, "suspended"))
 	d := staticSite("x.ro", "x.ro", releaseOne, "auto")
 	d.Aliases = []string{"www.x.ro"}
-	d.StaticSite.CanonicalName = "www.x.ro"
+	d.CanonicalName = "www.x.ro"
 	n.releases.set("x.ro", &nginx.LiveRelease{ID: releaseOne, Config: parseConfig(t, "")}, nil)
 	tenant := n.tenant(d)
 	n.provision(tenant)

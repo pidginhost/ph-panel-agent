@@ -43,7 +43,7 @@ var reservedAccountNameList = []string{
 	"mail", "man", "mariadb", "memcache", "memcached", "messagebus", "mysql",
 	"named", "netdev", "news", "nginx", "nobody", "nogroup", "nsjail", "ntp",
 	"opendkim", "operator",
-	"patroni", "pgbouncer", ClusterImportAccount, "plugdev", "polkitd", "postdrop", "postfix", "postgres", "proxy",
+	"patroni", "pgbouncer", ClusterImportAccount, "plugdev", "polkitd", "postdrop", "postfix", "postgres", "postsrsd", "proxy",
 	"redis", "render", "root", "rpc", "rpcuser", "rspamd",
 	"sasl", "sgx", "shadow", "shutdown", "spamd", "src", "ssh", "ssh_keys", "sshd",
 	"ssl-cert", "staff", "statd", "sudo", "sync", "sys", "syslog",

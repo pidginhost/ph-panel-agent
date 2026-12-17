@@ -130,17 +130,21 @@ type RuntimeInfo struct {
 }
 
 type DomainInfo struct {
-	Name          string
-	DocumentRoot  string
-	SSLEnabled    bool
-	MailRouting   string
-	Aliases       []string
-	Redirects     []HTTPRedirectInfo
-	ProtectedDirs []ProtectedDirectoryInfo
-	ErrorPages    []ErrorPageInfo
-	CustomCert    []byte // Custom cert PEM from core (not persisted)
-	CustomKey     []byte // Custom key PEM from core (not persisted)
-	DNSRecords    []DNSRecord
+	Name         string
+	DocumentRoot string
+	SSLEnabled   bool
+	MailRouting  string
+	// MailUnverified marks a domain whose ownership the panel has not
+	// verified: no local delivery, forwarders, sending as it or DKIM.
+	// Its mailboxes stay, so no storage is purged.
+	MailUnverified bool
+	Aliases        []string
+	Redirects      []HTTPRedirectInfo
+	ProtectedDirs  []ProtectedDirectoryInfo
+	ErrorPages     []ErrorPageInfo
+	CustomCert     []byte // Custom cert PEM from core (not persisted)
+	CustomKey      []byte // Custom key PEM from core (not persisted)
+	DNSRecords     []DNSRecord
 	// MTASTSMode is the MTA-STS policy mode for this domain's mail:
 	// "none"/"testing"/"enforce". Empty is treated as none.
 	MTASTSMode string
@@ -174,9 +178,40 @@ type DomainInfo struct {
 	// StaticSite, when set, serves the domain as a static site whatever the
 	// tenant's runtime. DocumentRoot must then be StaticDocumentRoot(Site).
 	StaticSite *StaticSiteInfo
+	// CanonicalName is the domain or one of its aliases; the other names
+	// redirect to it. Empty serves all.
+	CanonicalName string
+	// SiteRules are the domain's own headers, denied paths, front
+	// controllers and asset caching. Untrusted panel input; a static site
+	// ignores them.
+	SiteRules SiteRulesInfo
 	// PageCache turns on nginx's page cache for the domain's PHP pages.
 	// Resolve through DomainPageCache, never read directly.
 	PageCache bool
+}
+
+// SiteRulesInfo holds a domain's own rules. Paths are exact or end in "/*".
+type SiteRulesInfo struct {
+	Headers          []SiteHeaderRuleInfo
+	DenyPaths        []string
+	FrontControllers []FrontControllerInfo
+	AssetCache       bool
+}
+
+// SiteHeaderRuleInfo sets response headers for the requests under Path.
+type SiteHeaderRuleInfo struct {
+	Path   string
+	Values []SiteHeaderInfo
+}
+
+// SiteHeaderInfo is one header name with its value.
+type SiteHeaderInfo struct {
+	Name, Value string
+}
+
+// FrontControllerInfo sends requests under Path for missing files to Script.
+type FrontControllerInfo struct {
+	Path, Script string
 }
 
 // StaticSiteInfo marks a domain served as a static site.
@@ -190,8 +225,6 @@ type StaticSiteInfo struct {
 	Site string
 	// Placeholder keeps the site off the tenant's tree before the first deploy.
 	Placeholder bool
-	// CanonicalName is the domain or one of its aliases. Empty serves all.
-	CanonicalName string
 }
 
 // StaticDocumentRoot is the home-relative document root of a static site:

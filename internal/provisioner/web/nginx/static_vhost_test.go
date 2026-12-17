@@ -376,12 +376,12 @@ func TestStaticCanonicalName(t *testing.T) {
 	writeGoldenCert(t, dirs.CertDir, d.Name)
 	tenant := goldenTenant("static", "", d)
 	for _, bad := range []string{"outside.test", "www.x.ro;", "$host"} {
-		d.StaticSite.CanonicalName = bad
+		d.CanonicalName = bad
 		_, err := RenderVHostWithDirs(tenant, d, dirs)
 		require.ErrorContains(t, err, "canonical")
 	}
 	for canonical, others := range map[string]string{"www.x.ro": "x.ro x.com", "x.ro": "www.x.ro x.com"} {
-		d.StaticSite.CanonicalName = canonical
+		d.CanonicalName = canonical
 		conf, err := RenderVHostWithDirs(tenant, d, dirs)
 		require.NoError(t, err)
 		assert.NotContains(t, conf, "$host$request_uri")
@@ -399,7 +399,7 @@ func TestStaticCanonicalWithoutCertificate(t *testing.T) {
 	d := staticDomain("x.ro", "x.ro")
 	d.SSLEnabled = true
 	d.Aliases = []string{"www.x.ro"}
-	d.StaticSite.CanonicalName = "www.x.ro"
+	d.CanonicalName = "www.x.ro"
 	conf, err := RenderVHostWithDirs(goldenTenant("static", "", d), d, staticDirs(t))
 	require.NoError(t, err)
 	assert.NotContains(t, conf, "443")

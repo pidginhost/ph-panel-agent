@@ -229,7 +229,7 @@ func TestStaticCanonicalWithLiveNginx(t *testing.T) {
 	run := n.startLiveNginx()
 	d := staticSite("x.ro", "x.ro", "", "auto")
 	d.StaticSite.Placeholder = true
-	d.StaticSite.CanonicalName = "www.x.ro"
+	d.CanonicalName = "www.x.ro"
 	d.Aliases = []string{"www.x.ro", "x.com"}
 	d.SSLEnabled = true
 	n.provision(n.tenant(d))

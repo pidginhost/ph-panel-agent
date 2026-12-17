@@ -73,12 +73,12 @@ statted or sysfs cannot resolve a valid device (including when `/sys` is absent)
 
 Manages application sandboxes and process supervision:
 
-- **nsjail sandboxing** (Linux) — PID, mount, UTS, IPC namespaces + seccomp + cgroups v2. Each tenant process runs in its own sandbox. Wall-clock and cumulative CPU-time limits are disabled for long-running runtimes; CPU bandwidth remains enforced by the tenant cgroup. The jail's read-only `/dev` tmpfs is mode 755: the tmpfs default 1777 made the kernel refuse every `O_CREAT` open of `/dev/null` (`fopen("/dev/null", "w")`, shell `> /dev/null`) by the tenant. Existing jail configs are updated on the next reconcile, restarting each affected pool once. Unchanged pools keep running on subsequent passes.
+- **nsjail sandboxing** (Linux) — PID, mount, UTS, IPC namespaces + seccomp + cgroups v2. Each tenant process runs in its own sandbox. Wall-clock and cumulative CPU-time limits are disabled for long-running runtimes; CPU bandwidth remains enforced by the tenant cgroup. nsjail's own file size, address space and open file caps (1 MiB, 4 GiB, 32 files) are lifted too: the file limit follows the disk quota, memory the tenant cgroup, and open files the host's hard limit. The jail's read-only `/dev` tmpfs is mode 755: the tmpfs default 1777 made the kernel refuse every `O_CREAT` open of `/dev/null` (`fopen("/dev/null", "w")`, shell `> /dev/null`) by the tenant. Existing jail configs are updated on the next reconcile, restarting each affected pool once. Unchanged pools keep running on subsequent passes.
 - **Direct launcher** (macOS, or Linux without nsjail): no jail; a root agent runs the runtime as the tenant's uid and gid or refuses the launch.
 - **Process supervision** — starts, monitors, and restarts runtime processes with exponential backoff from 1 to 60 seconds. After five failures in a row the supervisor reports the runtime degraded and stops restarting it until the next reconcile pass. A run that stays up for 60 seconds or more starts a new count.
 - **Config rendering** — generates runtime-specific configs (PHP-FPM pool, gunicorn, node) from templates.
-- **Health checks**: per-runtime health verification (socket connect, HTTP probe). A socket check also requires the socket to be owned by the tenant.
-- **Socket isolation**: each tenant's sockets live in its own `<socket_dir>/<username>/` directory (tenant-owned `0750`), the only socket location bound into its jail. See [Socket isolation](runtimes.md#socket-isolation).
+- **Health checks**: the runtime must answer a protocol probe on its socket (FastCGI for php-fpm, HTTP otherwise), and the socket must still be the one the agent bound.
+- **Socket isolation**: the agent binds each pool's socket in `<socket_dir>/<username>/` (agent-owned `0710`, tenant group) and passes the listener to the runtime; no socket directory is mounted into a jail. See [Socket isolation](runtimes.md#socket-isolation).
 
 **Supported runtimes:**
 
@@ -175,6 +175,57 @@ Generates and manages nginx virtual host configurations:
 - **Fail-closed provision**: a failure to create the tenant log dir, to resolve the tenant group for it, or to add the web-server user to the tenant group fails the provision before any vhost is written; these failure modes previously produced a "successfully" provisioned tenant that served only 502/404.
 - **Upgrading from home-dir logs**: the first reconcile after the upgrade rewrites every vhost, reloads nginx, and replaces the logrotate policy, so nothing points nginx at `<home>/logs` afterwards. Files nginx wrote there before are left in place: the tenant owns that directory and nginx no longer opens anything in it. Visitor statistics, log tails, and error counts start from the new files; the month's bandwidth total carries over.
 
+### Site rules
+
+Each domain carries its own rules, which the vhost renders as server-level
+directives. They are panel input, checked with the same code as a static
+site's `pidgin.toml`, so both accept and refuse the same paths, targets and
+headers. A path is exact, or ends in `/*` for a folder and everything below
+it. No rule touches `/.well-known/acme-challenge/`.
+
+- **Redirects**: a redirect whose source ends in `/*`, whose target is a path
+  on the domain, or whose target uses `:splat` becomes a server-level rule
+  matched against the raw request. The request's query string follows
+  unless the target has its own. Such a redirect cannot also preserve the
+  path. Other redirects keep their exact or prefix locations and match
+  the normalized path. Exact redirects take priority over folders, even
+  for external targets. A more specific prefix or folder wins over a
+  broader wildcard. Repeating an exact source or a wildcard is an error.
+- **Denied paths** (`site_rules.deny_paths`) answer `403` before any redirect,
+  with the domain's 403 page if it has one, even with a catch-all
+  redirect. Use a password or IP restrictions to close a whole site.
+  The agent refuses `/*`.
+- **Headers** (`site_rules.headers`) are set on every answer for the paths
+  they name, from the decoded path of the original request, so an error page
+  gets the headers of the address asked for. Redirects and denials keep
+  those headers too. A later rule's value wins. If the application also
+  sends the header, it appears twice. Only successful responses and
+  redirects receive `Cache-Control`.
+- **Asset caching** (`site_rules.asset_cache`) sends
+  `Cache-Control: public, max-age=2592000` for scripts, styles, images,
+  fonts and media served directly as files. This default skips application
+  responses, redirects, authenticated requests, hotlink-protected files
+  and sites with IP access rules. An explicit `Cache-Control` header
+  overrides the default.
+- **Front controllers** (`site_rules.front_controllers`, PHP sites only):
+  requests for missing files in the folder go to its script, as WordPress in
+  a subfolder expects. Path `/` changes the script of the whole site, which is
+  `/index.php` by default. Protected folders, folders with listing
+  disabled and requests that pass hotlink checks use the deepest matching
+  folder's script. Enabling directory listing suppresses the folder fallback.
+  The agent refuses a front controller at or inside a protected folder to
+  preserve password protection. Paths and scripts may hold letters, digits
+  and `- . _ ~ /`. Scripts end in `.php`.
+
+The optional `canonical_name` on a domain must be the domain or one of its
+aliases. Other names redirect to that address with HTTP 301, keeping the path
+and query. The redirect targets HTTPS once a certificate is present. Every
+name serves the HTTP-01 challenge directly, with the same symlink guard as
+the site. The domain's ACME certificate includes its aliases, and a custom
+certificate must cover them too. A suspended account keeps every alias on
+its suspension page. The agent checks all aliases before replacing any
+site with that page.
+
 ### Static sites
 
 A domain with `static_site` set serves the live release of a static site,
@@ -208,11 +259,8 @@ Before the first deployment, `placeholder: true` serves an uncached bilingual
 404 page. The agent ignores the account's files and site rules until the
 panel clears the flag. A placeholder cannot have a release ID.
 
-The optional `canonical_name` must be the domain or one of its aliases.
-Other names redirect to that address with HTTP 301, keeping the path and
-query. The redirect targets HTTPS once a certificate is present. Every name
-serves the HTTP-01 challenge directly. A static site's ACME certificate
-includes its aliases. A custom certificate must cover them too.
+A static site takes its headers from `pidgin.toml` and ignores the
+domain's `site_rules`, including denied paths. Domain redirects still apply.
 
 - **Serving**: a page is found by its exact name, by its name plus `.html`, or as
   a folder with an `index.html`. Names starting with a dot, other than
@@ -395,6 +443,18 @@ Manages Knot DNS zones and records via the `knotc` command-line tool:
   does not rewrite the zone on every sync. A zone's CAA records now take part
   in the sync, so CAA records added outside the panel are removed like any
   other unmanaged record.
+- **TXT records** use zone file syntax when the first character after any
+  spaces or tabs is `"`. Separate quoted strings or bare words with blanks.
+  The agent accepts `\"`, `\\` and `\DDD` escapes. It rejects unquoted comments
+  and parentheses, missing closing quotes and line breaks in zone file text.
+  Otherwise the input is plain text. Leading and trailing blanks are part
+  of the value. Quotes, backslashes and bytes outside printable ASCII are
+  escaped for Knot.
+  In both forms, the agent splits each string into chunks of at most 255
+  bytes (RFC 1035 section 3.3.14). If the result exceeds 65535 bytes including
+  quotes, escapes and separators, the sync fails before the record transaction
+  starts. The agent compares records in the form `knotc zone-read` prints.
+  A record previously split into words is replaced on the next sync.
 - **Protected records** — SOA, apex NS, and `_acme-challenge` TXT records are excluded from sync (managed by the system / ACME provisioner respectively).
 - **Trailing dots** — Knot uses FQDN with trailing dots; the provisioner handles normalization.
 - **Zone health** — exposes Knot zone role, serial, next-event, expiry
@@ -570,6 +630,14 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
   domains after a partial failure until reconciliation withdraws the claim.
   See [Security](security.md#outbound-mail-senders) for the Postfix
   restrictions that read them.
+- **Forwarded senders (SRS)** -- the same pass writes `srs_exclude`, a
+  regexp table that returns every `@<domain>` and kept address in
+  `login_senders` unchanged. Bootstrap builds the table from the published
+  sender policy before enabling SRS. Postfix tries the full address in every
+  table before an `@<domain>` key. The regexp matches the full address so
+  hosted senders keep their envelopes. A change reloads Postfix with the
+  other maps. See
+  [Security](security.md#forwarded-mail-srs).
 - **Mailbox suspension** -- each tenant contributes rows to three more hash
   maps: `suspended_recipients` (`check_recipient_access`) and
   `suspended_transport` (`transport_maps`, the delivery backstop) for its
@@ -659,15 +727,14 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
   checked with `doveconf -n` before Dovecot is reloaded. Operators can rotate
   or remove this credential with `phpanel-agent-tool rotate-dovecot-master`
   and `phpanel-agent-tool remove-dovecot-master`.
-- **DKIM** -- generates one 2048-bit key per domain with a mailbox or
-  forwarder, including a catch-all alone, under the fixed `phpanel` selector.
+- **DKIM** -- generates one 2048-bit key per verified domain with a mailbox
+  or forwarder, including a catch-all alone, under the fixed `phpanel` selector.
   rspamd signs; OpenDKIM only verifies inbound mail.
   rspamd's key map (`/etc/phpanel/mail/dkim/signing_keys`,
-  the `path_map` of its `dkim_signing` module) lists only domains that still
-  have a mailbox or forwarder on the node: a domain that loses its last one,
-  or whose tenant is removed, stops signing but keeps its key, so a re-add
-  publishes the same key. Remote mail routing does not disable signing while
-  a mailbox or forwarder remains. Missing, unreadable or malformed aggregate
+  the `path_map` of its `dkim_signing` module) requires a mailbox or forwarder
+  and a sender permission in `login_senders`. Losing either stops signing.
+  The key stays on disk for reuse. Remote routing still permits signing
+  while a mailbox or forwarder remains. Missing, unreadable or malformed aggregate
   mail maps stop the rebuild before the key map changes. Every pass sets each
   listed key directory to `0750` and key to `0640`, owner `opendkim` (an
   older agent's OpenDKIM signs with it after a rollback) and group `_rspamd`,
@@ -706,6 +773,18 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
 Domains with `mail_routing=remote` remain valid web/DNS resources but are
 omitted from `virtual_mailbox_domains`, so Postfix does not accept inbound mail
 for them locally.
+
+When the panel sets `mail_unverified`, the domain loses local delivery,
+forwarders, sender permissions, DKIM signing and MTA-STS. Its mailboxes
+keep their logins and stored messages. Managed vacation replies and Sieve
+redirects pause. Recipient restrictions and spam settings for these
+mailboxes no longer affect mail sent to the domain elsewhere.
+
+Deleting the domain while keeping its mailboxes does not restore service.
+The legacy exception for a removed domain requires prior sender permission
+in both the tenant and published maps. Another tenant cannot activate a
+domain with retained unverified mailboxes on the same node. Verification
+restores service according to the domain's routing and mailbox settings.
 
 On **deprovision**: removes all virtual map entries and passwd-file entries for the tenant, removes each `<home>/Maildir/<domain>` tree including its managed Sieve scripts without following symlinks, and reloads services. Symlinks at a domain or mailbox entry are unlinked without opening their targets, including when mailbox rows are still present.
 

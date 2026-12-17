@@ -575,7 +575,7 @@ func TestOrchestratorMapsStaticSite(t *testing.T) {
 					SpaMode: "on", ReleaseId: "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11", Site: "static.com",
 				}},
 				{Name: "php.com"},
-				{Name: "new.com", StaticSite: &agentv1.StaticSite{Site: "new.com", Placeholder: true, CanonicalName: "new.com"}},
+				{Name: "new.com", StaticSite: &agentv1.StaticSite{Site: "new.com", Placeholder: true}, CanonicalName: "new.com"},
 			},
 		}},
 	})
@@ -587,7 +587,44 @@ func TestOrchestratorMapsStaticSite(t *testing.T) {
 		SPAMode: "on", ReleaseID: "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b11", Site: "static.com",
 	}, webProv.tenants[0].Domains[0].StaticSite)
 	assert.Nil(t, webProv.tenants[0].Domains[1].StaticSite)
-	assert.Equal(t, &provisioner.StaticSiteInfo{Site: "new.com", Placeholder: true, CanonicalName: "new.com"}, webProv.tenants[0].Domains[2].StaticSite)
+	assert.Equal(t, &provisioner.StaticSiteInfo{Site: "new.com", Placeholder: true}, webProv.tenants[0].Domains[2].StaticSite)
+	assert.Equal(t, "new.com", webProv.tenants[0].Domains[2].CanonicalName)
+}
+
+func TestToTenantInfoMapsSiteRules(t *testing.T) {
+	webProv := &recordingProvisioner{name: "web"}
+	reg := provisioner.NewRegistry()
+	reg.Register(webProv)
+	orch := orchestrator.New(reg, "/home", false, true, false)
+
+	_, err := orch.Sync(context.Background(), nil, &agentv1.DesiredState{
+		Tenants: []*agentv1.Tenant{{
+			Id:       "t1",
+			Username: "alice",
+			Status:   "active",
+			Domains: []*agentv1.Domain{{
+				Name:          "example.com",
+				CanonicalName: "www.example.com",
+				Aliases:       []string{"www.example.com"},
+				SiteRules: &agentv1.SiteRules{
+					Headers:          []*agentv1.SiteHeaderRule{{Path: "/*", Values: []*agentv1.SiteHeader{{Name: "X-Frame-Options", Value: "DENY"}}}},
+					DenyPaths:        []string{"/private/*"},
+					FrontControllers: []*agentv1.FrontController{{Path: "/blog", Script: "/blog/index.php"}},
+					AssetCache:       true,
+				},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	require.Len(t, webProv.tenants, 1)
+	d := webProv.tenants[0].Domains[0]
+	assert.Equal(t, "www.example.com", d.CanonicalName)
+	assert.Equal(t, provisioner.SiteRulesInfo{
+		Headers:          []provisioner.SiteHeaderRuleInfo{{Path: "/*", Values: []provisioner.SiteHeaderInfo{{Name: "X-Frame-Options", Value: "DENY"}}}},
+		DenyPaths:        []string{"/private/*"},
+		FrontControllers: []provisioner.FrontControllerInfo{{Path: "/blog", Script: "/blog/index.php"}},
+		AssetCache:       true,
+	}, d.SiteRules)
 }
 
 func TestToTenantInfoMapsSOAMName(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -132,7 +133,55 @@ func writeVirtualAliasMap(dataDir string, forwarders []provisioner.EmailForwarde
 const (
 	senderLoginMapFile = "sender_logins"
 	loginSenderMapFile = "login_senders"
+	// srsExcludeMapFile lists the senders Postfix does not rewrite to an
+	// SRS address (host bootstrap names it in sender_canonical_maps).
+	srsExcludeMapFile = "srs_exclude"
 )
+
+// PrepareSRSExclusions restores the regexp table from the published sender
+// policy at bootstrap, before the first tenant pass can rebuild aggregates.
+func PrepareSRSExclusions(dir string) error {
+	senders, err := os.ReadFile(filepath.Join(dir, loginSenderMapFile)) // #nosec G304 -- managed aggregate directory
+	if err != nil {
+		return fmt.Errorf("read sender policy: %w", err)
+	}
+	if _, err := atomicWriteFile(filepath.Join(dir, srsExcludeMapFile), []byte(renderSRSExclude(string(senders))), 0644); err != nil {
+		return fmt.Errorf("publish SRS exclusions: %w", err)
+	}
+	return nil
+}
+
+// renderSRSExclude turns the aggregate login_senders map into a Postfix
+// regexp table that returns every sender some tenant may use unchanged.
+// The identity result ends the canonical lookup before postsrsd, so mail
+// from a hosted sender keeps its envelope. A regexp table, not a hash
+// map: Postfix tries the full address in every table before the @domain
+// key, and postsrsd answers every full address. Bare usernames are not
+// addresses.
+func renderSRSExclude(loginSenders string) string {
+	var senders []string
+	for _, line := range strings.Split(loginSenders, "\n") {
+		_, value, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		for _, sender := range strings.Split(value, ",") {
+			if strings.Contains(sender, "@") {
+				senders = append(senders, sender)
+			}
+		}
+	}
+	sort.Strings(senders)
+	var sb strings.Builder
+	for _, sender := range slices.Compact(senders) {
+		pattern := regexp.QuoteMeta(sender)
+		if strings.HasPrefix(sender, "@") {
+			pattern = ".*" + pattern
+		}
+		fmt.Fprintf(&sb, "/^(%s)$/ $1\n", pattern)
+	}
+	return sb.String()
+}
 
 // Local sender domains are claims even without a mailbox login. Check
 // them before publication, not during an unrelated aggregate rebuild.
@@ -178,8 +227,9 @@ func checkMailClaimKeys(text, mapName, tenantName string, seen map[string]string
 // A tenant without mailboxes or forwarders contributes nothing: no login
 // can own its domains, and its account is refused as an unknown local user.
 // Domains that are not valid mail host names are left out, since no
-// envelope sender on them can pass the address checks either.
-func renderSenderMaps(tenant *provisioner.TenantInfo, foreign []foreignMailbox) (senderLogins, loginSenders string, err error) {
+// envelope sender on them can pass the address checks either. So are
+// domains whose ownership the panel has not verified.
+func renderSenderMaps(tenant *provisioner.TenantInfo, foreign []foreignMailbox, unverified map[string]struct{}) (senderLogins, loginSenders string, err error) {
 	if len(tenant.Emails) == 0 && len(tenant.Forwarders) == 0 {
 		return "", "", nil
 	}
@@ -199,6 +249,9 @@ func renderSenderMaps(tenant *provisioner.TenantInfo, foreign []foreignMailbox) 
 
 	var owned []string
 	for domain := range tenantMailDomains(tenant.Domains) {
+		if _, skip := unverified[domain]; skip {
+			continue
+		}
 		if validateMailDomain(domain) == nil {
 			owned = append(owned, "@"+domain)
 		}
@@ -222,6 +275,10 @@ func renderSenderMaps(tenant *provisioner.TenantInfo, foreign []foreignMailbox) 
 			fmt.Fprintf(&sb, "%s\t%s\n", sender, owners)
 		}
 		for _, address := range logins {
+			_, domain, _, _ := splitAddress(address)
+			if _, skip := unverified[domain]; skip {
+				continue
+			}
 			if _, ok := refused[address]; ok {
 				fmt.Fprintf(&sb, "%s\t%s\n", address, address)
 			}

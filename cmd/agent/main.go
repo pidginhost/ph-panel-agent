@@ -114,6 +114,11 @@ func (r *logTenantResolver) ResolveLogTenant(tenantID string) (logs.Tenant, erro
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == backup.SourceViewFlag {
+		// Returns only when restic could not be started in the view.
+		_, _ = io.WriteString(os.Stderr, backup.RunSourceView(os.Args[2:]).Error()+"\n")
+		os.Exit(1)
+	}
 	configPath := flag.String("config", "/etc/phpanel/agent.yaml", "path to config file")
 	selfTest := flag.Bool("self-test", false, "run startup self-test and exit")
 	validateBootstrap := flag.Bool("validate-bootstrap", false, "validate host bootstrap prerequisites and exit")

@@ -70,11 +70,7 @@ func PartitionByChallengeClass(domains []provisioner.DomainInfo, classify Domain
 // certificateNames returns the site's primary name and any aliases sharing
 // its certificate. Alias names never become installation directories.
 func certificateNames(d provisioner.DomainInfo) []string {
-	names := []string{d.Name}
-	if d.StaticSite != nil {
-		names = append(names, d.Aliases...)
-	}
-	return names
+	return append([]string{d.Name}, d.Aliases...)
 }
 
 // ACMEHelperConfig holds dependencies for the ACME helper.

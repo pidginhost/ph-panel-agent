@@ -19,7 +19,7 @@ func TestUpgradePreviousPHPDefinition(t *testing.T) {
 			old = strings.ReplaceAll(old, ", php"+version+"-"+ext, "")
 		}
 	}
-	require.True(t, staleBuiltin("php.yaml", []byte(old)))
+	require.True(t, isStaleStockDefinition("php.yaml", []byte(old)))
 	for _, kind := range []string{"symlink", "hard link"} {
 		t.Run(kind, func(t *testing.T) {
 			dir := t.TempDir()

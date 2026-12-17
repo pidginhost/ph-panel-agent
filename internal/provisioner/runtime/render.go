@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+	"text/template/parse"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
@@ -42,7 +43,21 @@ type RenderContext struct {
 	Settings         map[string]string
 	RuntimeConfigDir string
 	FpmConfigPath    string
+	// ListenFD is the descriptor the runtime inherits its listening socket
+	// on. Unix-socket runtimes serve it (gunicorn --bind fd://{{.ListenFD}})
+	// and never bind SocketPath themselves.
+	ListenFD int
 }
+
+// phpFPMPoolTemplate is the generated php-fpm pool config. Pools rendered from
+// it take their inherited socket through FPM_SOCKETS.
+const phpFPMPoolTemplate = "php-fpm-pool.conf.tmpl"
+
+// Env the agent sets for every unix-socket runtime. Tenants cannot set them.
+const (
+	listenFDEnv   = "PHPANEL_LISTEN_FD"
+	fpmSocketsEnv = "FPM_SOCKETS"
+)
 
 // poolParams scopes a rendered spec to one php-fpm pool when a tenant
 // runs several (MultiPHP). The zero value renders the historical
@@ -128,7 +143,7 @@ func renderLaunchSpecForPool(
 	if err != nil {
 		return nil, fmt.Errorf("resolve pool socket: %w", err)
 	}
-	if err := checkSocketPathSetting(version.SocketPath, tenant.Username, socketDir, tenantSocketDir); err != nil {
+	if err := checkSocketPathSetting(version.SocketPath, tenant.Username, socketDir, socketPath); err != nil {
 		return nil, err
 	}
 
@@ -161,6 +176,13 @@ func renderLaunchSpecForPool(
 		Settings:         tenant.Runtime.Settings,
 		RuntimeConfigDir: configDir,
 		FpmConfigPath:    fpmConfigPath,
+		ListenFD:         ListenFD,
+	}
+
+	// The runtime serves the socket the agent opens; a definition that binds
+	// the path itself would fail to bind, or bind a name nginx never uses.
+	if err := checkListenContract(version, *ctx); err != nil {
+		return nil, err
 	}
 
 	// Render args
@@ -188,6 +210,12 @@ func renderLaunchSpecForPool(
 	// Tenant-specific env intentionally overrides definition defaults.
 	for k, v := range tenant.Runtime.Env {
 		envValues[k] = v
+	}
+	envValues[listenFDEnv] = strconv.Itoa(ListenFD)
+	if version.ConfigTemplate == phpFPMPoolTemplate {
+		// php-fpm adopts an inherited socket whose name matches the pool's
+		// listen address instead of binding one.
+		envValues[fpmSocketsEnv] = socketPath + "=" + strconv.Itoa(ListenFD)
 	}
 	envKeys := make([]string, 0, len(envValues))
 	for k := range envValues {
@@ -225,22 +253,141 @@ func renderLaunchSpecForPool(
 // the per-tenant path (for example "{{.SocketDir}}/{{.Username}}.sock"), or
 // the pre-isolation shared-dir spelling that runtime YAMLs materialised on
 // existing nodes still carry. The setting cannot move a socket: nginx always
-// proxies to the helper-derived path, and the jail binds only the tenant's
-// socket dir, so any other value would be a silent split-brain.
-func checkSocketPathSetting(setting, username, socketDir, tenantSocketDir string) error {
+// proxies to the helper-derived path, and the agent binds the socket there,
+// so any other value would be a silent split-brain.
+func checkSocketPathSetting(setting, username, socketDir, socketPath string) error {
 	if strings.TrimSpace(setting) == "" {
 		return nil
 	}
-	rendered, err := renderString(setting, &RenderContext{Username: username, SocketDir: tenantSocketDir})
+	tenantSocketDir := filepath.Dir(socketPath)
+	rendered, err := renderString(setting, &RenderContext{Username: username, SocketDir: tenantSocketDir, SocketPath: socketPath})
 	if err != nil {
 		return fmt.Errorf("render socket_path: %w", err)
 	}
 	name := username + ".sock"
 	want := filepath.Join(tenantSocketDir, name)
-	if clean := filepath.Clean(rendered); clean == want || clean == filepath.Join(socketDir, name) {
+	if clean := filepath.Clean(rendered); clean == socketPath || clean == want || clean == filepath.Join(socketDir, name) {
 		return nil
 	}
-	return fmt.Errorf("socket_path %q is not supported: the agent places this tenant's socket at %s; remove socket_path from the runtime definition", rendered, want)
+	return fmt.Errorf("socket_path %q is not supported: the agent places this tenant's socket at %s; remove socket_path from the runtime definition", rendered, socketPath)
+}
+
+// CheckListenContract refuses a unix-socket runtime version whose args or env
+// depend on {{.SocketPath}} or {{.SocketDir}}. The agent binds the socket and
+// hands the runtime the descriptor as {{.ListenFD}}; a runtime that binds the
+// path itself cannot start, because only the agent can create names in the
+// tenant socket directory. SetRuntimes calls it before writing a pushed
+// definition, with sample tenant values.
+func CheckListenContract(version *VersionDef) error {
+	return checkListenContract(version, RenderContext{
+		Username:         "tenant",
+		HomeDir:          "/home/tenant",
+		Entrypoint:       "app",
+		Workers:          2,
+		RuntimeConfigDir: "/etc/phpanel/runtime/tenant",
+		FpmConfigPath:    "/etc/phpanel/runtime/tenant/tenant.conf",
+		ListenFD:         ListenFD,
+	})
+}
+
+// Inspect every template and branch, including ones no sample tenant takes.
+// Comparing renders alone misses conditions and transformations such as len.
+func usesSocketField(node parse.Node) bool {
+	isSocket := func(fields []string) bool {
+		return len(fields) > 0 && (fields[0] == "SocketPath" || fields[0] == "SocketDir")
+	}
+	switch n := node.(type) {
+	case *parse.FieldNode:
+		return isSocket(n.Ident)
+	case *parse.VariableNode:
+		return isSocket(n.Ident[1:])
+	case *parse.ChainNode:
+		return isSocket(n.Field) || usesSocketField(n.Node)
+	case *parse.ListNode:
+		if n != nil {
+			for _, child := range n.Nodes {
+				if usesSocketField(child) {
+					return true
+				}
+			}
+		}
+	case *parse.ActionNode:
+		return usesSocketField(n.Pipe)
+	case *parse.TemplateNode:
+		return usesSocketField(n.Pipe)
+	case *parse.PipeNode:
+		if n != nil {
+			for _, cmd := range n.Cmds {
+				if usesSocketField(cmd) {
+					return true
+				}
+			}
+		}
+	case *parse.CommandNode:
+		for _, arg := range n.Args {
+			if usesSocketField(arg) {
+				return true
+			}
+		}
+	case *parse.IfNode:
+		return usesSocketField(&n.BranchNode)
+	case *parse.WithNode:
+		return usesSocketField(&n.BranchNode)
+	case *parse.RangeNode:
+		return usesSocketField(&n.BranchNode)
+	case *parse.BranchNode:
+		return usesSocketField(n.Pipe) || usesSocketField(n.List) || usesSocketField(n.ElseList)
+	}
+	return false
+}
+
+func checkListenContract(version *VersionDef, base RenderContext) error {
+	if version == nil || version.SocketType == "none" {
+		return nil
+	}
+	a, b := base, base
+	a.SocketDir, a.SocketPath = "/a", "/a/a.sock"
+	b.SocketDir, b.SocketPath = "/b", "/b/b.sock"
+	check := func(what, tmpl string) error {
+		if !strings.Contains(tmpl, "{{") {
+			return nil
+		}
+		t, err := template.New("").Parse(tmpl)
+		if err != nil {
+			return fmt.Errorf("runtime %s %s: invalid template", version.ID, what)
+		}
+		refused := fmt.Errorf("runtime %s %s uses the socket path: use fd {{.ListenFD}} instead", version.ID, what)
+		for _, part := range t.Templates() {
+			if usesSocketField(part.Root) {
+				return refused
+			}
+		}
+		// Formatting the whole context also prints its socket fields.
+		var ra, rb bytes.Buffer
+		if t.Execute(&ra, &a) != nil || t.Execute(&rb, &b) != nil {
+			return fmt.Errorf("runtime %s %s: cannot render template", version.ID, what)
+		}
+		if !bytes.Equal(ra.Bytes(), rb.Bytes()) {
+			return refused
+		}
+		return nil
+	}
+	for i, arg := range version.Args {
+		if err := check(fmt.Sprintf("arg %d", i), arg); err != nil {
+			return err
+		}
+	}
+	keys := make([]string, 0, len(version.Env))
+	for k := range version.Env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if err := check("env "+k, version.Env[k]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // phpPoolTuning derives php-fpm dynamic-pm settings from the plan's
@@ -317,7 +464,7 @@ func renderStrings(templates []string, ctx *RenderContext) ([]string, error) {
 
 func renderGeneratedFile(templateName string, tenant *provisioner.TenantInfo, ctx *RenderContext, pool poolParams) (GeneratedFile, error) {
 	switch templateName {
-	case "php-fpm-pool.conf.tmpl":
+	case phpFPMPoolTemplate:
 		content, err := renderPHPPoolConfig(tenant, ctx, pool)
 		if err != nil {
 			return GeneratedFile{}, err
@@ -427,10 +574,9 @@ error_log = %s
 [%s]
 user = %s
 group = %s
+; The agent passes the bound socket in through FPM_SOCKETS; php-fpm only
+; matches it against this address and never binds or chmods the path.
 listen = %s
-listen.owner = %s
-listen.group = %s
-listen.mode = 0660
 ; pm tuning. ondemand's 10s idle timeout meant every cold request
 ; paid the full nsjail+php-fpm spawn cost (~300-500ms) — visible
 ; as a noticeable hesitation on the first hit after a brief idle
@@ -456,7 +602,7 @@ php_admin_value[pgsql.default_socket_dir] = /run/postgresql
 ; field, before any script runs (PHP2Shell). The WAF is off by default, so
 ; the pool removes the handler.
 php_admin_flag[session.upload_progress.enabled] = off
-`, errorLog, poolName, tenant.Username, tenant.Username, ctx.SocketPath, tenant.Username, tenant.Username,
+`, errorLog, poolName, tenant.Username, tenant.Username, ctx.SocketPath,
 		maxChildren, startServers, minSpare, maxSpare, docRoot, docRoot)
 
 	// php.ini overrides as php_admin_value (not php_value, so

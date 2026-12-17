@@ -95,12 +95,18 @@ type vhostData struct {
 	// RootRedirect is a whole-site redirect (source "/" keeping the path).
 	// It takes the place of the root location: a second "location /"
 	// fails nginx -t as a duplicate.
-	RootRedirect  *redirectData
-	Redirects     []redirectData
-	RootAuth      *protectedDirectoryData
-	ProtectedDirs []protectedDirectoryData
-	ErrorPages    []errorPageData
-	ErrorPageDir  string
+	RootRedirect *redirectData
+	Redirects    []redirectData
+	// SiteRules are the server-level lines of the domain's own rules.
+	SiteRules string
+	// RootScript is where a PHP site sends requests for missing files;
+	// FrontControllers give folders their own.
+	RootScript       string
+	FrontControllers []frontControllerData
+	RootAuth         *protectedDirectoryData
+	ProtectedDirs    []protectedDirectoryData
+	ErrorPages       []errorPageData
+	ErrorPageDir     string
 	// Hotlink, IPRules and DirectoryIndexMode are tenant-managed site
 	// controls. Hotlink is nil when no referer gate applies; IPRules is
 	// empty when there are no access rules; DirectoryIndexMode is
@@ -260,6 +266,16 @@ server {
 {{- range .IPRules }}
     {{ .Action }} {{ .CIDR }};
 {{- end }}
+{{- if and .Hotlink .FrontControllers }}
+    # The hotlink regex wins over a folder's plain prefix location.
+    set $ph_front {{ .RootScript }};
+{{- range .FrontControllers }}
+    if ($uri ~ "{{ folderPattern .PrefixPath }}") {
+        set $ph_front {{ .Script }};
+    }
+{{- end }}
+{{- end }}
+{{- .SiteRules }}
 {{- if .IsStaticSite }}
 {{- template "staticServer" . }}
 {{- end }}
@@ -333,7 +349,7 @@ server {
 {{- else if $.IsStatic }}
         try_files $uri $uri/ =404;
 {{- else if $.IsPHP }}
-        try_files $uri $uri/ /index.php?$args;
+        try_files $uri $uri/ {{ $.PHPFallback .ExactPath }};
 {{- else }}
         try_files $uri $uri/ @backend;
 {{- end }}
@@ -347,7 +363,7 @@ server {
 {{- else if $.IsStatic }}
         try_files $uri $uri/ =404;
 {{- else if $.IsPHP }}
-        try_files $uri $uri/ /index.php?$args;
+        try_files $uri $uri/ {{ $.PHPFallback .PrefixPath }};
 {{- else }}
         try_files $uri $uri/ @backend;
 {{- end }}
@@ -371,10 +387,18 @@ server {
 {{- else if $.IsStatic }}
         try_files $uri $uri/ =404;
 {{- else if $.IsPHP }}
-        try_files $uri $uri/ /index.php?$args;
+        try_files $uri $uri/ {{ $.PHPFallback .PrefixPath }};
 {{- else }}
         try_files $uri $uri/ @backend;
 {{- end }}
+    }
+
+{{- end }}
+{{- range .FrontControllers }}
+    # Requests for missing files in this folder go to its own script.
+    # Plain prefix, so the server's regex locations still win.
+    location {{ .PrefixPath }} {
+        try_files $uri $uri/ {{ .Script }}?$args;
     }
 
 {{- end }}
@@ -392,7 +416,7 @@ server {
     }
 {{- else if .IsPHP }}
     location / {
-        try_files $uri $uri/ /index.php?$args;
+        try_files $uri $uri/ {{ .RootScript }}?$args;
     }
 
 {{- else }}
@@ -438,6 +462,9 @@ server {
     ssl_ciphers HIGH:!aNULL:!MD5;
 {{- end }}{{end}}{{define "staticChallenge"}}    location ^~ /.well-known/acme-challenge/ {
         root {{ .ACMERoot }};
+{{- if not .IsStaticSite }}
+        disable_symlinks if_not_owner from={{ .SymlinkCheckFrom }};
+{{- end }}
     }{{end}}{{define "requestHandlers"}}{{- if .IsPHP }}
 
 {{ .LocationIndent }}# Block access to dotfiles (.env, .htaccess, etc.)
@@ -468,7 +495,7 @@ server {
 {{- else if .IsStatic }}
 {{ .LocationIndent }}    try_files $uri =404;
 {{- else if .IsPHP }}
-{{ .LocationIndent }}    try_files $uri $uri/ /index.php?$args;
+{{ .LocationIndent }}    try_files $uri $uri/ {{ if .FrontControllers }}$ph_front{{ else }}{{ .RootScript }}{{ end }}?$args;
 {{- else }}
 {{ .LocationIndent }}    try_files $uri @backend;
 {{- end }}
@@ -647,6 +674,7 @@ var tmpl = template.Must(template.New("vhost").Funcs(template.FuncMap{
 		data.LocationIndent += "    "
 		return data
 	},
+	"folderPattern":         func(prefix string) string { return "^" + regexp.QuoteMeta(prefix) },
 	"phpPath":               phpRequestPath.MatchString,
 	"dotPath":               func(path string) bool { return strings.Contains(path, "/.") },
 	"hotlinkPath":           hotlinkExtension,
@@ -815,12 +843,11 @@ func vhostDocumentRoot(tenant *provisioner.TenantInfo, domain provisioner.Domain
 	if len(domlogs.AccessLogName(domain.Name)) > maxFileNameLen {
 		return "", fmt.Errorf("server name %q is too long for its log file name", domain.Name)
 	}
-	for _, alias := range domain.Aliases {
-		// Aliases share the server-name grammar. Wildcards are not a
-		// supported alias form, so "*." is refused with the rest.
-		if err := validateHostname(alias); err != nil {
-			return "", fmt.Errorf("server alias %q of %s: %w", alias, domain.Name, err)
-		}
+	if err := validateAliases(domain); err != nil {
+		return "", err
+	}
+	if name := domain.CanonicalName; name != "" && name != domain.Name && !slices.Contains(domain.Aliases, name) {
+		return "", fmt.Errorf("canonical name %q of %s is not one of its names", name, domain.Name)
 	}
 	docRoot, err := provisioner.ResolveDocumentRoot(tenant.HomeDir, domain.DocumentRoot)
 	if err != nil {
@@ -834,15 +861,21 @@ func vhostDocumentRoot(tenant *provisioner.TenantInfo, domain provisioner.Domain
 	return docRoot, nil
 }
 
+func validateAliases(domain provisioner.DomainInfo) error {
+	for _, alias := range domain.Aliases {
+		if err := validateHostname(alias); err != nil {
+			return fmt.Errorf("server alias %q of %s: %w", alias, domain.Name, err)
+		}
+	}
+	return nil
+}
+
 // validateStaticDocumentRoot keeps a static site's vhost on its own tree: the
 // rules file and the previous version it names assume the document root is
 // the site's current link.
 func validateStaticDocumentRoot(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, docRoot string) error {
 	if domain.StaticSite.Placeholder && domain.StaticSite.ReleaseID != "" {
 		return fmt.Errorf("static site %s: a placeholder cannot have a release", domain.Name)
-	}
-	if name := domain.StaticSite.CanonicalName; name != "" && name != domain.Name && !slices.Contains(domain.Aliases, name) {
-		return fmt.Errorf("static site %s: canonical name %q is not a name of this domain", domain.Name, name)
 	}
 	site := domain.StaticSite.Site
 	// The site names a folder under sites/ and the rules file <site>.conf.
@@ -906,15 +939,36 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 		limitRate = fmt.Sprintf("%dk", tenant.Limits.BandwidthKBps)
 	}
 
-	redirects, err := prepareRedirects(domain.Redirects)
+	var plainRedirects, ruleRedirectInfo []provisioner.HTTPRedirectInfo
+	for _, r := range domain.Redirects {
+		if isRuleRedirect(r) {
+			ruleRedirectInfo = append(ruleRedirectInfo, r)
+		} else {
+			plainRedirects = append(plainRedirects, r)
+		}
+	}
+	redirects, err := prepareRedirects(plainRedirects)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
-	rootRedirect, redirects := splitRootRedirect(redirects)
+	ruleRedirects, err := prepareRuleRedirects(ruleRedirectInfo)
+	if err != nil {
+		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
+	}
+	// A shared cache cannot enforce the origin's address restrictions.
+	rules := domain.SiteRules
+	if len(domain.IPAccessRules) != 0 {
+		rules.AssetCache = false
+	}
 	hotlink, err := prepareHotlink(domain.HotlinkProtection)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
+	siteRules, err := renderSiteRules(ruleRedirects, redirects, rules, domain.StaticSite != nil, hotlink)
+	if err != nil {
+		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
+	}
+	rootRedirect, redirects := splitRootRedirect(redirects)
 	ipRules, err := prepareIPRules(domain.IPAccessRules)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
@@ -934,7 +988,14 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	if err := validateDirectoryIndexProtectedOverlap(indexRules, protectedDirs); err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
-	if err := checkLocationConflicts(redirects, protectedDirs, indexRules, len(errorPages) > 0); err != nil {
+	rootScript, frontControllers := "/index.php", []frontControllerData(nil)
+	if kind == kindFastCGI && domain.StaticSite == nil && rootRedirect == nil {
+		rootScript, frontControllers, err = prepareFrontControllers(domain.SiteRules.FrontControllers, protectedDirs)
+		if err != nil {
+			return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
+		}
+	}
+	if err := checkLocationConflicts(redirects, protectedDirs, indexRules, frontControllers, len(errorPages) > 0); err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
 	socketPath, err := vhostSocketPath(tenant, domain, dirs.SocketDir)
@@ -1015,6 +1076,9 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 		LimitRate:           limitRate,
 		RootRedirect:        rootRedirect,
 		Redirects:           redirects,
+		SiteRules:           siteRules,
+		RootScript:          rootScript,
+		FrontControllers:    frontControllers,
 		RootAuth:            rootAuth,
 		ProtectedDirs:       protectedDirs,
 		ErrorPages:          errorPages,
@@ -1036,12 +1100,12 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	}
 	if site := domain.StaticSite; site != nil {
 		data.Placeholder = site.Placeholder
-		if name := site.CanonicalName; name != "" {
-			data.ServerName, data.Aliases, data.CanonicalName = name, "", name
-			names := append([]string{domain.Name}, domain.Aliases...)
-			others := slices.DeleteFunc(names, func(n string) bool { return strings.EqualFold(name, n) })
-			data.RedirectNames = strings.Join(others, " ")
-		}
+	}
+	if name := domain.CanonicalName; name != "" {
+		data.ServerName, data.Aliases, data.CanonicalName = name, "", name
+		names := append([]string{domain.Name}, domain.Aliases...)
+		others := slices.DeleteFunc(names, func(n string) bool { return strings.EqualFold(name, n) })
+		data.RedirectNames = strings.Join(others, " ")
 	}
 
 	var buf bytes.Buffer
@@ -1090,7 +1154,7 @@ func reservedLocationPath(path string) bool {
 // locations apart from prefix ones, and a prefix with ^~ the same as one
 // without. rootRedirect is already out of redirects: it renders as the root
 // location itself.
-func checkLocationConflicts(redirects []redirectData, protected []protectedDirectoryData, indexRules []directoryIndexRuleData, errorPages bool) error {
+func checkLocationConflicts(redirects []redirectData, protected []protectedDirectoryData, indexRules []directoryIndexRuleData, frontControllers []frontControllerData, errorPages bool) error {
 	exact := map[string]string{}
 	prefix := map[string]string{
 		"/":                            "the root location",
@@ -1121,6 +1185,9 @@ func checkLocationConflicts(redirects []redirectData, protected []protectedDirec
 	}
 	for _, rule := range indexRules {
 		errs = append(errs, add(prefix, "", rule.PrefixPath, "directory index rule "+rule.PrefixPath))
+	}
+	for _, fc := range frontControllers {
+		errs = append(errs, add(prefix, "", fc.PrefixPath, "front controller "+fc.PrefixPath))
 	}
 	return errors.Join(errs...)
 }

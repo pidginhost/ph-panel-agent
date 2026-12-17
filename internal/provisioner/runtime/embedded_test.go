@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -284,59 +283,79 @@ func TestLoadLayeredIncludesOperatorDir(t *testing.T) {
 	}
 }
 
-// An unedited copy an earlier release materialised is not an operator
-// override: it must not hide the packages and settings of the current
-// built-in definition, and bootstrap refreshes it on disk.
-func TestStaleBuiltinCopyIsUpgraded(t *testing.T) {
-	stale := []byte("name: php\nversions:\n  - id: \"8.3\"\n    binary: /usr/sbin/php-fpm8.3\n    packages:\n      debian: [php8.3-fpm]\n")
-	sum := sha256.Sum256(stale)
-	saved := previousBuiltinSHA256
-	previousBuiltinSHA256 = map[string][]string{"php.yaml": {hex.EncodeToString(sum[:])}}
-	t.Cleanup(func() { previousBuiltinSHA256 = saved })
+// Earlier agents wrote their stock python and node definitions to the
+// on-disk layer, where they bind the socket path the agent now owns. An
+// unmodified stock copy must not shadow the builtin one, or every python and
+// node tenant would stop at the listen contract after an upgrade; a file the
+// operator changed is still theirs.
+func TestStaleStockDefinitionsYieldToBuiltin(t *testing.T) {
+	for _, name := range []string{"python.yaml", "node.yaml", "php.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			stale, err := os.ReadFile(filepath.Join("testdata", "stale-stock", name))
+			require.NoError(t, err)
+			builtin, err := builtinDefinitionsFS.ReadFile("builtin/" + name)
+			require.NoError(t, err)
 
-	dir := filepath.Join(t.TempDir(), "runtimes")
-	require.NoError(t, os.MkdirAll(dir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "php.yaml"), stale, 0o644))
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), stale, 0o644))
+			defs, err := LoadLayered(dir)
+			require.NoError(t, err)
+			for _, def := range defs {
+				for i := range def.Versions {
+					assert.NoError(t, CheckListenContract(&def.Versions[i]), "%s %s", def.Name, def.Versions[i].ID)
+				}
+			}
 
-	defs, err := LoadLayered(dir)
-	require.NoError(t, err)
-	builtin, err := BuiltinDefinitions()
-	require.NoError(t, err)
-	assert.Equal(t, builtin["php"], defs["php"], "a stale copy must not override the built-in")
+			written, err := EnsureBuiltinDefinitionsOnDisk(dir)
+			require.NoError(t, err)
+			assert.Contains(t, written, filepath.Join(dir, name))
+			got, err := os.ReadFile(filepath.Join(dir, name))
+			require.NoError(t, err)
+			assert.Equal(t, builtin, got, "an unmodified stock copy is upgraded on disk")
 
-	written, err := EnsureBuiltinDefinitionsOnDisk(dir)
-	require.NoError(t, err)
-	assert.Contains(t, written, filepath.Join(dir, "php.yaml"))
-	want, err := builtinDefinitionsFS.ReadFile("builtin/php.yaml")
-	require.NoError(t, err)
-	got, err := os.ReadFile(filepath.Join(dir, "php.yaml"))
-	require.NoError(t, err)
-	assert.Equal(t, string(want), string(got))
+			custom := append(append([]byte(nil), stale...), "# operator note\n"...)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, name), custom, 0o644))
+			_, err = EnsureBuiltinDefinitionsOnDisk(dir)
+			require.NoError(t, err)
+			got, err = os.ReadFile(filepath.Join(dir, name))
+			require.NoError(t, err)
+			assert.Equal(t, custom, got, "an operator's own definition is never rewritten")
+		})
+	}
+}
 
-	// An edited copy stays the operator's.
-	edited := append(append([]byte(nil), stale...), "# local\n"...)
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "php.yaml"), edited, 0o644))
-	written, err = EnsureBuiltinDefinitionsOnDisk(dir)
-	require.NoError(t, err)
-	assert.Empty(t, written)
-	defs, err = LoadLayered(dir)
-	require.NoError(t, err)
-	v83, err := defs["php"].GetVersion("8.3")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"php8.3-fpm"}, v83.Packages["debian"])
+func TestUpgradeStockLeavesOtherNamesIntact(t *testing.T) {
+	for _, link := range []struct {
+		name   string
+		create func(string, string) error
+	}{
+		{"symlink", os.Symlink},
+		{"hard link", os.Link},
+	} {
+		t.Run(link.name, func(t *testing.T) {
+			dir := t.TempDir()
+			stale, err := os.ReadFile(filepath.Join("testdata", "stale-stock", "node.yaml"))
+			require.NoError(t, err)
+			other := filepath.Join(dir, "original")
+			require.NoError(t, os.WriteFile(other, stale, 0o600))
+			require.NoError(t, link.create(other, filepath.Join(dir, "node.yaml")))
+			_, err = EnsureBuiltinDefinitionsOnDisk(dir)
+			require.NoError(t, err)
+			got, err := os.ReadFile(other)
+			require.NoError(t, err)
+			assert.Equal(t, stale, got)
+		})
+	}
 }
 
 // The hashes name earlier releases only: the current copy is never stale.
-func TestPreviousBuiltinHashesAreEarlierReleases(t *testing.T) {
-	for name, sums := range previousBuiltinSHA256 {
+func TestStaleStockHashesAreEarlierReleases(t *testing.T) {
+	for sum, name := range staleStockDefinitions {
 		body, err := builtinDefinitionsFS.ReadFile("builtin/" + name)
 		require.NoError(t, err, name)
-		current := sha256.Sum256(body)
-		for _, sum := range sums {
-			require.Len(t, sum, 64, name)
-			_, err := hex.DecodeString(sum)
-			require.NoError(t, err, name)
-			require.NotEqual(t, hex.EncodeToString(current[:]), sum, name)
-		}
+		require.Len(t, sum, 64, name)
+		_, err = hex.DecodeString(sum)
+		require.NoError(t, err, name)
+		require.False(t, isStaleStockDefinition(name, body), "current %s listed as stale", name)
 	}
 }

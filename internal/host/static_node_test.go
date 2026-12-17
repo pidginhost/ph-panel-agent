@@ -61,7 +61,7 @@ func TestRequiredPackagesPerNodeKind(t *testing.T) {
 		kind, distro, suite, want string
 	}{
 		{"hosting", "debian", "debian-13", "nftables quota curl restic gnupg cron nginx logrotate knot knot-dnsutils " +
-			"mariadb-server mariadb-client postgresql postgresql-client postfix openssl opendkim opendkim-tools " +
+			"mariadb-server mariadb-client postgresql postgresql-client postfix openssl opendkim opendkim-tools postsrsd " +
 			"dovecot-imapd dovecot-pop3d dovecot-lmtpd dovecot-sieve rspamd redis-server php8.4-fpm php8.4-cli"},
 		{"hosting", "rhel", "almalinux-10", "nftables quota curl restic gnupg2 cronie nginx logrotate knot knot-utils " +
 			"mariadb-server mariadb postgresql-server postgresql postfix openssl opendkim opendkim-tools " +

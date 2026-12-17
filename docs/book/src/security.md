@@ -102,6 +102,36 @@ Each tenant's runtime process runs inside an [nsjail](https://nsjail.dev/) sandb
 | UTS | Isolated hostname |
 | IPC | No shared memory or message queues between tenants |
 
+The network namespace is shared with the host so that the tenant firewall
+rules (matched on the tenant uid) apply. A jailed process can therefore still
+read `/proc/net/tcp`, `/proc/net/unix` and similar host-wide socket tables,
+including other tenants' socket paths. This is a known limit.
+
+Tenant processes the agent starts outside a jail (file workers, wp-cli, git,
+app setup scripts, database clients) see only their own processes in `/proc`:
+the agent unit sets `ProtectProc=invisible`. The root agent still sees every
+process. Tenant cron jobs run under the cron service and see the host `/proc`.
+
+### Jail /etc
+
+A jail never sees the host `/etc`. Its `/etc` is a read-only tmpfs holding:
+
+- generated `passwd` and `group` files that list only the tenant's own account
+  and the overflow `nobody` and `nogroup` ids;
+- a generated `nsswitch.conf` that resolves accounts from those files and
+  hosts from `hosts` and DNS;
+- copies of the host `hosts` and `resolv.conf`, taken when the jail config is
+  written. A change on the host rewrites the config and restarts the pool once;
+- the tenant's own runtime config directory (its php-fpm pool file), read-only;
+- a fixed read-only allowlist of host paths runtimes need: the loader cache,
+  `alternatives`, the TLS trust store, the PHP configuration, time zone data,
+  `services`, `protocols`, and optional files such as ImageMagick, fonts,
+  Python, Git and SSH client settings when the host has them.
+
+Other tenants' accounts, nginx vhosts, mail maps, pool files and the rest of
+the host configuration stay outside. A package that adds files to `/etc` stays
+invisible to jails until the allowlist names it.
+
 ### Runtime environment
 
 Runtime env (definition env plus the tenant's) reaches the jailed runtime only
@@ -123,14 +153,15 @@ by the kernel.
 ### Runtime sockets
 
 nginx reaches each tenant runtime through a Unix socket in
-`<socket_dir>/<username>/`, a tenant-owned `0750` directory that only that
-tenant can create entries in and that the web server traverses through the
-tenant group. The shared `<socket_dir>` is root-owned `0755` and is not mounted
-into any jail; only the tenant's own directory is. A tenant therefore cannot
-bind another tenant's socket name to receive that tenant's requests, and the
-launch health check rejects a socket that is a symlink or is not owned by the
-tenant. Reconciliation checks the socket identity again even when the supervisor
-is unchanged. Socket cleanup validates the shared directory and uses directory
+`<socket_dir>/<username>/`, an agent-owned `0710` directory in the tenant's
+group that the web server traverses through that group. The agent binds every
+socket there and passes the listening descriptor to the runtime; no socket
+directory is mounted into any jail. A tenant can neither bind another tenant's
+socket name to receive its requests nor replace its own backend name with a
+link to another tenant's pool, so it cannot run its scripts under another
+pool's uid. The launch health check requires the runtime to answer a protocol
+probe and the name to still hold the agent's own socket. Reconciliation checks
+the socket identity again even when the supervisor is unchanged. Socket cleanup validates the shared directory and uses directory
 descriptors without following symlinks, including during suspend and deletion.
 See [Socket isolation](runtimes.md#socket-isolation) for the layout and the
 migration from the earlier shared directory. Bootstrap validates both
@@ -180,8 +211,9 @@ Run it on distro validation hosts with nsjail on `PATH`, cgroup v2
 mounted at `/sys/fs/cgroup`, and writable `/home` and `/run`. The test
 creates temporary numeric tenant homes, launches a copied helper through
 `NsjailLauncher`, and fails if that helper can read another tenant home,
-open a raw socket, call `ptrace`, mount a filesystem, `chroot`, or bind a
-socket anywhere but its own tenant socket directory.
+open a raw socket, call `ptrace`, mount a filesystem, `chroot`, or bind any
+socket name in the socket directory, and that it receives the pool's listener
+as descriptor 3.
 
 ### cgroups v2
 
@@ -232,6 +264,10 @@ File operations run in a separate subprocess (the `--file-op` worker) that:
    serves is cancelled, so aborted transfers cannot pile up processes or
    descriptors in the root agent. Its stderr is drained while it runs and
    kept only up to a fixed size.
+5. Starts with a fixed environment: a fixed `PATH`, the locale and time zone,
+   and the Go runtime settings. Other agent variables, such as configuration
+   given through the environment, never reach it, because the tenant's own
+   processes can read the environment of a process running as the tenant.
 
 This defense-in-depth approach means that even if a vulnerability is found in file handling code, the attacker is confined to the tenant's home directory with the tenant's permissions.
 
@@ -612,6 +648,20 @@ tenant identity into root. Extraction uses `os.Root` to confine paths to the
 tenant home, validates the gzip trailer before success, and replaces files by
 rename so retries can overwrite read-only files without following existing
 file symlinks or modifying hard-link targets.
+
+### Backups
+
+`restic backup` runs as root and reads the tenant home by path. A tenant
+process could swap a directory for a symlink between restic listing it and
+opening a file in it, and so copy `/etc/shadow` or another tenant's files into
+its own snapshot, then download it. The agent therefore starts restic through
+itself (`--backup-source-view`): in a private mount namespace it binds the home
+onto itself recursively, sets it read-only and `nosymfollow`, checks both flags
+with `statfs` and fails closed, then executes restic. The kernel then refuses
+every symlink below the home as a path component, so a swapped entry fails
+with `ELOOP` and the backup fails. The bind never reaches the host's mount
+table. Only `restic backup` reads tenant paths; restore, browse, size checks
+and downloads read the repository. A root agent off Linux refuses home backups.
 
 ### Backup restores
 
@@ -1022,6 +1072,11 @@ table:
   are `platform.TenantBlockedTCPPorts`; a test checks them against the milter
   ports host bootstrap renders. Existing nodes get the rule on the next
   reconcile.
+- Tenant processes cannot connect to the postsrsd 1.x tables on
+  127.0.0.1 ports 10001 and 10002. These ports remain available on
+  remote hosts. PostSRSd 2.x uses a socket in the Postfix spool at
+  `phpanel-srs/srs`. Before each start, systemd restricts the directory
+  to root and the Postfix group.
 - Per-uid rules are applied during provisioning and removed during
   deprovisioning.
 - Each per-uid rule is installed only when it is not already in its chain, so
@@ -1189,6 +1244,52 @@ envelope sender on every path a tenant can reach.
   From that matches that envelope and get signed for the forged domain.
   Redirects and notifications retain an incoming null envelope sender;
   rspamd does not sign those messages. Vacation does not reply to them.
+
+## Forwarded mail (SRS)
+
+A forwarder or catch-all relays mail from other servers. Kept as it is, the
+original envelope sender fails SPF at the receiver, since the node is not
+in that domain's SPF record. On the Debian family bootstrap installs the
+distro `postsrsd` (1.x on Debian 13 and Ubuntu 24.04, 2.x on Ubuntu 26.04)
+and configures it with the node hostname (`postconf -h myhostname`) as the
+SRS domain. A relayed message from `alice@example.org` leaves with a sender
+such as `SRS0=HHHH=TT=example.org=alice@<hostname>`.
+
+- Senders in `/etc/phpanel/mail/srs_exclude` are not rewritten: every domain
+  of a tenant with a mailbox or forwarder, remote-routed ones included, and
+  each kept address. Their mail keeps its envelope and its SPF and DKIM
+  alignment. Sieve redirects already use the mailbox address and are not
+  rewritten either.
+- A bounce to an SRS address is accepted at RCPT and goes back to the
+  original sender. An address with a wrong signature is refused with 550.
+  SRS addresses are valid for 21 days.
+- Mail delivered to a mailbox on the node gets the original sender back
+  (`lmtp_generic_maps`), so only mail that leaves over SMTP carries SRS.
+- The node does not re-sign forwarded mail; the original DKIM signature
+  carries DMARC alignment when it survives.
+
+The agent owns `sender_canonical_maps`, `sender_canonical_classes`,
+`recipient_canonical_maps`, `recipient_canonical_classes` and
+`lmtp_generic_maps` in `main.cf`. Bootstrap checks that postsrsd rewrites
+a sender to the node hostname and restores the original address. If setup
+or either lookup fails, bootstrap removes the settings and logs a warning.
+Forwarded mail then keeps its original sender. Bootstrap retries an
+interrupted service update on the next start. While the settings are active,
+bootstrap validation checks that `postsrsd` is enabled and running. Systemd
+restarts it on failure. Postfix defers inbound mail during that outage.
+RHEL nodes run without SRS.
+
+The secret that signs SRS addresses is `/etc/postsrsd.secret` (`0600 root`,
+the path the distro AppArmor profile allows). Bootstrap keeps an existing
+secret and creates one only when it is missing or empty. It refuses links,
+unexpected owners, oversized files and malformed primary keys. Anyone who reads it
+can relay mail through the node. For the SRS domain to pass SPF, publish
+`v=spf1 a -all` (or the node addresses) on the node hostname; the panel's
+preflight warns when that record is missing. Bounces return to the node
+that forwarded the message, so a tenant moved to another node needs no
+secret transfer. Keep a retired node's hostname and secret reachable for
+21 days, and copy `/etc/postsrsd.secret` to a node rebuilt under the same
+hostname.
 
 rspamd signs outbound DKIM on every mail node, whether or not spam filtering
 is on; OpenDKIM only verifies inbound signatures. `dkim_signing` signs a

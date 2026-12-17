@@ -13,6 +13,10 @@ import (
 func reloadNginx(ctx context.Context, plat platform.Platform) error {
 	unlock := nginx.LockConfigMutation()
 	defer unlock()
+	return reloadNginxLocked(ctx, plat)
+}
+
+func reloadNginxLocked(ctx context.Context, plat platform.Platform) error {
 	if err := nginx.ValidateNode(ctx, plat); err != nil {
 		return err
 	}

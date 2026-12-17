@@ -161,23 +161,21 @@ func TestSupervisorRestartsOnCrash(t *testing.T) {
 		Command: []string{"/usr/sbin/php-fpm8.3"},
 	})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	done := make(chan error, 1)
 	go func() { done <- sv.Start(ctx) }()
 
 	// Wait for first launch.
-	time.Sleep(100 * time.Millisecond)
-	assert.Equal(t, 1, launcher.Launches())
-	assert.True(t, sv.IsRunning())
+	require.Eventually(t, func() bool { return launcher.Launches() == 1 && sv.IsRunning() },
+		5*time.Second, 10*time.Millisecond)
 
 	// Simulate crash.
 	launcher.LastProcess().SimulateExit(fmt.Errorf("crashed"))
 
 	// Wait for restart (backoff starts at 1s).
-	time.Sleep(1500 * time.Millisecond)
-	assert.Equal(t, 2, launcher.Launches())
+	require.Eventually(t, func() bool { return launcher.Launches() == 2 }, 5*time.Second, 20*time.Millisecond)
 
 	require.NoError(t, sv.Stop())
 	require.NoError(t, <-done)
