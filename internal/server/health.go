@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"net/netip"
 	"time"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
@@ -29,5 +30,14 @@ func (h *healthService) ServerStatus(_ context.Context, _ *agentv1.ServerStatusR
 		Hostname:      h.info.Hostname,
 		Os:            h.info.OS,
 		UptimeSeconds: uint64(time.Since(h.startTime).Seconds()),
+		Addresses:     addressStrings(hostAddresses()),
 	}, nil
+}
+
+func addressStrings(addrs []netip.Addr) []string {
+	out := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		out = append(out, a.String())
+	}
+	return out
 }

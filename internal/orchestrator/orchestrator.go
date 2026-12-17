@@ -146,13 +146,17 @@ func (o *Orchestrator) Sync(ctx context.Context, current, desired *agentv1.Desir
 // what to apply. Every other account is the same in both states, so one that
 // this node cannot serve does not fail the change.
 func (o *Orchestrator) SyncChecked(ctx context.Context, current, desired *agentv1.DesiredState) (*agentv1.SyncResult, error) {
+	return o.syncChecked(ctx, current, desired, nil)
+}
+
+func (o *Orchestrator) syncChecked(ctx context.Context, current, desired *agentv1.DesiredState, retry map[string]bool) (*agentv1.SyncResult, error) {
 	if err := o.refuseTenants(current); err != nil {
 		return nil, err
 	}
 	if err := o.refuseTenants(desired); err != nil {
 		return nil, err
 	}
-	diff := ComputeDiff(current, desired)
+	diff := computeDiff(current, desired, retry)
 
 	var results []*agentv1.ProvisionerResult
 	var syncErrors []string
@@ -586,6 +590,17 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 			PrimaryColor: t.Branding.PrimaryColor,
 			ContactEmail: t.Branding.ContactEmail,
 			ContactURL:   t.Branding.ContactUrl,
+		}
+	}
+
+	if a := t.GetAddresses(); len(a.GetIps()) > 0 {
+		// Entry points refuse invalid addresses, so an error here means a
+		// stored state from outside them; the account keeps the shared IP.
+		addrs, err := provisioner.ParseTenantAddresses(a.GetIps(), a.GetHeloName(), a.GetDefaultDomain())
+		if err != nil {
+			slog.Error("ignoring dedicated addresses", "tenant", t.Id, "error", err)
+		} else {
+			info.Addresses = addrs
 		}
 	}
 

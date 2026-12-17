@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	stdmail "net/mail"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -63,6 +64,10 @@ type Provisioner struct {
 	// archiveWorker extracts mailbox imports as the mailbox owner. A root
 	// agent refuses imports without one.
 	archiveWorker ArchiveWorker
+
+	// hostAddrs lists the host's interface addresses; nil means
+	// platform.HostAddresses.
+	hostAddrs func() []netip.Addr
 }
 
 // Warning is a mail condition the panel should see. Type is the event type
@@ -305,9 +310,9 @@ func (p *Provisioner) provisionMail(ctx context.Context, tenant *provisioner.Ten
 		return nil, err
 	}
 	if !changed && !reloaded && !kicked && !storageRemoved {
-		return &provisioner.Result{}, nil
+		return &provisioner.Result{Messages: plan.messages}, nil
 	}
-	return &provisioner.Result{Changed: mailChangeCount(tenant)}, nil
+	return &provisioner.Result{Changed: mailChangeCount(tenant), Messages: plan.messages}, nil
 }
 
 // Deprovision wipes the tenant's per-tenant fragments and rebuilds
@@ -546,6 +551,20 @@ func removeEntryBelow(base, name string, parents ...string) (bool, error) {
 	return true, nil
 }
 
+// checkRetainedMailboxes adds removed domains without a prior sender grant
+// to unverified. Suspension must compare against the same plan as Provision.
+func (p *Provisioner) checkRetainedMailboxes(tenant *provisioner.TenantInfo, unverified map[string]struct{}) ([]foreignMailbox, error) {
+	published, err := p.publishedMailboxes(tenant.Username)
+	if err != nil {
+		return nil, err
+	}
+	foreign, err := checkMailboxDomains(tenant.Emails, tenant.Domains, published)
+	if err != nil {
+		return nil, fmt.Errorf("validate mailboxes: %w", err)
+	}
+	return p.verifiedForeignMailboxes(tenant.Username, foreign, unverified)
+}
+
 // Suspend leaves mail running: mailboxes stay reachable while a tenant is
 // suspended, so changes to them made meanwhile, a removed mailbox included,
 // apply as in Provision. Resume does not see such a removal again. The
@@ -572,6 +591,27 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 	}
 	if len(pending) > 0 {
 		return nil, fmt.Errorf("remove mailboxes of suspended tenant %s: account not verified", tenant.Username)
+	}
+	// Do not release an address while an unverified account still sends
+	// through it. A verified pass must publish and activate the change.
+	unverified := unverifiedMailDomains(tenant.Domains)
+	if tenant.Addresses != nil && len(tenant.Addresses.IPs) != 0 && len(tenant.Emails) != 0 {
+		if _, err := p.checkRetainedMailboxes(tenant, unverified); err != nil {
+			return nil, err
+		}
+	}
+	rows, service, _, err := p.planDedicatedTransport(tenant, unverified)
+	if err != nil {
+		return nil, err
+	}
+	for file, want := range map[string]string{senderTransportMapFile: rows, smtpTransportsFile: service} {
+		body, err := os.ReadFile(filepath.Join(td, file)) // #nosec G304 -- fixed fragment names in the validated tenant's managed mail directory
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("read %s: %w", file, err)
+		}
+		if string(body) != want {
+			return nil, fmt.Errorf("change mail transport of suspended tenant %s: account not verified", tenant.Username)
+		}
 	}
 	return &provisioner.Result{}, nil
 }
@@ -625,7 +665,9 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 	}
 	sort.Strings(tenantNames)
 
-	var domains, mailboxes, aliases, passwd, uidMap, gidMap, senderLogins, loginSenders, suspendedRecipients, suspendedTransport, suspendedLogins, ratelimits, spamSettings, mtaSts strings.Builder
+	var domains, mailboxes, aliases, passwd, uidMap, gidMap, senderLogins, loginSenders, suspendedRecipients, suspendedTransport, suspendedLogins, ratelimits, spamSettings, mtaSts, senderTransports, smtpTransports strings.Builder
+	seenSenderTransports := make(map[string]string)
+	seenServices := make(map[string]string)
 	seenMailboxes := make(map[string]string)
 	seenAliases := make(map[string]string)
 	seenUIDs := make(map[string]string)
@@ -669,6 +711,18 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 		appendFile(&ratelimits, filepath.Join(dir, tenantRatelimitFile))
 		appendFile(&spamSettings, filepath.Join(dir, tenantSpamSettingsFile))
 		appendFile(&mtaSts, filepath.Join(dir, mtaSTSFragmentFile))
+		var rows, service strings.Builder
+		if err := appendUniquePostfixMap(&rows, filepath.Join(dir, senderTransportMapFile), senderTransportMapFile, name, seenSenderTransports); err != nil {
+			return false, err
+		}
+		if err := appendUniquePostfixMap(&service, filepath.Join(dir, smtpTransportsFile), smtpTransportsFile, name, seenServices); err != nil {
+			return false, err
+		}
+		if err := validateTransportPair(rows.String(), service.String()); err != nil {
+			return false, fmt.Errorf("tenant %q: %w", name, err)
+		}
+		senderTransports.WriteString(rows.String())
+		smtpTransports.WriteString(service.String())
 	}
 
 	// Forwarding into an incoming-suspended mailbox is withdrawn across the
@@ -730,6 +784,38 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 		return nil
 	}
 
+	// Dedicated transports are added before sender_transport names them
+	// and removed after it stops. master.cf is read only when an account
+	// has or had one.
+	wantTransports := parseTransportEntries(smtpTransports.String())
+	appliedPath := filepath.Join(p.dataDir, smtpTransportsFile)
+	applied, err := os.ReadFile(appliedPath) // #nosec G304 -- dataDir is the agent-managed aggregate directory
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("read %s: %w", appliedPath, err)
+	}
+	var masterTransports map[string][]string
+	if len(wantTransports) > 0 || strings.TrimSpace(string(applied)) != "" {
+		if masterTransports, err = p.masterTransports(ctx); err != nil {
+			return false, err
+		}
+		// Record new services before postconf. Keep dropped services in
+		// the record until their removal succeeds, even across a restart.
+		managed := parseTransportEntries(string(applied))
+		if err := recordTransportAdditions(appliedPath, managed, masterTransports, wantTransports); err != nil {
+			return false, err
+		}
+		for name := range masterTransports {
+			if managed[name] == nil {
+				delete(masterTransports, name)
+			}
+		}
+		added, err := p.addTransports(ctx, masterTransports, wantTransports)
+		changed = changed || added
+		if err != nil {
+			return changed, err
+		}
+	}
+
 	// The check_recipient_access, transport_maps and check_sasl_access tables
 	// go live before anything else, so a pass that fails partway never
 	// publishes a mailbox, row or forwarder whose suspension is not yet
@@ -762,8 +848,20 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 		// MTA-STS policy manifest consumed by internal/host. Not a
 		// postfix map, so it is not compiled.
 		{filepath.Join(p.dataDir, mtaSTSFragmentFile), mtaSts.String(), 0644, ""},
-	}, []string{"domains", "mailboxes", "aliases", "uid_map", "gid_map", senderLoginMapFile, loginSenderMapFile}); err != nil {
+		{filepath.Join(p.dataDir, senderTransportMapFile), senderTransports.String(), 0644, ""},
+	}, []string{"domains", "mailboxes", "aliases", "uid_map", "gid_map", senderLoginMapFile, loginSenderMapFile, senderTransportMapFile}); err != nil {
 		return changed, err
+	}
+	if masterTransports != nil {
+		removed, err := p.removeTransports(ctx, masterTransports, wantTransports)
+		changed = changed || removed
+		if err != nil {
+			return changed, err
+		}
+		// Not a Postfix map: the record of what master.cf now holds.
+		if _, err := atomicWriteFile(appliedPath, []byte(smtpTransports.String()), 0644); err != nil {
+			return changed, fmt.Errorf("aggregate %s: %w", appliedPath, err)
+		}
 	}
 	rspamdRatelimitChanged, err := p.writeRspamdRatelimitConfig(ratelimits.String())
 	if err != nil {
@@ -790,6 +888,9 @@ type tenantMailPlan struct {
 	suspendedLogins     string
 	foreign             []foreignMailbox
 	removals            map[string]struct{}
+	senderTransport     string
+	smtpTransport       string
+	messages            []string
 }
 
 // planTenantMail validates the prospective fragments before changing any
@@ -806,22 +907,14 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 	if err != nil {
 		return nil, err
 	}
-	published, err := p.publishedMailboxes(tenant.Username)
+	unverified := unverifiedMailDomains(tenant.Domains)
+	foreign, err := p.checkRetainedMailboxes(tenant, unverified)
 	if err != nil {
 		return nil, err
-	}
-	foreign, err := checkMailboxDomains(tenant.Emails, tenant.Domains, published)
-	if err != nil {
-		return nil, fmt.Errorf("validate mailboxes: %w", err)
 	}
 	aliases, err := renderVirtualAliasMap(tenant.Forwarders, tenant.Domains)
 	if err != nil {
 		return nil, fmt.Errorf("validate virtual_alias_maps: %w", err)
-	}
-	unverified := unverifiedMailDomains(tenant.Domains)
-	foreign, err = p.verifiedForeignMailboxes(tenant.Username, foreign, unverified)
-	if err != nil {
-		return nil, err
 	}
 	recipients := tenantRecipientAddresses(tenant, unverified)
 	spamSettings, err := tenantSpamSettingsFragment(tenant, recipients)
@@ -876,7 +969,17 @@ func (p *Provisioner) planTenantMail(td string, tenant *provisioner.TenantInfo) 
 	if err != nil {
 		return nil, err
 	}
+	senderTransport, smtpTransport, messages, err := p.planDedicatedTransport(tenant, unverified)
+	if err != nil {
+		return nil, err
+	}
+	if err := p.checkMailClaims(tenant.Username, senderTransportMapFile, senderTransport); err != nil {
+		return nil, err
+	}
 	return &tenantMailPlan{
+		senderTransport:     senderTransport,
+		smtpTransport:       smtpTransport,
+		messages:            messages,
 		mailDomains:         mailBearingDomains(recipients),
 		unverified:          unverified,
 		passwd:              passwd,
@@ -932,6 +1035,12 @@ func writeTenantFragments(td string, tenant *provisioner.TenantInfo, plan *tenan
 		{"mta-sts", func() (bool, error) { return writeMTASTSFragment(td, tenant) }},
 		{"ratelimits", func() (bool, error) { return writeTenantRatelimitFragment(td, tenant) }},
 		{"spam settings", func() (bool, error) { return writeTenantSpamSettingsFragment(td, plan.spamSettings) }},
+		{"smtp transport", func() (bool, error) {
+			return atomicWriteFile(filepath.Join(td, smtpTransportsFile), []byte(plan.smtpTransport), 0644)
+		}},
+		{"sender_transport", func() (bool, error) {
+			return atomicWriteFile(filepath.Join(td, senderTransportMapFile), []byte(plan.senderTransport), 0644)
+		}},
 	}
 	changed := false
 	for _, w := range writes {
@@ -1827,13 +1936,15 @@ func (p *Provisioner) checkMailClaims(username, mapName, candidate string) error
 	if err := checkMailClaimKeys(candidate, mapName, username, seen); err != nil {
 		return err
 	}
-	if mapName == loginSenderMapFile && len(seen) == 0 {
+	// A transport for a web alias or subdomain must not route mail
+	// authorized by another tenant's local or SMTP login maps.
+	senderClaim := mapName == loginSenderMapFile || mapName == senderTransportMapFile
+	if senderClaim && len(seen) == 0 {
 		return nil
 	}
 	claimMaps := []string{mapName}
-	if mapName == loginSenderMapFile {
-		// Either fragment can retain a claim after a failed write.
-		claimMaps = append(claimMaps, senderLoginMapFile)
+	if senderClaim {
+		claimMaps = []string{loginSenderMapFile, senderLoginMapFile, senderTransportMapFile}
 	}
 	root := filepath.Join(p.dataDir, "tenants")
 	entries, err := os.ReadDir(root)
@@ -1853,7 +1964,7 @@ func (p *Provisioner) checkMailClaims(username, mapName, candidate string) error
 			if err != nil {
 				return fmt.Errorf("read %s for tenant %q: %w", claimMap, entry.Name(), err)
 			}
-			if mapName != loginSenderMapFile {
+			if !senderClaim {
 				if err := checkPostfixMapKeys(string(body), mapName, entry.Name(), seen); err != nil {
 					return err
 				}

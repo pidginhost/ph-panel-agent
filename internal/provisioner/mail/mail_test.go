@@ -84,24 +84,24 @@ func TestMailProvisionCreatesMailboxes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(aggMTASTS), "example.com\ttesting\n")
 
-	// --- postmap is invoked on each aggregate map (10): the suspension
+	// --- postmap is invoked on each aggregate map (11): the suspension
 	// maps first, so a refusal is live before the service it guards, then
-	// domains, mailboxes, aliases, uid_map, gid_map, sender_logins and
-	// login_senders. Then we reload postfix + dovecot + rspamd, the DKIM
-	// signer (3 more). The order matters: maps are rebuilt before services
-	// are told to re-read them.
+	// domains, mailboxes, aliases, uid_map, gid_map, sender_logins,
+	// login_senders and sender_transport. Then we reload postfix + dovecot
+	// + rspamd, the DKIM signer (3 more). The order matters: maps are
+	// rebuilt before services are told to re-read them.
 	history := exec.History()
-	require.Len(t, history, 13)
-	for i, name := range []string{"suspended_recipients", "suspended_transport", "suspended_logins", "domains", "mailboxes", "aliases", "uid_map", "gid_map", "sender_logins", "login_senders"} {
+	require.Len(t, history, 14)
+	for i, name := range []string{"suspended_recipients", "suspended_transport", "suspended_logins", "domains", "mailboxes", "aliases", "uid_map", "gid_map", "sender_logins", "login_senders", "sender_transport"} {
 		assert.Equal(t, "postmap", history[i].Command)
 		assert.True(t, strings.HasSuffix(history[i].Args[0], "/"+name), "postmap %d should hash %s, got %v", i, name, history[i].Args)
 	}
-	assert.Equal(t, "systemctl", history[10].Command)
-	assert.Equal(t, []string{"reload", "postfix"}, history[10].Args)
 	assert.Equal(t, "systemctl", history[11].Command)
-	assert.Equal(t, []string{"reload", "dovecot"}, history[11].Args)
+	assert.Equal(t, []string{"reload", "postfix"}, history[11].Args)
 	assert.Equal(t, "systemctl", history[12].Command)
-	assert.Equal(t, []string{"reload", "rspamd"}, history[12].Args)
+	assert.Equal(t, []string{"reload", "dovecot"}, history[12].Args)
+	assert.Equal(t, "systemctl", history[13].Command)
+	assert.Equal(t, []string{"reload", "rspamd"}, history[13].Args)
 }
 
 func TestMailProvisionAggregatesOwnerMapsInTenantOrder(t *testing.T) {

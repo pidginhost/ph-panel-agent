@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Forwarded mail can now pass SPF checks at other providers, and bounces still reach the original sender.
 - A cPanel migration now sends the account's .htaccess files to the panel, so the migration review can list the rules each site used.
 - Any site can now have folder-wide redirects, custom headers, blocked paths, browser caching for static files, subfolder PHP apps and a preferred www or bare name.
+- Accounts with a dedicated IP have their sites served on it, with the main domain answering requests for the bare address.
+- Accounts with a dedicated IP send their mail from it when the address has a reverse DNS name.
 
 ### Changed
 

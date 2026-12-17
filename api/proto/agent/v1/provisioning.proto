@@ -252,6 +252,20 @@ message Tenant {
   // agent uses it to render the branded "account suspended"
   // placeholder page. Absence means "render the generic page".
   TenantBranding branding = 14;
+  // Dedicated addresses of the account. Absent in an UPDATE means keep the
+  // stored ones; present with no ips releases them.
+  TenantAddresses addresses = 15;
+}
+
+// TenantAddresses are the account's dedicated IPs. Every vhost of the
+// account also listens on them and default_domain answers requests for a
+// bare address. Outbound mail of the account's domains leaves from an
+// address only when helo_name is set and the address is on a local
+// interface; otherwise it keeps the node's shared address.
+message TenantAddresses {
+  repeated string ips = 1;
+  string helo_name = 2;
+  string default_domain = 3;
 }
 
 // TenantBranding carries the panel-resolved whitelabel identity used to
