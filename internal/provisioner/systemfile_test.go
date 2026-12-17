@@ -65,7 +65,7 @@ func TestSystemFileMetadataFailurePreservesOriginal(t *testing.T) {
 	before, err := os.Stat(path)
 	require.NoError(t, err)
 	metadataErr := errors.New("metadata write failed")
-	changed, err := writeFileIfChanged(path, []byte("new\n"), 0o640, func(tmp *os.File) error {
+	changed, err := writeFileIfChanged(path, []byte("new\n"), 0o640, -1, func(tmp *os.File) error {
 		info, statErr := tmp.Stat()
 		require.NoError(t, statErr)
 		assert.Zero(t, info.Mode().Perm()&0o077, "new data stays private until access metadata is ready")

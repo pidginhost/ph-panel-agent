@@ -237,7 +237,7 @@ func TestDeprovisionDropsDatabases(t *testing.T) {
 	history := ddlHistory(mock.History())
 	require.Len(t, history, 1)
 	assert.Equal(t, "mariadb", history[0].Command)
-	assert.Contains(t, history[0].Args[1], "DROP USER IF EXISTS 'old_user'@'localhost'")
+	assert.Contains(t, history[0].Stdin, "DROP USER IF EXISTS 'old_user'@'localhost'")
 }
 
 func TestDeprovisionDropsPostgreSQLDatabaseOutsideTransaction(t *testing.T) {
@@ -265,8 +265,9 @@ func TestDeprovisionDropsPostgreSQLDatabaseOutsideTransaction(t *testing.T) {
 }
 
 func TestProvisionUpdatesMariaDBPasswordAndRevokesOldUser(t *testing.T) {
-	mock := platform.NewMockExecutor()
-	mock.Register("mariadb", platform.CmdResult{ExitCode: 0}, nil)
+	// The old owner holds a grant from before names were escaped and one
+	// from after; both must go.
+	mock := grantRowsMock(map[string][]string{"old_user": {"shop_db", `shop\_db`}})
 
 	p := db.NewProvisioner(map[string]platform.Executor{
 		"mariadb": mock,
@@ -286,9 +287,12 @@ func TestProvisionUpdatesMariaDBPasswordAndRevokesOldUser(t *testing.T) {
 
 	history := ddlHistory(mock.History())
 	require.Len(t, history, 1)
-	sql := history[0].Args[1]
+	sql := history[0].Stdin
 	assert.Contains(t, sql, "ALTER USER 'new_user'@'localhost' IDENTIFIED BY 'rotated'")
-	assert.Contains(t, sql, "REVOKE ALL PRIVILEGES, GRANT OPTION ON `shop_db`.* FROM 'old_user'@'localhost'")
+	// MariaDB has no database-level "ALL PRIVILEGES, GRANT OPTION" form.
+	assert.Contains(t, sql, "REVOKE ALL PRIVILEGES ON `shop_db`.* FROM 'old_user'@'localhost';")
+	assert.Contains(t, sql, "REVOKE ALL PRIVILEGES ON `shop\\_db`.* FROM 'old_user'@'localhost';")
+	assert.NotContains(t, sql, "GRANT OPTION ON")
 }
 
 func TestProvisionRejectsDatabaseEngineChange(t *testing.T) {
@@ -336,7 +340,7 @@ func TestProvisionUpdatesPostgreSQLPasswordAndRevokesOldUser(t *testing.T) {
 
 	history := ddlHistory(mock.History())
 	require.Len(t, history, 4)
-	assert.True(t, strings.Contains(history[0].Args[len(history[0].Args)-1], "ALTER ROLE \"new_role\" WITH LOGIN PASSWORD"))
+	assert.True(t, strings.Contains(history[0].Stdin, "ALTER ROLE \"new_role\" WITH LOGIN PASSWORD"))
 	assert.True(t, strings.Contains(history[3].Args[len(history[3].Args)-1], "ALTER DATABASE \"analytics_db\" OWNER TO \"new_role\""))
 	assert.True(t, strings.Contains(history[3].Args[len(history[3].Args)-1], "REVOKE ALL PRIVILEGES ON DATABASE \"analytics_db\" FROM \"old_role\""))
 }
@@ -356,8 +360,7 @@ func TestPostgreSQLLiteralPasswordModePreservesDigestLikePassword(t *testing.T) 
 
 	history := ddlHistory(mock.History())
 	require.Len(t, history, 4)
-	roleSQL := history[0].Args[len(history[0].Args)-1]
-	assert.Contains(t, roleSQL, "LOGIN PASSWORD $$sha256:literal-secret$$")
+	assert.Contains(t, history[0].Stdin, "LOGIN PASSWORD $$sha256:literal-secret$$")
 }
 
 func TestProvisionSyncsMariaDBDatabaseUsersAndGrants(t *testing.T) {
@@ -388,10 +391,10 @@ func TestProvisionSyncsMariaDBDatabaseUsersAndGrants(t *testing.T) {
 
 	history := ddlHistory(mock.History())
 	require.Len(t, history, 2)
-	sql := history[1].Args[1]
+	sql := history[1].Stdin
 	assert.Contains(t, sql, "CREATE USER IF NOT EXISTS 'report_user'@'localhost' IDENTIFIED BY 'secret'")
 	assert.Contains(t, sql, "REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'report_user'@'localhost'")
-	assert.Contains(t, sql, "GRANT SELECT, UPDATE ON `shop_db`.* TO 'report_user'@'localhost'")
+	assert.Contains(t, sql, "GRANT SELECT, UPDATE ON `shop\\_db`.* TO 'report_user'@'localhost'")
 }
 
 func TestProvisionDropsRemovedDatabaseUserBeforeDatabase(t *testing.T) {
@@ -410,8 +413,8 @@ func TestProvisionDropsRemovedDatabaseUserBeforeDatabase(t *testing.T) {
 
 	history := ddlHistory(mock.History())
 	require.Len(t, history, 2)
-	assert.Contains(t, history[0].Args[1], "DROP USER IF EXISTS 'old_user'@'localhost'")
-	assert.Contains(t, history[1].Args[1], "DROP DATABASE IF EXISTS `old_db`")
+	assert.Contains(t, history[0].Stdin, "DROP USER IF EXISTS 'old_user'@'localhost'")
+	assert.Contains(t, history[1].Stdin, "DROP DATABASE IF EXISTS `old_db`")
 }
 
 // A suspended tenant's database deletes reach db only as a suspend pass.
@@ -437,8 +440,8 @@ func TestSuspendDropsRemovedDatabaseObjectsOnly(t *testing.T) {
 
 	history := ddlHistory(mock.History())
 	require.Len(t, history, 2)
-	assert.Contains(t, history[0].Args[1], "DROP USER IF EXISTS 'old_user'@'localhost'")
-	assert.Contains(t, history[1].Args[1], "DROP DATABASE IF EXISTS `old_db`")
+	assert.Contains(t, history[0].Stdin, "DROP USER IF EXISTS 'old_user'@'localhost'")
+	assert.Contains(t, history[1].Stdin, "DROP DATABASE IF EXISTS `old_db`")
 	assert.Len(t, mock.History(), 2, "suspend must not probe or change the tenant's live objects")
 }
 
@@ -699,7 +702,7 @@ func TestProvisionSyncsPostgreSQLDatabaseUsersAndGrants(t *testing.T) {
 
 	history := ddlHistory(mock.History())
 	require.GreaterOrEqual(t, len(history), 4)
-	assert.Contains(t, history[0].Args[len(history[0].Args)-1], "CREATE ROLE \"report_role\" LOGIN PASSWORD")
+	assert.Contains(t, history[0].Stdin, "CREATE ROLE \"report_role\" LOGIN PASSWORD")
 	assert.Contains(t, history[1].Args[len(history[1].Args)-1], "REVOKE ALL PRIVILEGES ON DATABASE \"analytics_db\" FROM \"report_role\"")
 	assert.Equal(t, "-d", history[2].Args[4])
 	assert.Equal(t, "analytics_db", history[2].Args[5])
@@ -733,4 +736,198 @@ func isExistenceProbe(rec platform.CmdRecord) bool {
 		return strings.HasPrefix(last, "SELECT 1 FROM pg_roles WHERE rolname=")
 	}
 	return false
+}
+
+// Every local user can read another process's argv through /proc, and the
+// reconciler re-applies database passwords on every pass. Password-bearing
+// SQL must reach the client on standard input only, and a failure must not
+// echo the statement back into the error.
+func TestDatabasePasswordsReachTheClientOnStdinOnly(t *testing.T) {
+	const secret = "fake-stdin-only-pw"
+	for _, tc := range []struct {
+		name, engine, command string
+		tenant                *provisioner.TenantInfo
+	}{
+		{"mariadb database", "mariadb", "mariadb", &provisioner.TenantInfo{
+			Databases: []provisioner.DatabaseInfo{{Name: "shop_db", Engine: "mariadb", Username: "shop_user", Password: secret}},
+		}},
+		{"mariadb user", "mariadb", "mariadb", &provisioner.TenantInfo{
+			DatabaseUsers: []provisioner.DatabaseUserInfo{{Username: "shop_ro", Engine: "mariadb", Password: secret,
+				Grants: []provisioner.DatabaseGrantInfo{{DatabaseName: "shop_db", Privileges: []string{"SELECT"}}}}},
+		}},
+		{"postgresql database", "postgresql", "runuser", &provisioner.TenantInfo{
+			Databases: []provisioner.DatabaseInfo{{Name: "shop_db", Engine: "postgresql", Username: "shop_user", Password: secret}},
+		}},
+		{"postgresql user", "postgresql", "runuser", &provisioner.TenantInfo{
+			DatabaseUsers: []provisioner.DatabaseUserInfo{{Username: "shop_ro", Engine: "postgresql", Password: secret,
+				Grants: []provisioner.DatabaseGrantInfo{{DatabaseName: "shop_db", Privileges: []string{"SELECT"}}}}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := platform.NewMockExecutor()
+			mock.Register(tc.command, platform.CmdResult{}, nil)
+			p := db.NewProvisioner(map[string]platform.Executor{tc.engine: mock})
+
+			_, err := p.Provision(context.Background(), tc.tenant)
+			require.NoError(t, err)
+
+			onStdin := 0
+			for _, rec := range mock.History() {
+				for _, arg := range rec.Args {
+					assert.NotContains(t, arg, secret, "a password on argv is readable through /proc")
+				}
+				if strings.Contains(rec.Stdin, secret) {
+					onStdin++
+				}
+			}
+			assert.Positive(t, onStdin, "the password must still reach the server")
+
+			mock = platform.NewMockExecutor()
+			mock.Register(tc.command, platform.CmdResult{}, nil)
+			mock.RegisterInputFunc(tc.command, func(string, []string) (platform.CmdResult, error) {
+				// MariaDB 11 echoes the failing statement; older psql
+				// releases quote it in a LINE context.
+				return platform.CmdResult{ExitCode: 1, Stderr: "--------------\nALTER USER 'shop_user'@'localhost' IDENTIFIED BY '" + secret + "'\n--------------\n\n" +
+					"ERROR 1064 (42000) at line 1: near 'IDENTIFIED BY '" + secret + "''\n" +
+					"psql:<stdin>:1: ERROR:  42601\nLINE 1: ... PASSWORD $$" + secret + "$$\n"}, nil
+			})
+			p = db.NewProvisioner(map[string]platform.Executor{tc.engine: mock})
+			_, err = p.Provision(context.Background(), tc.tenant)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), secret, "client diagnostics can quote the statement")
+			assert.Regexp(t, `exit 1: (ERROR 1064 \(42000\)|SQLSTATE 42601)$`, err.Error(), "the error code still reaches the operator")
+		})
+	}
+}
+
+// grantRowsMock is a MariaDB whose schemas and users exist and whose
+// mysql.db holds the given grant rows per user. DDL arrives on stdin.
+func grantRowsMock(rows map[string][]string) *platform.MockExecutor {
+	mock := platform.NewMockExecutor()
+	mock.RegisterFunc("mariadb", func(args []string) (platform.CmdResult, error) {
+		if len(args) == 0 {
+			return platform.CmdResult{}, nil
+		}
+		sql := args[len(args)-1]
+		if !strings.Contains(sql, "FROM mysql.db") {
+			return platform.CmdResult{Stdout: "1\n"}, nil
+		}
+		for user, dbs := range rows {
+			if strings.Contains(sql, "User = '"+user+"'") {
+				return platform.CmdResult{Stdout: strings.Join(dbs, "\n") + "\n"}, nil
+			}
+		}
+		return platform.CmdResult{}, nil
+	})
+	return mock
+}
+
+// MariaDB reads _ and % in a database-level grant as wildcards, even inside
+// backticks: a grant on `john__wp` also opened another tenant's `john2_wp`.
+func TestMariaDBGrantsMatchOnlyTheirOwnDatabase(t *testing.T) {
+	mock := grantRowsMock(nil)
+	p := db.NewProvisioner(map[string]platform.Executor{"mariadb": mock})
+
+	_, err := p.Provision(context.Background(), &provisioner.TenantInfo{
+		Databases: []provisioner.DatabaseInfo{{Name: "john__wp", Engine: "mariadb", Username: "john_u", Password: "fake-pw"}},
+		DatabaseUsers: []provisioner.DatabaseUserInfo{{Username: "john_ro", Engine: "mariadb", Password: "fake-pw",
+			Grants: []provisioner.DatabaseGrantInfo{{DatabaseName: "john__wp", Privileges: []string{"SELECT"}}}}},
+	})
+	require.NoError(t, err)
+
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 2)
+	assert.Contains(t, history[0].Stdin, "GRANT ALL PRIVILEGES ON `john\\_\\_wp`.* TO 'john_u'@'localhost';")
+	assert.Contains(t, history[1].Stdin, "GRANT SELECT ON `john\\_\\_wp`.* TO 'john_ro'@'localhost';")
+	for _, rec := range history {
+		assert.NotContains(t, rec.Stdin, "GRANT ALL PRIVILEGES ON `john__wp`")
+		assert.NotContains(t, rec.Stdin, "GRANT SELECT ON `john__wp`")
+	}
+}
+
+// Nodes provisioned before grants were escaped still hold the wildcard
+// pattern. Every reconcile pass replaces it, and a converged node is quiet.
+func TestMariaDBReconcileReplacesWildcardGrant(t *testing.T) {
+	rows := map[string][]string{"john_u": {"john__wp"}}
+	mock := grantRowsMock(rows)
+	engine := db.NewMariaDBEngine(mock)
+	info := provisioner.DatabaseInfo{Name: "john__wp", Engine: "mariadb", Username: "john_u", Password: "fake-pw"}
+
+	changed, err := engine.SyncDatabase(context.Background(), info, &info)
+	require.NoError(t, err)
+	assert.True(t, changed, "replacing the wildcard grant is drift the pass corrected")
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 1)
+	sql := history[0].Stdin
+	grant := strings.Index(sql, "GRANT ALL PRIVILEGES ON `john\\_\\_wp`.* TO 'john_u'@'localhost';")
+	revoke := strings.Index(sql, "REVOKE ALL PRIVILEGES ON `john__wp`.* FROM 'john_u'@'localhost';")
+	require.GreaterOrEqual(t, grant, 0, sql)
+	assert.Greater(t, revoke, grant, "the escaped grant lands first, so the owner never loses access")
+
+	delete(rows, "john_u")
+	before := len(mock.History())
+	changed, err = engine.SyncDatabase(context.Background(), info, &info)
+	require.NoError(t, err)
+	assert.False(t, changed, "a converged node reports no drift")
+	history = ddlHistory(mock.History()[before:])
+	require.Len(t, history, 1)
+	assert.NotContains(t, history[0].Stdin, "REVOKE")
+}
+
+// performance_schema exposes every session's statement text, so tenant
+// logins get no grant there, and reconcile removes the one older agents gave.
+func TestMariaDBTenantLoginsLoseStatementStatistics(t *testing.T) {
+	rows := map[string][]string{"shop_user": {"performance_schema"}}
+	mock := grantRowsMock(rows)
+	engine := db.NewMariaDBEngine(mock)
+	info := provisioner.DatabaseInfo{Name: "shop", Engine: "mariadb", Username: "shop_user", Password: "fake-pw"}
+
+	changed, err := engine.SyncDatabase(context.Background(), info, &info)
+	require.NoError(t, err)
+	assert.True(t, changed, "removing the grant is drift the pass corrected")
+	history := ddlHistory(mock.History())
+	require.Len(t, history, 1)
+	sql := history[0].Stdin
+	assert.NotContains(t, sql, "GRANT SELECT ON performance_schema")
+	// Root may not revoke ALL there (ERROR 1044), only what it granted.
+	assert.Contains(t, sql, "REVOKE SELECT ON `performance_schema`.* FROM 'shop_user'@'localhost';")
+
+	delete(rows, "shop_user")
+	before := len(mock.History())
+	changed, err = engine.SyncDatabase(context.Background(), info, &info)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	history = ddlHistory(mock.History()[before:])
+	require.Len(t, history, 1)
+	assert.NotContains(t, history[0].Stdin, "performance_schema")
+
+	// A login that stops owning the database loses it too.
+	rows["old_user"] = []string{"performance_schema"}
+	before = len(mock.History())
+	previous := info
+	previous.Username = "old_user"
+	_, err = engine.SyncDatabase(context.Background(), info, &previous)
+	require.NoError(t, err)
+	history = ddlHistory(mock.History()[before:])
+	require.Len(t, history, 1)
+	assert.Contains(t, history[0].Stdin, "REVOKE SELECT ON `performance_schema`.* FROM 'old_user'@'localhost';")
+}
+
+// PostgreSQL lets PUBLIC connect to and make temporary tables in a new
+// database. A tenant database keeps those rights for its own logins only,
+// on creation and on every pass, so older databases lose them too.
+func TestPostgreSQLDatabasesRefusePublicConnections(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("runuser", platform.CmdResult{ExitCode: 0}, nil)
+	engine := db.NewPostgreSQLEngine(mock)
+	info := provisioner.DatabaseInfo{Name: "shop", Engine: "postgresql", Username: "shop_role", Password: "fake-pw"}
+
+	for _, previous := range []*provisioner.DatabaseInfo{nil, &info} {
+		before := len(mock.History())
+		_, err := engine.SyncDatabase(context.Background(), info, previous)
+		require.NoError(t, err)
+		history := ddlHistory(mock.History()[before:])
+		last := history[len(history)-1].Args
+		assert.Contains(t, last[len(last)-1], `REVOKE ALL ON DATABASE "shop" FROM PUBLIC;`)
+	}
 }

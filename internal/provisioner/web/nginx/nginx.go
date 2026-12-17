@@ -274,7 +274,7 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 		if err != nil {
 			return nil, err
 		}
-		protected, err := p.writeProtectedDirectoryFiles(tenant, domain)
+		protected, err := p.writeProtectedDirectoryFiles(ctx, tenant, domain)
 		if err != nil {
 			return nil, err
 		}
@@ -976,6 +976,11 @@ server {
 	}
 	p.forgetStaticDomains(tenant.Username)
 
+	// Suspended vhosts no longer use authentication files. Keep them until
+	// reload succeeds in case nginx still serves the active vhost.
+	if err := p.cleanupProtectedDirectoryFiles(tenant, nil); err != nil {
+		return result, err
+	}
 	return result, nil
 }
 

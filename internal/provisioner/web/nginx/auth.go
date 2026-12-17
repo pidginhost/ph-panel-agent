@@ -1,9 +1,12 @@
 package nginx
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -12,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 const nginxLocationUnsafeChars = "?#;${}'\""
@@ -56,7 +60,8 @@ type protectedDirectoryFile struct {
 	body []byte
 }
 
-// authDir is the root-owned directory holding a tenant's htpasswd files.
+// authDir is the root-owned directory, in the tenant group, holding a
+// tenant's htpasswd files.
 func authDir(configDir, username string) string {
 	return filepath.Join(configDir, ".auth", username)
 }
@@ -131,46 +136,115 @@ func protectedDirectoryEntries(planned []protectedDirectoryFile) []protectedDire
 // directory of domain and returns their vhost data. A file that already
 // holds the planned users is left alone, and a changed one is replaced by
 // rename, so nginx never reads a truncated user list.
-func (p *Provisioner) writeProtectedDirectoryFiles(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo) ([]protectedDirectoryData, error) {
+//
+// nginx workers read these files per request. They reach them through the
+// tenant group, which holds the web server user (ensureWebServerTenantGroup)
+// and no other tenant, so the hashes stay out of other tenants' reach.
+func (p *Provisioner) writeProtectedDirectoryFiles(ctx context.Context, tenant *provisioner.TenantInfo, domain provisioner.DomainInfo) ([]protectedDirectoryData, error) {
 	planned, err := planProtectedDirectories(p.configDir, tenant, domain)
 	if err != nil || len(planned) == 0 {
 		return nil, err
 	}
-	dir := authDir(p.configDir, tenant.Username)
-	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301 -- nginx workers (non-root) must traverse to read htpasswd files
-		return nil, fmt.Errorf("create auth dir: %w", err)
+	gid, err := p.tenantGroupID(ctx, tenant)
+	if err != nil {
+		return nil, err
 	}
-	if err := os.Chmod(dir, 0o755); err != nil { // #nosec G302 -- nginx workers (non-root) must traverse to read htpasswd files
-		return nil, fmt.Errorf("chmod auth dir: %w", err)
+	if err := p.ensureAuthDir(tenant.Username, gid); err != nil {
+		return nil, fmt.Errorf("prepare auth directory: %w", err)
 	}
 	for _, item := range planned {
-		// 0644: nginx workers need read access; the file holds hashes, not plaintext.
-		if _, err := writeManagedFileAtomically(item.UserFile, item.body, 0o644); err != nil {
+		if _, err := provisioner.WriteGroupFileIfChanged(item.UserFile, item.body, 0o640, gid); err != nil {
 			return nil, fmt.Errorf("write htpasswd %s: %w", item.UserFile, err)
 		}
 	}
 	return protectedDirectoryEntries(planned), nil
 }
 
-func (p *Provisioner) cleanupProtectedDirectoryFiles(tenant *provisioner.TenantInfo, keep map[string]struct{}) error {
-	dir := authDir(p.configDir, tenant.Username)
-	entries, err := os.ReadDir(dir)
+// The nginx config tree is agent-owned. Require the same of both auth
+// directories before publishing files by name under the config lock.
+func (p *Provisioner) ensureAuthDir(username string, gid int) (retErr error) {
+	root, err := tenantfs.OpenRoot(p.configDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("read auth dir: %w", err)
+		return err
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".htpasswd") {
+	defer func() { retErr = errors.Join(retErr, root.Close()) }()
+	parent := root
+	for _, part := range []struct {
+		name  string
+		mode  os.FileMode
+		group int
+	}{
+		{".auth", 0o755, -1},
+		{username, 0o750, gid},
+	} {
+		dir, err := parent.EnsureDir(part.name, part.mode)
+		if err != nil {
+			return err
+		}
+		defer func() { retErr = errors.Join(retErr, dir.Close()) }()
+		info, err := dir.Stat()
+		if err != nil {
+			return err
+		}
+		if info.UID != os.Geteuid() || info.Mode.Perm()&0o022 != 0 {
+			return fmt.Errorf("unsafe auth directory %s", dir.Path())
+		}
+		if part.group >= 0 && info.GID != part.group {
+			if err := dir.Chown(-1, part.group); err != nil {
+				return err
+			}
+		}
+		// mkdir respects umask, including on the shared traversal path.
+		if info.Mode != os.ModeDir|part.mode {
+			if err := dir.Chmod(part.mode); err != nil {
+				return err
+			}
+		}
+		parent = dir
+	}
+	return nil
+}
+
+func (p *Provisioner) cleanupProtectedDirectoryFiles(tenant *provisioner.TenantInfo, keep map[string]struct{}) (retErr error) {
+	root, err := tenantfs.OpenRoot(p.configDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open nginx config directory: %w", err)
+	}
+	defer func() { retErr = errors.Join(retErr, root.Close()) }()
+	dir, err := root.OpenPath(".auth", tenant.Username)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open auth directory: %w", err)
+	}
+	defer func() { retErr = errors.Join(retErr, dir.Close()) }()
+	names, err := dir.ReadDirNames()
+	if err != nil {
+		return fmt.Errorf("read auth directory: %w", err)
+	}
+	for _, name := range names {
+		if !strings.HasSuffix(name, ".htpasswd") {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		if _, ok := keep[path]; ok {
+		if _, ok := keep[filepath.Join(dir.Path(), name)]; ok {
 			continue
 		}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove stale htpasswd %s: %w", path, err)
+		info, err := dir.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect stale htpasswd: %w", err)
+		}
+		if info.IsDir() {
+			continue
+		}
+		if err := dir.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("remove stale htpasswd: %w", err)
 		}
 	}
 	return nil

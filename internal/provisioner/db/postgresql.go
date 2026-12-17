@@ -142,12 +142,16 @@ func (e *PostgreSQLEngine) SyncDatabase(ctx context.Context, desired provisioner
 		)
 	}
 
+	// PUBLIC may connect to and create temporary tables in a new database;
+	// only the tenant's own logins may. Every pass reapplies it, so databases
+	// created before the agent did so lose those rights too.
 	ownerSQL := fmt.Sprintf(
-		"ALTER DATABASE %s OWNER TO %s; GRANT ALL PRIVILEGES ON DATABASE %s TO %s;",
+		"ALTER DATABASE %s OWNER TO %s; GRANT ALL PRIVILEGES ON DATABASE %s TO %s; REVOKE ALL ON DATABASE %s FROM PUBLIC;",
 		QuoteIdentPG(desired.Name),
 		roleIdent,
 		QuoteIdentPG(desired.Name),
 		roleIdent,
+		QuoteIdentPG(desired.Name),
 	)
 	if previous != nil && previous.Username != "" && previous.Username != desired.Username {
 		ownerSQL += fmt.Sprintf(
@@ -164,7 +168,7 @@ func (e *PostgreSQLEngine) SyncDatabase(ctx context.Context, desired provisioner
 	if err != nil {
 		return false, fmt.Errorf("postgresql SyncDatabase %q: %w", desired.Name, err)
 	}
-	if err := e.runPSQL(ctx, "", doSql); err != nil {
+	if err := e.runRolePSQL(ctx, doSql); err != nil {
 		return false, fmt.Errorf("postgresql SyncDatabase %q: %w", desired.Name, err)
 	}
 
@@ -296,26 +300,48 @@ func (e *PostgreSQLEngine) SyncDatabaseUser(ctx context.Context, desired provisi
 			roleIdent,
 		)
 	}
-	if err := e.runPSQL(ctx, "", doSQL); err != nil {
+	if err := e.runRolePSQL(ctx, doSQL); err != nil {
 		return false, fmt.Errorf("postgresql SyncDatabaseUser %q: %w", desired.Username, err)
 	}
 
-	dbsToRevoke := make(map[string]struct{})
+	// PUBLIC no longer supplies CONNECT. Send each database's revoke and
+	// replacement grants in the same psql -c transaction so a refresh or a
+	// failed table sweep never leaves a retained login disconnected.
+	databaseGrants := make(map[string]string)
 	for _, grant := range desired.Grants {
-		dbsToRevoke[grant.DatabaseName] = struct{}{}
+		privileges, err := normalizedPrivileges(grant.Privileges)
+		if err != nil {
+			return false, fmt.Errorf("postgresql SyncDatabaseUser: %w", err)
+		}
+		name := grant.DatabaseName
+		rights := databaseGrants[name]
+		switch {
+		case containsPrivilege(privileges, "ALL PRIVILEGES"):
+			rights = "ALL PRIVILEGES"
+		case containsPrivilege(privileges, "CREATE") && rights != "ALL PRIVILEGES":
+			rights = "CONNECT, CREATE"
+		case len(privileges) > 0 && rights == "":
+			rights = "CONNECT"
+		}
+		databaseGrants[name] = rights
 	}
 	if previous != nil {
 		for _, grant := range previous.Grants {
-			dbsToRevoke[grant.DatabaseName] = struct{}{}
+			if _, ok := databaseGrants[grant.DatabaseName]; !ok {
+				databaseGrants[grant.DatabaseName] = ""
+			}
 		}
 	}
-	for dbName := range dbsToRevoke {
+	for dbName, rights := range databaseGrants {
 		if err := ValidateIdentifier(FamilyPostgreSQL, dbName); err != nil {
 			return false, fmt.Errorf("postgresql SyncDatabaseUser: %w", err)
 		}
-		revokeDB := fmt.Sprintf("REVOKE ALL PRIVILEGES ON DATABASE %s FROM %s;", QuoteIdentPG(dbName), roleIdent)
-		if err := e.runPSQL(ctx, "", revokeDB); err != nil {
-			return false, fmt.Errorf("postgresql SyncDatabaseUser %q revoke database %q: %w", desired.Username, dbName, err)
+		databaseSQL := fmt.Sprintf("REVOKE ALL PRIVILEGES ON DATABASE %s FROM %s;", QuoteIdentPG(dbName), roleIdent)
+		if rights != "" {
+			databaseSQL += fmt.Sprintf(" GRANT %s ON DATABASE %s TO %s;", rights, QuoteIdentPG(dbName), roleIdent)
+		}
+		if err := e.runPSQL(ctx, "", databaseSQL); err != nil {
+			return false, fmt.Errorf("postgresql SyncDatabaseUser %q sync database %q: %w", desired.Username, dbName, err)
 		}
 		revokeTables := fmt.Sprintf("REVOKE ALL PRIVILEGES ON ALL TABLES IN SCHEMA public FROM %s;", roleIdent)
 		revokeSQL := tablePrivilegesSQL(revokeDefaultPrivilegesSQL(desired.Username), revokeTables)
@@ -333,27 +359,13 @@ func (e *PostgreSQLEngine) SyncDatabaseUser(ctx context.Context, desired provisi
 			continue
 		}
 		dbName := grant.DatabaseName
-		dbIdent := QuoteIdentPG(dbName)
 		if containsPrivilege(privileges, "ALL PRIVILEGES") {
-			if err := e.runPSQL(ctx, "", fmt.Sprintf("GRANT ALL PRIVILEGES ON DATABASE %s TO %s;", dbIdent, roleIdent)); err != nil {
-				return false, fmt.Errorf("postgresql SyncDatabaseUser %q grant database %q: %w", desired.Username, dbName, err)
-			}
 			tableSQL := tablePrivilegesSQL(ownerDefaultPrivilegesSQL("GRANT ALL PRIVILEGES ON TABLES TO "+roleIdent),
 				fmt.Sprintf("GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO %s;", roleIdent))
 			if err := e.runPSQL(ctx, dbName, tableSQL); err != nil {
 				return false, fmt.Errorf("postgresql SyncDatabaseUser %q grant tables %q: %w", desired.Username, dbName, err)
 			}
 			continue
-		}
-
-		if containsPrivilege(privileges, "CREATE") {
-			if err := e.runPSQL(ctx, "", fmt.Sprintf("GRANT CONNECT, CREATE ON DATABASE %s TO %s;", dbIdent, roleIdent)); err != nil {
-				return false, fmt.Errorf("postgresql SyncDatabaseUser %q grant database %q: %w", desired.Username, dbName, err)
-			}
-		} else {
-			if err := e.runPSQL(ctx, "", fmt.Sprintf("GRANT CONNECT ON DATABASE %s TO %s;", dbIdent, roleIdent)); err != nil {
-				return false, fmt.Errorf("postgresql SyncDatabaseUser %q grant connect %q: %w", desired.Username, dbName, err)
-			}
 		}
 
 		tablePrivs := postgresqlTablePrivileges(privileges)
@@ -622,6 +634,32 @@ func (e *PostgreSQLEngine) runPSQL(ctx context.Context, databaseName, sql string
 	}
 	if result.ExitCode != 0 {
 		return fmt.Errorf("exit %d: %s", result.ExitCode, result.Stderr)
+	}
+	return nil
+}
+
+// runRolePSQL runs a role's DDL, which can carry its password, with the SQL
+// on standard input (see errNoStdinExecutor). ON_ERROR_STOP keeps psql from
+// running later statements after a failure, as -c would.
+func (e *PostgreSQLEngine) runRolePSQL(ctx context.Context, sql string) error {
+	// The client must see exactly one intact DO block on stdin.
+	if strings.IndexByte(sql, 0) >= 0 || strings.Count(sql, "$_phpanel_$") != 2 {
+		return fmt.Errorf("invalid PostgreSQL role statement delimiter")
+	}
+	in, ok := e.exec.(platform.InputExecutor)
+	if !ok {
+		return errNoStdinExecutor
+	}
+	res, err := in.RunInput(ctx, sql, "runuser", "-u", "postgres", "--", "psql", "-X", "-q",
+		"-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate")
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		if m := psqlErrorCodeRe.FindStringSubmatch(res.Stderr); m != nil {
+			return fmt.Errorf("exit %d: SQLSTATE %s", res.ExitCode, m[1])
+		}
+		return fmt.Errorf("exit %d", res.ExitCode)
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 // WriteFileIfChanged writes content to path only when the file does not
@@ -25,15 +26,29 @@ import (
 // never observes a partial config, and a crash mid-write leaves the
 // previous version intact.
 func WriteFileIfChanged(path string, content []byte, mode os.FileMode) (changed bool, err error) {
-	return writeFileIfChanged(path, content, mode, nil)
+	return writeFileIfChanged(path, content, mode, -1, nil)
 }
 
-func writeFileIfChanged(path string, content []byte, mode os.FileMode, prepare func(*os.File) error) (changed bool, err error) {
+// WriteGroupFileIfChanged publishes a single-link, agent-owned file in
+// group gid. Set ownership before granting access and renaming the file.
+// A negative gid uses WriteFileIfChanged without ownership checks.
+func WriteGroupFileIfChanged(path string, content []byte, mode os.FileMode, gid int) (bool, error) {
+	if gid < 0 {
+		return WriteFileIfChanged(path, content, mode)
+	}
+	return writeFileIfChanged(path, content, mode, gid, func(tmp *os.File) error {
+		return tmp.Chown(-1, gid)
+	})
+}
+
+// writeFileIfChanged also replaces a matching file outside group gid unless
+// gid is negative.
+func writeFileIfChanged(path string, content []byte, mode os.FileMode, gid int, prepare func(*os.File) error) (changed bool, err error) {
 	// Compare through an open file descriptor and verify that the path still
 	// names that same regular file after the read. A plain Lstat+ReadFile pair
 	// can follow a symlink swapped into place between those calls and falsely
 	// classify it as a safe no-op.
-	matches, err := managedFileMatches(path, content, mode.Perm())
+	matches, err := managedFileMatchesGroup(path, content, mode.Perm(), gid)
 	if err != nil {
 		return false, err
 	}
@@ -105,6 +120,10 @@ func writeFileIfChanged(path string, content []byte, mode os.FileMode, prepare f
 }
 
 func managedFileMatches(path string, content []byte, mode os.FileMode) (bool, error) {
+	return managedFileMatchesGroup(path, content, mode, -1)
+}
+
+func managedFileMatchesGroup(path string, content []byte, mode os.FileMode, gid int) (bool, error) {
 	pathInfo, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -112,7 +131,7 @@ func managedFileMatches(path string, content []byte, mode os.FileMode) (bool, er
 	if err != nil {
 		return false, fmt.Errorf("stat %s: %w", path, err)
 	}
-	if !pathInfo.Mode().IsRegular() || pathInfo.Mode().Perm() != mode.Perm() {
+	if !managedMetadataMatches(pathInfo, mode, gid) {
 		return false, nil
 	}
 
@@ -130,7 +149,7 @@ func managedFileMatches(path string, content []byte, mode os.FileMode) (bool, er
 			closeManagedFile(file, path),
 		)
 	}
-	if !openedInfo.Mode().IsRegular() || openedInfo.Mode().Perm() != mode.Perm() {
+	if !managedMetadataMatches(openedInfo, mode, gid) {
 		return false, closeManagedFile(file, path)
 	}
 
@@ -152,8 +171,18 @@ func managedFileMatches(path string, content []byte, mode os.FileMode) (bool, er
 	if err != nil {
 		return false, fmt.Errorf("restat %s after comparison: %w", path, err)
 	}
-	return currentInfo.Mode().IsRegular() && currentInfo.Mode().Perm() == mode.Perm() &&
-		os.SameFile(openedInfo, currentInfo), nil
+	return os.SameFile(openedInfo, currentInfo) && managedMetadataMatches(currentInfo, mode, gid), nil
+}
+
+func managedMetadataMatches(info os.FileInfo, mode os.FileMode, gid int) bool {
+	if !info.Mode().IsRegular() || info.Mode().Perm() != mode.Perm() {
+		return false
+	}
+	if gid < 0 {
+		return true
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Geteuid() && int(st.Gid) == gid && st.Nlink == 1
 }
 
 func closeManagedFile(file *os.File, path string) error {

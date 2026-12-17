@@ -29,11 +29,11 @@ func TestSuspendedDeletesReleaseAdmissionsOnlyAfterSuccess(t *testing.T) {
 			for _, outcome := range []string{"success", "drop failure"} {
 				t.Run(transition.name+"/"+kind+"/"+outcome, func(t *testing.T) {
 					server, exec := newFakeMariaDB("database:alice_shop", "user:alice_shop_u", "user:alice_ro")
-					exec.RegisterFunc("mariadb", func(args []string) (platform.CmdResult, error) {
-						if outcome == "drop failure" && strings.Contains(args[len(args)-1], "DROP ") {
+					exec.RegisterInputFunc("mariadb", func(stdin string, args []string) (platform.CmdResult, error) {
+						if outcome == "drop failure" && strings.Contains(stdin, "DROP ") {
 							return platform.CmdResult{ExitCode: 1, Stderr: "drop refused"}, nil
 						}
-						return server.run(args)
+						return server.input(stdin, args)
 					})
 					f := newDBOwnershipFixtureOn(t, nil, exec)
 					objects := []db.Object{

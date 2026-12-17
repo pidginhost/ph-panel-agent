@@ -226,9 +226,11 @@ func TestPostgresDefaultPrivilegesAfterOwnerChangeWithLiveServer(t *testing.T) {
 			_, err := f.engine.SyncDatabaseUser(context.Background(), granted, nil)
 			require.NoError(t, err)
 			// Keep the former owner as a standalone user with explicit schema
-			// access, as permitted when the database login is changed.
+			// access, as permitted when the database login is changed. Like a
+			// standalone user it connects through its own grant, not PUBLIC.
 			f.sql(f.owner, "GRANT USAGE, CREATE ON SCHEMA public TO "+f.owner+";")
 			f.sql("postgres", "ALTER DATABASE "+f.database+" OWNER TO "+f.nextOwner+";")
+			f.sql("postgres", "GRANT CONNECT ON DATABASE "+f.database+" TO "+f.owner+";")
 			_, err = f.engine.SyncDatabaseUser(context.Background(), f.user(tc.privileges), &granted)
 			require.NoError(t, err)
 			f.sql(f.owner, "CREATE TABLE old_owner_table (id int);")

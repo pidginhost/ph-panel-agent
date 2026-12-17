@@ -295,16 +295,24 @@ func (r *Reconciler) reconcileTenantLocked(ctx context.Context, tenantID string)
 	// The whole stored state goes in so the database ownership check sees
 	// every other tenant's names; only this tenant is re-applied.
 	result, err := r.orch.ReconcileTenant(ctx, current, tenantID)
+	results := result.GetResults()
 	if err != nil {
-		return result.GetResults(), &tenantFailure{phase: "apply", err: err}
+		return results, &tenantFailure{phase: "apply", err: err}
+	}
+	changed, err := r.orch.ReconcileSharedGrants(ctx, r.store, tenantID)
+	if err != nil {
+		return results, &tenantFailure{phase: "apply", err: err}
+	}
+	if changed {
+		results = append(results, &agentv1.ProvisionerResult{Name: "db", Changed: 1})
 	}
 	// Provisioning failures (including missing provisioners) are carried in
 	// SyncResult, not the Go error. Retain any completed corrections while
 	// reporting the failed tenant, and let the pass continue to other tenants.
 	if !result.GetSuccess() {
-		return result.GetResults(), &tenantFailure{phase: "apply", err: errors.New("one or more provisioners failed")}
+		return results, &tenantFailure{phase: "apply", err: errors.New("one or more provisioners failed")}
 	}
-	return result.GetResults(), nil
+	return results, nil
 }
 
 // tenantIDs lists the tenants in ds in stored order, each once.

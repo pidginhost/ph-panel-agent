@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
@@ -127,6 +128,17 @@ func TestDatabaseClientsRefuseMissingCredentialUnderRoot(t *testing.T) {
 		t.Skip("requires a root agent")
 	}
 	svc := newDatabaseTestService(t)
+	// MariaDB statement statistics are read with the agent's own access, so
+	// the tenant-facing slow-query client is PostgreSQL's.
+	require.NoError(t, orchestrator.SaveDesiredState(svc.store, &agentv1.DesiredState{
+		Tenants: []*agentv1.Tenant{{
+			Id: "tenant-1",
+			Databases: []*agentv1.Database{
+				{Name: "app_db", Engine: "mariadb", Username: "alice", Password: "secret"},
+				{Name: "pg_app", Engine: "postgresql", Username: "alice", Password: "secret"},
+			},
+		}},
+	}))
 	// Even if the resolver accidentally returned the non-root fallback on a
 	// root node, Run must independently refuse every tenant-facing launch.
 	svc.credential = func(*agentv1.Tenant) (*tenantcmd.Credential, error) { return nil, nil }
@@ -151,7 +163,7 @@ func TestDatabaseClientsRefuseMissingCredentialUnderRoot(t *testing.T) {
 			return err
 		}},
 		{"slow queries", func() error {
-			_, err := svc.ListSlowQueries(context.Background(), &agentv1.ListSlowQueriesRequest{TenantId: "tenant-1", Database: "app_db"})
+			_, err := svc.ListSlowQueries(context.Background(), &agentv1.ListSlowQueriesRequest{TenantId: "tenant-1", Database: "pg_app"})
 			return err
 		}},
 		{"export", func() error {

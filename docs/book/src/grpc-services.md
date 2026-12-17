@@ -131,7 +131,7 @@ requesting tenant.
 | `ListTables` | Unary | Return typed table metadata for one tenant database |
 | `ListColumns` | Unary | Return typed column metadata for one table |
 | `GetTableData` | Unary | Return paginated table rows with filters/sort and primary-key metadata |
-| `ListSlowQueries` | Unary | Return bounded slow-query rows for a tenant database engine |
+| `ListSlowQueries` | Unary | Return bounded slow-query rows for a tenant database engine; MariaDB statistics are read with the agent's access, filtered to that database |
 | `ExecuteSQL` | Unary | Run bounded SQL through the tenant database credentials |
 | `ExportDatabase` | Unary | Stream a native SQL dump for one tenant-owned database |
 | `ImportDatabase` | Unary | Import a bounded SQL dump into one tenant-owned database |
