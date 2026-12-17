@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
@@ -33,48 +34,209 @@ func shortSocketTestDir(t *testing.T) string {
 	return dir
 }
 
-func listenUnix(t *testing.T, path string) {
+func listenUnix(t *testing.T, path string) net.Listener {
 	t.Helper()
 	ln, err := net.Listen("unix", path)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
+	return ln
 }
 
-func TestWaitForSocketAcceptsListenerOwnedByExpectedUID(t *testing.T) {
-	path := filepath.Join(shortSocketTestDir(t), "alice.sock")
-	listenUnix(t, path)
-
-	require.NoError(t, waitForSocket(context.Background(), path, time.Second, []int{os.Geteuid()}))
+// testPoolListener opens a pool listener for alice under a fresh agent-owned
+// socket dir and returns it with its socket path.
+func testPoolListener(t *testing.T) (*poolListener, string) {
+	t.Helper()
+	socketDir := filepath.Join(shortSocketTestDir(t), "run")
+	require.NoError(t, os.Mkdir(socketDir, 0o755))
+	require.NoError(t, os.Chmod(socketDir, 0o755))
+	require.NoError(t, createOwnedTenantSocketDir(openTestSharedDir(t, socketDir), "alice", os.Geteuid(), os.Getegid()))
+	path := filepath.Join(socketDir, "alice", "alice.sock")
+	l, err := openPoolListener(socketDir, "alice", path, os.Getegid())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, l.Close()) })
+	return l, path
 }
 
-func TestWaitForSocketRejectsListenerOwnedByAnotherUID(t *testing.T) {
-	path := filepath.Join(shortSocketTestDir(t), "alice.sock")
-	listenUnix(t, path)
+// serveReplies answers every connection on ln with reply after reading what
+// the client sent, the way a runtime answers a readiness probe.
+func serveReplies(t *testing.T, ln net.Listener, reply []byte) {
+	t.Helper()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 64)
+			_, _ = conn.Read(buf)
+			_, _ = conn.Write(reply)
+			_ = conn.Close()
+		}
+	}()
+}
+
+// runtimeServing serves reply on the descriptor the agent hands a runtime.
+func runtimeServing(t *testing.T, l *poolListener, reply []byte) {
+	t.Helper()
+	ln, err := net.FileListener(l.file)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+	serveReplies(t, ln, reply)
+}
+
+var httpBadRequest = []byte("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+
+func TestWaitForPoolAcceptsTheRuntimeServingThePoolListener(t *testing.T) {
+	l, path := testPoolListener(t)
+	runtimeServing(t, l, httpBadRequest)
+
+	require.NoError(t, waitForPool(context.Background(), path, time.Second, httpProbe, l))
+}
+
+func TestWaitForPoolRejectsAnotherListenerAtTheName(t *testing.T) {
+	l, path := testPoolListener(t)
+	require.NoError(t, os.Remove(path))
+	serveReplies(t, listenUnix(t, path), httpBadRequest)
 
 	start := time.Now()
-	err := waitForSocket(context.Background(), path, 5*time.Second, []int{os.Geteuid() + 1})
-	require.ErrorContains(t, err, "owned by uid")
+	err := waitForPool(context.Background(), path, 5*time.Second, httpProbe, l)
+	require.ErrorContains(t, err, "not the pool's listener")
 	assert.Less(t, time.Since(start), 2*time.Second,
-		"a listener owned by another uid is a hijack, not a slow start: fail without waiting out the timeout")
+		"another listener at the name is a hijack, not a slow start: fail without waiting out the timeout")
 }
 
-func TestWaitForSocketRejectsSymlinkToListener(t *testing.T) {
-	dir := shortSocketTestDir(t)
-	target := filepath.Join(dir, "target.sock")
-	listenUnix(t, target)
-	link := filepath.Join(dir, "alice.sock")
-	require.NoError(t, os.Symlink(target, link))
+func TestWaitForPoolRejectsSymlinkToListener(t *testing.T) {
+	l, path := testPoolListener(t)
+	target := filepath.Join(filepath.Dir(filepath.Dir(path)), "target.sock")
+	serveReplies(t, listenUnix(t, target), httpBadRequest)
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, os.Symlink(target, path))
 
-	err := waitForSocket(context.Background(), link, 5*time.Second, []int{os.Geteuid()})
+	err := waitForPool(context.Background(), path, 5*time.Second, httpProbe, l)
 	require.ErrorContains(t, err, "not a unix socket")
 }
 
-func TestWaitForSocketRequiresExpectedOwners(t *testing.T) {
-	path := filepath.Join(shortSocketTestDir(t), "alice.sock")
-	listenUnix(t, path)
+func TestWaitForPoolFailsWhileTheRuntimeNeverAnswers(t *testing.T) {
+	l, path := testPoolListener(t)
 
-	err := waitForSocket(context.Background(), path, time.Second, nil)
-	require.ErrorContains(t, err, "owned by uid")
+	start := time.Now()
+	err := waitForPool(context.Background(), path, 300*time.Millisecond, fastCGIProbe, l)
+	require.ErrorContains(t, err, "not ready")
+	assert.Less(t, time.Since(start), 2*time.Second)
+}
+
+func TestOpenPoolListenerIsBlockingAndAgentOwned(t *testing.T) {
+	l, path := testPoolListener(t)
+	info, err := os.Lstat(path)
+	require.NoError(t, err)
+	assert.Equal(t, os.ModeSocket, info.Mode().Type())
+	assert.Equal(t, poolSocketMode, info.Mode().Perm())
+	assert.Equal(t, os.Geteuid(), int(info.Sys().(*syscall.Stat_t).Uid))
+	raw, err := l.file.SyscallConn()
+	require.NoError(t, err)
+	var flags int
+	var flagsErr error
+	require.NoError(t, raw.Control(func(fd uintptr) { flags, flagsErr = unix.FcntlInt(fd, unix.F_GETFL, 0) }))
+	require.NoError(t, flagsErr)
+	assert.Zero(t, flags&unix.O_NONBLOCK)
+	require.NoError(t, l.verify(path))
+}
+
+func TestOpenPoolListenerRefusesTenantWritableDir(t *testing.T) {
+	socketDir := filepath.Join(shortSocketTestDir(t), "run")
+	require.NoError(t, os.Mkdir(socketDir, 0o755))
+	require.NoError(t, os.Chmod(socketDir, 0o755))
+	require.NoError(t, os.Mkdir(filepath.Join(socketDir, "alice"), 0o770))
+	require.NoError(t, os.Chmod(filepath.Join(socketDir, "alice"), 0o770))
+
+	_, err := openPoolListener(socketDir, "alice", filepath.Join(socketDir, "alice", "alice.sock"), os.Getegid())
+	require.ErrorContains(t, err, "writable by nobody else")
+}
+
+func TestOpenPoolListenerReplacesLeftoverEntries(t *testing.T) {
+	socketDir := filepath.Join(shortSocketTestDir(t), "run")
+	require.NoError(t, os.Mkdir(socketDir, 0o755))
+	require.NoError(t, os.Chmod(socketDir, 0o755))
+	require.NoError(t, createOwnedTenantSocketDir(openTestSharedDir(t, socketDir), "alice", os.Geteuid(), os.Getegid()))
+	path := filepath.Join(socketDir, "alice", "alice.sock")
+	victim := filepath.Join(filepath.Dir(socketDir), "victim")
+	require.NoError(t, os.Mkdir(victim, 0o700))
+	require.NoError(t, os.Symlink(victim, path))
+
+	l, err := openPoolListener(socketDir, "alice", path, os.Getegid())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, l.Close()) })
+	require.NoError(t, l.verify(path))
+	assert.DirExists(t, victim, "the link is removed, never followed")
+}
+
+func TestFastCGIProbeNeedsAGetValuesResult(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reply   []byte
+		wantErr string
+	}{
+		{name: "get values result", reply: []byte{1, fcgiGetValuesResult, 0, 0, 0, 0, 0, 0}},
+		{name: "http reply", reply: httpBadRequest, wantErr: "unexpected FastCGI reply"},
+		{name: "closed", reply: nil, wantErr: "read FastCGI probe reply"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(shortSocketTestDir(t), "p.sock")
+			ln := listenUnix(t, path)
+			got := make(chan []byte, 1)
+			go func() {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				buf := make([]byte, 64)
+				n, _ := conn.Read(buf)
+				got <- buf[:n]
+				_, _ = conn.Write(tc.reply)
+				_ = conn.Close()
+			}()
+			conn, err := net.Dial("unix", path)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			require.NoError(t, conn.SetDeadline(time.Now().Add(time.Second)))
+			err = fastCGIProbe(conn)
+			sent := <-got
+			require.GreaterOrEqual(t, len(sent), fcgiHeaderLen)
+			assert.Equal(t, []byte{1, fcgiGetValues, 0, 0}, sent[:4], "a management record, request id 0")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestHTTPProbeNeedsAnHTTPStatusLine(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		reply   []byte
+		wantErr string
+	}{
+		{name: "bad request", reply: httpBadRequest},
+		{name: "not http", reply: []byte("SSH-2.0-x\r\n"), wantErr: "unexpected HTTP probe reply"},
+		{name: "closed", reply: nil, wantErr: "read HTTP probe reply"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(shortSocketTestDir(t), "p.sock")
+			serveReplies(t, listenUnix(t, path), tc.reply)
+			conn, err := net.Dial("unix", path)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			require.NoError(t, conn.SetDeadline(time.Now().Add(time.Second)))
+			err = httpProbe(conn)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestRemoveForeignTenantSocketDir(t *testing.T) {
@@ -189,7 +351,7 @@ func assertTenantSocketDir(t *testing.T, path string, uid, gid int) {
 	info, err := os.Lstat(path)
 	require.NoError(t, err)
 	require.True(t, info.IsDir())
-	assert.Equal(t, os.FileMode(0o750), info.Mode().Perm())
+	assert.Equal(t, TenantSocketDirMode, info.Mode().Perm())
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	require.True(t, ok)
 	assert.Equal(t, uid, int(stat.Uid))

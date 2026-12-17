@@ -37,6 +37,10 @@ type LaunchRequest struct {
 	// the agent is root. The nsjail launcher leaves it nil: the jail config
 	// maps the tenant's ids and the launched process is nsjail itself.
 	Tenant *tenantcmd.Credential
+	// ExtraFiles are inherited by the launched process from fd 3 on. The
+	// pool's listening socket, opened by the agent, travels here; the
+	// caller keeps ownership and closes it when the pool is torn down.
+	ExtraFiles []*os.File
 }
 
 // Launcher starts processes.
@@ -109,6 +113,7 @@ func (l *DirectLauncher) Start(ctx context.Context, req LaunchRequest) (Process,
 	cmd.Dir = req.Dir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	cmd.ExtraFiles = req.ExtraFiles
 	closeCgroup, err := configureProcessCgroup(cmd, req.CgroupDir)
 	if err != nil {
 		return nil, err
@@ -164,6 +169,7 @@ func (l *NsjailLauncher) Start(ctx context.Context, req LaunchRequest) (Process,
 	cmd.Dir = req.Dir
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	cmd.ExtraFiles = req.ExtraFiles
 	closeCgroup, err := configureProcessCgroup(cmd, req.CgroupDir)
 	if err != nil {
 		return nil, err

@@ -45,6 +45,7 @@ func TestNsjailIsolationE2E(t *testing.T) {
 	helperPath, aliceHome, bobHome := prepareNsjailE2EHomes(t)
 	cgroupDir := prepareNsjailE2ECgroup(t)
 	socketDir := prepareNsjailE2ESocketDirs(t)
+	listener := openNsjailE2EListener(t, filepath.Join(socketDir, "alice", "alice.sock"))
 
 	policyPath, err := filepath.Abs(filepath.Join("..", "..", "host", "nsjail", "php.cfg"))
 	if err != nil {
@@ -59,7 +60,6 @@ func TestNsjailIsolationE2E(t *testing.T) {
 		UID:               nsjailE2EAliceUID,
 		GID:               nsjailE2EAliceUID,
 		HomeDir:           aliceHome,
-		TenantSocketDir:   filepath.Join(socketDir, "alice"),
 		SeccompPolicyFile: policyPath,
 	}
 
@@ -77,12 +77,13 @@ func TestNsjailIsolationE2E(t *testing.T) {
 		{name: "dev_null_write", env: "dev_null_write"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runNsjailE2EHelper(t, jail, helperPath, aliceHome, bobHome, socketDir, cgroupDir, tc.env)
+			runNsjailE2EHelper(t, jail, helperPath, aliceHome, bobHome, socketDir, cgroupDir, listener, tc.env)
 		})
 	}
 	for _, planted := range []string{
 		filepath.Join(socketDir, "bob.sock"),
 		filepath.Join(socketDir, "bob", "bob.sock"),
+		filepath.Join(socketDir, "alice", "planted.sock"),
 	} {
 		if _, err := os.Lstat(planted); err == nil {
 			t.Fatalf("a jailed tenant created %s on the host", planted)
@@ -91,7 +92,8 @@ func TestNsjailIsolationE2E(t *testing.T) {
 }
 
 // prepareNsjailE2ESocketDirs lays out the production socket tree: a
-// root-owned 0755 shared dir holding one tenant-owned 0750 dir per tenant.
+// root-owned 0755 shared dir holding one root-owned 0710 dir per tenant, in
+// the tenant's group.
 func prepareNsjailE2ESocketDirs(t *testing.T) string {
 	t.Helper()
 	socketDir := filepath.Join("/run", fmt.Sprintf("phpanel-nsjail-e2e-%d", os.Getpid()))
@@ -104,17 +106,33 @@ func prepareNsjailE2ESocketDirs(t *testing.T) string {
 	}
 	for name, uid := range map[string]int{"alice": nsjailE2EAliceUID, "bob": nsjailE2EBobUID} {
 		dir := filepath.Join(socketDir, name)
-		if err := os.Mkdir(dir, 0750); err != nil {
+		if err := os.Mkdir(dir, 0o710); err != nil {
 			t.Fatalf("create %s socket dir: %v", name, err)
 		}
-		if err := os.Chown(dir, uid, uid); err != nil {
+		if err := os.Chown(dir, 0, uid); err != nil {
 			t.Fatalf("chown %s socket dir: %v", name, err)
 		}
-		if err := os.Chmod(dir, 0750); err != nil {
+		if err := os.Chmod(dir, 0o710); err != nil {
 			t.Fatalf("chmod %s socket dir: %v", name, err)
 		}
 	}
 	return socketDir
+}
+
+// openNsjailE2EListener binds the pool socket the way the agent does and
+// returns the descriptor the jail receives as fd 3.
+func openNsjailE2EListener(t *testing.T, path string) *os.File {
+	t.Helper()
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatalf("bind pool socket: %v", err)
+	}
+	file, err := ln.(*net.UnixListener).File()
+	if err != nil {
+		t.Fatalf("listener file: %v", err)
+	}
+	t.Cleanup(func() { _ = file.Close(); _ = ln.Close() })
+	return file
 }
 
 func prepareNsjailE2ECgroup(t *testing.T) string {
@@ -207,7 +225,7 @@ func chownTree(root string, uid, gid int) error {
 	})
 }
 
-func runNsjailE2EHelper(t *testing.T, jail phpruntime.NsjailConfig, helperPath, aliceHome, bobHome, socketDir, cgroupDir, helperCase string) {
+func runNsjailE2EHelper(t *testing.T, jail phpruntime.NsjailConfig, helperPath, aliceHome, bobHome, socketDir, cgroupDir string, listener *os.File, helperCase string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -245,8 +263,9 @@ func runNsjailE2EHelper(t *testing.T, jail phpruntime.NsjailConfig, helperPath, 
 			"-test.run=^TestNsjailE2EHelper$",
 			"-test.v=false",
 		},
-		Dir:       aliceHome,
-		CgroupDir: cgroupDir,
+		Dir:        aliceHome,
+		CgroupDir:  cgroupDir,
+		ExtraFiles: []*os.File{listener},
 	})
 	if err != nil {
 		t.Fatalf("start nsjail helper: %v", err)
@@ -394,18 +413,20 @@ func TestNsjailE2EHelper(t *testing.T) {
 		if socketDir == "" {
 			t.Fatal("helper socket dir is required")
 		}
-		own, err := net.Listen("unix", filepath.Join(socketDir, "alice", "alice.sock"))
-		if err != nil {
-			t.Fatalf("tenant cannot bind its own socket: %v", err)
+		// The runtime serves the listener the agent passed, and can bind no
+		// socket name at all, its own included.
+		accepting, err := syscall.GetsockoptInt(phpruntime.ListenFD, syscall.SOL_SOCKET, syscall.SO_ACCEPTCONN)
+		if err != nil || accepting != 1 {
+			t.Fatalf("fd %d is not the pool's listening socket: %d, %v", phpruntime.ListenFD, accepting, err)
 		}
-		_ = own.Close()
 		for _, foreign := range []string{
+			filepath.Join(socketDir, "alice", "planted.sock"),
 			filepath.Join(socketDir, "bob.sock"),
 			filepath.Join(socketDir, "bob", "bob.sock"),
 		} {
 			if ln, err := net.Listen("unix", foreign); err == nil {
 				_ = ln.Close()
-				t.Fatalf("tenant bound another tenant's socket name %s", foreign)
+				t.Fatalf("a jailed tenant bound the socket name %s", foreign)
 			}
 		}
 	default:

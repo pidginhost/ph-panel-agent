@@ -13,13 +13,15 @@ import (
 
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
 // sharedSocketDirMode lets nginx and every tenant runtime traverse the shared
-// socket dir while only the agent creates entries in it. Each tenant binds its
-// sockets in its own <socket_dir>/<username> directory, which the runtime
-// provisioner creates tenant-owned 0750 and bind-mounts alone into the jail.
+// socket dir while only the agent creates entries in it. The runtime
+// provisioner binds each pool socket in an agent-owned <socket_dir>/<username>
+// directory (mode 0710, tenant group) and passes the listener to the runtime;
+// no socket directory is mounted into a jail.
 // It matches the mode the package install script gives the directory.
 const sharedSocketDirMode fs.FileMode = 0o755
 
@@ -157,6 +159,12 @@ func keepLegacySocketEntry(path string, info fs.FileInfo, isTenantDir bool, user
 	}
 	if err != nil {
 		return false, err
+	}
+	if isTenantDir && owner == os.Geteuid() && mode.Perm() == runtime.TenantSocketDirMode {
+		// The runtime provisioner's own directory, agent-owned with exactly
+		// the mode it sets. A tenant cannot move a directory it does not own
+		// into place, so this one was made by the agent.
+		return true, nil
 	}
 	return mode&fs.ModeSymlink != 0 || owner == uid, nil
 }

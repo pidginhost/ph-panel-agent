@@ -7,10 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.
+
 ### Fixed
 
 - Agent settings given through environment variables are no longer readable by tenant processes while the agent works in tenant files.
 - Tenants can no longer copy root-only files or other tenants' files into their own backups by swapping folders for links mid-backup.
+- Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
+- Requests now wait while a crashed site application restarts, and recovery is reported only once it answers.
+- Node.js applications now start with the built-in runtime definition instead of failing at launch.
 
 ## [1.6.0] - 2026-12-17
 

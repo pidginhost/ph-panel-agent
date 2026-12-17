@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 
@@ -14,47 +13,47 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
-// tenantSocketDirMode lets the owning tenant create its pool sockets and the
-// web server, which is a member of every tenant group, traverse to them.
-// Nobody else can enter the directory, let alone bind a name in it.
-const tenantSocketDirMode fs.FileMode = 0o750
+// TenantSocketDirMode lets the web server, which is a member of every tenant
+// group, and the tenant traverse to the pool sockets the agent binds there.
+// Only the agent can list the directory or add, remove or rename names in it,
+// so the name nginx proxies to always stays the agent's listener.
+const TenantSocketDirMode fs.FileMode = 0o710
 
 // tenantSocketDirOwner returns the identity that owns a tenant's socket
-// directory. The jailed runtime runs as the tenant, so the tenant must be able
-// to bind there. An unprivileged agent (unit tests, development) cannot give
-// files away and its runtimes run as the agent itself, so the directory stays
-// the agent's.
-func tenantSocketDirOwner(uid, gid int) (int, int) {
+// directory: the agent, with the tenant's group. An unprivileged agent (unit
+// tests, development) cannot give a file to another group, so it keeps its
+// own.
+func tenantSocketDirOwner(gid int) (int, int) {
 	if euid := os.Geteuid(); euid != 0 {
 		return euid, os.Getegid()
 	}
-	return uid, gid
+	return 0, gid
 }
 
-// prepareTenantSocketDir makes <socketDir>/<username> a directory that only
-// the tenant can create entries in and that nginx can traverse, replacing
-// anything else found at that name. It runs before every launch, so a mode
-// the tenant widened on its own directory is reset on the next reconcile.
+// prepareTenantSocketDir makes <socketDir>/<username> an agent-owned
+// directory the tenant group can traverse, replacing anything else found at
+// that name, including the tenant-owned directory earlier agents created. It
+// runs before every launch, so a changed mode is reset on the next reconcile.
 // Every step goes through tenantfs descriptors, so a symlink at either name
-// is refused or removed, never followed.
-func (p *Provisioner) prepareTenantSocketDir(username string, uid, gid int) (_ string, err error) {
-	dir, err := provisioner.TenantSocketDir(p.socketDir, username)
-	if err != nil {
-		return "", err
+// is refused or removed, never followed. It returns the group the pool
+// sockets in the directory get.
+func (p *Provisioner) prepareTenantSocketDir(username string, gid int) (_ int, err error) {
+	if _, err := provisioner.TenantSocketDir(p.socketDir, username); err != nil {
+		return 0, err
 	}
 	shared, err := openSharedSocketDir(p.socketDir)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
 	defer func() { err = errors.Join(err, shared.Close()) }()
-	ownerUID, ownerGID := tenantSocketDirOwner(uid, gid)
+	ownerUID, ownerGID := tenantSocketDirOwner(gid)
 	if err := removeForeignTenantSocketDir(shared, username, ownerUID); err != nil {
-		return "", err
+		return 0, err
 	}
 	if err := createOwnedTenantSocketDir(shared, username, ownerUID, ownerGID); err != nil {
-		return "", err
+		return 0, err
 	}
-	return dir, nil
+	return ownerGID, nil
 }
 
 // removeTenantSocketDir deletes a deprovisioned tenant's socket directory.
@@ -214,7 +213,9 @@ func openSharedSocketDir(dir string) (_ *tenantfs.Dir, err error) {
 // directory name below shared unless it is a directory owned by owner.
 // Before per-tenant directories existed the shared dir was world-writable, so
 // another tenant may have left a directory, file, or symlink under this
-// tenant's name. tenantfs never follows a link while removing.
+// tenant's name, and earlier agents made the directory the tenant's own,
+// which let the tenant replace its socket name with a link. tenantfs never
+// follows a link while removing.
 func removeForeignTenantSocketDir(shared *tenantfs.Dir, name string, owner int) error {
 	info, err := shared.Lstat(name)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -253,7 +254,7 @@ func createOwnedTenantSocketDir(shared *tenantfs.Dir, name string, uid, gid int)
 	if err := dir.EnsureOwner(uid, gid); err != nil {
 		return fmt.Errorf("chown tenant socket dir: %w", err)
 	}
-	if err := dir.Chmod(tenantSocketDirMode); err != nil {
+	if err := dir.Chmod(TenantSocketDirMode); err != nil {
 		return fmt.Errorf("chmod tenant socket dir: %w", err)
 	}
 	return nil
@@ -308,29 +309,6 @@ func linkLegacySocketName(socketDir, username, socketPath string) error {
 func removeIfExists(path string) error {
 	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("remove %s: %w", path, err)
-	}
-	return nil
-}
-
-// verifySocketOwner proves the listener a health check reached is the
-// tenant's own. Only the tenant can create entries in its socket directory,
-// so an entry owned by anyone else, or a symlink that could point at another
-// tenant's socket, means nginx would hand this tenant's requests to a process
-// that is not its pool.
-func verifySocketOwner(path string, owners []int) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return fmt.Errorf("inspect socket %s: %w", path, err)
-	}
-	if info.Mode().Type() != fs.ModeSocket {
-		return fmt.Errorf("%s is not a unix socket", path)
-	}
-	uid, err := fileOwnerUID(info)
-	if err != nil {
-		return fmt.Errorf("inspect socket %s: %w", path, err)
-	}
-	if !slices.Contains(owners, uid) {
-		return fmt.Errorf("socket %s is owned by uid %d, not by the tenant runtime", path, uid)
 	}
 	return nil
 }

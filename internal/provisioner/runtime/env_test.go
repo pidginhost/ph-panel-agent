@@ -36,6 +36,8 @@ func TestRenderLaunchSpecRejectsUnsafeTenantEnv(t *testing.T) {
 		{name: "LD_LIBRARY_PATH", env: map[string]string{"LD_LIBRARY_PATH": "/home/alice/lib"}},
 		{name: "lowercase loader prefix", env: map[string]string{"ld_preload": "/home/alice/evil.so"}},
 		{name: "GCONV_PATH", env: map[string]string{"GCONV_PATH": "/home/alice/gconv"}},
+		{name: "FPM_SOCKETS", env: map[string]string{"FPM_SOCKETS": "/run/phpanel/bob/bob.sock=3"}},
+		{name: "PHPANEL_LISTEN_FD", env: map[string]string{"PHPANEL_LISTEN_FD": "0"}},
 		{name: "key with equals", env: map[string]string{"A=B": "c"}},
 		{name: "key with NUL", env: map[string]string{"A\x00B": "c"}},
 		{name: "key with newline", env: map[string]string{"A\nB": "c"}},
@@ -76,6 +78,8 @@ func TestRenderLaunchSpecAcceptsTenantEnv(t *testing.T) {
 	assert.Equal(t, []string{
 		"APP_ENV=production",
 		"DB_DSN=mysql://user:p=ss@localhost/db?x=\"1\"\\y",
+		"FPM_SOCKETS=/run/phpanel/alice/alice.sock=3",
+		"PHPANEL_LISTEN_FD=3",
 		"_PRIVATE1=tab\there",
 	}, spec.Env)
 }
@@ -85,7 +89,7 @@ func TestRenderLaunchSpecAcceptsTenantEnv(t *testing.T) {
 // being placed in the environment of the root nsjail process.
 func TestRenderNsjailConfigRendersEnvForTheJailedChild(t *testing.T) {
 	cfg, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
-		TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/alice", TenantSocketDir: "/run/phpanel/alice",
+		TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/alice",
 		Env: []string{
 			"APP_ENV=production",
 			`DB_DSN=mysql://user:p=ss@localhost/db?x="1"\y`,
@@ -111,7 +115,7 @@ func TestRenderNsjailConfigRejectsUnsafeEnvEntries(t *testing.T) {
 		"APP_ENV=cr\rhere",
 	} {
 		_, err := runtime.RenderNsjailConfig(runtime.NsjailConfig{
-			TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/alice", TenantSocketDir: "/run/phpanel/alice",
+			TenantName: "alice", UID: 5001, GID: 5001, HomeDir: "/home/alice",
 			Env: []string{entry},
 		})
 		require.Error(t, err, "%q", entry)
@@ -128,7 +132,7 @@ func envTestProvisioner(t *testing.T, launcher runtime.Launcher) (*runtime.Provi
 			Versions: []runtime.VersionDef{{
 				ID: "22", Binary: "/usr/bin/node", Args: []string{"{{.Entrypoint}}"},
 				SocketType: "unix", SocketPath: "{{.SocketDir}}/{{.Username}}.sock",
-				Env:         map[string]string{"NODE_ENV": "production", "PHPANEL_SOCKET": "{{.SocketPath}}"},
+				Env:         map[string]string{"NODE_ENV": "production"},
 				HealthCheck: runtime.HealthCheckDef{Type: "none"},
 			}},
 		},
@@ -164,7 +168,7 @@ func TestSandboxedProvisionDeliversEnvThroughTheJailOnly(t *testing.T) {
 		`envar: "API_TOKEN=s3cret"`,
 		`envar: "APP_ENV=staging"`,
 		`envar: "NODE_ENV=production"`,
-		`envar: "PHPANEL_SOCKET=`,
+		`envar: "PHPANEL_LISTEN_FD=3"`,
 	} {
 		assert.Contains(t, string(jail), want)
 	}
