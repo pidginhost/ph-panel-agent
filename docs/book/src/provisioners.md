@@ -528,7 +528,7 @@ Multi-engine database provisioning with safe SQL escaping:
   resume, and periodic reconcile paths all supply the applicable stored state
   as that previous snapshot.
 
-### Dedicated addresses
+## Dedicated addresses
 
 `Tenant.addresses` gives an account its own IPv4 and, optionally, IPv6
 address. The operator adds the addresses to the host's interfaces (netplan,
@@ -553,12 +553,19 @@ ifupdown, cloud-init); the agent never changes interfaces, and
   HELO name, keeps the account's mail on the shared address and the result
   says why; the next reconcile picks up an address added later. The transport
   is added before the map names it and removed after the map drops it.
+  A sender domain already assigned to another account cannot be routed
+  through a dedicated address, including through an alias or subdomain.
+  If a transport update fails, retry the account to finish publication.
   Inbound mail, `mail.<domain>` and MX stay on the node's shared address.
-- **Mail DNS**: `GetMailDNS` never reports an address held by an account as
-  the node's mail address.
+- **Mail DNS**: `GetMailDNS` excludes both assigned and pending addresses
+  from the node's mail addresses.
 
-Two accounts cannot hold the same address; see
-[gRPC services](grpc-services.md).
+Two accounts cannot hold the same address. To move or swap addresses,
+include both accounts in one `SyncState`. The current owners give up their
+addresses before the recipients start using them. A failed transfer keeps
+the addresses reserved. Retry the full sync to complete it. For separate
+updates, wait for the release to succeed before assigning the address.
+See [gRPC services](grpc-services.md).
 
 ## Mail
 

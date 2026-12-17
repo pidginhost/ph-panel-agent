@@ -289,8 +289,16 @@ func (r *Reconciler) reconcileTenantLocked(ctx context.Context, tenantID string)
 	if err != nil {
 		return nil, &tenantFailure{phase: "load", err: err}
 	}
-	if findTenant(current, tenantID) == nil {
+	tenant := findTenant(current, tenantID)
+	if tenant == nil {
 		return nil, nil // deleted since the pass started
+	}
+	// An interrupted full sync can leave a recipient serving an IP
+	// still recorded against the previous owner. Wait for its release.
+	if tenant.GetStatus() != orchestrator.Removing && len(tenant.GetAddresses().GetIps()) > 0 {
+		if _, err := orchestrator.AdmitAddresses(r.store, current, current, tenantID); err != nil {
+			return nil, &tenantFailure{phase: "apply", err: err}
+		}
 	}
 	// The whole stored state goes in so the database ownership check sees
 	// every other tenant's names; only this tenant is re-applied.
@@ -311,6 +319,11 @@ func (r *Reconciler) reconcileTenantLocked(ctx context.Context, tenantID string)
 	// reporting the failed tenant, and let the pass continue to other tenants.
 	if !result.GetSuccess() {
 		return results, &tenantFailure{phase: "apply", err: errors.New("one or more provisioners failed")}
+	}
+	if tenant.GetStatus() != orchestrator.Removing {
+		if err := orchestrator.FinishAddressReconcile(r.store, tenantID); err != nil {
+			return results, &tenantFailure{phase: "apply", err: err}
+		}
 	}
 	return results, nil
 }

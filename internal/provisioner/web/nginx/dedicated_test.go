@@ -105,3 +105,9 @@ func TestDedicatedAddressSuspendedVHost(t *testing.T) {
 		"listen 443 ssl;", "listen 198.51.100.10:443 default_server ssl;", "listen [::]:443 ssl;", "listen [2001:db8::10]:443 default_server ssl;",
 	}, listenLines(string(data)))
 }
+
+func TestDedicatedDefaultMatchesAbsoluteName(t *testing.T) {
+	set := accountListens(dedicatedTenant(false), "Plain.Example.")
+	assert.Contains(t, set.HTTP, "198.51.100.10:80 default_server")
+	assert.Contains(t, set.TLS, "198.51.100.10:443 default_server")
+}

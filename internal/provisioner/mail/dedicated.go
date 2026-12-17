@@ -4,9 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
-	"sort"
 	"strings"
 
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
@@ -21,7 +21,7 @@ import (
 const (
 	senderTransportMapFile = "sender_transport"
 	// smtpTransportsFile holds the master.cf entry of the account's
-	// transport; the aggregate records the entries last applied.
+	// transport. The aggregate tracks services pending or applied.
 	smtpTransportsFile    = "smtp_transports"
 	dedicatedTransportPfx = "ph_ip_"
 )
@@ -37,7 +37,7 @@ func WithHostAddresses(fn func() []netip.Addr) Option {
 // without a matching PTR gets mail refused, so both are required.
 func (p *Provisioner) planDedicatedTransport(tenant *provisioner.TenantInfo) (senderRows, entry string, messages []string, err error) {
 	a := tenant.Addresses
-	if a == nil || len(a.IPs) == 0 {
+	if a == nil || len(a.IPs) == 0 || (len(tenant.Domains) == 0 && len(tenant.Subdomains) == 0) {
 		return "", "", nil, nil
 	}
 	if a.HELOName == "" {
@@ -59,6 +59,38 @@ func (p *Provisioner) planDedicatedTransport(tenant *provisioner.TenantInfo) (se
 	if len(bind) == 0 {
 		return "", "", messages, nil
 	}
+	fields := transportFields(bind, a.HELOName)
+	name := fields[0]
+	names := map[string]struct{}{}
+	add := func(n string) error {
+		n = strings.TrimSuffix(n, ".")
+		if !provisioner.IsDNSName(n) {
+			return fmt.Errorf("sender transport: invalid domain %q", n)
+		}
+		names[strings.ToLower(n)] = struct{}{}
+		return nil
+	}
+	for _, d := range tenant.Domains {
+		for _, n := range append([]string{d.Name}, d.Aliases...) {
+			if err := add(n); err != nil {
+				return "", "", nil, err
+			}
+		}
+	}
+	for _, s := range tenant.Subdomains {
+		if err := add(s.Name); err != nil {
+			return "", "", nil, err
+		}
+	}
+	sorted := slices.Sorted(maps.Keys(names))
+	var rows strings.Builder
+	for _, n := range sorted {
+		fmt.Fprintf(&rows, "@%s\t%s:\n", n, name)
+	}
+	return rows.String(), strings.Join(fields, " ") + "\n", messages, nil
+}
+
+func transportFields(bind []netip.Addr, helo string) []string {
 	name := dedicatedTransportPfx + hex.EncodeToString(bind[0].AsSlice())
 	fields := []string{name, "unix", "-", "-", "n", "-", "-", "smtp"}
 	v4, v6 := false, false
@@ -79,39 +111,70 @@ func (p *Provisioner) planDedicatedTransport(tenant *provisioner.TenantInfo) (se
 	case v6 && !v4:
 		fields = append(fields, "-o", "smtp_address_preference=ipv6")
 	}
-	fields = append(fields, "-o", "smtp_helo_name="+a.HELOName)
+	fields = append(fields, "-o", "smtp_helo_name="+helo)
 
-	names := map[string]struct{}{}
-	add := func(n string) error {
-		n = strings.ToLower(strings.TrimSuffix(n, "."))
-		if !provisioner.IsDNSName(n) {
-			return fmt.Errorf("sender transport: invalid domain %q", n)
-		}
-		names[n] = struct{}{}
+	return fields
+}
+
+// A tenant writes the two fragments separately. A failure between them
+// must not let a neighbour publish rows for an absent or different service.
+func validateTransportPair(rows, service string) error {
+	if service == "" && rows == "" {
 		return nil
 	}
-	for _, d := range tenant.Domains {
-		for _, n := range append([]string{d.Name}, d.Aliases...) {
-			if err := add(n); err != nil {
-				return "", "", nil, err
+	var ips []string
+	var helo string
+	fields := strings.Fields(service)
+	for _, field := range fields {
+		key, value, _ := strings.Cut(field, "=")
+		switch key {
+		case "smtp_bind_address", "smtp_bind_address6":
+			ips = append(ips, value)
+		case "smtp_helo_name":
+			helo = value
+		}
+	}
+	a, err := provisioner.ParseTenantAddresses(ips, helo, "")
+	if err != nil || len(ips) == 0 || helo == "" || service != strings.Join(transportFields(a.IPs, helo), " ")+"\n" {
+		return fmt.Errorf("invalid smtp transport")
+	}
+	if strings.TrimSpace(rows) == "" {
+		return fmt.Errorf("missing sender transport rows")
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(rows, "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		domain, target, ok := strings.Cut(line, "\t")
+		if !ok || !strings.HasPrefix(domain, "@") || !provisioner.IsDNSName(domain[1:]) || target != fields[0]+":" {
+			return fmt.Errorf("sender transport does not match smtp service")
+		}
+	}
+	return nil
+}
+
+func recordTransportAdditions(path string, managed, current, want map[string][]string) error {
+	var added bool
+	for name, fields := range want {
+		if managed[name] == nil {
+			if existing, ok := current[name]; ok && !slices.Equal(existing, fields) {
+				return fmt.Errorf("unmanaged Postfix service %s already exists", name)
 			}
+			managed[name] = fields
+			added = true
 		}
 	}
-	for _, s := range tenant.Subdomains {
-		if err := add(s.Name); err != nil {
-			return "", "", nil, err
-		}
+	if !added {
+		return nil
 	}
-	sorted := make([]string, 0, len(names))
-	for n := range names {
-		sorted = append(sorted, n)
+	var entries strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(managed)) {
+		entries.WriteString(strings.Join(managed[name], " ") + "\n")
 	}
-	sort.Strings(sorted)
-	var rows strings.Builder
-	for _, n := range sorted {
-		fmt.Fprintf(&rows, "@%s\t%s:\n", n, name)
+	if _, err := atomicWriteFile(path, []byte(entries.String()), 0644); err != nil {
+		return fmt.Errorf("record smtp transports: %w", err)
 	}
-	return rows.String(), strings.Join(fields, " ") + "\n", messages, nil
+	return nil
 }
 
 // masterTransports reads the agent's transports from master.cf, keyed by
@@ -122,7 +185,7 @@ func (p *Provisioner) masterTransports(ctx context.Context) (map[string][]string
 		return nil, fmt.Errorf("postconf -M: %w", err)
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("postconf -M exited %d: %s", res.ExitCode, res.Stderr)
+		return nil, fmt.Errorf("postconf -M exited %d", res.ExitCode)
 	}
 	out := map[string][]string{}
 	for _, line := range strings.Split(res.Stdout, "\n") {
@@ -150,12 +213,7 @@ func parseTransportEntries(text string) map[string][]string {
 // never names a transport Postfix does not have.
 func (p *Provisioner) addTransports(ctx context.Context, current, want map[string][]string) (bool, error) {
 	changed := false
-	names := make([]string, 0, len(want))
-	for n := range want {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
+	for _, n := range slices.Sorted(maps.Keys(want)) {
 		if slices.Equal(current[n], want[n]) {
 			continue
 		}
@@ -171,12 +229,7 @@ func (p *Provisioner) addTransports(ctx context.Context, current, want map[strin
 // after sender_transport stops naming them.
 func (p *Provisioner) removeTransports(ctx context.Context, current, want map[string][]string) (bool, error) {
 	changed := false
-	names := make([]string, 0, len(current))
-	for n := range current {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	for _, n := range names {
+	for _, n := range slices.Sorted(maps.Keys(current)) {
 		if _, keep := want[n]; keep {
 			continue
 		}
@@ -189,12 +242,16 @@ func (p *Provisioner) removeTransports(ctx context.Context, current, want map[st
 }
 
 func (p *Provisioner) postconf(ctx context.Context, args ...string) error {
+	// A failed command may still have replaced master.cf.
+	if err := p.markReloadRequired(); err != nil {
+		return err
+	}
 	res, err := p.exec.Run(ctx, "postconf", args...)
 	if err != nil {
 		return fmt.Errorf("postconf %s: %w", args[0], err)
 	}
 	if res.ExitCode != 0 {
-		return fmt.Errorf("postconf %s exited %d: %s", args[0], res.ExitCode, res.Stderr)
+		return fmt.Errorf("postconf %s exited %d", args[0], res.ExitCode)
 	}
 	return nil
 }

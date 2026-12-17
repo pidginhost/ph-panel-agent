@@ -844,13 +844,20 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 	if err := s.orch.AdmitDatabases(ctx, s.store, stored, desired, tenantIDs...); err != nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "database ownership: %v", err)
 	}
+	plan, err := orchestrator.AdmitAddresses(s.store, stored, desired, tenantIDs...)
+	if errors.Is(err, orchestrator.ErrAddressConflict) {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "reserve dedicated addresses: %v", err)
+	}
 	current := keepTenants(stored, tenantIDs)
 	if err := orchestrator.MarkRemovals(s.store, current, desired); err != nil {
 		return nil, status.Errorf(codes.Internal, "record account removal: %v", err)
 	}
 
 	// Certificates are issued by the reconciler, not inside the panel's call.
-	result, err := s.orch.Sync(provisioner.DeferCertificateIssuance(ctx), current, desired)
+	result, err := s.orch.SyncAdmitted(provisioner.DeferCertificateIssuance(ctx), current, desired, plan)
 	if err != nil {
 		return result, err
 	}
@@ -1169,12 +1176,19 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 	if err := s.orch.AdmitDatabases(syncCtx, s.store, oldState, current, tenantID); err != nil {
 		return &agentv1.ChangeResult{Success: false, Message: fmt.Sprintf("database ownership: %v", err)}, nil
 	}
+	plan, err := orchestrator.AdmitAddresses(s.store, oldState, current, tenantID)
+	if errors.Is(err, orchestrator.ErrAddressConflict) {
+		return &agentv1.ChangeResult{Message: err.Error()}, nil
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "reserve dedicated addresses: %v", err)
+	}
 	if deleting {
 		if err := orchestrator.MarkRemovals(s.store, oldState, current); err != nil {
 			return nil, status.Errorf(codes.Internal, "record account removal: %v", err)
 		}
 	}
-	result, err := s.orch.SyncChecked(syncCtx, oldState, current)
+	result, err := s.orch.SyncAdmitted(syncCtx, oldState, current, plan)
 	if err != nil {
 		return &agentv1.ChangeResult{Success: false, Message: fmt.Sprintf("sync: %v", err)}, nil
 	}

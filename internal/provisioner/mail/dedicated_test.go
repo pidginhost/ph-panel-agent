@@ -75,7 +75,7 @@ func newDedicatedMail(t *testing.T, local ...string) (*mail.Provisioner, *platfo
 	for _, a := range local {
 		addrs = append(addrs, netip.MustParseAddr(a))
 	}
-	p := mail.NewProvisioner(exec, dataDir, mail.WithHostAddresses(func() []netip.Addr { return addrs }))
+	p := mail.NewProvisioner(exec, dataDir, mail.WithVmailHome(t.TempDir()), mail.WithHostAddresses(func() []netip.Addr { return addrs }))
 	return p, exec, master, dataDir
 }
 
@@ -174,10 +174,115 @@ func TestDedicatedAddressBindsOnlyPresentFamily(t *testing.T) {
 func TestDedicatedTransportRemovedWithAccount(t *testing.T) {
 	p, _, master, _ := newDedicatedMail(t, "198.51.100.10")
 	tenant := dedicatedMailTenant("mx1.example.com", "198.51.100.10")
+	tenant.HomeDir = t.TempDir()
 	_, err := p.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	require.Len(t, master.services, 1)
 	_, err = p.Deprovision(context.Background(), tenant)
+	require.NoError(t, err)
+	assert.Empty(t, master.services)
+}
+
+func TestDedicatedTransportFailedFirstPublish(t *testing.T) {
+	p, exec, master, dir := newDedicatedMail(t, "198.51.100.10")
+	exec.RegisterFunc("postmap", func(args []string) (platform.CmdResult, error) {
+		if filepath.Base(args[0]) == "sender_transport" {
+			return platform.CmdResult{ExitCode: 1}, nil
+		}
+		return platform.CmdResult{}, nil
+	})
+	tenant := dedicatedMailTenant("mx1.example.com", "198.51.100.10")
+	tenant.HomeDir = t.TempDir()
+	_, err := p.Provision(t.Context(), tenant)
+	require.ErrorContains(t, err, "postmap")
+	require.Len(t, master.services, 1)
+	// Restart and delete the account instead of retrying the assignment.
+	exec.RegisterFunc("postmap", func([]string) (platform.CmdResult, error) { return platform.CmdResult{}, nil })
+	_, err = mail.NewProvisioner(exec, dir, mail.WithVmailHome(t.TempDir())).Deprovision(t.Context(), tenant)
+	require.NoError(t, err)
+	assert.Empty(t, master.services)
+}
+
+func TestDedicatedTransportBrokenFragment(t *testing.T) {
+	for _, kind := range []string{"missing", "missing rows", "unreadable", "mismatched", "split service"} {
+		t.Run(kind, func(t *testing.T) {
+			p, exec, master, dir := newDedicatedMail(t, "198.51.100.10")
+			_, err := p.Provision(t.Context(), dedicatedMailTenant("mx1.example.com", "198.51.100.10"))
+			require.NoError(t, err)
+			file := "smtp_transports"
+			if kind == "missing rows" {
+				file = "sender_transport"
+			}
+			path := filepath.Join(dir, "tenants", "alice", file)
+			require.NoError(t, os.Remove(path))
+			switch kind {
+			case "unreadable":
+				require.NoError(t, os.Mkdir(path, 0700))
+			case "split service":
+				require.NoError(t, os.WriteFile(path, []byte("ph_ip_c633640a unix - - n - - smtp\n-o smtp_bind_address=198.51.100.10 -o smtp_address_preference=ipv4 -o smtp_helo_name=mx1.example.com\n"), 0600))
+			case "mismatched":
+				require.NoError(t, os.WriteFile(path, []byte("ph_ip_c633640b unix - - n - - smtp -o smtp_bind_address=198.51.100.11 -o smtp_address_preference=ipv4 -o smtp_helo_name=mx2.example.com\n"), 0600))
+			}
+			before := len(exec.History())
+			_, err = p.Provision(t.Context(), &provisioner.TenantInfo{Username: "bob", HomeDir: "/home/bob"})
+			require.Error(t, err)
+			assert.Len(t, master.services, 1)
+			assert.Empty(t, exec.History()[before:])
+		})
+	}
+}
+
+func TestDedicatedTransportPreservesOtherServices(t *testing.T) {
+	p, _, master, _ := newDedicatedMail(t, "198.51.100.10")
+	const service = "ph_ip_archive unix - - n - - smtp"
+	master.services["ph_ip_archive/unix"] = service
+	_, err := p.Provision(t.Context(), dedicatedMailTenant("mx1.example.com", "198.51.100.10"))
+	require.NoError(t, err)
+	assert.Equal(t, service, master.services["ph_ip_archive/unix"])
+}
+
+func TestDedicatedTransportSenderOwnership(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		p, _, _, _ := newDedicatedMail(t, "198.51.100.10")
+		dedicated := dedicatedMailTenant("mx1.example.com", "198.51.100.10")
+		shared := &provisioner.TenantInfo{Username: "bob", HomeDir: "/home/bob", Domains: []provisioner.DomainInfo{{Name: "example.net"}}, Forwarders: []provisioner.EmailForwarderInfo{{Source: "user@example.net", Destination: "mail@example.org"}}}
+		if first {
+			dedicated, shared = shared, dedicated
+		}
+		_, err := p.Provision(t.Context(), dedicated)
+		require.NoError(t, err)
+		_, err = p.Provision(t.Context(), shared)
+		require.ErrorContains(t, err, "duplicate")
+	}
+}
+
+func TestDedicatedTransportUnverifiedSuspension(t *testing.T) {
+	p, _, master, _ := newDedicatedMail(t, "198.51.100.10")
+	tenant := dedicatedMailTenant("mx1.example.com", "198.51.100.10")
+	tenant.HomeDir = t.TempDir()
+	_, err := p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	tenant.Addresses = nil
+	_, err = p.Suspend(t.Context(), tenant)
+	require.ErrorContains(t, err, "account not verified")
+	require.Len(t, master.services, 1)
+}
+
+func TestDedicatedTransportRefusesUnmanagedCollision(t *testing.T) {
+	p, _, master, _ := newDedicatedMail(t, "198.51.100.10")
+	const service = "ph_ip_c633640a unix - - n - - smtp"
+	master.services["ph_ip_c633640a/unix"] = service
+	_, err := p.Provision(t.Context(), dedicatedMailTenant("mx1.example.com", "198.51.100.10"))
+	require.ErrorContains(t, err, "unmanaged")
+	assert.Equal(t, service, master.services["ph_ip_c633640a/unix"])
+}
+
+func TestDedicatedTransportWithoutDomains(t *testing.T) {
+	p, _, master, _ := newDedicatedMail(t, "198.51.100.10")
+	tenant := dedicatedMailTenant("mx1.example.com", "198.51.100.10")
+	tenant.Domains = nil
+	tenant.Subdomains = nil
+	_, err := p.Provision(t.Context(), tenant)
 	require.NoError(t, err)
 	assert.Empty(t, master.services)
 }

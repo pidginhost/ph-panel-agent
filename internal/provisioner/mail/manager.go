@@ -578,6 +578,21 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 	if len(pending) > 0 {
 		return nil, fmt.Errorf("remove mailboxes of suspended tenant %s: account not verified", tenant.Username)
 	}
+	// Do not release an address while an unverified account still sends
+	// through it. A verified pass must publish and activate the change.
+	rows, service, _, err := p.planDedicatedTransport(tenant)
+	if err != nil {
+		return nil, err
+	}
+	for file, want := range map[string]string{senderTransportMapFile: rows, smtpTransportsFile: service} {
+		body, err := os.ReadFile(filepath.Join(td, file)) // #nosec G304 -- fixed fragment names in the validated tenant's managed mail directory
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("read %s: %w", file, err)
+		}
+		if string(body) != want {
+			return nil, fmt.Errorf("change mail transport of suspended tenant %s: account not verified", tenant.Username)
+		}
+	}
 	return &provisioner.Result{}, nil
 }
 
@@ -632,6 +647,7 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 
 	var domains, mailboxes, aliases, passwd, uidMap, gidMap, senderLogins, loginSenders, suspendedRecipients, suspendedTransport, suspendedLogins, ratelimits, spamSettings, mtaSts, senderTransports, smtpTransports strings.Builder
 	seenSenderTransports := make(map[string]string)
+	seenServices := make(map[string]string)
 	seenMailboxes := make(map[string]string)
 	seenAliases := make(map[string]string)
 	seenUIDs := make(map[string]string)
@@ -675,10 +691,18 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 		appendFile(&ratelimits, filepath.Join(dir, tenantRatelimitFile))
 		appendFile(&spamSettings, filepath.Join(dir, tenantSpamSettingsFile))
 		appendFile(&mtaSts, filepath.Join(dir, mtaSTSFragmentFile))
-		if err := appendUniquePostfixMap(&senderTransports, filepath.Join(dir, senderTransportMapFile), senderTransportMapFile, name, seenSenderTransports); err != nil {
+		var rows, service strings.Builder
+		if err := appendUniquePostfixMap(&rows, filepath.Join(dir, senderTransportMapFile), senderTransportMapFile, name, seenSenderTransports); err != nil {
 			return false, err
 		}
-		appendFile(&smtpTransports, filepath.Join(dir, smtpTransportsFile))
+		if err := appendUniquePostfixMap(&service, filepath.Join(dir, smtpTransportsFile), smtpTransportsFile, name, seenServices); err != nil {
+			return false, err
+		}
+		if err := validateTransportPair(rows.String(), service.String()); err != nil {
+			return false, fmt.Errorf("tenant %q: %w", name, err)
+		}
+		senderTransports.WriteString(rows.String())
+		smtpTransports.WriteString(service.String())
 	}
 
 	// Forwarding into an incoming-suspended mailbox is withdrawn across the
@@ -753,6 +777,17 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 	if len(wantTransports) > 0 || strings.TrimSpace(string(applied)) != "" {
 		if masterTransports, err = p.masterTransports(ctx); err != nil {
 			return false, err
+		}
+		// Record new services before postconf. Keep dropped services in
+		// the record until their removal succeeds, even across a restart.
+		managed := parseTransportEntries(string(applied))
+		if err := recordTransportAdditions(appliedPath, managed, masterTransports, wantTransports); err != nil {
+			return false, err
+		}
+		for name := range masterTransports {
+			if managed[name] == nil {
+				delete(masterTransports, name)
+			}
 		}
 		added, err := p.addTransports(ctx, masterTransports, wantTransports)
 		changed = changed || added
@@ -1882,13 +1917,15 @@ func (p *Provisioner) checkMailClaims(username, mapName, candidate string) error
 	if err := checkMailClaimKeys(candidate, mapName, username, seen); err != nil {
 		return err
 	}
-	if mapName == loginSenderMapFile && len(seen) == 0 {
+	// A transport for a web alias or subdomain must not route mail
+	// authorized by another tenant's local or SMTP login maps.
+	senderClaim := mapName == loginSenderMapFile || mapName == senderTransportMapFile
+	if senderClaim && len(seen) == 0 {
 		return nil
 	}
 	claimMaps := []string{mapName}
-	if mapName == loginSenderMapFile {
-		// Either fragment can retain a claim after a failed write.
-		claimMaps = append(claimMaps, senderLoginMapFile)
+	if senderClaim {
+		claimMaps = []string{loginSenderMapFile, senderLoginMapFile, senderTransportMapFile}
 	}
 	root := filepath.Join(p.dataDir, "tenants")
 	entries, err := os.ReadDir(root)
@@ -1908,7 +1945,7 @@ func (p *Provisioner) checkMailClaims(username, mapName, candidate string) error
 			if err != nil {
 				return fmt.Errorf("read %s for tenant %q: %w", claimMap, entry.Name(), err)
 			}
-			if mapName != loginSenderMapFile {
+			if !senderClaim {
 				if err := checkPostfixMapKeys(string(body), mapName, entry.Name(), seen); err != nil {
 					return err
 				}

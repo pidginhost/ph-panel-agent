@@ -154,6 +154,15 @@ The optional real PostgreSQL catalog test uses `PHPANEL_TEST_POSTGRES_PORT` and
 `PHPANEL_TEST_POSTGRES_PASSWORD` with local `psql` against a disposable server:
 `GOWORK=off go test -race ./internal/provisioner/db -run TestPostgresOwnershipWithLiveCatalog`. CI runs every such test in the `test:pg` job against a PostgreSQL 18 service and fails it if any test skips.
 
+### Dedicated addresses
+
+After profile checks, call `AdmitAddresses` under the affected tenant locks.
+It checks stored and pending addresses in one transaction. `SyncAdmitted`
+withdraws listeners and mail routes before another tenant takes the IP.
+Recheck admission before restoring stored addresses during reconciliation.
+Keep pending claims until a successful save or a successful reconcile of
+the stored tenant. A removing tenant must finish teardown first.
+
 ### Mail cleanup
 
 Mail retains pending mailbox removals in the agent-managed tenant fragment

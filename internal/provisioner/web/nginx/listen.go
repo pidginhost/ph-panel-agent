@@ -23,7 +23,7 @@ func accountListens(tenant *provisioner.TenantInfo, domain string) listenSet {
 	set := listenSet{HTTP: []string{"80"}, TLS: []string{"443"}}
 	a := tenant.Addresses
 	suffix := ""
-	if a != nil && domain != "" && strings.EqualFold(domain, a.DefaultDomain) {
+	if a != nil && domain != "" && strings.EqualFold(strings.TrimSuffix(domain, "."), a.DefaultDomain) {
 		suffix = " default_server"
 	}
 	if ip, ok := a.IPv4(); ok {

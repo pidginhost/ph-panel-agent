@@ -31,3 +31,10 @@ func TestParseTenantAddresses(t *testing.T) {
 	_, err = ParseTenantAddresses(nil, "localhost", "")
 	assert.Error(t, err, "a HELO name needs a dot")
 }
+
+func TestDedicatedAddressNamesAreASCII(t *testing.T) {
+	for _, name := range []string{"mx\u212a.example", "mx\u017f.example"} {
+		_, err := ParseTenantAddresses([]string{"198.51.100.10"}, name, "")
+		assert.Error(t, err)
+	}
+}

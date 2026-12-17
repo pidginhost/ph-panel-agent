@@ -33,7 +33,7 @@ func (a *TenantAddresses) family(v4 bool) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-var dnsName = regexp.MustCompile(`^(?i)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+var dnsName = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$`)
 
 // ParseTenantAddresses validates the panel's dedicated address list. Each
 // address must be a canonical global unicast IP; a family may appear once,

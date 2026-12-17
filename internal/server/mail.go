@@ -154,7 +154,7 @@ func (s *mailService) GetMailDNS(_ context.Context, req *agentv1.GetMailDNSReque
 	// the panel fall back to mail.<domain>, an A record it
 	// publishes itself in the tenant zone — guaranteed to resolve
 	// to the agent's public IP we send below.
-	dedicated, err := dedicatedAddresses(s.store)
+	dedicated, err := orchestrator.DedicatedAddresses(s.store)
 	if err != nil {
 		return nil, status.Error(codes.Internal, "load desired state failed")
 	}
