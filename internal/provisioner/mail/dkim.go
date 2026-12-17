@@ -301,9 +301,11 @@ func (p *Provisioner) aggregateMailDomains() (map[string]struct{}, error) {
 // mailBearingDomains returns the unique set of domains that the
 // tenant has at least one mailbox or forwarder for. We don't
 // generate DKIM for domains that aren't actually accepting mail —
-// no point putting a TXT record in a zone that has no MX.
+// no point putting a TXT record in a zone that has no MX. Nor for a
+// domain whose ownership the panel has not verified.
 func mailBearingDomains(tenant *provisioner.TenantInfo) []string {
 	wanted := make(map[string]struct{})
+	unverified := unverifiedMailDomains(tenant.Domains)
 	for _, e := range tenant.Emails {
 		if at := strings.LastIndex(e.Address, "@"); at > 0 {
 			wanted[strings.ToLower(e.Address[at+1:])] = struct{}{}
@@ -316,7 +318,9 @@ func mailBearingDomains(tenant *provisioner.TenantInfo) []string {
 	}
 	out := make([]string, 0, len(wanted))
 	for d := range wanted {
-		out = append(out, d)
+		if _, skip := unverified[d]; !skip {
+			out = append(out, d)
+		}
 	}
 	sort.Strings(out)
 	return out

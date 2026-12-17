@@ -1720,13 +1720,14 @@ func rspamdUCLText(raw string) string {
 // writeDomainsList emits one line per domain owned by the tenant
 // that hosts mail (i.e. has at least one mailbox or forwarder, OR
 // is explicitly tagged for mail by the panel — for now we infer
-// from the presence of mailboxes/forwarders). Postfix reads the
+// from the presence of mailboxes/forwarders). Remote-routed domains and
+// domains whose ownership is not verified are left out. Postfix reads the
 // aggregate as virtual_mailbox_domains.
 func writeDomainsList(dir string, tenant *provisioner.TenantInfo) (bool, error) {
 	wanted := make(map[string]struct{})
 	remoteDomains := make(map[string]struct{})
 	for _, d := range tenant.Domains {
-		if strings.EqualFold(strings.TrimSpace(d.MailRouting), provisioner.MailRoutingRemote) {
+		if d.MailUnverified || strings.EqualFold(strings.TrimSpace(d.MailRouting), provisioner.MailRoutingRemote) {
 			remoteDomains[strings.ToLower(strings.TrimSpace(d.Name))] = struct{}{}
 		}
 	}

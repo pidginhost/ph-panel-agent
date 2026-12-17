@@ -383,6 +383,10 @@ message Domain {
   // SiteService deploys whatever the account's runtime. document_root must
   // then be sites/<site>/current.
   StaticSite static_site = 19;
+  // True while the panel has not verified the tenant owns this domain.
+  // The agent then leaves it out of local delivery, forwarders, sender
+  // permissions and DKIM signing; its mailboxes and their storage stay.
+  bool mail_unverified = 20;
 }
 
 message HotlinkProtection {

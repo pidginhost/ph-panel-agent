@@ -601,12 +601,13 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 
 	for _, d := range t.Domains {
 		di := provisioner.DomainInfo{
-			Name:         d.Name,
-			DocumentRoot: d.DocumentRoot,
-			SSLEnabled:   d.SslEnabled,
-			MailRouting:  mailRouting(d.MailRouting),
-			Aliases:      d.Aliases,
-			MTASTSMode:   d.GetMtaStsMode(),
+			Name:           d.Name,
+			DocumentRoot:   d.DocumentRoot,
+			SSLEnabled:     d.SslEnabled,
+			MailRouting:    mailRouting(d.MailRouting),
+			MailUnverified: d.GetMailUnverified(),
+			Aliases:        d.Aliases,
+			MTASTSMode:     d.GetMtaStsMode(),
 		}
 		for _, redirect := range d.Redirects {
 			di.Redirects = append(di.Redirects, provisioner.HTTPRedirectInfo{

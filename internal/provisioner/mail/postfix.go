@@ -178,7 +178,8 @@ func checkMailClaimKeys(text, mapName, tenantName string, seen map[string]string
 // A tenant without mailboxes or forwarders contributes nothing: no login
 // can own its domains, and its account is refused as an unknown local user.
 // Domains that are not valid mail host names are left out, since no
-// envelope sender on them can pass the address checks either.
+// envelope sender on them can pass the address checks either. So are
+// domains whose ownership the panel has not verified.
 func renderSenderMaps(tenant *provisioner.TenantInfo, foreign []foreignMailbox) (senderLogins, loginSenders string, err error) {
 	if len(tenant.Emails) == 0 && len(tenant.Forwarders) == 0 {
 		return "", "", nil
@@ -198,7 +199,11 @@ func renderSenderMaps(tenant *provisioner.TenantInfo, foreign []foreignMailbox) 
 	logins = slices.Compact(logins)
 
 	var owned []string
+	unverified := unverifiedMailDomains(tenant.Domains)
 	for domain := range tenantMailDomains(tenant.Domains) {
+		if _, skip := unverified[domain]; skip {
+			continue
+		}
 		if validateMailDomain(domain) == nil {
 			owned = append(owned, "@"+domain)
 		}

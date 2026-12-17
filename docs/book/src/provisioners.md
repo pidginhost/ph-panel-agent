@@ -706,6 +706,13 @@ Domains with `mail_routing=remote` remain valid web/DNS resources but are
 omitted from `virtual_mailbox_domains`, so Postfix does not accept inbound mail
 for them locally.
 
+Domains with `mail_unverified` set (the panel has not verified the tenant owns
+them) are omitted from `virtual_mailbox_domains` and MTA-STS whatever their
+routing, their forwarders are left out of `virtual_alias_maps`, no login or
+local sendmail may use them as envelope sender, and no DKIM key is generated
+for them. Their mailboxes stay in the maps, so no storage is removed, and
+clearing the flag turns all of it on again.
+
 On **deprovision**: removes all virtual map entries and passwd-file entries for the tenant, removes each `<home>/Maildir/<domain>` tree including its managed Sieve scripts without following symlinks, and reloads services. Symlinks at a domain or mailbox entry are unlinked without opening their targets, including when mailbox rows are still present.
 
 When a mailbox leaves desired state while its tenant stays (an Email `DELETE`,
