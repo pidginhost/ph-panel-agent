@@ -203,6 +203,8 @@ type ServerStatusResponse struct {
 	Resources     *ResourceUsage            `protobuf:"bytes,5,opt,name=resources,proto3" json:"resources,omitempty"`
 	Services      map[string]*ServiceStatus `protobuf:"bytes,6,rep,name=services,proto3" json:"services,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	TenantCount   uint32                    `protobuf:"varint,7,opt,name=tenant_count,json=tenantCount,proto3" json:"tenant_count,omitempty"`
+	// Global unicast addresses configured on the host's interfaces.
+	Addresses     []string `protobuf:"bytes,8,rep,name=addresses,proto3" json:"addresses,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -284,6 +286,13 @@ func (x *ServerStatusResponse) GetTenantCount() uint32 {
 		return x.TenantCount
 	}
 	return 0
+}
+
+func (x *ServerStatusResponse) GetAddresses() []string {
+	if x != nil {
+		return x.Addresses
+	}
+	return nil
 }
 
 type ResourceUsage struct {
@@ -427,7 +436,7 @@ const file_agent_v1_health_proto_rawDesc = "" +
 	"\aUNKNOWN\x10\x00\x12\v\n" +
 	"\aSERVING\x10\x01\x12\x0f\n" +
 	"\vNOT_SERVING\x10\x02\"\x15\n" +
-	"\x13ServerStatusRequest\"\xfe\x02\n" +
+	"\x13ServerStatusRequest\"\x9c\x03\n" +
 	"\x14ServerStatusResponse\x12\x19\n" +
 	"\bagent_id\x18\x01 \x01(\tR\aagentId\x12\x1a\n" +
 	"\bhostname\x18\x02 \x01(\tR\bhostname\x12\x0e\n" +
@@ -435,7 +444,8 @@ const file_agent_v1_health_proto_rawDesc = "" +
 	"\x0euptime_seconds\x18\x04 \x01(\x04R\ruptimeSeconds\x125\n" +
 	"\tresources\x18\x05 \x01(\v2\x17.agent.v1.ResourceUsageR\tresources\x12H\n" +
 	"\bservices\x18\x06 \x03(\v2,.agent.v1.ServerStatusResponse.ServicesEntryR\bservices\x12!\n" +
-	"\ftenant_count\x18\a \x01(\rR\vtenantCount\x1aT\n" +
+	"\ftenant_count\x18\a \x01(\rR\vtenantCount\x12\x1c\n" +
+	"\taddresses\x18\b \x03(\tR\taddresses\x1aT\n" +
 	"\rServicesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12-\n" +
 	"\x05value\x18\x02 \x01(\v2\x17.agent.v1.ServiceStatusR\x05value:\x028\x01\"\xdc\x01\n" +

@@ -386,7 +386,10 @@ type Tenant struct {
 	// panel side (reseller-or-owner cascade, capability-gated). The
 	// agent uses it to render the branded "account suspended"
 	// placeholder page. Absence means "render the generic page".
-	Branding      *TenantBranding `protobuf:"bytes,14,opt,name=branding,proto3" json:"branding,omitempty"`
+	Branding *TenantBranding `protobuf:"bytes,14,opt,name=branding,proto3" json:"branding,omitempty"`
+	// Dedicated addresses of the account. Absent in an UPDATE means keep the
+	// stored ones; present with no ips releases them.
+	Addresses     *TenantAddresses `protobuf:"bytes,15,opt,name=addresses,proto3" json:"addresses,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -519,6 +522,78 @@ func (x *Tenant) GetBranding() *TenantBranding {
 	return nil
 }
 
+func (x *Tenant) GetAddresses() *TenantAddresses {
+	if x != nil {
+		return x.Addresses
+	}
+	return nil
+}
+
+// TenantAddresses are the account's dedicated IPs. Every vhost of the
+// account also listens on them and default_domain answers requests for a
+// bare address. Outbound mail of the account's domains leaves from an
+// address only when helo_name is set and the address is on a local
+// interface; otherwise it keeps the node's shared address.
+type TenantAddresses struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Ips           []string               `protobuf:"bytes,1,rep,name=ips,proto3" json:"ips,omitempty"`
+	HeloName      string                 `protobuf:"bytes,2,opt,name=helo_name,json=heloName,proto3" json:"helo_name,omitempty"`
+	DefaultDomain string                 `protobuf:"bytes,3,opt,name=default_domain,json=defaultDomain,proto3" json:"default_domain,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TenantAddresses) Reset() {
+	*x = TenantAddresses{}
+	mi := &file_agent_v1_provisioning_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TenantAddresses) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TenantAddresses) ProtoMessage() {}
+
+func (x *TenantAddresses) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_provisioning_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TenantAddresses.ProtoReflect.Descriptor instead.
+func (*TenantAddresses) Descriptor() ([]byte, []int) {
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *TenantAddresses) GetIps() []string {
+	if x != nil {
+		return x.Ips
+	}
+	return nil
+}
+
+func (x *TenantAddresses) GetHeloName() string {
+	if x != nil {
+		return x.HeloName
+	}
+	return ""
+}
+
+func (x *TenantAddresses) GetDefaultDomain() string {
+	if x != nil {
+		return x.DefaultDomain
+	}
+	return ""
+}
+
 // TenantBranding carries the panel-resolved whitelabel identity used to
 // render tenant-facing agent surfaces (currently the suspended-account
 // placeholder page). Every field is optional: the agent degrades to a
@@ -537,7 +612,7 @@ type TenantBranding struct {
 
 func (x *TenantBranding) Reset() {
 	*x = TenantBranding{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[2]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -549,7 +624,7 @@ func (x *TenantBranding) String() string {
 func (*TenantBranding) ProtoMessage() {}
 
 func (x *TenantBranding) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[2]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -562,7 +637,7 @@ func (x *TenantBranding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TenantBranding.ProtoReflect.Descriptor instead.
 func (*TenantBranding) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{2}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *TenantBranding) GetBrandName() string {
@@ -649,7 +724,7 @@ type ResourceLimits struct {
 
 func (x *ResourceLimits) Reset() {
 	*x = ResourceLimits{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[3]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -661,7 +736,7 @@ func (x *ResourceLimits) String() string {
 func (*ResourceLimits) ProtoMessage() {}
 
 func (x *ResourceLimits) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[3]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -674,7 +749,7 @@ func (x *ResourceLimits) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResourceLimits.ProtoReflect.Descriptor instead.
 func (*ResourceLimits) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{3}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *ResourceLimits) GetCpuQuotaUs() uint64 {
@@ -810,7 +885,7 @@ type MailSpamPolicy struct {
 
 func (x *MailSpamPolicy) Reset() {
 	*x = MailSpamPolicy{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[4]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -822,7 +897,7 @@ func (x *MailSpamPolicy) String() string {
 func (*MailSpamPolicy) ProtoMessage() {}
 
 func (x *MailSpamPolicy) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[4]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -835,7 +910,7 @@ func (x *MailSpamPolicy) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MailSpamPolicy.ProtoReflect.Descriptor instead.
 func (*MailSpamPolicy) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{4}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *MailSpamPolicy) GetMode() MailSpamFilterMode {
@@ -948,7 +1023,7 @@ type Domain struct {
 
 func (x *Domain) Reset() {
 	*x = Domain{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[5]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -960,7 +1035,7 @@ func (x *Domain) String() string {
 func (*Domain) ProtoMessage() {}
 
 func (x *Domain) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[5]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -973,7 +1048,7 @@ func (x *Domain) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Domain.ProtoReflect.Descriptor instead.
 func (*Domain) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{5}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Domain) GetName() string {
@@ -1161,7 +1236,7 @@ type HotlinkProtection struct {
 
 func (x *HotlinkProtection) Reset() {
 	*x = HotlinkProtection{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[6]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1173,7 +1248,7 @@ func (x *HotlinkProtection) String() string {
 func (*HotlinkProtection) ProtoMessage() {}
 
 func (x *HotlinkProtection) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[6]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1186,7 +1261,7 @@ func (x *HotlinkProtection) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HotlinkProtection.ProtoReflect.Descriptor instead.
 func (*HotlinkProtection) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{6}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *HotlinkProtection) GetEnabled() bool {
@@ -1238,7 +1313,7 @@ type IPAccessRule struct {
 
 func (x *IPAccessRule) Reset() {
 	*x = IPAccessRule{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[7]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1250,7 +1325,7 @@ func (x *IPAccessRule) String() string {
 func (*IPAccessRule) ProtoMessage() {}
 
 func (x *IPAccessRule) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[7]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1263,7 +1338,7 @@ func (x *IPAccessRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use IPAccessRule.ProtoReflect.Descriptor instead.
 func (*IPAccessRule) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{7}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *IPAccessRule) GetCidr() string {
@@ -1296,7 +1371,7 @@ type DirectoryIndexRule struct {
 
 func (x *DirectoryIndexRule) Reset() {
 	*x = DirectoryIndexRule{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[8]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1308,7 +1383,7 @@ func (x *DirectoryIndexRule) String() string {
 func (*DirectoryIndexRule) ProtoMessage() {}
 
 func (x *DirectoryIndexRule) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[8]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1321,7 +1396,7 @@ func (x *DirectoryIndexRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DirectoryIndexRule.ProtoReflect.Descriptor instead.
 func (*DirectoryIndexRule) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{8}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *DirectoryIndexRule) GetPath() string {
@@ -1349,7 +1424,7 @@ type SSLConfig struct {
 
 func (x *SSLConfig) Reset() {
 	*x = SSLConfig{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[9]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1361,7 +1436,7 @@ func (x *SSLConfig) String() string {
 func (*SSLConfig) ProtoMessage() {}
 
 func (x *SSLConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[9]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1374,7 +1449,7 @@ func (x *SSLConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SSLConfig.ProtoReflect.Descriptor instead.
 func (*SSLConfig) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{9}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *SSLConfig) GetAcme() bool {
@@ -1410,7 +1485,7 @@ type DNSRecord struct {
 
 func (x *DNSRecord) Reset() {
 	*x = DNSRecord{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[10]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1422,7 +1497,7 @@ func (x *DNSRecord) String() string {
 func (*DNSRecord) ProtoMessage() {}
 
 func (x *DNSRecord) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[10]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1435,7 +1510,7 @@ func (x *DNSRecord) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DNSRecord.ProtoReflect.Descriptor instead.
 func (*DNSRecord) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{10}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *DNSRecord) GetName() string {
@@ -1489,7 +1564,7 @@ type HTTPRedirect struct {
 
 func (x *HTTPRedirect) Reset() {
 	*x = HTTPRedirect{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[11]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1501,7 +1576,7 @@ func (x *HTTPRedirect) String() string {
 func (*HTTPRedirect) ProtoMessage() {}
 
 func (x *HTTPRedirect) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[11]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1514,7 +1589,7 @@ func (x *HTTPRedirect) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HTTPRedirect.ProtoReflect.Descriptor instead.
 func (*HTTPRedirect) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{11}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *HTTPRedirect) GetSourcePath() string {
@@ -1565,7 +1640,7 @@ type SiteRules struct {
 
 func (x *SiteRules) Reset() {
 	*x = SiteRules{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[12]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1577,7 +1652,7 @@ func (x *SiteRules) String() string {
 func (*SiteRules) ProtoMessage() {}
 
 func (x *SiteRules) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[12]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1590,7 +1665,7 @@ func (x *SiteRules) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SiteRules.ProtoReflect.Descriptor instead.
 func (*SiteRules) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{12}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *SiteRules) GetHeaders() []*SiteHeaderRule {
@@ -1631,7 +1706,7 @@ type SiteHeaderRule struct {
 
 func (x *SiteHeaderRule) Reset() {
 	*x = SiteHeaderRule{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[13]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1643,7 +1718,7 @@ func (x *SiteHeaderRule) String() string {
 func (*SiteHeaderRule) ProtoMessage() {}
 
 func (x *SiteHeaderRule) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[13]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1656,7 +1731,7 @@ func (x *SiteHeaderRule) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SiteHeaderRule.ProtoReflect.Descriptor instead.
 func (*SiteHeaderRule) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{13}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *SiteHeaderRule) GetPath() string {
@@ -1683,7 +1758,7 @@ type SiteHeader struct {
 
 func (x *SiteHeader) Reset() {
 	*x = SiteHeader{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[14]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1695,7 +1770,7 @@ func (x *SiteHeader) String() string {
 func (*SiteHeader) ProtoMessage() {}
 
 func (x *SiteHeader) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[14]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1708,7 +1783,7 @@ func (x *SiteHeader) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SiteHeader.ProtoReflect.Descriptor instead.
 func (*SiteHeader) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{14}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *SiteHeader) GetName() string {
@@ -1738,7 +1813,7 @@ type FrontController struct {
 
 func (x *FrontController) Reset() {
 	*x = FrontController{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[15]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1750,7 +1825,7 @@ func (x *FrontController) String() string {
 func (*FrontController) ProtoMessage() {}
 
 func (x *FrontController) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[15]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1763,7 +1838,7 @@ func (x *FrontController) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FrontController.ProtoReflect.Descriptor instead.
 func (*FrontController) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{15}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *FrontController) GetPath() string {
@@ -1794,7 +1869,7 @@ type ProtectedDirectory struct {
 
 func (x *ProtectedDirectory) Reset() {
 	*x = ProtectedDirectory{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[16]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1806,7 +1881,7 @@ func (x *ProtectedDirectory) String() string {
 func (*ProtectedDirectory) ProtoMessage() {}
 
 func (x *ProtectedDirectory) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[16]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1819,7 +1894,7 @@ func (x *ProtectedDirectory) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProtectedDirectory.ProtoReflect.Descriptor instead.
 func (*ProtectedDirectory) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{16}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ProtectedDirectory) GetPath() string {
@@ -1855,7 +1930,7 @@ type ProtectedDirectoryUser struct {
 
 func (x *ProtectedDirectoryUser) Reset() {
 	*x = ProtectedDirectoryUser{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[17]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1867,7 +1942,7 @@ func (x *ProtectedDirectoryUser) String() string {
 func (*ProtectedDirectoryUser) ProtoMessage() {}
 
 func (x *ProtectedDirectoryUser) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[17]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1880,7 +1955,7 @@ func (x *ProtectedDirectoryUser) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProtectedDirectoryUser.ProtoReflect.Descriptor instead.
 func (*ProtectedDirectoryUser) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{17}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *ProtectedDirectoryUser) GetUsername() string {
@@ -1912,7 +1987,7 @@ type CustomErrorPage struct {
 
 func (x *CustomErrorPage) Reset() {
 	*x = CustomErrorPage{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[18]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1924,7 +1999,7 @@ func (x *CustomErrorPage) String() string {
 func (*CustomErrorPage) ProtoMessage() {}
 
 func (x *CustomErrorPage) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[18]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1937,7 +2012,7 @@ func (x *CustomErrorPage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CustomErrorPage.ProtoReflect.Descriptor instead.
 func (*CustomErrorPage) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{18}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *CustomErrorPage) GetStatusCode() uint32 {
@@ -1966,7 +2041,7 @@ type Database struct {
 
 func (x *Database) Reset() {
 	*x = Database{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[19]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1978,7 +2053,7 @@ func (x *Database) String() string {
 func (*Database) ProtoMessage() {}
 
 func (x *Database) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[19]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1991,7 +2066,7 @@ func (x *Database) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Database.ProtoReflect.Descriptor instead.
 func (*Database) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{19}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *Database) GetName() string {
@@ -2032,7 +2107,7 @@ type DatabaseGrant struct {
 
 func (x *DatabaseGrant) Reset() {
 	*x = DatabaseGrant{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[20]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2044,7 +2119,7 @@ func (x *DatabaseGrant) String() string {
 func (*DatabaseGrant) ProtoMessage() {}
 
 func (x *DatabaseGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[20]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2057,7 +2132,7 @@ func (x *DatabaseGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseGrant.ProtoReflect.Descriptor instead.
 func (*DatabaseGrant) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{20}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *DatabaseGrant) GetDatabaseName() string {
@@ -2086,7 +2161,7 @@ type DatabaseUser struct {
 
 func (x *DatabaseUser) Reset() {
 	*x = DatabaseUser{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[21]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2098,7 +2173,7 @@ func (x *DatabaseUser) String() string {
 func (*DatabaseUser) ProtoMessage() {}
 
 func (x *DatabaseUser) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[21]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2111,7 +2186,7 @@ func (x *DatabaseUser) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DatabaseUser.ProtoReflect.Descriptor instead.
 func (*DatabaseUser) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{21}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DatabaseUser) GetUsername() string {
@@ -2173,7 +2248,7 @@ type EmailAccount struct {
 
 func (x *EmailAccount) Reset() {
 	*x = EmailAccount{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[22]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2185,7 +2260,7 @@ func (x *EmailAccount) String() string {
 func (*EmailAccount) ProtoMessage() {}
 
 func (x *EmailAccount) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[22]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2198,7 +2273,7 @@ func (x *EmailAccount) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EmailAccount.ProtoReflect.Descriptor instead.
 func (*EmailAccount) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{22}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *EmailAccount) GetAddress() string {
@@ -2287,7 +2362,7 @@ type MailFilter struct {
 
 func (x *MailFilter) Reset() {
 	*x = MailFilter{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[23]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2299,7 +2374,7 @@ func (x *MailFilter) String() string {
 func (*MailFilter) ProtoMessage() {}
 
 func (x *MailFilter) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[23]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2312,7 +2387,7 @@ func (x *MailFilter) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MailFilter.ProtoReflect.Descriptor instead.
 func (*MailFilter) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{23}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *MailFilter) GetId() string {
@@ -2389,7 +2464,7 @@ type Subdomain struct {
 
 func (x *Subdomain) Reset() {
 	*x = Subdomain{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[24]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2401,7 +2476,7 @@ func (x *Subdomain) String() string {
 func (*Subdomain) ProtoMessage() {}
 
 func (x *Subdomain) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[24]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2414,7 +2489,7 @@ func (x *Subdomain) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Subdomain.ProtoReflect.Descriptor instead.
 func (*Subdomain) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{24}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *Subdomain) GetName() string {
@@ -2461,7 +2536,7 @@ type EmailForwarder struct {
 
 func (x *EmailForwarder) Reset() {
 	*x = EmailForwarder{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[25]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2473,7 +2548,7 @@ func (x *EmailForwarder) String() string {
 func (*EmailForwarder) ProtoMessage() {}
 
 func (x *EmailForwarder) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[25]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2486,7 +2561,7 @@ func (x *EmailForwarder) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EmailForwarder.ProtoReflect.Descriptor instead.
 func (*EmailForwarder) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{25}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *EmailForwarder) GetSource() string {
@@ -2523,7 +2598,7 @@ type CronJob struct {
 
 func (x *CronJob) Reset() {
 	*x = CronJob{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[26]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2535,7 +2610,7 @@ func (x *CronJob) String() string {
 func (*CronJob) ProtoMessage() {}
 
 func (x *CronJob) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[26]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2548,7 +2623,7 @@ func (x *CronJob) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CronJob.ProtoReflect.Descriptor instead.
 func (*CronJob) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{26}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *CronJob) GetId() string {
@@ -2599,7 +2674,7 @@ type RuntimeConfig struct {
 
 func (x *RuntimeConfig) Reset() {
 	*x = RuntimeConfig{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[27]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2611,7 +2686,7 @@ func (x *RuntimeConfig) String() string {
 func (*RuntimeConfig) ProtoMessage() {}
 
 func (x *RuntimeConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[27]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2624,7 +2699,7 @@ func (x *RuntimeConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RuntimeConfig.ProtoReflect.Descriptor instead.
 func (*RuntimeConfig) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{27}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *RuntimeConfig) GetRuntime() string {
@@ -2676,7 +2751,7 @@ type ProvisioningEvent struct {
 
 func (x *ProvisioningEvent) Reset() {
 	*x = ProvisioningEvent{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[28]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2688,7 +2763,7 @@ func (x *ProvisioningEvent) String() string {
 func (*ProvisioningEvent) ProtoMessage() {}
 
 func (x *ProvisioningEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[28]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2701,7 +2776,7 @@ func (x *ProvisioningEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProvisioningEvent.ProtoReflect.Descriptor instead.
 func (*ProvisioningEvent) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{28}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ProvisioningEvent) GetProvisioner() string {
@@ -2757,7 +2832,7 @@ type SyncResult struct {
 
 func (x *SyncResult) Reset() {
 	*x = SyncResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[29]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2769,7 +2844,7 @@ func (x *SyncResult) String() string {
 func (*SyncResult) ProtoMessage() {}
 
 func (x *SyncResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[29]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2782,7 +2857,7 @@ func (x *SyncResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncResult.ProtoReflect.Descriptor instead.
 func (*SyncResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{29}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *SyncResult) GetSuccess() bool {
@@ -2818,7 +2893,7 @@ type ProvisionerResult struct {
 
 func (x *ProvisionerResult) Reset() {
 	*x = ProvisionerResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[30]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2830,7 +2905,7 @@ func (x *ProvisionerResult) String() string {
 func (*ProvisionerResult) ProtoMessage() {}
 
 func (x *ProvisionerResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[30]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2843,7 +2918,7 @@ func (x *ProvisionerResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ProvisionerResult.ProtoReflect.Descriptor instead.
 func (*ProvisionerResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{30}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ProvisionerResult) GetName() string {
@@ -2914,7 +2989,7 @@ type ChangeRequest struct {
 
 func (x *ChangeRequest) Reset() {
 	*x = ChangeRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[31]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2926,7 +3001,7 @@ func (x *ChangeRequest) String() string {
 func (*ChangeRequest) ProtoMessage() {}
 
 func (x *ChangeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[31]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2939,7 +3014,7 @@ func (x *ChangeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChangeRequest.ProtoReflect.Descriptor instead.
 func (*ChangeRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{31}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ChangeRequest) GetTenantId() string {
@@ -3104,7 +3179,7 @@ type ChangeResult struct {
 
 func (x *ChangeResult) Reset() {
 	*x = ChangeResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[32]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3116,7 +3191,7 @@ func (x *ChangeResult) String() string {
 func (*ChangeResult) ProtoMessage() {}
 
 func (x *ChangeResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[32]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3129,7 +3204,7 @@ func (x *ChangeResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChangeResult.ProtoReflect.Descriptor instead.
 func (*ChangeResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{32}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *ChangeResult) GetSuccess() bool {
@@ -3159,7 +3234,7 @@ type ListResourcesRequest struct {
 
 func (x *ListResourcesRequest) Reset() {
 	*x = ListResourcesRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[33]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3171,7 +3246,7 @@ func (x *ListResourcesRequest) String() string {
 func (*ListResourcesRequest) ProtoMessage() {}
 
 func (x *ListResourcesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[33]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3184,7 +3259,7 @@ func (x *ListResourcesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListResourcesRequest.ProtoReflect.Descriptor instead.
 func (*ListResourcesRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{33}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{34}
 }
 
 // ListResourcesResponse is a flat enumeration of every resource the
@@ -3201,7 +3276,7 @@ type ListResourcesResponse struct {
 
 func (x *ListResourcesResponse) Reset() {
 	*x = ListResourcesResponse{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[34]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3213,7 +3288,7 @@ func (x *ListResourcesResponse) String() string {
 func (*ListResourcesResponse) ProtoMessage() {}
 
 func (x *ListResourcesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[34]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3226,7 +3301,7 @@ func (x *ListResourcesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListResourcesResponse.ProtoReflect.Descriptor instead.
 func (*ListResourcesResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{34}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ListResourcesResponse) GetResources() []*ResourceRef {
@@ -3249,7 +3324,7 @@ type GetResourceRequest struct {
 
 func (x *GetResourceRequest) Reset() {
 	*x = GetResourceRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[35]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3261,7 +3336,7 @@ func (x *GetResourceRequest) String() string {
 func (*GetResourceRequest) ProtoMessage() {}
 
 func (x *GetResourceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[35]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3274,7 +3349,7 @@ func (x *GetResourceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetResourceRequest.ProtoReflect.Descriptor instead.
 func (*GetResourceRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{35}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *GetResourceRequest) GetTenantId() string {
@@ -3322,7 +3397,7 @@ type GetResourceResponse struct {
 
 func (x *GetResourceResponse) Reset() {
 	*x = GetResourceResponse{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[36]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3334,7 +3409,7 @@ func (x *GetResourceResponse) String() string {
 func (*GetResourceResponse) ProtoMessage() {}
 
 func (x *GetResourceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[36]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3347,7 +3422,7 @@ func (x *GetResourceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetResourceResponse.ProtoReflect.Descriptor instead.
 func (*GetResourceResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{36}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *GetResourceResponse) GetResource() isGetResourceResponse_Resource {
@@ -3518,7 +3593,7 @@ type FleetConfigRequest struct {
 
 func (x *FleetConfigRequest) Reset() {
 	*x = FleetConfigRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[37]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3530,7 +3605,7 @@ func (x *FleetConfigRequest) String() string {
 func (*FleetConfigRequest) ProtoMessage() {}
 
 func (x *FleetConfigRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[37]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3543,7 +3618,7 @@ func (x *FleetConfigRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FleetConfigRequest.ProtoReflect.Descriptor instead.
 func (*FleetConfigRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{37}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *FleetConfigRequest) GetAcmeEmail() string {
@@ -3582,7 +3657,7 @@ type FleetConfigResult struct {
 
 func (x *FleetConfigResult) Reset() {
 	*x = FleetConfigResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[38]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3594,7 +3669,7 @@ func (x *FleetConfigResult) String() string {
 func (*FleetConfigResult) ProtoMessage() {}
 
 func (x *FleetConfigResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[38]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3607,7 +3682,7 @@ func (x *FleetConfigResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FleetConfigResult.ProtoReflect.Descriptor instead.
 func (*FleetConfigResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{38}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *FleetConfigResult) GetSuccess() bool {
@@ -3668,7 +3743,7 @@ type RuntimeDef struct {
 
 func (x *RuntimeDef) Reset() {
 	*x = RuntimeDef{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[39]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3680,7 +3755,7 @@ func (x *RuntimeDef) String() string {
 func (*RuntimeDef) ProtoMessage() {}
 
 func (x *RuntimeDef) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[39]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3693,7 +3768,7 @@ func (x *RuntimeDef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RuntimeDef.ProtoReflect.Descriptor instead.
 func (*RuntimeDef) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{39}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *RuntimeDef) GetName() string {
@@ -3789,7 +3864,7 @@ type RuntimePackages struct {
 
 func (x *RuntimePackages) Reset() {
 	*x = RuntimePackages{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[40]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3801,7 +3876,7 @@ func (x *RuntimePackages) String() string {
 func (*RuntimePackages) ProtoMessage() {}
 
 func (x *RuntimePackages) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[40]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3814,7 +3889,7 @@ func (x *RuntimePackages) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RuntimePackages.ProtoReflect.Descriptor instead.
 func (*RuntimePackages) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{40}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *RuntimePackages) GetPackages() []string {
@@ -3835,7 +3910,7 @@ type RuntimeHealthCheck struct {
 
 func (x *RuntimeHealthCheck) Reset() {
 	*x = RuntimeHealthCheck{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[41]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3847,7 +3922,7 @@ func (x *RuntimeHealthCheck) String() string {
 func (*RuntimeHealthCheck) ProtoMessage() {}
 
 func (x *RuntimeHealthCheck) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[41]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3860,7 +3935,7 @@ func (x *RuntimeHealthCheck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RuntimeHealthCheck.ProtoReflect.Descriptor instead.
 func (*RuntimeHealthCheck) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{41}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *RuntimeHealthCheck) GetType() string {
@@ -3898,7 +3973,7 @@ type SetRuntimesRequest struct {
 
 func (x *SetRuntimesRequest) Reset() {
 	*x = SetRuntimesRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[42]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3910,7 +3985,7 @@ func (x *SetRuntimesRequest) String() string {
 func (*SetRuntimesRequest) ProtoMessage() {}
 
 func (x *SetRuntimesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[42]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3923,7 +3998,7 @@ func (x *SetRuntimesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetRuntimesRequest.ProtoReflect.Descriptor instead.
 func (*SetRuntimesRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{42}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *SetRuntimesRequest) GetRuntimes() []*RuntimeDef {
@@ -3949,7 +4024,7 @@ type SetRuntimesResult struct {
 
 func (x *SetRuntimesResult) Reset() {
 	*x = SetRuntimesResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[43]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3961,7 +4036,7 @@ func (x *SetRuntimesResult) String() string {
 func (*SetRuntimesResult) ProtoMessage() {}
 
 func (x *SetRuntimesResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[43]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3974,7 +4049,7 @@ func (x *SetRuntimesResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetRuntimesResult.ProtoReflect.Descriptor instead.
 func (*SetRuntimesResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{43}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *SetRuntimesResult) GetSuccess() bool {
@@ -4037,7 +4112,7 @@ type ResourceRef struct {
 
 func (x *ResourceRef) Reset() {
 	*x = ResourceRef{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[44]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4049,7 +4124,7 @@ func (x *ResourceRef) String() string {
 func (*ResourceRef) ProtoMessage() {}
 
 func (x *ResourceRef) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[44]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4062,7 +4137,7 @@ func (x *ResourceRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResourceRef.ProtoReflect.Descriptor instead.
 func (*ResourceRef) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{44}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *ResourceRef) GetTenantId() string {
@@ -4132,7 +4207,7 @@ type SetBackupConfigRequest struct {
 
 func (x *SetBackupConfigRequest) Reset() {
 	*x = SetBackupConfigRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[45]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4144,7 +4219,7 @@ func (x *SetBackupConfigRequest) String() string {
 func (*SetBackupConfigRequest) ProtoMessage() {}
 
 func (x *SetBackupConfigRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[45]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4157,7 +4232,7 @@ func (x *SetBackupConfigRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetBackupConfigRequest.ProtoReflect.Descriptor instead.
 func (*SetBackupConfigRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{45}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *SetBackupConfigRequest) GetEnabled() bool {
@@ -4226,7 +4301,7 @@ type SetBackupConfigResult struct {
 
 func (x *SetBackupConfigResult) Reset() {
 	*x = SetBackupConfigResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[46]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4238,7 +4313,7 @@ func (x *SetBackupConfigResult) String() string {
 func (*SetBackupConfigResult) ProtoMessage() {}
 
 func (x *SetBackupConfigResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[46]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4251,7 +4326,7 @@ func (x *SetBackupConfigResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetBackupConfigResult.ProtoReflect.Descriptor instead.
 func (*SetBackupConfigResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{46}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *SetBackupConfigResult) GetSuccess() bool {
@@ -4276,7 +4351,7 @@ type InitRepoRequest struct {
 
 func (x *InitRepoRequest) Reset() {
 	*x = InitRepoRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[47]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4288,7 +4363,7 @@ func (x *InitRepoRequest) String() string {
 func (*InitRepoRequest) ProtoMessage() {}
 
 func (x *InitRepoRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[47]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4301,7 +4376,7 @@ func (x *InitRepoRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InitRepoRequest.ProtoReflect.Descriptor instead.
 func (*InitRepoRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{47}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{48}
 }
 
 type InitRepoResult struct {
@@ -4317,7 +4392,7 @@ type InitRepoResult struct {
 
 func (x *InitRepoResult) Reset() {
 	*x = InitRepoResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[48]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4329,7 +4404,7 @@ func (x *InitRepoResult) String() string {
 func (*InitRepoResult) ProtoMessage() {}
 
 func (x *InitRepoResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[48]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4342,7 +4417,7 @@ func (x *InitRepoResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InitRepoResult.ProtoReflect.Descriptor instead.
 func (*InitRepoResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{48}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *InitRepoResult) GetSuccess() bool {
@@ -4389,7 +4464,7 @@ type BackupTenantRequest struct {
 
 func (x *BackupTenantRequest) Reset() {
 	*x = BackupTenantRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[49]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4401,7 +4476,7 @@ func (x *BackupTenantRequest) String() string {
 func (*BackupTenantRequest) ProtoMessage() {}
 
 func (x *BackupTenantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[49]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4414,7 +4489,7 @@ func (x *BackupTenantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupTenantRequest.ProtoReflect.Descriptor instead.
 func (*BackupTenantRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{49}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *BackupTenantRequest) GetTenantId() string {
@@ -4470,7 +4545,7 @@ type BackupTenantResult struct {
 
 func (x *BackupTenantResult) Reset() {
 	*x = BackupTenantResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[50]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4482,7 +4557,7 @@ func (x *BackupTenantResult) String() string {
 func (*BackupTenantResult) ProtoMessage() {}
 
 func (x *BackupTenantResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[50]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4495,7 +4570,7 @@ func (x *BackupTenantResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupTenantResult.ProtoReflect.Descriptor instead.
 func (*BackupTenantResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{50}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *BackupTenantResult) GetSuccess() bool {
@@ -4559,7 +4634,7 @@ type RestoreTenantRequest struct {
 
 func (x *RestoreTenantRequest) Reset() {
 	*x = RestoreTenantRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[51]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4571,7 +4646,7 @@ func (x *RestoreTenantRequest) String() string {
 func (*RestoreTenantRequest) ProtoMessage() {}
 
 func (x *RestoreTenantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[51]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4584,7 +4659,7 @@ func (x *RestoreTenantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreTenantRequest.ProtoReflect.Descriptor instead.
 func (*RestoreTenantRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{51}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *RestoreTenantRequest) GetTenantId() string {
@@ -4621,7 +4696,7 @@ type RestoreTenantResult struct {
 
 func (x *RestoreTenantResult) Reset() {
 	*x = RestoreTenantResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[52]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4633,7 +4708,7 @@ func (x *RestoreTenantResult) String() string {
 func (*RestoreTenantResult) ProtoMessage() {}
 
 func (x *RestoreTenantResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[52]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4646,7 +4721,7 @@ func (x *RestoreTenantResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreTenantResult.ProtoReflect.Descriptor instead.
 func (*RestoreTenantResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{52}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *RestoreTenantResult) GetSuccess() bool {
@@ -4680,7 +4755,7 @@ type ForgetBackupRequest struct {
 
 func (x *ForgetBackupRequest) Reset() {
 	*x = ForgetBackupRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[53]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4692,7 +4767,7 @@ func (x *ForgetBackupRequest) String() string {
 func (*ForgetBackupRequest) ProtoMessage() {}
 
 func (x *ForgetBackupRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[53]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4705,7 +4780,7 @@ func (x *ForgetBackupRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForgetBackupRequest.ProtoReflect.Descriptor instead.
 func (*ForgetBackupRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{53}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *ForgetBackupRequest) GetSnapshotId() string {
@@ -4728,7 +4803,7 @@ type ForgetBackupResult struct {
 
 func (x *ForgetBackupResult) Reset() {
 	*x = ForgetBackupResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[54]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4740,7 +4815,7 @@ func (x *ForgetBackupResult) String() string {
 func (*ForgetBackupResult) ProtoMessage() {}
 
 func (x *ForgetBackupResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[54]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4753,7 +4828,7 @@ func (x *ForgetBackupResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForgetBackupResult.ProtoReflect.Descriptor instead.
 func (*ForgetBackupResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{54}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *ForgetBackupResult) GetSuccess() bool {
@@ -4790,7 +4865,7 @@ type ListBackupSnapshotsRequest struct {
 
 func (x *ListBackupSnapshotsRequest) Reset() {
 	*x = ListBackupSnapshotsRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[55]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4802,7 +4877,7 @@ func (x *ListBackupSnapshotsRequest) String() string {
 func (*ListBackupSnapshotsRequest) ProtoMessage() {}
 
 func (x *ListBackupSnapshotsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[55]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4815,7 +4890,7 @@ func (x *ListBackupSnapshotsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBackupSnapshotsRequest.ProtoReflect.Descriptor instead.
 func (*ListBackupSnapshotsRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{55}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *ListBackupSnapshotsRequest) GetTenantId() string {
@@ -4834,7 +4909,7 @@ type ListBackupSnapshotsResponse struct {
 
 func (x *ListBackupSnapshotsResponse) Reset() {
 	*x = ListBackupSnapshotsResponse{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[56]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4846,7 +4921,7 @@ func (x *ListBackupSnapshotsResponse) String() string {
 func (*ListBackupSnapshotsResponse) ProtoMessage() {}
 
 func (x *ListBackupSnapshotsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[56]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4859,7 +4934,7 @@ func (x *ListBackupSnapshotsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListBackupSnapshotsResponse.ProtoReflect.Descriptor instead.
 func (*ListBackupSnapshotsResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{56}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *ListBackupSnapshotsResponse) GetSnapshots() []*BackupSnapshot {
@@ -4884,7 +4959,7 @@ type BackupSnapshot struct {
 
 func (x *BackupSnapshot) Reset() {
 	*x = BackupSnapshot{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[57]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4896,7 +4971,7 @@ func (x *BackupSnapshot) String() string {
 func (*BackupSnapshot) ProtoMessage() {}
 
 func (x *BackupSnapshot) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[57]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4909,7 +4984,7 @@ func (x *BackupSnapshot) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupSnapshot.ProtoReflect.Descriptor instead.
 func (*BackupSnapshot) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{57}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *BackupSnapshot) GetId() string {
@@ -4955,7 +5030,7 @@ type BrowseBackupSnapshotRequest struct {
 
 func (x *BrowseBackupSnapshotRequest) Reset() {
 	*x = BrowseBackupSnapshotRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[58]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4967,7 +5042,7 @@ func (x *BrowseBackupSnapshotRequest) String() string {
 func (*BrowseBackupSnapshotRequest) ProtoMessage() {}
 
 func (x *BrowseBackupSnapshotRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[58]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4980,7 +5055,7 @@ func (x *BrowseBackupSnapshotRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BrowseBackupSnapshotRequest.ProtoReflect.Descriptor instead.
 func (*BrowseBackupSnapshotRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{58}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *BrowseBackupSnapshotRequest) GetTenantId() string {
@@ -5013,7 +5088,7 @@ type BrowseBackupSnapshotResponse struct {
 
 func (x *BrowseBackupSnapshotResponse) Reset() {
 	*x = BrowseBackupSnapshotResponse{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[59]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5025,7 +5100,7 @@ func (x *BrowseBackupSnapshotResponse) String() string {
 func (*BrowseBackupSnapshotResponse) ProtoMessage() {}
 
 func (x *BrowseBackupSnapshotResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[59]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5038,7 +5113,7 @@ func (x *BrowseBackupSnapshotResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BrowseBackupSnapshotResponse.ProtoReflect.Descriptor instead.
 func (*BrowseBackupSnapshotResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{59}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *BrowseBackupSnapshotResponse) GetEntries() []*BackupEntry {
@@ -5063,7 +5138,7 @@ type BackupEntry struct {
 
 func (x *BackupEntry) Reset() {
 	*x = BackupEntry{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[60]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5075,7 +5150,7 @@ func (x *BackupEntry) String() string {
 func (*BackupEntry) ProtoMessage() {}
 
 func (x *BackupEntry) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[60]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5088,7 +5163,7 @@ func (x *BackupEntry) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupEntry.ProtoReflect.Descriptor instead.
 func (*BackupEntry) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{60}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *BackupEntry) GetPath() string {
@@ -5136,7 +5211,7 @@ type RestoreBackupPathsRequest struct {
 
 func (x *RestoreBackupPathsRequest) Reset() {
 	*x = RestoreBackupPathsRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[61]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5148,7 +5223,7 @@ func (x *RestoreBackupPathsRequest) String() string {
 func (*RestoreBackupPathsRequest) ProtoMessage() {}
 
 func (x *RestoreBackupPathsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[61]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5161,7 +5236,7 @@ func (x *RestoreBackupPathsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreBackupPathsRequest.ProtoReflect.Descriptor instead.
 func (*RestoreBackupPathsRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{61}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *RestoreBackupPathsRequest) GetTenantId() string {
@@ -5211,7 +5286,7 @@ type RestoreBackupPathsResponse struct {
 
 func (x *RestoreBackupPathsResponse) Reset() {
 	*x = RestoreBackupPathsResponse{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[62]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5223,7 +5298,7 @@ func (x *RestoreBackupPathsResponse) String() string {
 func (*RestoreBackupPathsResponse) ProtoMessage() {}
 
 func (x *RestoreBackupPathsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[62]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5236,7 +5311,7 @@ func (x *RestoreBackupPathsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestoreBackupPathsResponse.ProtoReflect.Descriptor instead.
 func (*RestoreBackupPathsResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{62}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *RestoreBackupPathsResponse) GetJobId() string {
@@ -5259,7 +5334,7 @@ type StreamBackupArchiveRequest struct {
 
 func (x *StreamBackupArchiveRequest) Reset() {
 	*x = StreamBackupArchiveRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[63]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5271,7 +5346,7 @@ func (x *StreamBackupArchiveRequest) String() string {
 func (*StreamBackupArchiveRequest) ProtoMessage() {}
 
 func (x *StreamBackupArchiveRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[63]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5284,7 +5359,7 @@ func (x *StreamBackupArchiveRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamBackupArchiveRequest.ProtoReflect.Descriptor instead.
 func (*StreamBackupArchiveRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{63}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *StreamBackupArchiveRequest) GetTenantId() string {
@@ -5313,7 +5388,7 @@ type BackupArchiveChunk struct {
 
 func (x *BackupArchiveChunk) Reset() {
 	*x = BackupArchiveChunk{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[64]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5325,7 +5400,7 @@ func (x *BackupArchiveChunk) String() string {
 func (*BackupArchiveChunk) ProtoMessage() {}
 
 func (x *BackupArchiveChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[64]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5338,7 +5413,7 @@ func (x *BackupArchiveChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BackupArchiveChunk.ProtoReflect.Descriptor instead.
 func (*BackupArchiveChunk) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{64}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *BackupArchiveChunk) GetData() []byte {
@@ -5357,7 +5432,7 @@ type SetAppsRequest struct {
 
 func (x *SetAppsRequest) Reset() {
 	*x = SetAppsRequest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[65]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5369,7 +5444,7 @@ func (x *SetAppsRequest) String() string {
 func (*SetAppsRequest) ProtoMessage() {}
 
 func (x *SetAppsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[65]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5382,7 +5457,7 @@ func (x *SetAppsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetAppsRequest.ProtoReflect.Descriptor instead.
 func (*SetAppsRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{65}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *SetAppsRequest) GetApps() []*AppManifest {
@@ -5403,7 +5478,7 @@ type AppManifest struct {
 
 func (x *AppManifest) Reset() {
 	*x = AppManifest{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[66]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5415,7 +5490,7 @@ func (x *AppManifest) String() string {
 func (*AppManifest) ProtoMessage() {}
 
 func (x *AppManifest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[66]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5428,7 +5503,7 @@ func (x *AppManifest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AppManifest.ProtoReflect.Descriptor instead.
 func (*AppManifest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{66}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *AppManifest) GetSlug() string {
@@ -5464,7 +5539,7 @@ type SetAppsResult struct {
 
 func (x *SetAppsResult) Reset() {
 	*x = SetAppsResult{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[67]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5476,7 +5551,7 @@ func (x *SetAppsResult) String() string {
 func (*SetAppsResult) ProtoMessage() {}
 
 func (x *SetAppsResult) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[67]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5489,7 +5564,7 @@ func (x *SetAppsResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetAppsResult.ProtoReflect.Descriptor instead.
 func (*SetAppsResult) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{67}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *SetAppsResult) GetSuccess() bool {
@@ -5539,7 +5614,7 @@ type StaticSite struct {
 
 func (x *StaticSite) Reset() {
 	*x = StaticSite{}
-	mi := &file_agent_v1_provisioning_proto_msgTypes[68]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5551,7 +5626,7 @@ func (x *StaticSite) String() string {
 func (*StaticSite) ProtoMessage() {}
 
 func (x *StaticSite) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_provisioning_proto_msgTypes[68]
+	mi := &file_agent_v1_provisioning_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5564,7 +5639,7 @@ func (x *StaticSite) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StaticSite.ProtoReflect.Descriptor instead.
 func (*StaticSite) Descriptor() ([]byte, []int) {
-	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{68}
+	return file_agent_v1_provisioning_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *StaticSite) GetSpaMode() string {
@@ -5603,7 +5678,7 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\fDesiredState\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1a\n" +
 	"\bhostname\x18\x02 \x01(\tR\bhostname\x12*\n" +
-	"\atenants\x18\x03 \x03(\v2\x10.agent.v1.TenantR\atenantsJ\x04\b\x04\x10\x05\"\x8e\x05\n" +
+	"\atenants\x18\x03 \x03(\v2\x10.agent.v1.TenantR\atenantsJ\x04\b\x04\x10\x05\"\xc7\x05\n" +
 	"\x06Tenant\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\busername\x18\x02 \x01(\tR\busername\x12\x16\n" +
@@ -5624,7 +5699,12 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\vspam_policy\x18\f \x01(\v2\x18.agent.v1.MailSpamPolicyR\n" +
 	"spamPolicy\x12=\n" +
 	"\x0edatabase_users\x18\r \x03(\v2\x16.agent.v1.DatabaseUserR\rdatabaseUsers\x124\n" +
-	"\bbranding\x18\x0e \x01(\v2\x18.agent.v1.TenantBrandingR\bbranding\"\xb5\x01\n" +
+	"\bbranding\x18\x0e \x01(\v2\x18.agent.v1.TenantBrandingR\bbranding\x127\n" +
+	"\taddresses\x18\x0f \x01(\v2\x19.agent.v1.TenantAddressesR\taddresses\"g\n" +
+	"\x0fTenantAddresses\x12\x10\n" +
+	"\x03ips\x18\x01 \x03(\tR\x03ips\x12\x1b\n" +
+	"\thelo_name\x18\x02 \x01(\tR\bheloName\x12%\n" +
+	"\x0edefault_domain\x18\x03 \x01(\tR\rdefaultDomain\"\xb5\x01\n" +
 	"\x0eTenantBranding\x12\x1d\n" +
 	"\n" +
 	"brand_name\x18\x01 \x01(\tR\tbrandName\x12\x19\n" +
@@ -6090,7 +6170,7 @@ func file_agent_v1_provisioning_proto_rawDescGZIP() []byte {
 }
 
 var file_agent_v1_provisioning_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_agent_v1_provisioning_proto_msgTypes = make([]protoimpl.MessageInfo, 73)
+var file_agent_v1_provisioning_proto_msgTypes = make([]protoimpl.MessageInfo, 74)
 var file_agent_v1_provisioning_proto_goTypes = []any{
 	(MailSpamFilterMode)(0),              // 0: agent.v1.MailSpamFilterMode
 	(MailRouting)(0),                     // 1: agent.v1.MailRouting
@@ -6099,185 +6179,187 @@ var file_agent_v1_provisioning_proto_goTypes = []any{
 	(RestoreMode)(0),                     // 4: agent.v1.RestoreMode
 	(*DesiredState)(nil),                 // 5: agent.v1.DesiredState
 	(*Tenant)(nil),                       // 6: agent.v1.Tenant
-	(*TenantBranding)(nil),               // 7: agent.v1.TenantBranding
-	(*ResourceLimits)(nil),               // 8: agent.v1.ResourceLimits
-	(*MailSpamPolicy)(nil),               // 9: agent.v1.MailSpamPolicy
-	(*Domain)(nil),                       // 10: agent.v1.Domain
-	(*HotlinkProtection)(nil),            // 11: agent.v1.HotlinkProtection
-	(*IPAccessRule)(nil),                 // 12: agent.v1.IPAccessRule
-	(*DirectoryIndexRule)(nil),           // 13: agent.v1.DirectoryIndexRule
-	(*SSLConfig)(nil),                    // 14: agent.v1.SSLConfig
-	(*DNSRecord)(nil),                    // 15: agent.v1.DNSRecord
-	(*HTTPRedirect)(nil),                 // 16: agent.v1.HTTPRedirect
-	(*SiteRules)(nil),                    // 17: agent.v1.SiteRules
-	(*SiteHeaderRule)(nil),               // 18: agent.v1.SiteHeaderRule
-	(*SiteHeader)(nil),                   // 19: agent.v1.SiteHeader
-	(*FrontController)(nil),              // 20: agent.v1.FrontController
-	(*ProtectedDirectory)(nil),           // 21: agent.v1.ProtectedDirectory
-	(*ProtectedDirectoryUser)(nil),       // 22: agent.v1.ProtectedDirectoryUser
-	(*CustomErrorPage)(nil),              // 23: agent.v1.CustomErrorPage
-	(*Database)(nil),                     // 24: agent.v1.Database
-	(*DatabaseGrant)(nil),                // 25: agent.v1.DatabaseGrant
-	(*DatabaseUser)(nil),                 // 26: agent.v1.DatabaseUser
-	(*EmailAccount)(nil),                 // 27: agent.v1.EmailAccount
-	(*MailFilter)(nil),                   // 28: agent.v1.MailFilter
-	(*Subdomain)(nil),                    // 29: agent.v1.Subdomain
-	(*EmailForwarder)(nil),               // 30: agent.v1.EmailForwarder
-	(*CronJob)(nil),                      // 31: agent.v1.CronJob
-	(*RuntimeConfig)(nil),                // 32: agent.v1.RuntimeConfig
-	(*ProvisioningEvent)(nil),            // 33: agent.v1.ProvisioningEvent
-	(*SyncResult)(nil),                   // 34: agent.v1.SyncResult
-	(*ProvisionerResult)(nil),            // 35: agent.v1.ProvisionerResult
-	(*ChangeRequest)(nil),                // 36: agent.v1.ChangeRequest
-	(*ChangeResult)(nil),                 // 37: agent.v1.ChangeResult
-	(*ListResourcesRequest)(nil),         // 38: agent.v1.ListResourcesRequest
-	(*ListResourcesResponse)(nil),        // 39: agent.v1.ListResourcesResponse
-	(*GetResourceRequest)(nil),           // 40: agent.v1.GetResourceRequest
-	(*GetResourceResponse)(nil),          // 41: agent.v1.GetResourceResponse
-	(*FleetConfigRequest)(nil),           // 42: agent.v1.FleetConfigRequest
-	(*FleetConfigResult)(nil),            // 43: agent.v1.FleetConfigResult
-	(*RuntimeDef)(nil),                   // 44: agent.v1.RuntimeDef
-	(*RuntimePackages)(nil),              // 45: agent.v1.RuntimePackages
-	(*RuntimeHealthCheck)(nil),           // 46: agent.v1.RuntimeHealthCheck
-	(*SetRuntimesRequest)(nil),           // 47: agent.v1.SetRuntimesRequest
-	(*SetRuntimesResult)(nil),            // 48: agent.v1.SetRuntimesResult
-	(*ResourceRef)(nil),                  // 49: agent.v1.ResourceRef
-	(*SetBackupConfigRequest)(nil),       // 50: agent.v1.SetBackupConfigRequest
-	(*SetBackupConfigResult)(nil),        // 51: agent.v1.SetBackupConfigResult
-	(*InitRepoRequest)(nil),              // 52: agent.v1.InitRepoRequest
-	(*InitRepoResult)(nil),               // 53: agent.v1.InitRepoResult
-	(*BackupTenantRequest)(nil),          // 54: agent.v1.BackupTenantRequest
-	(*BackupTenantResult)(nil),           // 55: agent.v1.BackupTenantResult
-	(*RestoreTenantRequest)(nil),         // 56: agent.v1.RestoreTenantRequest
-	(*RestoreTenantResult)(nil),          // 57: agent.v1.RestoreTenantResult
-	(*ForgetBackupRequest)(nil),          // 58: agent.v1.ForgetBackupRequest
-	(*ForgetBackupResult)(nil),           // 59: agent.v1.ForgetBackupResult
-	(*ListBackupSnapshotsRequest)(nil),   // 60: agent.v1.ListBackupSnapshotsRequest
-	(*ListBackupSnapshotsResponse)(nil),  // 61: agent.v1.ListBackupSnapshotsResponse
-	(*BackupSnapshot)(nil),               // 62: agent.v1.BackupSnapshot
-	(*BrowseBackupSnapshotRequest)(nil),  // 63: agent.v1.BrowseBackupSnapshotRequest
-	(*BrowseBackupSnapshotResponse)(nil), // 64: agent.v1.BrowseBackupSnapshotResponse
-	(*BackupEntry)(nil),                  // 65: agent.v1.BackupEntry
-	(*RestoreBackupPathsRequest)(nil),    // 66: agent.v1.RestoreBackupPathsRequest
-	(*RestoreBackupPathsResponse)(nil),   // 67: agent.v1.RestoreBackupPathsResponse
-	(*StreamBackupArchiveRequest)(nil),   // 68: agent.v1.StreamBackupArchiveRequest
-	(*BackupArchiveChunk)(nil),           // 69: agent.v1.BackupArchiveChunk
-	(*SetAppsRequest)(nil),               // 70: agent.v1.SetAppsRequest
-	(*AppManifest)(nil),                  // 71: agent.v1.AppManifest
-	(*SetAppsResult)(nil),                // 72: agent.v1.SetAppsResult
-	(*StaticSite)(nil),                   // 73: agent.v1.StaticSite
-	nil,                                  // 74: agent.v1.RuntimeConfig.EnvEntry
-	nil,                                  // 75: agent.v1.RuntimeConfig.SettingsEntry
-	nil,                                  // 76: agent.v1.RuntimeDef.PackagesEntry
-	nil,                                  // 77: agent.v1.RuntimeDef.EnvEntry
-	(*timestamppb.Timestamp)(nil),        // 78: google.protobuf.Timestamp
+	(*TenantAddresses)(nil),              // 7: agent.v1.TenantAddresses
+	(*TenantBranding)(nil),               // 8: agent.v1.TenantBranding
+	(*ResourceLimits)(nil),               // 9: agent.v1.ResourceLimits
+	(*MailSpamPolicy)(nil),               // 10: agent.v1.MailSpamPolicy
+	(*Domain)(nil),                       // 11: agent.v1.Domain
+	(*HotlinkProtection)(nil),            // 12: agent.v1.HotlinkProtection
+	(*IPAccessRule)(nil),                 // 13: agent.v1.IPAccessRule
+	(*DirectoryIndexRule)(nil),           // 14: agent.v1.DirectoryIndexRule
+	(*SSLConfig)(nil),                    // 15: agent.v1.SSLConfig
+	(*DNSRecord)(nil),                    // 16: agent.v1.DNSRecord
+	(*HTTPRedirect)(nil),                 // 17: agent.v1.HTTPRedirect
+	(*SiteRules)(nil),                    // 18: agent.v1.SiteRules
+	(*SiteHeaderRule)(nil),               // 19: agent.v1.SiteHeaderRule
+	(*SiteHeader)(nil),                   // 20: agent.v1.SiteHeader
+	(*FrontController)(nil),              // 21: agent.v1.FrontController
+	(*ProtectedDirectory)(nil),           // 22: agent.v1.ProtectedDirectory
+	(*ProtectedDirectoryUser)(nil),       // 23: agent.v1.ProtectedDirectoryUser
+	(*CustomErrorPage)(nil),              // 24: agent.v1.CustomErrorPage
+	(*Database)(nil),                     // 25: agent.v1.Database
+	(*DatabaseGrant)(nil),                // 26: agent.v1.DatabaseGrant
+	(*DatabaseUser)(nil),                 // 27: agent.v1.DatabaseUser
+	(*EmailAccount)(nil),                 // 28: agent.v1.EmailAccount
+	(*MailFilter)(nil),                   // 29: agent.v1.MailFilter
+	(*Subdomain)(nil),                    // 30: agent.v1.Subdomain
+	(*EmailForwarder)(nil),               // 31: agent.v1.EmailForwarder
+	(*CronJob)(nil),                      // 32: agent.v1.CronJob
+	(*RuntimeConfig)(nil),                // 33: agent.v1.RuntimeConfig
+	(*ProvisioningEvent)(nil),            // 34: agent.v1.ProvisioningEvent
+	(*SyncResult)(nil),                   // 35: agent.v1.SyncResult
+	(*ProvisionerResult)(nil),            // 36: agent.v1.ProvisionerResult
+	(*ChangeRequest)(nil),                // 37: agent.v1.ChangeRequest
+	(*ChangeResult)(nil),                 // 38: agent.v1.ChangeResult
+	(*ListResourcesRequest)(nil),         // 39: agent.v1.ListResourcesRequest
+	(*ListResourcesResponse)(nil),        // 40: agent.v1.ListResourcesResponse
+	(*GetResourceRequest)(nil),           // 41: agent.v1.GetResourceRequest
+	(*GetResourceResponse)(nil),          // 42: agent.v1.GetResourceResponse
+	(*FleetConfigRequest)(nil),           // 43: agent.v1.FleetConfigRequest
+	(*FleetConfigResult)(nil),            // 44: agent.v1.FleetConfigResult
+	(*RuntimeDef)(nil),                   // 45: agent.v1.RuntimeDef
+	(*RuntimePackages)(nil),              // 46: agent.v1.RuntimePackages
+	(*RuntimeHealthCheck)(nil),           // 47: agent.v1.RuntimeHealthCheck
+	(*SetRuntimesRequest)(nil),           // 48: agent.v1.SetRuntimesRequest
+	(*SetRuntimesResult)(nil),            // 49: agent.v1.SetRuntimesResult
+	(*ResourceRef)(nil),                  // 50: agent.v1.ResourceRef
+	(*SetBackupConfigRequest)(nil),       // 51: agent.v1.SetBackupConfigRequest
+	(*SetBackupConfigResult)(nil),        // 52: agent.v1.SetBackupConfigResult
+	(*InitRepoRequest)(nil),              // 53: agent.v1.InitRepoRequest
+	(*InitRepoResult)(nil),               // 54: agent.v1.InitRepoResult
+	(*BackupTenantRequest)(nil),          // 55: agent.v1.BackupTenantRequest
+	(*BackupTenantResult)(nil),           // 56: agent.v1.BackupTenantResult
+	(*RestoreTenantRequest)(nil),         // 57: agent.v1.RestoreTenantRequest
+	(*RestoreTenantResult)(nil),          // 58: agent.v1.RestoreTenantResult
+	(*ForgetBackupRequest)(nil),          // 59: agent.v1.ForgetBackupRequest
+	(*ForgetBackupResult)(nil),           // 60: agent.v1.ForgetBackupResult
+	(*ListBackupSnapshotsRequest)(nil),   // 61: agent.v1.ListBackupSnapshotsRequest
+	(*ListBackupSnapshotsResponse)(nil),  // 62: agent.v1.ListBackupSnapshotsResponse
+	(*BackupSnapshot)(nil),               // 63: agent.v1.BackupSnapshot
+	(*BrowseBackupSnapshotRequest)(nil),  // 64: agent.v1.BrowseBackupSnapshotRequest
+	(*BrowseBackupSnapshotResponse)(nil), // 65: agent.v1.BrowseBackupSnapshotResponse
+	(*BackupEntry)(nil),                  // 66: agent.v1.BackupEntry
+	(*RestoreBackupPathsRequest)(nil),    // 67: agent.v1.RestoreBackupPathsRequest
+	(*RestoreBackupPathsResponse)(nil),   // 68: agent.v1.RestoreBackupPathsResponse
+	(*StreamBackupArchiveRequest)(nil),   // 69: agent.v1.StreamBackupArchiveRequest
+	(*BackupArchiveChunk)(nil),           // 70: agent.v1.BackupArchiveChunk
+	(*SetAppsRequest)(nil),               // 71: agent.v1.SetAppsRequest
+	(*AppManifest)(nil),                  // 72: agent.v1.AppManifest
+	(*SetAppsResult)(nil),                // 73: agent.v1.SetAppsResult
+	(*StaticSite)(nil),                   // 74: agent.v1.StaticSite
+	nil,                                  // 75: agent.v1.RuntimeConfig.EnvEntry
+	nil,                                  // 76: agent.v1.RuntimeConfig.SettingsEntry
+	nil,                                  // 77: agent.v1.RuntimeDef.PackagesEntry
+	nil,                                  // 78: agent.v1.RuntimeDef.EnvEntry
+	(*timestamppb.Timestamp)(nil),        // 79: google.protobuf.Timestamp
 }
 var file_agent_v1_provisioning_proto_depIdxs = []int32{
 	6,  // 0: agent.v1.DesiredState.tenants:type_name -> agent.v1.Tenant
-	8,  // 1: agent.v1.Tenant.limits:type_name -> agent.v1.ResourceLimits
-	10, // 2: agent.v1.Tenant.domains:type_name -> agent.v1.Domain
-	24, // 3: agent.v1.Tenant.databases:type_name -> agent.v1.Database
-	27, // 4: agent.v1.Tenant.emails:type_name -> agent.v1.EmailAccount
-	32, // 5: agent.v1.Tenant.runtime:type_name -> agent.v1.RuntimeConfig
-	29, // 6: agent.v1.Tenant.subdomains:type_name -> agent.v1.Subdomain
-	30, // 7: agent.v1.Tenant.forwarders:type_name -> agent.v1.EmailForwarder
-	31, // 8: agent.v1.Tenant.cron_jobs:type_name -> agent.v1.CronJob
-	9,  // 9: agent.v1.Tenant.spam_policy:type_name -> agent.v1.MailSpamPolicy
-	26, // 10: agent.v1.Tenant.database_users:type_name -> agent.v1.DatabaseUser
-	7,  // 11: agent.v1.Tenant.branding:type_name -> agent.v1.TenantBranding
-	0,  // 12: agent.v1.MailSpamPolicy.mode:type_name -> agent.v1.MailSpamFilterMode
-	14, // 13: agent.v1.Domain.ssl:type_name -> agent.v1.SSLConfig
-	15, // 14: agent.v1.Domain.dns_records:type_name -> agent.v1.DNSRecord
-	1,  // 15: agent.v1.Domain.mail_routing:type_name -> agent.v1.MailRouting
-	16, // 16: agent.v1.Domain.redirects:type_name -> agent.v1.HTTPRedirect
-	21, // 17: agent.v1.Domain.protected_directories:type_name -> agent.v1.ProtectedDirectory
-	23, // 18: agent.v1.Domain.error_pages:type_name -> agent.v1.CustomErrorPage
-	11, // 19: agent.v1.Domain.hotlink_protection:type_name -> agent.v1.HotlinkProtection
-	12, // 20: agent.v1.Domain.ip_access_rules:type_name -> agent.v1.IPAccessRule
-	13, // 21: agent.v1.Domain.directory_index_rules:type_name -> agent.v1.DirectoryIndexRule
-	73, // 22: agent.v1.Domain.static_site:type_name -> agent.v1.StaticSite
-	17, // 23: agent.v1.Domain.site_rules:type_name -> agent.v1.SiteRules
-	18, // 24: agent.v1.SiteRules.headers:type_name -> agent.v1.SiteHeaderRule
-	20, // 25: agent.v1.SiteRules.front_controllers:type_name -> agent.v1.FrontController
-	19, // 26: agent.v1.SiteHeaderRule.values:type_name -> agent.v1.SiteHeader
-	22, // 27: agent.v1.ProtectedDirectory.users:type_name -> agent.v1.ProtectedDirectoryUser
-	25, // 28: agent.v1.DatabaseUser.grants:type_name -> agent.v1.DatabaseGrant
-	28, // 29: agent.v1.EmailAccount.filters:type_name -> agent.v1.MailFilter
-	14, // 30: agent.v1.Subdomain.ssl:type_name -> agent.v1.SSLConfig
-	74, // 31: agent.v1.RuntimeConfig.env:type_name -> agent.v1.RuntimeConfig.EnvEntry
-	75, // 32: agent.v1.RuntimeConfig.settings:type_name -> agent.v1.RuntimeConfig.SettingsEntry
-	78, // 33: agent.v1.ProvisioningEvent.timestamp:type_name -> google.protobuf.Timestamp
-	35, // 34: agent.v1.SyncResult.results:type_name -> agent.v1.ProvisionerResult
-	78, // 35: agent.v1.SyncResult.timestamp:type_name -> google.protobuf.Timestamp
-	2,  // 36: agent.v1.ChangeRequest.type:type_name -> agent.v1.ChangeType
-	6,  // 37: agent.v1.ChangeRequest.tenant:type_name -> agent.v1.Tenant
-	10, // 38: agent.v1.ChangeRequest.domain:type_name -> agent.v1.Domain
-	24, // 39: agent.v1.ChangeRequest.database:type_name -> agent.v1.Database
-	27, // 40: agent.v1.ChangeRequest.email:type_name -> agent.v1.EmailAccount
-	29, // 41: agent.v1.ChangeRequest.subdomain:type_name -> agent.v1.Subdomain
-	30, // 42: agent.v1.ChangeRequest.forwarder:type_name -> agent.v1.EmailForwarder
-	31, // 43: agent.v1.ChangeRequest.cron_job:type_name -> agent.v1.CronJob
-	26, // 44: agent.v1.ChangeRequest.database_user:type_name -> agent.v1.DatabaseUser
-	49, // 45: agent.v1.ListResourcesResponse.resources:type_name -> agent.v1.ResourceRef
-	6,  // 46: agent.v1.GetResourceResponse.tenant:type_name -> agent.v1.Tenant
-	10, // 47: agent.v1.GetResourceResponse.domain:type_name -> agent.v1.Domain
-	24, // 48: agent.v1.GetResourceResponse.database:type_name -> agent.v1.Database
-	27, // 49: agent.v1.GetResourceResponse.email:type_name -> agent.v1.EmailAccount
-	29, // 50: agent.v1.GetResourceResponse.subdomain:type_name -> agent.v1.Subdomain
-	30, // 51: agent.v1.GetResourceResponse.forwarder:type_name -> agent.v1.EmailForwarder
-	31, // 52: agent.v1.GetResourceResponse.cron_job:type_name -> agent.v1.CronJob
-	26, // 53: agent.v1.GetResourceResponse.database_user:type_name -> agent.v1.DatabaseUser
-	76, // 54: agent.v1.RuntimeDef.packages:type_name -> agent.v1.RuntimeDef.PackagesEntry
-	77, // 55: agent.v1.RuntimeDef.env:type_name -> agent.v1.RuntimeDef.EnvEntry
-	46, // 56: agent.v1.RuntimeDef.health_check:type_name -> agent.v1.RuntimeHealthCheck
-	44, // 57: agent.v1.SetRuntimesRequest.runtimes:type_name -> agent.v1.RuntimeDef
-	62, // 58: agent.v1.ListBackupSnapshotsResponse.snapshots:type_name -> agent.v1.BackupSnapshot
-	78, // 59: agent.v1.BackupSnapshot.time:type_name -> google.protobuf.Timestamp
-	65, // 60: agent.v1.BrowseBackupSnapshotResponse.entries:type_name -> agent.v1.BackupEntry
-	78, // 61: agent.v1.BackupEntry.mtime:type_name -> google.protobuf.Timestamp
-	3,  // 62: agent.v1.RestoreBackupPathsRequest.restore_kind:type_name -> agent.v1.RestoreKind
-	4,  // 63: agent.v1.RestoreBackupPathsRequest.mode:type_name -> agent.v1.RestoreMode
-	71, // 64: agent.v1.SetAppsRequest.apps:type_name -> agent.v1.AppManifest
-	45, // 65: agent.v1.RuntimeDef.PackagesEntry.value:type_name -> agent.v1.RuntimePackages
-	5,  // 66: agent.v1.ProvisioningService.SyncState:input_type -> agent.v1.DesiredState
-	36, // 67: agent.v1.ProvisioningService.ApplyChange:input_type -> agent.v1.ChangeRequest
-	5,  // 68: agent.v1.ProvisioningService.SyncStateStream:input_type -> agent.v1.DesiredState
-	38, // 69: agent.v1.ProvisioningService.ListResources:input_type -> agent.v1.ListResourcesRequest
-	40, // 70: agent.v1.ProvisioningService.GetResource:input_type -> agent.v1.GetResourceRequest
-	42, // 71: agent.v1.ProvisioningService.SetFleetConfig:input_type -> agent.v1.FleetConfigRequest
-	47, // 72: agent.v1.ProvisioningService.SetRuntimes:input_type -> agent.v1.SetRuntimesRequest
-	50, // 73: agent.v1.ProvisioningService.SetBackupConfig:input_type -> agent.v1.SetBackupConfigRequest
-	52, // 74: agent.v1.ProvisioningService.InitRepo:input_type -> agent.v1.InitRepoRequest
-	54, // 75: agent.v1.ProvisioningService.BackupTenant:input_type -> agent.v1.BackupTenantRequest
-	56, // 76: agent.v1.ProvisioningService.RestoreTenant:input_type -> agent.v1.RestoreTenantRequest
-	58, // 77: agent.v1.ProvisioningService.ForgetBackup:input_type -> agent.v1.ForgetBackupRequest
-	60, // 78: agent.v1.ProvisioningService.ListBackupSnapshots:input_type -> agent.v1.ListBackupSnapshotsRequest
-	63, // 79: agent.v1.ProvisioningService.BrowseBackupSnapshot:input_type -> agent.v1.BrowseBackupSnapshotRequest
-	66, // 80: agent.v1.ProvisioningService.RestoreBackupPaths:input_type -> agent.v1.RestoreBackupPathsRequest
-	68, // 81: agent.v1.ProvisioningService.StreamBackupArchive:input_type -> agent.v1.StreamBackupArchiveRequest
-	70, // 82: agent.v1.ProvisioningService.SetApps:input_type -> agent.v1.SetAppsRequest
-	34, // 83: agent.v1.ProvisioningService.SyncState:output_type -> agent.v1.SyncResult
-	37, // 84: agent.v1.ProvisioningService.ApplyChange:output_type -> agent.v1.ChangeResult
-	33, // 85: agent.v1.ProvisioningService.SyncStateStream:output_type -> agent.v1.ProvisioningEvent
-	39, // 86: agent.v1.ProvisioningService.ListResources:output_type -> agent.v1.ListResourcesResponse
-	41, // 87: agent.v1.ProvisioningService.GetResource:output_type -> agent.v1.GetResourceResponse
-	43, // 88: agent.v1.ProvisioningService.SetFleetConfig:output_type -> agent.v1.FleetConfigResult
-	48, // 89: agent.v1.ProvisioningService.SetRuntimes:output_type -> agent.v1.SetRuntimesResult
-	51, // 90: agent.v1.ProvisioningService.SetBackupConfig:output_type -> agent.v1.SetBackupConfigResult
-	53, // 91: agent.v1.ProvisioningService.InitRepo:output_type -> agent.v1.InitRepoResult
-	55, // 92: agent.v1.ProvisioningService.BackupTenant:output_type -> agent.v1.BackupTenantResult
-	57, // 93: agent.v1.ProvisioningService.RestoreTenant:output_type -> agent.v1.RestoreTenantResult
-	59, // 94: agent.v1.ProvisioningService.ForgetBackup:output_type -> agent.v1.ForgetBackupResult
-	61, // 95: agent.v1.ProvisioningService.ListBackupSnapshots:output_type -> agent.v1.ListBackupSnapshotsResponse
-	64, // 96: agent.v1.ProvisioningService.BrowseBackupSnapshot:output_type -> agent.v1.BrowseBackupSnapshotResponse
-	67, // 97: agent.v1.ProvisioningService.RestoreBackupPaths:output_type -> agent.v1.RestoreBackupPathsResponse
-	69, // 98: agent.v1.ProvisioningService.StreamBackupArchive:output_type -> agent.v1.BackupArchiveChunk
-	72, // 99: agent.v1.ProvisioningService.SetApps:output_type -> agent.v1.SetAppsResult
-	83, // [83:100] is the sub-list for method output_type
-	66, // [66:83] is the sub-list for method input_type
-	66, // [66:66] is the sub-list for extension type_name
-	66, // [66:66] is the sub-list for extension extendee
-	0,  // [0:66] is the sub-list for field type_name
+	9,  // 1: agent.v1.Tenant.limits:type_name -> agent.v1.ResourceLimits
+	11, // 2: agent.v1.Tenant.domains:type_name -> agent.v1.Domain
+	25, // 3: agent.v1.Tenant.databases:type_name -> agent.v1.Database
+	28, // 4: agent.v1.Tenant.emails:type_name -> agent.v1.EmailAccount
+	33, // 5: agent.v1.Tenant.runtime:type_name -> agent.v1.RuntimeConfig
+	30, // 6: agent.v1.Tenant.subdomains:type_name -> agent.v1.Subdomain
+	31, // 7: agent.v1.Tenant.forwarders:type_name -> agent.v1.EmailForwarder
+	32, // 8: agent.v1.Tenant.cron_jobs:type_name -> agent.v1.CronJob
+	10, // 9: agent.v1.Tenant.spam_policy:type_name -> agent.v1.MailSpamPolicy
+	27, // 10: agent.v1.Tenant.database_users:type_name -> agent.v1.DatabaseUser
+	8,  // 11: agent.v1.Tenant.branding:type_name -> agent.v1.TenantBranding
+	7,  // 12: agent.v1.Tenant.addresses:type_name -> agent.v1.TenantAddresses
+	0,  // 13: agent.v1.MailSpamPolicy.mode:type_name -> agent.v1.MailSpamFilterMode
+	15, // 14: agent.v1.Domain.ssl:type_name -> agent.v1.SSLConfig
+	16, // 15: agent.v1.Domain.dns_records:type_name -> agent.v1.DNSRecord
+	1,  // 16: agent.v1.Domain.mail_routing:type_name -> agent.v1.MailRouting
+	17, // 17: agent.v1.Domain.redirects:type_name -> agent.v1.HTTPRedirect
+	22, // 18: agent.v1.Domain.protected_directories:type_name -> agent.v1.ProtectedDirectory
+	24, // 19: agent.v1.Domain.error_pages:type_name -> agent.v1.CustomErrorPage
+	12, // 20: agent.v1.Domain.hotlink_protection:type_name -> agent.v1.HotlinkProtection
+	13, // 21: agent.v1.Domain.ip_access_rules:type_name -> agent.v1.IPAccessRule
+	14, // 22: agent.v1.Domain.directory_index_rules:type_name -> agent.v1.DirectoryIndexRule
+	74, // 23: agent.v1.Domain.static_site:type_name -> agent.v1.StaticSite
+	18, // 24: agent.v1.Domain.site_rules:type_name -> agent.v1.SiteRules
+	19, // 25: agent.v1.SiteRules.headers:type_name -> agent.v1.SiteHeaderRule
+	21, // 26: agent.v1.SiteRules.front_controllers:type_name -> agent.v1.FrontController
+	20, // 27: agent.v1.SiteHeaderRule.values:type_name -> agent.v1.SiteHeader
+	23, // 28: agent.v1.ProtectedDirectory.users:type_name -> agent.v1.ProtectedDirectoryUser
+	26, // 29: agent.v1.DatabaseUser.grants:type_name -> agent.v1.DatabaseGrant
+	29, // 30: agent.v1.EmailAccount.filters:type_name -> agent.v1.MailFilter
+	15, // 31: agent.v1.Subdomain.ssl:type_name -> agent.v1.SSLConfig
+	75, // 32: agent.v1.RuntimeConfig.env:type_name -> agent.v1.RuntimeConfig.EnvEntry
+	76, // 33: agent.v1.RuntimeConfig.settings:type_name -> agent.v1.RuntimeConfig.SettingsEntry
+	79, // 34: agent.v1.ProvisioningEvent.timestamp:type_name -> google.protobuf.Timestamp
+	36, // 35: agent.v1.SyncResult.results:type_name -> agent.v1.ProvisionerResult
+	79, // 36: agent.v1.SyncResult.timestamp:type_name -> google.protobuf.Timestamp
+	2,  // 37: agent.v1.ChangeRequest.type:type_name -> agent.v1.ChangeType
+	6,  // 38: agent.v1.ChangeRequest.tenant:type_name -> agent.v1.Tenant
+	11, // 39: agent.v1.ChangeRequest.domain:type_name -> agent.v1.Domain
+	25, // 40: agent.v1.ChangeRequest.database:type_name -> agent.v1.Database
+	28, // 41: agent.v1.ChangeRequest.email:type_name -> agent.v1.EmailAccount
+	30, // 42: agent.v1.ChangeRequest.subdomain:type_name -> agent.v1.Subdomain
+	31, // 43: agent.v1.ChangeRequest.forwarder:type_name -> agent.v1.EmailForwarder
+	32, // 44: agent.v1.ChangeRequest.cron_job:type_name -> agent.v1.CronJob
+	27, // 45: agent.v1.ChangeRequest.database_user:type_name -> agent.v1.DatabaseUser
+	50, // 46: agent.v1.ListResourcesResponse.resources:type_name -> agent.v1.ResourceRef
+	6,  // 47: agent.v1.GetResourceResponse.tenant:type_name -> agent.v1.Tenant
+	11, // 48: agent.v1.GetResourceResponse.domain:type_name -> agent.v1.Domain
+	25, // 49: agent.v1.GetResourceResponse.database:type_name -> agent.v1.Database
+	28, // 50: agent.v1.GetResourceResponse.email:type_name -> agent.v1.EmailAccount
+	30, // 51: agent.v1.GetResourceResponse.subdomain:type_name -> agent.v1.Subdomain
+	31, // 52: agent.v1.GetResourceResponse.forwarder:type_name -> agent.v1.EmailForwarder
+	32, // 53: agent.v1.GetResourceResponse.cron_job:type_name -> agent.v1.CronJob
+	27, // 54: agent.v1.GetResourceResponse.database_user:type_name -> agent.v1.DatabaseUser
+	77, // 55: agent.v1.RuntimeDef.packages:type_name -> agent.v1.RuntimeDef.PackagesEntry
+	78, // 56: agent.v1.RuntimeDef.env:type_name -> agent.v1.RuntimeDef.EnvEntry
+	47, // 57: agent.v1.RuntimeDef.health_check:type_name -> agent.v1.RuntimeHealthCheck
+	45, // 58: agent.v1.SetRuntimesRequest.runtimes:type_name -> agent.v1.RuntimeDef
+	63, // 59: agent.v1.ListBackupSnapshotsResponse.snapshots:type_name -> agent.v1.BackupSnapshot
+	79, // 60: agent.v1.BackupSnapshot.time:type_name -> google.protobuf.Timestamp
+	66, // 61: agent.v1.BrowseBackupSnapshotResponse.entries:type_name -> agent.v1.BackupEntry
+	79, // 62: agent.v1.BackupEntry.mtime:type_name -> google.protobuf.Timestamp
+	3,  // 63: agent.v1.RestoreBackupPathsRequest.restore_kind:type_name -> agent.v1.RestoreKind
+	4,  // 64: agent.v1.RestoreBackupPathsRequest.mode:type_name -> agent.v1.RestoreMode
+	72, // 65: agent.v1.SetAppsRequest.apps:type_name -> agent.v1.AppManifest
+	46, // 66: agent.v1.RuntimeDef.PackagesEntry.value:type_name -> agent.v1.RuntimePackages
+	5,  // 67: agent.v1.ProvisioningService.SyncState:input_type -> agent.v1.DesiredState
+	37, // 68: agent.v1.ProvisioningService.ApplyChange:input_type -> agent.v1.ChangeRequest
+	5,  // 69: agent.v1.ProvisioningService.SyncStateStream:input_type -> agent.v1.DesiredState
+	39, // 70: agent.v1.ProvisioningService.ListResources:input_type -> agent.v1.ListResourcesRequest
+	41, // 71: agent.v1.ProvisioningService.GetResource:input_type -> agent.v1.GetResourceRequest
+	43, // 72: agent.v1.ProvisioningService.SetFleetConfig:input_type -> agent.v1.FleetConfigRequest
+	48, // 73: agent.v1.ProvisioningService.SetRuntimes:input_type -> agent.v1.SetRuntimesRequest
+	51, // 74: agent.v1.ProvisioningService.SetBackupConfig:input_type -> agent.v1.SetBackupConfigRequest
+	53, // 75: agent.v1.ProvisioningService.InitRepo:input_type -> agent.v1.InitRepoRequest
+	55, // 76: agent.v1.ProvisioningService.BackupTenant:input_type -> agent.v1.BackupTenantRequest
+	57, // 77: agent.v1.ProvisioningService.RestoreTenant:input_type -> agent.v1.RestoreTenantRequest
+	59, // 78: agent.v1.ProvisioningService.ForgetBackup:input_type -> agent.v1.ForgetBackupRequest
+	61, // 79: agent.v1.ProvisioningService.ListBackupSnapshots:input_type -> agent.v1.ListBackupSnapshotsRequest
+	64, // 80: agent.v1.ProvisioningService.BrowseBackupSnapshot:input_type -> agent.v1.BrowseBackupSnapshotRequest
+	67, // 81: agent.v1.ProvisioningService.RestoreBackupPaths:input_type -> agent.v1.RestoreBackupPathsRequest
+	69, // 82: agent.v1.ProvisioningService.StreamBackupArchive:input_type -> agent.v1.StreamBackupArchiveRequest
+	71, // 83: agent.v1.ProvisioningService.SetApps:input_type -> agent.v1.SetAppsRequest
+	35, // 84: agent.v1.ProvisioningService.SyncState:output_type -> agent.v1.SyncResult
+	38, // 85: agent.v1.ProvisioningService.ApplyChange:output_type -> agent.v1.ChangeResult
+	34, // 86: agent.v1.ProvisioningService.SyncStateStream:output_type -> agent.v1.ProvisioningEvent
+	40, // 87: agent.v1.ProvisioningService.ListResources:output_type -> agent.v1.ListResourcesResponse
+	42, // 88: agent.v1.ProvisioningService.GetResource:output_type -> agent.v1.GetResourceResponse
+	44, // 89: agent.v1.ProvisioningService.SetFleetConfig:output_type -> agent.v1.FleetConfigResult
+	49, // 90: agent.v1.ProvisioningService.SetRuntimes:output_type -> agent.v1.SetRuntimesResult
+	52, // 91: agent.v1.ProvisioningService.SetBackupConfig:output_type -> agent.v1.SetBackupConfigResult
+	54, // 92: agent.v1.ProvisioningService.InitRepo:output_type -> agent.v1.InitRepoResult
+	56, // 93: agent.v1.ProvisioningService.BackupTenant:output_type -> agent.v1.BackupTenantResult
+	58, // 94: agent.v1.ProvisioningService.RestoreTenant:output_type -> agent.v1.RestoreTenantResult
+	60, // 95: agent.v1.ProvisioningService.ForgetBackup:output_type -> agent.v1.ForgetBackupResult
+	62, // 96: agent.v1.ProvisioningService.ListBackupSnapshots:output_type -> agent.v1.ListBackupSnapshotsResponse
+	65, // 97: agent.v1.ProvisioningService.BrowseBackupSnapshot:output_type -> agent.v1.BrowseBackupSnapshotResponse
+	68, // 98: agent.v1.ProvisioningService.RestoreBackupPaths:output_type -> agent.v1.RestoreBackupPathsResponse
+	70, // 99: agent.v1.ProvisioningService.StreamBackupArchive:output_type -> agent.v1.BackupArchiveChunk
+	73, // 100: agent.v1.ProvisioningService.SetApps:output_type -> agent.v1.SetAppsResult
+	84, // [84:101] is the sub-list for method output_type
+	67, // [67:84] is the sub-list for method input_type
+	67, // [67:67] is the sub-list for extension type_name
+	67, // [67:67] is the sub-list for extension extendee
+	0,  // [0:67] is the sub-list for field type_name
 }
 
 func init() { file_agent_v1_provisioning_proto_init() }
@@ -6285,7 +6367,7 @@ func file_agent_v1_provisioning_proto_init() {
 	if File_agent_v1_provisioning_proto != nil {
 		return
 	}
-	file_agent_v1_provisioning_proto_msgTypes[31].OneofWrappers = []any{
+	file_agent_v1_provisioning_proto_msgTypes[32].OneofWrappers = []any{
 		(*ChangeRequest_Tenant)(nil),
 		(*ChangeRequest_Domain)(nil),
 		(*ChangeRequest_Database)(nil),
@@ -6295,7 +6377,7 @@ func file_agent_v1_provisioning_proto_init() {
 		(*ChangeRequest_CronJob)(nil),
 		(*ChangeRequest_DatabaseUser)(nil),
 	}
-	file_agent_v1_provisioning_proto_msgTypes[36].OneofWrappers = []any{
+	file_agent_v1_provisioning_proto_msgTypes[37].OneofWrappers = []any{
 		(*GetResourceResponse_Tenant)(nil),
 		(*GetResourceResponse_Domain)(nil),
 		(*GetResourceResponse_Database)(nil),
@@ -6311,7 +6393,7 @@ func file_agent_v1_provisioning_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_v1_provisioning_proto_rawDesc), len(file_agent_v1_provisioning_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   73,
+			NumMessages:   74,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

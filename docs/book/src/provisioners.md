@@ -137,6 +137,7 @@ Generates and manages nginx virtual host configurations:
 - **Document roots and server names**: a document root is either tenant-relative (resolved under the tenant home; empty means `public_html`) or an absolute path that already sits below the tenant home. A root that resolves to the home itself or outside it, contains a `..` segment, or carries whitespace, control characters, or nginx syntax characters (`; { } ' " # $ \`) is rejected. The domain name and every server alias must be plain hostnames; wildcard aliases are not supported. Aliases support the full 253-byte DNS name (plus an optional trailing dot); primary names must also fit the generated `.conf` filename. These checks run before any vhost, log dir, or SELinux label changes, so one bad value fails the whole tenant pass and leaves the last known-good vhosts in place. The same resolver feeds the PHP-FPM pool `chdir`/`doc_root` and the ACME HTTP-01 webroot, so none of them can point outside the home.
 - **Symlink guard**: every tenant vhost sets `disable_symlinks if_not_owner from=<tenant home>` at server level, so nginx serves a symbolic link only when the link and its target have the same owner. A link to another tenant's or the host's files is refused (`403`, or `404` / the front controller through `try_files`); links a tenant makes to its own files keep working. The SSL provisioner renders the same template, and suspended vhosts carry the guard too. See [Symbolic links in document roots](security.md#symbolic-links-in-document-roots).
 - **SELinux labels (RHEL)**: labels the tenant log dir `httpd_log_t` and each document root and error page dir `httpd_sys_content_t` on every pass with `chcon -h -R -P`. Document roots are opened from the tenant home without following links before any `chcon` runs and reach `chcon` as an open descriptor, never as a path; a link at any component below the home fails the pass. See [SELinux labels on RHEL](security.md#selinux-labels-on-rhel).
+- **Dedicated addresses**: every server block of an account with dedicated addresses also listens on them, and the account's default domain is `default_server` there, so a request for the bare address reaches its site. See [Dedicated addresses](#dedicated-addresses).
 - **TLS activation** — enables HTTPS when certificates are available (coordinates with SSL provisioner).
 - **HTTP/2 on TLS vhosts**: after host bootstrap the agent reads the installed release with `nginx -v`, including on development hosts without a detected platform. nginx 1.25.1 and newer get the standalone `http2 on;` directive. Older releases, such as the 1.24.0 that Ubuntu 24.04 ships, reject that directive and fail `nginx -t` for the whole host, so they get the `listen 443 ssl http2;` parameter. Tenant, subdomain, suspended and MTA-STS server blocks all follow the detected form. When the release cannot be read, the agent logs a warning and uses the listen parameter accepted by both old and new HTTP/2-capable nginx releases.
 - **Long server names**: host bootstrap installs `/etc/nginx/conf.d/phpanel-server-names-hash.conf`
@@ -587,6 +588,49 @@ Multi-engine database provisioning with safe SQL escaping:
   freshly salted PostgreSQL verifier while reporting zero changes. Update,
   resume, and periodic reconcile paths all supply the applicable stored state
   as that previous snapshot.
+
+## Dedicated addresses
+
+`Tenant.addresses` gives an account its own IPv4 and, optionally, IPv6
+address. The operator adds the addresses to the host's interfaces (netplan,
+ifupdown, cloud-init); the agent never changes interfaces, and
+`ServerStatus` reports the addresses it finds so the panel can check them.
+
+- **Web**: each server block of the account keeps `listen 80;`/`listen 443`
+  and adds `<ipv4>:80` and `<ipv4>:443`; with an IPv6 address it also adds
+  `[::]` and `[<ipv6>]`. The default domain's blocks carry `default_server`
+  on the dedicated addresses. Requests to a dedicated address are matched
+  only against the account's own server blocks, so other accounts are not
+  served there; the account stays reachable on the shared address while DNS
+  changes. nginx binds the wildcard socket of a port and matches the address
+  from it, so an address missing from the host does not fail `nginx -t`.
+  Suspended vhosts listen the same way.
+- **Mail**: when the panel sets `helo_name` (the address's PTR name), the
+  mail provisioner adds a `ph_ip_<hex>` smtp transport to `master.cf` bound to
+  the account's addresses with that HELO name, and maps eligible sender
+  domains to it in `sender_transport` (`sender_dependent_default_transport_maps`).
+  An unverified domain gets no route, even if it also appears under another
+  spelling or as an alias. Aliases follow their domain. Subdomains follow
+  the closest matching domain or alias and lose the route without a parent.
+  An independently verified child domain keeps its own route.
+  With only one family bound the transport prefers it.
+  An address not on a local interface, or a missing
+  HELO name, keeps the account's mail on the shared address and the result
+  says why; the next reconcile picks up an address added later. The transport
+  is added before the map names it and removed after the map drops it.
+  A sender domain already assigned to another account cannot be routed
+  through a dedicated address, including through an alias or subdomain.
+  If a transport update fails, retry the account to finish publication.
+  Inbound mail, `mail.<domain>` and MX stay on the node's shared address.
+- **Mail DNS**: `GetMailDNS` excludes both assigned and pending addresses
+  from the node's mail addresses.
+
+Two accounts cannot hold the same address. To move or swap addresses,
+include both accounts in one `SyncState`. The current owners give up their
+addresses before the recipients start using them. A failed transfer keeps
+the addresses reserved. Retry the full sync to complete it. For separate
+updates, wait for the release to succeed before assigning the address.
+See [gRPC services](grpc-services.md).
 
 ## Mail
 

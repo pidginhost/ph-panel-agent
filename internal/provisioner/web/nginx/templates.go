@@ -74,9 +74,14 @@ type vhostData struct {
 	StaticDirTry      string
 	// ACMERoot serves HTTP-01 challenges: the document root, or for a static
 	// site the agent-owned directory its challenges are written to.
-	ACMERoot     string
-	TLSReady     bool
-	LegacyHTTP2  bool // HTTP/2 form of the TLS listen lines, see TLSListen
+	ACMERoot    string
+	TLSReady    bool
+	LegacyHTTP2 bool // HTTP/2 form of the TLS listen lines, see TLSListen
+	// Listen holds the listen addresses of the domain's server blocks, and
+	// SharedListen the same without default_server, for the block that only
+	// redirects to the canonical name. See accountListens.
+	Listen       listenSet
+	SharedListen listenSet
 	Certificates string
 	// AccessLogPath, ErrorLogPath, and BandwidthLogPath live in the
 	// tenant's root-owned domlogs dir. nginx's master opens them as
@@ -157,9 +162,10 @@ type directoryIndexRuleData struct {
 
 const vhostTemplate = `# Managed by phpanel-agent — do not edit manually
 {{- if .RedirectNames }}
+{{- with sharedListen . }}
 server {
 {{- template "requestAccount" . }}
-    listen 80;
+{{ httpListen .Listen.HTTP }}
 {{- template "staticTLS" . }}
     server_name {{ .RedirectNames }};
 {{ template "staticChallenge" . }}
@@ -168,10 +174,11 @@ server {
     }
 }
 {{- end }}
+{{- end }}
 {{- if .Placeholder }}
 server {
 {{- template "requestAccount" . }}
-    listen 80;
+{{ httpListen .Listen.HTTP }}
 {{- template "staticTLS" . }}
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
     access_log {{ .AccessLogPath }};
@@ -190,7 +197,7 @@ server {
 {{- if .TLSReady }}
 server {
 {{- template "requestAccount" . }}
-    listen 80;
+{{ httpListen .Listen.HTTP }}
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
 {{- if .CanonicalName }}
 {{ template "staticChallenge" . }}
@@ -204,7 +211,7 @@ server {
 
 server {
 {{- template "requestAccount" . }}
-{{ tlsListen .LegacyHTTP2 "443" }}
+{{ tlsListen .LegacyHTTP2 .Listen.TLS }}
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
     {{ .Certificates }}
     ssl_protocols TLSv1.2 TLSv1.3;
@@ -212,7 +219,7 @@ server {
 {{- else }}
 server {
 {{- template "requestAccount" . }}
-    listen 80;
+{{ httpListen .Listen.HTTP }}
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
 {{- end }}
 
@@ -456,7 +463,7 @@ server {
     set $ph_account {{ .Username }};
 {{- end }}{{end}}{{define "staticTLS"}}
 {{- if .TLSReady }}
-{{ tlsListen .LegacyHTTP2 "443" }}
+{{ tlsListen .LegacyHTTP2 .Listen.TLS }}
     {{ .Certificates }}
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_ciphers HIGH:!aNULL:!MD5;
@@ -674,11 +681,16 @@ var tmpl = template.Must(template.New("vhost").Funcs(template.FuncMap{
 		data.LocationIndent += "    "
 		return data
 	},
-	"folderPattern":         func(prefix string) string { return "^" + regexp.QuoteMeta(prefix) },
-	"phpPath":               phpRequestPath.MatchString,
-	"dotPath":               func(path string) bool { return strings.Contains(path, "/.") },
-	"hotlinkPath":           hotlinkExtension,
-	"tlsListen":             TLSListen,
+	"folderPattern": func(prefix string) string { return "^" + regexp.QuoteMeta(prefix) },
+	"phpPath":       phpRequestPath.MatchString,
+	"dotPath":       func(path string) bool { return strings.Contains(path, "/.") },
+	"hotlinkPath":   hotlinkExtension,
+	"tlsListen":     func(legacy bool, addrs []string) string { return TLSListen(legacy, addrs...) },
+	"httpListen":    httpListen,
+	"sharedListen": func(data vhostData) vhostData {
+		data.Listen = data.SharedListen
+		return data
+	},
 	"authRealm":             quoteAuthRealm,
 	"hashBucketSize":        func() string { return hashBucketSize },
 	"staticExact":           staticExactHandler,
@@ -1089,6 +1101,8 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 		DirectoryIndexRules: indexRules,
 		WAFRulesFile:        wafRulesFile,
 		SymlinkCheckFrom:    filepath.Clean(tenant.HomeDir),
+		Listen:              accountListens(tenant, domain.Name),
+		SharedListen:        accountListens(tenant, ""),
 	}
 	if data.IsPHP && provisioner.DomainPageCache(tenant, domain) {
 		data.PageCacheZone = provisioner.PageCacheZone(tenant.Username)

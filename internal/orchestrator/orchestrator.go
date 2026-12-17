@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"google.golang.org/protobuf/encoding/protowire"
+
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
@@ -146,13 +148,17 @@ func (o *Orchestrator) Sync(ctx context.Context, current, desired *agentv1.Desir
 // what to apply. Every other account is the same in both states, so one that
 // this node cannot serve does not fail the change.
 func (o *Orchestrator) SyncChecked(ctx context.Context, current, desired *agentv1.DesiredState) (*agentv1.SyncResult, error) {
+	return o.syncChecked(ctx, current, desired, nil)
+}
+
+func (o *Orchestrator) syncChecked(ctx context.Context, current, desired *agentv1.DesiredState, retry map[string]bool) (*agentv1.SyncResult, error) {
 	if err := o.refuseTenants(current); err != nil {
 		return nil, err
 	}
 	if err := o.refuseTenants(desired); err != nil {
 		return nil, err
 	}
-	diff := ComputeDiff(current, desired)
+	diff := computeDiff(current, desired, retry)
 
 	var results []*agentv1.ProvisionerResult
 	var syncErrors []string
@@ -590,6 +596,17 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 		}
 	}
 
+	if a := t.GetAddresses(); len(a.GetIps()) > 0 {
+		// Entry points refuse invalid addresses, so an error here means a
+		// stored state from outside them; the account keeps the shared IP.
+		addrs, err := provisioner.ParseTenantAddresses(a.GetIps(), a.GetHeloName(), a.GetDefaultDomain())
+		if err != nil {
+			slog.Error("ignoring dedicated addresses", "tenant", t.Id, "error", err)
+		} else {
+			info.Addresses = addrs
+		}
+	}
+
 	if t.Runtime != nil {
 		info.Runtime = provisioner.RuntimeInfo{
 			Runtime:    t.Runtime.Runtime,
@@ -665,7 +682,7 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 				Placeholder: site.GetPlaceholder(),
 			}
 		}
-		di.CanonicalName = d.GetCanonicalName()
+		di.CanonicalName = domainCanonicalName(d)
 		di.SiteRules = siteRulesInfo(d.GetSiteRules())
 		for _, rule := range d.DirectoryIndexRules {
 			di.DirectoryIndexRules = append(di.DirectoryIndexRules, provisioner.DirectoryIndexRuleInfo{
@@ -1037,4 +1054,27 @@ func siteRulesInfo(r *agentv1.SiteRules) provisioner.SiteRulesInfo {
 		info.FrontControllers = append(info.FrontControllers, provisioner.FrontControllerInfo{Path: fc.GetPath(), Script: fc.GetScript()})
 	}
 	return info
+}
+
+// domainCanonicalName preserves redirects during a rolling upgrade. A 1.6.0
+// panel or a saved desired state from before the upgrade carries the name
+// in the now reserved StaticSite field 5. Current Domain settings take priority.
+func domainCanonicalName(d *agentv1.Domain) string {
+	if d.GetCanonicalName() != "" || d.GetStaticSite() == nil {
+		return d.GetCanonicalName()
+	}
+	wire := d.GetStaticSite().ProtoReflect().GetUnknown()
+	for len(wire) > 0 {
+		number, kind, n := protowire.ConsumeField(wire)
+		if n < 0 {
+			return ""
+		}
+		if number == 5 && kind == protowire.BytesType {
+			_, _, offset := protowire.ConsumeTag(wire)
+			name, _ := protowire.ConsumeString(wire[offset:n])
+			return name
+		}
+		wire = wire[n:]
+	}
+	return ""
 }

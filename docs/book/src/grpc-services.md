@@ -86,6 +86,14 @@ agent-managed SOAs on primary zones are rewritten (see
 inherits `Tenant.runtime.version`; the value is only meaningful when the tenant
 runtime family is `php` and is ignored otherwise. Subdomains follow their
 parent domain (longest suffix match on the FQDN).
+`Tenant.addresses` lists the account's dedicated IPs, at most one IPv4 and
+one IPv6, plus the reverse DNS name its mail announces (`helo_name`) and the
+domain that answers requests for a bare address (`default_domain`). An UPDATE
+without the message keeps the stored addresses; an empty message releases
+them. An address that is not a canonical global unicast IP, a second address
+of one family, a name that is not a DNS name, or an address held by two
+accounts refuses the change (`success=false`) or the whole `SyncState`
+(`InvalidArgument`). See [Dedicated addresses](provisioners.md#dedicated-addresses).
 `Tenant.database_users` carries standalone database credentials plus explicit
 per-database grants. A grants-only `DatabaseUser` update may omit `password`;
 the agent preserves the stored credential while reconciling the new grants.
@@ -202,7 +210,7 @@ credential or reading the dump.
 | RPC | Type | Description |
 |-----|------|-------------|
 | `Check` | Unary | Standard gRPC health check |
-| `ServerStatus` | Unary | Server resource usage, service versions, tenant counts |
+| `ServerStatus` | Unary | Server resource usage, service versions, tenant counts, and the global unicast addresses on the host's interfaces |
 
 ### LogService
 

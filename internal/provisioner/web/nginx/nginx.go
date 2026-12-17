@@ -930,6 +930,7 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 		if p.sharedRequestZone {
 			serverIdentity += "\n    set $ph_account " + tenant.Username + ";"
 		}
+		listens := accountListens(tenant, domain.Name)
 		var suspended string
 		certChanged := false
 		if domain.SSLEnabled && hasCertificate(p.certDir, domain.Name) {
@@ -944,7 +945,7 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 			// SSL domain with cert — serve the branded 503 on both HTTP and HTTPS
 			suspended = fmt.Sprintf(`# Suspended by phpanel-agent
 server {
-    listen 80;
+%[6]s
     %[1]s
     root %[2]s;
     disable_symlinks if_not_owner from=%[3]s;
@@ -963,11 +964,11 @@ server {
     location / { return 503; }
 }
 `, serverIdentity, docRoot, symlinkCheckFrom, certificates,
-				TLSListen(legacyHTTP2.Load(), "443"))
+				TLSListen(legacyHTTP2.Load(), listens.TLS...), httpListen(listens.HTTP))
 		} else {
 			suspended = fmt.Sprintf(`# Suspended by phpanel-agent
 server {
-    listen 80;
+%[4]s
     %[1]s
     root %[2]s;
     disable_symlinks if_not_owner from=%[3]s;
@@ -975,7 +976,7 @@ server {
     location = /index.html { internal; }
     location / { return 503; }
 }
-`, serverIdentity, docRoot, symlinkCheckFrom)
+`, serverIdentity, docRoot, symlinkCheckFrom, httpListen(listens.HTTP))
 		}
 		if err := p.collectIncludedStaticSite(domain.Name, staticSites); err != nil {
 			return nil, err

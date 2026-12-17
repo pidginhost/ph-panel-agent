@@ -644,3 +644,44 @@ func TestDeprovisionDeletesRedisQuota(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []string{"alice"}, store.deletedQuotas)
 }
+
+func TestStaticQuotaWhileSuspended(t *testing.T) {
+	for _, tc := range []struct {
+		name, runtime string
+		managed       bool
+		disk          uint64
+		calls         int
+	}{
+		{"static", "static", true, 3 << 30, 1}, {"unmanaged", "static", false, 1 << 30, 0}, {"hosting", "php", true, 1 << 30, 0}, {"no limits", "static", true, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plat := &mockPlatform{exists: true, managed: tc.managed}
+			q := &fakeQuota{}
+			p := system.New(plat, "/home", q)
+			tenant := newTenant()
+			tenant.Runtime.Runtime = tc.runtime
+			tenant.Limits.DiskQuotaBytes = tc.disk
+			_, err := p.Suspend(t.Context(), tenant)
+			if !tc.managed {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+				require.Contains(t, plat.actions, "lock-user:alice")
+			}
+			require.Equal(t, tc.calls, q.setCalls)
+			if tc.calls > 0 {
+				require.Equal(t, tc.disk, q.applied["alice"].hardBytes)
+				tenant.Limits.DiskQuotaBytes = 2 << 30
+				q.setErr = errors.New("quota unavailable")
+				_, err = p.Suspend(t.Context(), tenant)
+				require.NoError(t, err, "a quota error must not interrupt suspension of the web service")
+				require.Equal(t, tc.disk, q.applied["alice"].hardBytes)
+				q.setErr = nil
+				_, err = p.Suspend(t.Context(), tenant)
+				require.NoError(t, err)
+				require.Equal(t, uint64(2<<30), q.applied["alice"].hardBytes)
+				require.NotContains(t, plat.actions, "unlock-user:alice")
+			}
+		})
+	}
+}

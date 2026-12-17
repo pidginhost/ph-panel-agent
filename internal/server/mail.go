@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -154,7 +154,11 @@ func (s *mailService) GetMailDNS(_ context.Context, req *agentv1.GetMailDNSReque
 	// the panel fall back to mail.<domain>, an A record it
 	// publishes itself in the tenant zone — guaranteed to resolve
 	// to the agent's public IP we send below.
-	ipv4, ipv6 := detectGlobalIPs()
+	dedicated, err := orchestrator.DedicatedAddresses(s.store)
+	if err != nil {
+		return nil, status.Error(codes.Internal, "load desired state failed")
+	}
+	ipv4, ipv6 := detectGlobalIPs(hostAddresses(), dedicated)
 
 	resp := &agentv1.GetMailDNSResponse{
 		MailHost: "",
@@ -511,44 +515,22 @@ func mailActionResult(command string, res platform.CmdResult) *agentv1.MailActio
 	}
 }
 
-// detectGlobalIPs walks the agent's interfaces and returns the
-// first globally-routable IPv4/IPv6 it finds. Loopback, link-local,
-// and RFC1918 / RFC4193 (private) ranges are skipped because the
-// panel publishes the result as a public DNS record (`mail.<domain>
-// A`) — a private IP there breaks external mail delivery. The
-// panel falls back to the node's stored agent_url host portion
-// when this returns empty (covers NAT'd dev boxes that don't have
-// a globally-routable address on any local NIC).
-func detectGlobalIPs() (ipv4, ipv6 string) {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return "", ""
-	}
-	for _, a := range addrs {
-		ipnet, ok := a.(*net.IPNet)
-		if !ok {
+// detectGlobalIPs returns the first public IPv4 and IPv6 on the host's
+// interfaces. Private ranges are skipped because the panel publishes the
+// result as a public DNS record (mail.<domain> A); the panel falls back to
+// the node's stored address when this returns empty (NAT'd hosts). CGNAT
+// (100.64.0.0/10) is not private to the standard library, so operators
+// behind it must store a public node address. Addresses dedicated to an
+// account are skipped too: the shared mail host must not move onto one.
+func detectGlobalIPs(addrs []netip.Addr, dedicated map[netip.Addr]struct{}) (ipv4, ipv6 string) {
+	for _, ip := range addrs {
+		if _, taken := dedicated[ip]; taken || ip.IsPrivate() {
 			continue
 		}
-		ip := ipnet.IP
-		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
-			continue
-		}
-		// IsPrivate covers IPv4 RFC1918 (10/8, 172.16/12,
-		// 192.168/16) and IPv6 RFC4193 (fc00::/7). It does not
-		// cover IPv4 100.64.0.0/10 (CGNAT) — operators behind
-		// CGNAT need to set the panel's stored agent_url to a
-		// publicly resolvable name; auto-detection can't help.
-		if ip.IsPrivate() {
-			continue
-		}
-		if v4 := ip.To4(); v4 != nil {
-			if ipv4 == "" {
-				ipv4 = v4.String()
-			}
-			continue
-		}
-		if ipv6 == "" && ip.To16() != nil {
-			ipv6 = ip.To16().String()
+		if ip.Is4() && ipv4 == "" {
+			ipv4 = ip.String()
+		} else if ip.Is6() && ipv6 == "" {
+			ipv6 = ip.String()
 		}
 	}
 	return ipv4, ipv6

@@ -66,14 +66,14 @@ func provisionStatic(t *testing.T, n *liveNode, path string, placeholder bool) {
 	require.NotNil(t, s)
 	require.Equal(t, placeholder, s.Placeholder)
 	require.Equal(t, placeholder, s.ReleaseId == "")
-	require.Equal(t, d.Name, s.CanonicalName)
+	require.Equal(t, d.Name, d.CanonicalName)
 	require.Equal(t, []string{"www." + d.Name}, d.Aliases)
 	uid, ok := liveIDs[tenant.Username]
 	require.True(t, ok, "unknown test tenant")
 	info := &provisioner.TenantInfo{ID: tenant.Id, Username: tenant.Username, HomeDir: n.home(tenant.Username), UID: uid, GID: uid,
 		Runtime: provisioner.RuntimeInfo{Runtime: tenant.GetRuntime().GetRuntime()},
 		Domains: []provisioner.DomainInfo{{Name: d.Name, Aliases: d.Aliases, DocumentRoot: d.DocumentRoot,
-			StaticSite: &provisioner.StaticSiteInfo{Site: s.Site, SPAMode: s.SpaMode, ReleaseID: s.ReleaseId, Placeholder: s.Placeholder, CanonicalName: s.CanonicalName}}}}
+			CanonicalName: d.CanonicalName, StaticSite: &provisioner.StaticSiteInfo{Site: s.Site, SPAMode: s.SpaMode, ReleaseID: s.ReleaseId, Placeholder: s.Placeholder}}}}
 	_, err = n.p.Provision(context.Background(), info)
 	require.NoError(t, err)
 	n.save(tenant)

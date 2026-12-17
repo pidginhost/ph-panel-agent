@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -814,6 +815,9 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 			return nil, status.Errorf(codes.InvalidArgument, "tenant %s: %v", t.GetId(), err)
 		}
 	}
+	if err := validateDedicatedAddresses(desired); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
 	// The lock set is every tenant stored now plus every tenant in desired.
 	// A tenant created by ApplyChange after this read is outside the set:
 	// the sync is ordered before that CREATE, leaves the tenant out of its
@@ -851,13 +855,20 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 	if err := s.orch.AdmitDatabases(ctx, s.store, stored, desired, tenantIDs...); err != nil {
 		return nil, status.Errorf(codes.FailedPrecondition, "database ownership: %v", err)
 	}
+	plan, err := orchestrator.AdmitAddresses(s.store, stored, desired, tenantIDs...)
+	if errors.Is(err, orchestrator.ErrAddressConflict) {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "reserve dedicated addresses: %v", err)
+	}
 	current := keepTenants(stored, tenantIDs)
 	if err := orchestrator.MarkRemovals(s.store, current, desired); err != nil {
 		return nil, status.Errorf(codes.Internal, "record account removal: %v", err)
 	}
 
 	// Certificates are issued by the reconciler, not inside the panel's call.
-	result, err := s.orch.Sync(provisioner.DeferCertificateIssuance(ctx), current, desired)
+	result, err := s.orch.SyncAdmitted(provisioner.DeferCertificateIssuance(ctx), current, desired, plan)
 	if err != nil {
 		return result, err
 	}
@@ -1130,6 +1141,9 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 		}
 	}
 
+	if err := validateDedicatedAddresses(current); err != nil {
+		return &agentv1.ChangeResult{Success: false, Message: err.Error()}, nil //nolint:nilerr // business error in response
+	}
 	deleting := tenantDelete(req)
 	if !deleting && removalConflict(oldState, current, tenantID) {
 		return &agentv1.ChangeResult{Message: "account removal underway"}, nil
@@ -1173,12 +1187,19 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 	if err := s.orch.AdmitDatabases(syncCtx, s.store, oldState, current, tenantID); err != nil {
 		return &agentv1.ChangeResult{Success: false, Message: fmt.Sprintf("database ownership: %v", err)}, nil
 	}
+	plan, err := orchestrator.AdmitAddresses(s.store, oldState, current, tenantID)
+	if errors.Is(err, orchestrator.ErrAddressConflict) {
+		return &agentv1.ChangeResult{Message: err.Error()}, nil
+	}
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "reserve dedicated addresses: %v", err)
+	}
 	if deleting {
 		if err := orchestrator.MarkRemovals(s.store, oldState, current); err != nil {
 			return nil, status.Errorf(codes.Internal, "record account removal: %v", err)
 		}
 	}
-	result, err := s.orch.SyncChecked(syncCtx, oldState, current)
+	result, err := s.orch.SyncAdmitted(syncCtx, oldState, current, plan)
 	if err != nil {
 		return &agentv1.ChangeResult{Success: false, Message: fmt.Sprintf("sync: %v", err)}, nil
 	}
@@ -1644,6 +1665,9 @@ func mergeTenantFromCreate(dst, src *agentv1.Tenant) {
 	if src.Branding != nil {
 		dst.Branding = src.Branding
 	}
+	if src.Addresses != nil {
+		dst.Addresses = src.Addresses
+	}
 
 	for _, d := range src.Domains {
 		// A resync can revoke or restore mail without carrying the
@@ -1788,6 +1812,27 @@ func applyTenantDelete(state *agentv1.DesiredState, tenantID string) error {
 	return nil
 }
 
+// validateDedicatedAddresses refuses a desired state with a malformed
+// dedicated address or one held by two accounts: both accounts would mark
+// their main domain default_server on it and fail nginx -t for the node.
+func validateDedicatedAddresses(ds *agentv1.DesiredState) error {
+	holder := map[netip.Addr]string{}
+	for _, t := range ds.GetTenants() {
+		a := t.GetAddresses()
+		addrs, err := provisioner.ParseTenantAddresses(a.GetIps(), a.GetHeloName(), a.GetDefaultDomain())
+		if err != nil {
+			return fmt.Errorf("tenant %s: %w", t.GetId(), err)
+		}
+		for _, ip := range addrs.IPs {
+			if other, taken := holder[ip]; taken && other != t.GetId() {
+				return fmt.Errorf("dedicated address %s is held by tenants %s and %s", ip, other, t.GetId())
+			}
+			holder[ip] = t.GetId()
+		}
+	}
+	return nil
+}
+
 // validTenantStatuses is the closed set the orchestrator acts on. A status
 // outside it would persist to bbolt and replay forever, and chainFor
 // withdraws only a suspended tenant and applies every other one, so
@@ -1827,6 +1872,10 @@ func applyTenantChange(tenant *agentv1.Tenant, ct agentv1.ChangeType, update *ag
 			// suspend push would leave the stored tenant's branding stale
 			// (nil), so Suspend() would render the generic page.
 			tenant.Branding = update.Branding
+		}
+		if update.Addresses != nil {
+			// An empty message releases the dedicated addresses.
+			tenant.Addresses = update.Addresses
 		}
 		if update.Status != "" {
 			if err := validateTenantStatus(update.Status); err != nil {

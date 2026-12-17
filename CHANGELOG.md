@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Forwarded mail can now pass SPF checks at other providers, and bounces still reach the original sender.
 - A cPanel migration now sends the account's .htaccess files to the panel, so the migration review can list the rules each site used.
 - Any site can now have folder-wide redirects, custom headers, blocked paths, browser caching for static files, subfolder PHP apps and a preferred www or bare name.
+- Accounts with a dedicated IP have their sites served on it, with the main domain answering requests for the bare address.
+- Accounts with a dedicated IP send their mail from it when the address has a reverse DNS name.
 - Every PHP version now has the imagick, redis, igbinary, soap, gmp and sqlite3 extensions, and each node reports which ones are enabled.
 - PHP domains can turn on a page cache that serves visitors who are not logged in without running PHP, and cached pages can be cleared.
 
@@ -23,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Static accounts now receive updated disk limits while suspended.
+- Static sites keep their preferred hostname when the agent upgrades before the panel.
 - Agent settings given through environment variables are no longer readable by tenant processes while the agent works in tenant files.
 - Tenants can no longer copy root-only files or other tenants' files into their own backups by swapping folders for links mid-backup.
 - Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.

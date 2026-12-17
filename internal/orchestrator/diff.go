@@ -15,6 +15,10 @@ type StateDiff struct {
 }
 
 func ComputeDiff(current, desired *agentv1.DesiredState) *StateDiff {
+	return computeDiff(current, desired, nil)
+}
+
+func computeDiff(current, desired *agentv1.DesiredState, retry map[string]bool) *StateDiff {
 	diff := &StateDiff{}
 
 	currentByID := make(map[string]*agentv1.Tenant)
@@ -42,7 +46,7 @@ func ComputeDiff(current, desired *agentv1.DesiredState) *StateDiff {
 		// Empty status also means active. Provision cannot unlock a suspended account.
 		case ct.Status == "suspended" && (dt.Status == "active" || dt.Status == ""):
 			diff.ToResume = append(diff.ToResume, dt)
-		case tenantChanged(ct, dt):
+		case retry[dt.Id] || tenantChanged(ct, dt):
 			diff.ToUpdate = append(diff.ToUpdate, dt)
 		}
 	}

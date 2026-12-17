@@ -160,6 +160,15 @@ The optional real PostgreSQL catalog test uses `PHPANEL_TEST_POSTGRES_PORT` and
 `PHPANEL_TEST_POSTGRES_PASSWORD` with local `psql` against a disposable server:
 `GOWORK=off go test -race ./internal/provisioner/db -run TestPostgresOwnershipWithLiveCatalog`. CI runs every such test in the `test:pg` job against a PostgreSQL 18 service and fails it if any test skips.
 
+### Dedicated addresses
+
+After profile checks, call `AdmitAddresses` under the affected tenant locks.
+It checks stored and pending addresses in one transaction. `SyncAdmitted`
+withdraws listeners and mail routes before another tenant takes the IP.
+Recheck admission before restoring stored addresses during reconciliation.
+Keep pending claims until a successful save or a successful reconcile of
+the stored tenant. A removing tenant must finish teardown first.
+
 ### Mail cleanup
 
 Mail retains pending mailbox removals in the agent-managed tenant fragment
@@ -350,6 +359,7 @@ routes that must remain available to crawlers.
 - **Vhost symlink guard**: the web server user is in every tenant group, so every serving server block of the shared vhost template (web and SSL, domains and subdomains) renders `disable_symlinks if_not_owner from=<cleaned tenant home>`; suspended vhosts use the suspended page directory as the prefix. Never use `from=$document_root`: the tenant owns the docroot entry and can swap it for a link to another tenant's docroot. nginx's autoindex ignores the directive, so a listing still shows a link target's size and mtime (not its content).
 - **Static sites**: `internal/sites` orders the work, `sitefs` (in the file worker, as the tenant) is the only code that writes below `<home>/sites`, and the web provisioner owns the rules files in `/etc/phpanel/static`. Never unpack an archive or switch a link as root. Text from `pidgin.toml` reaches nginx only through `renderStaticRules`. Lock order: tenant lock, site lock, nginx config lock. Every `nginx -t` and reload goes through `nginx.ValidateNode`/`ReloadNode`, which put back missing rules files first.
 - **nginx HTTP/2 form**: never write `http2 on;` or a `listen ... http2` parameter by hand. Every TLS server block (tenant, subdomain, suspended, MTA-STS) renders its listen lines through `nginx.TLSListen` with the form `nginx.DetectHTTP2Syntax` picks from `nginx -v` after host bootstrap, even without a detected platform. The directive needs nginx 1.25.1 or newer; Ubuntu 24.04 ships 1.24.0. An unreadable version uses the compatible listen parameter, never an OS-based version guess.
+- **Tenant listen addresses**: every tenant server block (domain, subdomain, static redirect, suspended) takes its listen addresses from `accountListens`, which adds the account's dedicated addresses to the wildcard listens and marks only the default domain `default_server`. Never write a bare `listen 80;` in a tenant block: the account would stop answering on its dedicated address.
 - **TLS vhost rewrites share the web renderer**: the web provisioner and both SSL rewrite paths (custom certificate, ACME) render domain vhosts only through `nginx.RenderVHostWithDirs` with the same `nginx.VHostDirs`; protected directories and error pages come from `planProtectedDirectories`/`planErrorPages`, which the web provisioner also writes their files from. Never render a TLS vhost without them: the SSL pass runs after web, so its output is what nginx serves, and a divergent render drops `auth_basic` over HTTPS and flips the vhost (and reloads nginx) every pass. Vhost and error page writes go through `provisioner.WriteFileIfChanged`, htpasswd files through `provisioner.WriteGroupFileIfChanged` (`0640` in the tenant group, which holds the web server user and no other tenant, in a `0750` directory) and certificate pairs through `provisioner.InstallCertPair` (one `live` link switch); reload only on a real change.
 - **Protected location handlers**: a `^~` protected prefix bypasses server-level regex locations. Nest the shared `requestHandlers` template inside it so PHP execution, dotfile denial and hotlink rules still apply while inheriting authentication. Exact protected paths need equivalent handling because they bypass regex matching too. Certificate paths always come from the renderer's `CertDir`.
 - **RHEL docroot relabel**: `applyRHELSELinuxContexts` opens every tenant docroot from the home through `tenantfs` (a link at any component refuses the pass before any `chcon`) and hands it to `chcon -h -R -P` as the child's fd 3 with the operand `/proc/self/fd/3/.`. Never pass a tenant path to `chcon`, `restorecon` or any other root tool: the kernel resolves links in every directory on the way to it. Agent-owned trees (domlogs, error pages) are labelled by path with the same flags.

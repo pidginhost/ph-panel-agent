@@ -127,7 +127,7 @@ func TestPostfixSettingsRetireStaticVmailIdentity(t *testing.T) {
 func TestMailMapSourcesIncludePostfixOwnerMaps(t *testing.T) {
 	assert.ElementsMatch(t,
 		[]string{"domains", "mailboxes", "aliases", "uid_map", "gid_map", "sender_logins", "login_senders",
-			"suspended_recipients", "suspended_transport", "suspended_logins", "srs_exclude", "passwd"},
+			"suspended_recipients", "suspended_transport", "suspended_logins", "sender_transport", "srs_exclude", "passwd"},
 		mailMapSourceFiles(),
 	)
 }
@@ -415,7 +415,13 @@ func TestEnsurePostfixMapDatabasesCompilesMissingOnly(t *testing.T) {
 
 	require.NoError(t, ensurePostfixMapDatabases(context.Background(), dir))
 	assert.Equal(t, []string{"mailboxes", "aliases", "uid_map", "gid_map", "sender_logins", "login_senders",
-		"suspended_recipients", "suspended_transport", "suspended_logins"}, compiled)
+		"suspended_recipients", "suspended_transport", "suspended_logins", "sender_transport"}, compiled)
+}
+
+func TestPostfixRoutesDedicatedSendersByTransportMap(t *testing.T) {
+	got := postfixSettingsMap(true)
+	assert.Equal(t, "hash:"+mailDataDir+"/sender_transport", got["sender_dependent_default_transport_maps"])
+	assert.Contains(t, postfixHashMaps(), "sender_transport", "bootstrap creates and compiles the empty map")
 }
 
 // rspamd signs outbound DKIM on every mail node, so it sits in the milter

@@ -94,6 +94,9 @@ func CommitTenantDesiredState(store *state.Store, desired *agentv1.DesiredState,
 		if err := putDesiredState(tx, stored); err != nil {
 			return err
 		}
+		if err := clearAddressClaims(tx, owned); err != nil {
+			return err
+		}
 		return releaseDatabaseClaims(tx, before, ownedTenants(desired, owned))
 	})
 }
@@ -121,6 +124,9 @@ func SaveSyncedDesiredState(store *state.Store, desired *agentv1.DesiredState, t
 		stored.ProtoReflect().SetUnknown(desired.ProtoReflect().GetUnknown())
 		replaceTenants(stored, desired, owned)
 		if err := putDesiredState(tx, stored); err != nil {
+			return err
+		}
+		if err := clearAddressClaims(tx, owned); err != nil {
 			return err
 		}
 		return releaseDatabaseClaims(tx, before, ownedTenants(desired, owned))
