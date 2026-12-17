@@ -19,11 +19,13 @@ import (
 )
 
 type countingIssuer struct {
+	names           []string
 	calls           int
 	certPEM, keyPEM []byte
 }
 
-func (c *countingIssuer) Issue(_ context.Context, _ []string, _ string, _ challenge.Provider) ([]byte, []byte, error) {
+func (c *countingIssuer) Issue(_ context.Context, names []string, _ string, _ challenge.Provider) ([]byte, []byte, error) {
+	c.names = names
 	c.calls++
 	return c.certPEM, c.keyPEM, nil
 }
@@ -182,5 +184,33 @@ func TestRenewerDNS01DoesNotRequireWebroot(t *testing.T) {
 			require.NoError(t, err)
 			assert.Zero(t, bundle.ConsecutiveFailures)
 		})
+	}
+}
+
+func TestRenewalStaticAliases(t *testing.T) {
+	const domain = "example.com"
+	f := seedExpiringHTTP01Bundle(t, domain, "sites/example.com/current")
+	bundle, err := f.bundles.Get("b-webroot")
+	require.NoError(t, err)
+	bundle.StaticAliases = []string{"www.example.com", "other.com"}
+	bundle.ChallengeType = "dns-01"
+	require.NoError(t, f.bundles.Put(bundle))
+	cert, key := makeTestCert(t, time.Now().Add(90*24*time.Hour), domain, "www.example.com", "other.com")
+	issuer := &countingIssuer{certPEM: cert, keyPEM: key}
+	renewer := acme.NewRenewer(acme.RenewerConfig{Issuer: issuer, BundleStore: f.bundles, StateStore: f.store, CertDir: f.certDir, HomeBase: t.TempDir(), SolverFor: func(string, string, map[string]solver.Webroot) challenge.Provider { return nil }})
+	for _, aliases := range [][]string{{"other.com"}, {"other.com", "www.example.com"}} {
+		state, err := proto.Marshal(&agentv1.DesiredState{Tenants: []*agentv1.Tenant{{Id: "t-webroot", Username: "alice", Domains: []*agentv1.Domain{{Name: domain, SslEnabled: true, StaticSite: &agentv1.StaticSite{Site: domain}, Aliases: aliases}}}}})
+		require.NoError(t, err)
+		require.NoError(t, f.store.Set("desired_state", "current", state))
+		n, err := renewer.CheckAndRenew(t.Context())
+		require.NoError(t, err)
+		if len(aliases) == 1 {
+			assert.Zero(t, n)
+			assert.Zero(t, issuer.calls, "a removed alias must not be renewed")
+		} else {
+			assert.Equal(t, 1, n)
+			assert.ElementsMatch(t, []string{domain, "other.com", "www.example.com"}, issuer.names)
+			assert.NoDirExists(t, filepath.Join(f.certDir, "other.com"))
+		}
 	}
 }

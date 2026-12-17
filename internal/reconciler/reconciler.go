@@ -45,8 +45,15 @@ type Reconciler struct {
 	interval time.Duration
 	emitter  EventEmitter // may be nil
 
-	hostChecks []hostCheck
-	issueQueue *provisioner.IssueQueue // may be nil
+	observeFullPass func(accounts, failed int, duration time.Duration)
+	hostChecks      []hostCheck
+	issueQueue      *provisioner.IssueQueue // may be nil
+}
+
+// ObserveFullPass reports completed, nonempty passes, including startup.
+// Queued single-account work and interrupted passes do not count.
+func (r *Reconciler) ObserveFullPass(f func(accounts, failed int, duration time.Duration)) {
+	r.observeFullPass = f
 }
 
 // SetIssueQueue makes Run re-apply each queued tenant as soon as it is
@@ -108,6 +115,7 @@ func (r *Reconciler) Run(ctx context.Context) {
 		case <-ticker.C:
 			r.reconcile(ctx)
 		case tenantID := <-r.issueQueue.C():
+			r.issueQueue.Taken(tenantID)
 			r.reconcileQueued(ctx, tenantID)
 		}
 	}
@@ -131,6 +139,7 @@ func (r *Reconciler) reconcileQueued(ctx context.Context, tenantID string) {
 // pipeline so operators can see them without the reconciler loop
 // crashing.
 func (r *Reconciler) reconcile(ctx context.Context) {
+	started := time.Now()
 	if !r.checkHost(ctx) {
 		return
 	}
@@ -155,7 +164,9 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 	// Even an interrupted pass may already have corrected drift. Report
 	// those results after all tenant locks have been released on every exit.
 	defer func() { r.emitDrift(results) }()
-	for _, tenantID := range tenantIDs(snapshot) {
+	ids := tenantIDs(snapshot)
+	failed := 0
+	for _, tenantID := range ids {
 		tenantResults, err := r.reconcileTenant(ctx, tenantID)
 		results = append(results, tenantResults...)
 		switch {
@@ -169,7 +180,12 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 			// The store cannot be read: every later tenant would fail the
 			// same way, so end the pass here.
 			return
+		default:
+			failed++
 		}
+	}
+	if r.observeFullPass != nil {
+		r.observeFullPass(len(ids), failed, time.Since(started))
 	}
 }
 

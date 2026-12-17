@@ -17,10 +17,12 @@ const bundleBucket = "acme_bundles"
 
 // BundleRecord is the metadata for one ACME-managed SAN certificate bundle.
 type BundleRecord struct {
-	BundleID            string    `json:"bundle_id"`
-	TenantID            string    `json:"tenant_id"`
-	TenantUsername      string    `json:"tenant_username"`
-	Domains             []string  `json:"domains"`
+	BundleID       string   `json:"bundle_id"`
+	TenantID       string   `json:"tenant_id"`
+	TenantUsername string   `json:"tenant_username"`
+	Domains        []string `json:"domains"`
+	// Extra SANs share a primary domain's vhost and certificate directory.
+	StaticAliases       []string  `json:"static_aliases,omitempty"`
 	ChallengeType       string    `json:"challenge_type"`
 	DNSProvider         string    `json:"dns_provider"`
 	IssuedAt            time.Time `json:"issued_at"`

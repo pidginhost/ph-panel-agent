@@ -168,6 +168,30 @@ type DomainInfo struct {
 	// SOAMName is the SOA MNAME the DNS provisioner writes for this
 	// domain's zone. Untrusted panel input; empty keeps the current MNAME.
 	SOAMName string
+	// StaticSite, when set, serves the domain as a static site whatever the
+	// tenant's runtime. DocumentRoot must then be StaticDocumentRoot(Site).
+	StaticSite *StaticSiteInfo
+}
+
+// StaticSiteInfo marks a domain served as a static site.
+type StaticSiteInfo struct {
+	// SPAMode is the panel's client-side routing choice: on, off or auto.
+	SPAMode string
+	// ReleaseID is the version the panel considers live.
+	ReleaseID string
+	// Site is the folder under sites/: the domain itself, or the target of
+	// a parked domain. Untrusted panel input.
+	Site string
+	// Placeholder keeps the site off the tenant's tree before the first deploy.
+	Placeholder bool
+	// CanonicalName is the domain or one of its aliases. Empty serves all.
+	CanonicalName string
+}
+
+// StaticDocumentRoot is the home-relative document root of a static site:
+// the link to its live version.
+func StaticDocumentRoot(site string) string {
+	return "sites/" + site + "/current"
 }
 
 // HotlinkProtectionInfo describes a domain's referer gate. When Enabled

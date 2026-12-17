@@ -379,6 +379,10 @@ message Domain {
   // agent-managed SOAs on primary zones; secondaries receive the SOA
   // by transfer.
   string soa_mname = 18;
+  // Present: this domain is a static site, served from the versions the
+  // SiteService deploys whatever the account's runtime. document_root must
+  // then be sites/<site>/current.
+  StaticSite static_site = 19;
 }
 
 message HotlinkProtection {
@@ -1067,3 +1071,19 @@ message BackupArchiveChunk {
 message SetAppsRequest { repeated AppManifest apps = 1; }
 message AppManifest { string slug = 1; string version = 2; string manifest_json = 3; }
 message SetAppsResult { bool success = 1; string message = 2; repeated string written = 3; repeated string removed = 4; }
+
+// StaticSite marks a domain served as a static site.
+message StaticSite {
+  // Client-side routing chosen in the panel: "on", "off" or "auto". A
+  // pidgin.toml in the live version overrides it.
+  string spa_mode = 1;
+  // The version the panel considers live.
+  string release_id = 2;
+  // site is the folder under sites/: the domain itself, or the target of a
+  // parked domain.
+  string site = 3;
+  // Until the first successful deploy only the agent's 404 page is shown.
+  bool placeholder = 4;
+  // An empty value serves every name. Otherwise redirect to this name.
+  string canonical_name = 5;
+}

@@ -17,8 +17,7 @@ import (
 )
 
 // runCheckRollback tells the rollback unit whether it may restore the
-// previous agent binary: not when that binary is older than 1.2.0 and this
-// node is in the DNS cluster. The binary's version comes from its build
+// previous agent binary, subject to the DNS and node profile floors. The binary's version comes from its build
 // information; it is never run. The agent is down when the unit runs, so
 // the state database is free; a database still in use counts as enrolled.
 func runCheckRollback(args []string, stderr io.Writer) int {
@@ -37,16 +36,25 @@ func runCheckRollback(args []string, stderr io.Writer) int {
 		return exitValidationErr
 	}
 	version := update.BinaryVersion(*binaryFlag)
-	if err := update.CheckClusterFloor(version, func() (bool, error) { return enrolledAt(*configFlag) }); err != nil {
+	enrolled := func() (bool, error) { return readMarker(*configFlag, dnscluster.ReadEnrolled) }
+	profiled := func() (bool, error) {
+		if requested, err := config.ProfileRequested(*configFlag); requested || err != nil {
+			return requested, err
+		}
+		return readMarker(*configFlag, func(store *state.Store) (bool, error) {
+			profile, err := store.NodeProfile()
+			return profile != "", err
+		})
+	}
+	if err := update.CheckNodeFloor(version, enrolled, profiled); err != nil {
 		fmt.Fprintf(stderr, "check-rollback: rollback to %q refused: %v\n", version, err)
 		return exitValidationErr
 	}
 	return exitOK
 }
 
-// enrolledAt reads the DNS cluster enrollment marker of the agent
-// configured at configPath. No state database means a node that never ran.
-func enrolledAt(configPath string) (bool, error) {
+// A missing state database means a node that never ran.
+func readMarker(configPath string, read func(*state.Store) (bool, error)) (bool, error) {
 	// Only state.path: the agent that just failed may have refused a key the
 	// previous version still reads, and that must not block its rollback.
 	statePath, err := config.StatePath(configPath)
@@ -61,5 +69,5 @@ func enrolledAt(configPath string) (bool, error) {
 		return false, fmt.Errorf("open state %s: %w", statePath, err)
 	}
 	defer store.Close()
-	return dnscluster.ReadEnrolled(store)
+	return read(store)
 }

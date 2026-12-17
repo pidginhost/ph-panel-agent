@@ -1,6 +1,9 @@
 package provisioner
 
-import "context"
+import (
+	"context"
+	"sync"
+)
 
 type deferIssuanceKey struct{}
 
@@ -20,12 +23,17 @@ func CertificateIssuanceDeferred(ctx context.Context) bool {
 	return deferred
 }
 
-// IssueQueue carries tenants with certificates pending background issuance
-// from the certificate stage to the reconciler, which issues them on its own
-// pass. Add never blocks; a dropped entry is picked up by the next periodic
-// reconcile pass.
+// IssueQueue carries tenants the reconciler re-applies soon: those with
+// certificates pending background issuance, which it issues on its own pass,
+// and those whose static site an activation left for a pass to settle. Add
+// never blocks; a dropped entry is picked up by the next periodic reconcile
+// pass. A tenant that waits already is not queued again, so one that is
+// asked for over and over leaves the places to the others.
 type IssueQueue struct {
 	ch chan string
+
+	mu      sync.Mutex
+	waiting map[string]bool
 }
 
 // NewIssueQueue returns a queue with room for size waiting tenants.
@@ -33,7 +41,7 @@ func NewIssueQueue(size int) *IssueQueue {
 	if size < 1 {
 		size = 1
 	}
-	return &IssueQueue{ch: make(chan string, size)}
+	return &IssueQueue{ch: make(chan string, size), waiting: map[string]bool{}}
 }
 
 // Add queues tenantID for background issuance. Safe on a nil queue.
@@ -41,10 +49,28 @@ func (q *IssueQueue) Add(tenantID string) {
 	if q == nil || tenantID == "" {
 		return
 	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.waiting[tenantID] {
+		return
+	}
 	select {
 	case q.ch <- tenantID:
+		q.waiting[tenantID] = true
 	default:
 	}
+}
+
+// Taken must follow each receive from C, before the tenant's pass reads
+// anything: that pass may miss what changes from then on, so a later Add
+// counts again. Safe on a nil queue.
+func (q *IssueQueue) Taken(tenantID string) {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.waiting, tenantID)
 }
 
 // C delivers queued tenant IDs. A nil queue returns a nil channel, which

@@ -71,6 +71,7 @@ for has no caller).
 | AlertService | GetAlerts (ACME renewal failures, DNS zone expiry). The panel never calls it | PARTIAL |
 | AppInstallerService | InstallWordPress, WordPressInventory, UpdateWordPress, UninstallWordPress, InstallApp, InstallAppStatus, UninstallApp | SHIPPED |
 | GitService | CreateRepository, ListRepositories, PullRepository, DeployRepository, DeleteRepository | SHIPPED |
+| SiteService | UploadArchive, GetUploadStatus, Deploy, GetSite, GetAccountState, ListReleases, Activate, DeleteRelease, RemoveSite (debian family, nginx 1.21.1 or newer) | SHIPPED |
 | DNSService | ManageZone, SyncZoneRecords, ListZones, ApplyDNSCluster, DNSClusterResult, ZoneHealth (paged), PromoteZone, DNSSEC status/set/rotate/confirm. Cluster-managed zones refuse manual promotion and writes to secondary copies. The panel does not send cluster snapshots yet | PARTIAL |
 | MailService | GetMailDNS, Export/Import mailbox, ManageMailQueue, LearnQueuedMessage, GetMailboxUsage, CleanupMailbox; mailbox opens verify both desired and published ownership | SHIPPED |
 | AgentDAVService | Snapshot (address book, contact, recipient-history, calendar, event and draft metadata streams that rebuild the webmail indexes; not a backup path) | SHIPPED |
@@ -90,12 +91,17 @@ Orchestrator order: system, cron, runtime, web, dns, ssl, db, mail
 |-------------|--------------|--------|
 | System | Linux user/group, home, nftables, cgroups v2 (pending removal blocks launches until the killed leaf is replaced; I/O limits target whole block devices; unresolved devices leave I/O limits unchanged), disk quotas (VFS quota on ext4/xfs, dataset refquota on ZFS) | SHIPPED |
 | Runtime | nsjail sandboxing, process supervision, config render, health checks, per-domain PHP pools (MultiPHP), unchanged-pool skip on reconcile, durable health recovery events, static switches stop old pools, opt-in soft I/O throttle (eBPF + cgroup freezer, for ZFS) | SHIPPED |
-| Web (nginx) | vhosts, rate limit, TLS activation, version-compatible HTTP/2 (compatible listen syntax when detection fails), HTTP redirects, site controls (hotlink, IP rules, autoindex), per-domain PHP socket routing (MultiPHP), per-domain WAF (ModSecurity + OWASP CRS, debian family), error pages, tenant log rotation | SHIPPED |
+| Web (nginx) | vhosts, rate limit, TLS activation, version-compatible HTTP/2 (compatible listen syntax when detection fails), HTTP redirects, site controls (hotlink, IP rules, autoindex), per-domain PHP socket routing (MultiPHP), per-domain WAF (ModSecurity + OWASP CRS, debian family), static sites with `pidgin.toml` redirects and headers (debian family), error pages, tenant log rotation | SHIPPED |
 | SSL | Custom certs and ACME (HTTP-01, DNS-01 for Knot and Cloudflare), persisted issuance retries and alerts, background renewal | SHIPPED |
 | DNS (Knot) | Zones, records, clustering (primary/secondary, TSIG, XFR-over-TLS), DNSSEC lifecycle, secondary zone expiry and empty-zone events to the panel; unknown health preserves alerts and failed enqueues retry; zone deletion serializes its purge and thaws after cancellation; SOA MNAME from the panel's published nameserver (invalid value fails only that zone) and a 14-day SOA expire, rewritten on agent-managed primary SOAs only | SHIPPED |
 | Database | MariaDB and PostgreSQL, safe escaping, tenant DB/user creation, bounded SQL execution; reserved server names refused, no name another tenant records, no adoption of existing unrecorded objects | SHIPPED |
 | Mail | Postfix virtual maps, Dovecot, OpenDKIM (verify), rspamd (DKIM signing on every mail node, optional spam filtering), Sieve, mailbox archive, queue management; mailbox cleanup survives failed applies and restarts; DKIM signing covers catch-all-only domains, follows validated mailbox and alias maps and requires matching envelope, From and login domains; envelope senders limited to the tenant's own domains on submission and sendmail; Sieve nonempty envelope senders stay on the mailbox; vacation ignores inherited user email aliases through an empty setting accepted by Dovecot 2.3 and 2.4; conflicting domain claims fail before publication, including forwarder-only tenants; rspamd bootstrap retries failed config activation; spam-off disables default network modules, including client reverse DNS | SHIPPED |
 | Cron | Tenant cron scheduling and cleanup; percent signs and repeated backslashes survive Debian cron and Cronie; output mail disabled | SHIPPED |
+
+**Static profile.** A dedicated Debian or Ubuntu node with `profile: static`
+advertises `node_profile_static_v1`. It accepts static accounts and runs
+system, web and certificate provisioning. Use the
+[configuration guide](book/src/configuration.md) before the first start.
 
 **DNS-only profile.** An agent configured with `system: "none"`, Knot DNS and
 no web, database or mail provisioner serves DNS only: it runs the Knot host

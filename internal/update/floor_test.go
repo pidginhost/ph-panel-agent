@@ -108,3 +108,26 @@ func TestReconcilerDowngradesNeverEnrolledNode(t *testing.T) {
 	require.Len(t, plat.installs, 1)
 	assert.Equal(t, "1.1.0", plat.installs[0].Version)
 }
+
+func TestProfileFloor(t *testing.T) {
+	for _, target := range []string{"", "1.5.99", "v1.6.0", "1:1.6.0"} {
+		require.ErrorIs(t, CheckNodeFloor(target, nil, enrolled(true, nil)), ErrProfileDowngrade)
+		require.ErrorIs(t, CheckNodeFloor(target, nil, enrolled(false, assert.AnError)), ErrProfileDowngrade)
+		require.NoError(t, CheckNodeFloor(target, nil, enrolled(false, nil)))
+	}
+	for _, target := range []string{"1.6.0", "1.6.0~rc.1", "1.10.0", "2.0.0"} {
+		require.NoError(t, CheckNodeFloor(target, nil, enrolled(true, nil)))
+	}
+	s := NewService("").WithProfile(enrolled(true, nil))
+	resp, err := s.TriggerUpdate(t.Context(), &agentv1.UpdateRequest{Version: "1.5.0", DownloadUrl: "https://example.invalid/agent", Sha256Checksum: "00", GpgSignature: []byte{1}})
+	require.NoError(t, err)
+	assert.False(t, resp.Accepted)
+	assert.Contains(t, resp.Message, "profile")
+	require.ErrorIs(t, checkBinaryFloor("missing", nil, enrolled(true, nil)), ErrProfileDowngrade)
+	pin := &stubPin{settings: fleetcfg.Settings{AgentTargetVersion: "1.5.0"}}
+	plat := &stubPlatform{id: "debian"}
+	r, err := NewReconciler(pin, plat, &captureEmitter{}, "1.6.0", "phpanel-agent", sourceConfigured)
+	require.NoError(t, err)
+	require.ErrorIs(t, r.WithProfile(enrolled(true, nil)).Reconcile(t.Context()), ErrProfileDowngrade)
+	assert.Empty(t, plat.installs)
+}

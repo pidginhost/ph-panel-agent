@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	goruntime "runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -162,22 +163,39 @@ func main() {
 	}
 }
 
-func runBootstrapValidation(configPath string) error {
+// detectPlatform is a variable so tests do not depend on the host they run on.
+var detectPlatform = platform.Detect
+
+// bootstrapValidationInput reads the configuration as run does: the profile
+// applied, and the runtimes host bootstrap installs.
+func bootstrapValidationInput(configPath string) (*config.Config, map[string]*phpruntime.Definition, error) {
 	cfg, err := config.Load(configPath)
 	if err != nil {
-		return fmt.Errorf("load config: %w", err)
+		return nil, nil, fmt.Errorf("load config: %w", err)
 	}
 	applyDNSOnlyProfile(cfg)
-	plat, err := platform.Detect()
+	applyStaticProfile(cfg)
+	if cfg.IsDNSOnly() {
+		return cfg, nil, nil
+	}
+	if cfg.IsStatic() {
+		return cfg, runtimeDefinitions(cfg), nil
+	}
+	runtimeDefs, err := phpruntime.LoadLayered(cfg.Runtimes.DefinitionsDir)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load runtimes: %w", err)
+	}
+	return cfg, runtimeDefs, nil
+}
+
+func runBootstrapValidation(configPath string) error {
+	cfg, runtimeDefs, err := bootstrapValidationInput(configPath)
+	if err != nil {
+		return err
+	}
+	plat, err := detectPlatform()
 	if err != nil {
 		return fmt.Errorf("detect platform: %w", err)
-	}
-	var runtimeDefs map[string]*phpruntime.Definition
-	if !cfg.IsDNSOnly() {
-		runtimeDefs, err = phpruntime.LoadLayered(cfg.Runtimes.DefinitionsDir)
-		if err != nil {
-			return fmt.Errorf("load runtimes: %w", err)
-		}
 	}
 	report := host.ValidateBootstrap(context.Background(), host.BootstrapValidationOptions{
 		Platform:    plat,
@@ -246,6 +264,7 @@ func run(configPath string) (err error) {
 		return fmt.Errorf("invalid config: %w", err)
 	}
 	applyDNSOnlyProfile(cfg)
+	applyStaticProfile(cfg)
 
 	// Re-configure slog at the level the operator asked for. Until this
 	// point the boot logger ran at Info; raising or lowering here means
@@ -279,11 +298,14 @@ func run(configPath string) (err error) {
 	}
 
 	// 2. Detect OS platform
-	plat, err := platform.Detect()
+	plat, err := detectPlatform()
 	if err != nil {
 		slog.Warn("platform detection failed, using defaults", "error", err)
 	} else {
 		slog.Info("platform detected", "os", plat.String())
+	}
+	if err := checkStaticHost(cfg, plat, goruntime.GOOS); err != nil {
+		return err
 	}
 	systemKind := strings.ToLower(strings.TrimSpace(cfg.Provisioners.System))
 	systemEnabled := systemKind == "" || systemKind == "linux"
@@ -298,6 +320,9 @@ func run(configPath string) (err error) {
 		return fmt.Errorf("open state store: %w", err)
 	}
 	defer store.Close()
+	if err := adoptNodeProfile(store, cfg); err != nil {
+		return err
+	}
 
 	// Keep the snapshotter alive through worker shutdown. On every return
 	// path, cancel and join store users, write the final snapshot, then close.
@@ -550,22 +575,7 @@ func run(configPath string) (err error) {
 
 	reg := provisioner.NewRegistry()
 	if plat != nil && systemEnabled {
-		sysProv := system.New(plat, cfg.Tenants.HomeBase, quotaBackend).
-			WithIdentityStore(store).
-			WithCgroupBase(tenantCgroupBase)
-		reg.Register(sysProv)
-		// phpanel-cgexec is installed alongside the agent binary in the same
-		// BIN_DIR (configurable via PHPANEL_AGENT_BIN_DIR in the install script).
-		// Derive the path from the agent's own executable so that a BIN_DIR
-		// override does not leave cron jobs pointing at the wrong location.
-		// os.Executable() on Linux resolves through /proc/self/exe to the real
-		// binary path even when invoked via a /usr/bin symlink, so filepath.Dir
-		// always returns the real BIN_DIR.
-		cgexecPath := "/var/lib/phpanel/bin/phpanel-cgexec" // fallback
-		if exe, err := os.Executable(); err == nil {
-			cgexecPath = filepath.Join(filepath.Dir(exe), "phpanel-cgexec")
-		}
-		reg.Register(cronprov.NewProvisioner("/etc/cron.d", tenantCgroupBase, cgexecPath))
+		registerAccountProvisioners(reg, cfg, plat, quotaBackend, store)
 	}
 
 	// Web provisioner (nginx)
@@ -582,19 +592,28 @@ func run(configPath string) (err error) {
 	// which issues them outside the panel's call.
 	issueQueue := provisioner.NewIssueQueue(256)
 	webProvider := strings.ToLower(strings.TrimSpace(cfg.Provisioners.Web))
+	var nginxProv *nginx.Provisioner // nil without the nginx provisioner
 	if webProvider == "nginx" {
 		// Host bootstrap above installs and upgrades nginx. Read the
 		// release it left so every TLS vhost enables HTTP/2 in a form
 		// that release accepts, including on development hosts where
 		// platform detection is unavailable.
 		nginx.DetectHTTP2Syntax(ctx, platform.NewRealExecutor(), osStr)
-		webProv := nginx.NewProvisioner(nginxConfigDir, cfg.Tenants.SocketDir, cfg.SSL.CertDir, plat)
+		warnStaticSitesUnavailable(ctx, cfg, platform.NewRealExecutor())
+		webProv := nginx.NewProvisioner(nginxConfigDir, cfg.Tenants.SocketDir, cfg.SSL.CertDir, plat).WithSharedRequestZone(cfg.IsStatic())
+		// Every nginx -t and reload on the node, whoever runs it, first
+		// puts back a static site's rules file that went missing.
+		webProv.GuardStaticRules()
 		reg.Register(webProv)
+		nginxProv = webProv
 
 		sslProv := ssl.NewProvisioner(cfg.SSL.CertDir, nginxConfigDir, cfg.Tenants.SocketDir, plat)
 		bundleStore := acme.NewBundleStore(store)
 		sslProv.SetBundleStore(bundleStore)
 		sslProv.SetIssueQueue(issueQueue)
+		// TLS rewrites of static vhosts keep their rules file in place
+		// and report reloads to the web provisioner.
+		sslProv.SetStaticSites(webProv)
 		reg.Register(sslProv)
 
 		// Issue 5: Check ManagesOwnTLS before setting up ACME. The stack
@@ -853,62 +872,15 @@ func run(configPath string) (err error) {
 	}
 
 	// Runtime provisioner — register only after bootstrap so the
-	// nsjail check sees the freshly-built binary. rtProv is hoisted
-	// out of the inner block so the gRPC server can pass it as the
-	// SetRuntimes RPC reloader.
-	var rtProv *phpruntime.Provisioner
-	if runtimeDefs != nil && plat != nil {
-		rtLauncher, err := selectRuntimeLauncher(phpruntime.IsDarwin(), nsjailAvailable(), cfg.Runtimes.RequireNsjail)
-		if err != nil {
-			return err
-		}
-		if !phpruntime.IsDarwin() && !rtLauncher.Sandboxed() {
-			slog.Warn("nsjail not found in PATH after host bootstrap; falling back to DirectLauncher — tenant runtime processes will run WITHOUT namespace/seccomp isolation. Check the bootstrap log for build failures.")
-		}
-
-		// Core scheduling only reaches the rendered jails when the operator
-		// asked for it and both the kernel and the installed nsjail can
-		// deliver it; either gap would fail every tenant launch.
-		coreSched, coreSchedReason := resolveCoreScheduling(
-			cfg.Runtimes.UseCoreScheduling,
-			phpruntime.CoreSchedulingSupported,
-			func() bool { return nsjailSupportsCoreScheduling(ctx) },
-		)
-		if coreSchedReason != "" {
-			slog.Warn("runtimes.use_core_scheduling requested but unavailable; tenant jails will run without SMT isolation", "reason", coreSchedReason)
-		}
-
-		rtProv = phpruntime.NewProvisioner(
-			runtimeDefs,
-			cfg.Tenants.SocketDir,
-			"/etc/phpanel/runtime",
-			tenantCgroupBase,
-			cfg.Runtimes.NsjailProfilesDir,
-			plat,
-			rtLauncher,
-			store,
-		).WithDefsDir(cfg.Runtimes.DefinitionsDir).
-			WithRequireNsjail(cfg.Runtimes.RequireNsjail).
-			WithCoreScheduling(coreSched).
-			WithEventEmitter(runtimeProgressEmitterFor(eventEmitter))
-		reg.Register(rtProv)
+	// nsjail check sees the freshly-built binary. The gRPC server gets
+	// rtProv as the SetRuntimes RPC reloader.
+	rtProv, err := registerRuntimes(ctx, reg, cfg, plat, runtimeDefs, store, eventEmitter)
+	if err != nil {
+		return err
 	}
 
 	// Create orchestrator
-	orch := orchestrator.New(reg, cfg.Tenants.HomeBase,
-		systemEnabled,
-		cfg.Provisioners.Web != "",
-		cfg.Provisioners.DNS != "",
-	).WithDefaultLimits(defaultResourceLimits(cfg.Tenants.Defaults))
-	if cfg.DBCluster.IsMember() {
-		// Dedicated database cluster member: ignore any non-db desired
-		// state pushed to this node.
-		orch = orch.WithDBOnlyProfile()
-	}
-	if cfg.IsDNSOnly() {
-		// DNS-only node: zones arrive through DNSService; refuse tenants.
-		orch = orch.WithDNSOnlyProfile()
-	}
+	orch := newOrchestrator(reg, cfg, systemEnabled)
 
 	// File service
 	fileWorker, err := files.NewWorkerClient()
@@ -922,7 +894,7 @@ func run(configPath string) (err error) {
 	logSvc := logs.NewService(logResolver, domlogs.DefaultBaseDir)
 
 	// Update service
-	updateSvc := update.NewService(cfg.Updates.GPGKey).WithEnrollment(clusterEnrollment(store))
+	updateSvc := update.NewService(cfg.Updates.GPGKey).WithEnrollment(clusterEnrollment(store)).WithProfile(nodeProfileReader(configPath, store))
 
 	// Prometheus metrics collector
 	promCollector := metrics.NewCollector(agentID, hostname, osStr, version)
@@ -1031,6 +1003,9 @@ func run(configPath string) (err error) {
 		TokenPath: host.CSMWebUIAdminTokenPath,
 	})
 	svc := &server.Services{File: fileSvc, Log: logSvc, Update: updateSvc, DNS: dnsSvc, Database: dbSvc, Mail: mailSvc, DAV: davSvc, WebmailImport: importSvc, ClusterBootstrap: clusterBootstrapSvc, Migration: migrationSvc, CSM: csmSvc}
+	if nginxProv != nil {
+		svc.Site = startStaticSites(workers, cfg, store, nginxProv, fileWorker, issueQueue, quotaBackend.DiskLimitMB)
+	}
 
 	// App store and engine — wired into both ProvisioningService (SetApps) and
 	// AppInstallerService (InstallApp). Constructed once and reused across the
@@ -1081,12 +1056,11 @@ func run(configPath string) (err error) {
 			return err
 		}
 	}
+	serverOpts := grpcServerOptions(ctx, cfg, store, commandCgroupBase)
 	srv := server.NewWithCertStore(server.Info{
 		AgentID: agentID, Hostname: hostname, OS: osStr, Version: version,
 	}, certStore, orch, store, idempotency, svc, bootstrapSvc, alertSvc, eventSvc, plat, cfg.Tenants.HomeBase, appStore, appEngine, sharedDBMgr, fleetStore, runtimeReloader(rtProv), backupStore, backupRunner, restoreClient, restoreJobs, restorePool,
-		server.WithUnaryInterceptor(tracing.UnaryServerInterceptor(cfg.Observability.ServiceName)),
-		server.WithBaseContext(ctx),
-		server.WithTenantCgroupBase(commandCgroupBase),
+		serverOpts...,
 	)
 
 	lis, err := net.Listen("tcp", cfg.Server.Listen)
@@ -1122,9 +1096,7 @@ func run(configPath string) (err error) {
 			srv = server.NewWithCertStore(server.Info{
 				AgentID: agentID, Hostname: hostname, OS: osStr, Version: version,
 			}, certStore, orch, store, idempotency, svc, bootstrapSvc, alertSvc, eventSvc, plat, cfg.Tenants.HomeBase, appStore, appEngine, sharedDBMgr, fleetStore, runtimeReloader(rtProv), backupStore, backupRunner, restoreClient, restoreJobs, restorePool,
-				server.WithUnaryInterceptor(tracing.UnaryServerInterceptor(cfg.Observability.ServiceName)),
-				server.WithBaseContext(ctx),
-				server.WithTenantCgroupBase(commandCgroupBase),
+				serverOpts...,
 			)
 			lis, err = net.Listen("tcp", cfg.Server.Listen)
 			if err != nil {
@@ -1166,7 +1138,11 @@ func run(configPath string) (err error) {
 		if dnsApplier != nil {
 			dnsIdentity = dnsApplier.Identity
 		}
-		if err := startControlChannel(workers, cfg, certStore, agentID, store, startedAt, eventEmitter, runtimeCaps, dnsIdentity); err != nil {
+		platformID := ""
+		if plat != nil {
+			platformID = plat.ID()
+		}
+		if err := startControlChannel(workers, cfg, certStore, agentID, store, startedAt, eventEmitter, runtimeCaps, dnsIdentity, platformID); err != nil {
 			return fmt.Errorf("start control channel: %w", err)
 		}
 	}
@@ -1191,11 +1167,12 @@ func run(configPath string) (err error) {
 		return fmt.Errorf("build reconciler: %w", err)
 	}
 	rec.SetIssueQueue(issueQueue)
-	// A distro php-fpm package installed by hand after bootstrap would run
-	// its shared web-server-user pool until the next restart.
-	if plat != nil && cfg.Provisioners.System != "none" {
-		rec.AddHostCheck("distro php-fpm", host.EnsureDistroPHPFPMMasked)
+	if cfg.IsStatic() {
+		rec.ObserveFullPass(func(accounts, failed int, duration time.Duration) {
+			slog.Info("static node reconcile complete", "accounts", accounts, "failed", failed, "elapsed_ms", duration.Milliseconds())
+		})
 	}
+	addHostChecks(rec, cfg, plat)
 	workers.Go(rec.Run)
 
 	// Per-tenant disk-usage reporter. Runs `repquota -u` every 30
@@ -1427,7 +1404,7 @@ func run(configPath string) (err error) {
 		if err != nil {
 			slog.Warn("update reconciler disabled", "error", err)
 		} else {
-			updateReconciler.WithEnrollment(clusterEnrollment(store))
+			updateReconciler.WithEnrollment(clusterEnrollment(store)).WithProfile(nodeProfileReader(configPath, store))
 			workers.Go(updateReconciler.Run)
 			slog.Info("update reconciler started", "interval", updateReconciler.Interval, "running_version", version)
 		}
@@ -1758,6 +1735,7 @@ func startControlChannel(
 	emitter *control.Emitter,
 	runtimeCaps func() []string,
 	dnsIdentity control.DNSClusterIdentityProvider,
+	platformID string,
 ) error {
 	ctx := workers.ctx
 	host, _, err := net.SplitHostPort(cfg.Control.PanelEndpoint)
@@ -1806,9 +1784,9 @@ func startControlChannel(
 	// Re-probed on every beat: host bootstrap can converge the WAF tree
 	// (or an operator can remove it) long after the agent started.
 	sampler.WithCapabilityProber(control.CapabilityProberFunc(func() []string {
-		caps := hostCapabilities(cfg.Provisioners.Web, cfg.Provisioners.DNS, func() bool {
+		caps := hostCapabilities(cfg.Provisioners.Web, cfg.Provisioners.DNS, platformID, cfg.IsStatic(), func() bool {
 			return nginx.WAFAvailable(nginx.DefaultModsecDir)
-		})
+		}, nginx.ServesStaticSites)
 		if runtimeCaps != nil {
 			caps = append(caps, runtimeCaps()...)
 		}
@@ -1990,19 +1968,33 @@ func nsjailAvailable() bool {
 // control on seeing it; do not rename it without changing the panel.
 const capabilityWAF = "waf"
 
+// capabilityStaticSites is the heartbeat token for SiteService and static
+// vhosts, a wire contract like capabilityWAF.
+const capabilityStaticSites = "static_sites_v1"
+
 // hostCapabilities lists the optional features this node can currently
 // serve. Only the nginx provisioner renders ModSecurity directives, so the
 // WAF capability needs both that provider and a host tree host bootstrap
 // has converged — the same condition the vhost renderer fails closed on.
+// Static sites need that provider too, a node of the Debian family, as SELinux
+// on the others refuses a document root behind a link, and an nginx release
+// that staticSites confirms.
 //
 // Anything not positively confirmed is left out: the panel offers tenants
 // only what this list contains, so a false positive would surface a control
 // whose use fails at provisioning time. The DNS cluster token follows the
 // Knot provisioner alone: it advertises the RPC, not readiness.
-func hostCapabilities(webProvider, dnsProvider string, wafReady func() bool) []string {
+func hostCapabilities(webProvider, dnsProvider, platformID string, staticProfile bool, wafReady, staticSites func() bool) []string {
 	var caps []string
-	if strings.EqualFold(strings.TrimSpace(webProvider), "nginx") && wafReady() {
+	if staticProfile {
+		caps = append(caps, "node_profile_static_v1")
+	}
+	isNginx := strings.EqualFold(strings.TrimSpace(webProvider), "nginx")
+	if isNginx && wafReady() {
 		caps = append(caps, capabilityWAF)
+	}
+	if isNginx && platformID == "debian" && staticSites() {
+		caps = append(caps, capabilityStaticSites)
 	}
 	if strings.EqualFold(strings.TrimSpace(dnsProvider), "knot") {
 		caps = append(caps, capabilityDNSCluster)
@@ -2142,13 +2134,48 @@ func defaultResourceLimits(defaults config.DefaultLimits) provisioner.ResourceLi
 	return limits
 }
 
+// registerAccountProvisioners registers the provisioners that work on the
+// tenants' Linux accounts: system and, except on a static node, whose
+// accounts have no scheduled jobs, cron.
+func registerAccountProvisioners(reg *provisioner.Registry, cfg *config.Config, plat platform.Platform, quotaBackend quota.Backend, store *state.Store) {
+	sysProv := system.New(plat, cfg.Tenants.HomeBase, quotaBackend).
+		WithIdentityStore(store).
+		WithCgroupBase(tenantCgroupBase)
+	reg.Register(sysProv)
+	if cfg.IsStatic() {
+		return
+	}
+	// phpanel-cgexec is installed alongside the agent binary in the same
+	// BIN_DIR (configurable via PHPANEL_AGENT_BIN_DIR in the install script).
+	// Derive the path from the agent's own executable so that a BIN_DIR
+	// override does not leave cron jobs pointing at the wrong location.
+	// os.Executable() on Linux resolves through /proc/self/exe to the real
+	// binary path even when invoked via a /usr/bin symlink, so filepath.Dir
+	// always returns the real BIN_DIR.
+	cgexecPath := "/var/lib/phpanel/bin/phpanel-cgexec" // fallback
+	if exe, err := os.Executable(); err == nil {
+		cgexecPath = filepath.Join(filepath.Dir(exe), "phpanel-cgexec")
+	}
+	reg.Register(cronprov.NewProvisioner("/etc/cron.d", tenantCgroupBase, cgexecPath))
+}
+
 // runtimeDefinitions loads the runtime definitions host bootstrap installs
 // and the runtime provisioner serves: the on-disk dir, else the embedded set.
 // A DNS-only node has none, so it installs no runtime packages and builds no
-// runtime provisioner (its bootstrap installs no nsjail either).
+// runtime provisioner (its bootstrap installs no nsjail either). A static
+// node knows only the static runtime, from the embedded set: files on disk
+// could name packages to install.
 func runtimeDefinitions(cfg *config.Config) map[string]*phpruntime.Definition {
 	if cfg.IsDNSOnly() {
 		return nil
+	}
+	if cfg.IsStatic() {
+		builtin, err := phpruntime.BuiltinDefinitions()
+		if err != nil {
+			slog.Warn("could not load runtime definitions", "embedded_error", err)
+			return nil
+		}
+		return map[string]*phpruntime.Definition{"static": builtin["static"]}
 	}
 	runtimeDefs, err := phpruntime.LoadLayered(cfg.Runtimes.DefinitionsDir)
 	if err != nil || len(runtimeDefs) == 0 {
@@ -2168,6 +2195,100 @@ func runtimeDefinitions(cfg *config.Config) map[string]*phpruntime.Definition {
 		}
 	}
 	return runtimeDefs
+}
+
+// registerRuntimes builds the runtime provisioner and registers it in reg. It
+// returns nil on a node that serves no runtimes.
+func registerRuntimes(ctx context.Context, reg *provisioner.Registry, cfg *config.Config, plat platform.Platform,
+	runtimeDefs map[string]*phpruntime.Definition, store *state.Store, eventEmitter *control.Emitter,
+) (*phpruntime.Provisioner, error) {
+	if !servesRuntimes(cfg, runtimeDefs) || plat == nil {
+		return nil, nil
+	}
+	rtLauncher, err := selectRuntimeLauncher(phpruntime.IsDarwin(), nsjailAvailable(), cfg.Runtimes.RequireNsjail)
+	if err != nil {
+		return nil, err
+	}
+	if !phpruntime.IsDarwin() && !rtLauncher.Sandboxed() {
+		slog.Warn("nsjail not found in PATH after host bootstrap; falling back to DirectLauncher — tenant runtime processes will run WITHOUT namespace/seccomp isolation. Check the bootstrap log for build failures.")
+	}
+
+	// Core scheduling only reaches the rendered jails when the operator
+	// asked for it and both the kernel and the installed nsjail can
+	// deliver it; either gap would fail every tenant launch.
+	coreSched, coreSchedReason := resolveCoreScheduling(
+		cfg.Runtimes.UseCoreScheduling,
+		phpruntime.CoreSchedulingSupported,
+		func() bool { return nsjailSupportsCoreScheduling(ctx) },
+	)
+	if coreSchedReason != "" {
+		slog.Warn("runtimes.use_core_scheduling requested but unavailable; tenant jails will run without SMT isolation", "reason", coreSchedReason)
+	}
+
+	rtProv := phpruntime.NewProvisioner(
+		runtimeDefs,
+		cfg.Tenants.SocketDir,
+		"/etc/phpanel/runtime",
+		tenantCgroupBase,
+		cfg.Runtimes.NsjailProfilesDir,
+		plat,
+		rtLauncher,
+		store,
+	).WithDefsDir(cfg.Runtimes.DefinitionsDir).
+		WithRequireNsjail(cfg.Runtimes.RequireNsjail).
+		WithCoreScheduling(coreSched).
+		WithEventEmitter(runtimeProgressEmitterFor(eventEmitter))
+	reg.Register(rtProv)
+	return rtProv, nil
+}
+
+// addHostChecks adds what the reconciler re-asserts on the host itself. A
+// distro php-fpm package installed by hand after bootstrap would run its
+// shared web-server-user pool until the next restart.
+func addHostChecks(rec interface {
+	AddHostCheck(name string, fn func(context.Context) error)
+}, cfg *config.Config, plat platform.Platform,
+) {
+	if plat != nil && host.RunsTenantCode(cfg) {
+		rec.AddHostCheck("distro php-fpm", host.EnsureDistroPHPFPMMasked)
+	}
+}
+
+// newOrchestrator builds the orchestrator with the limits and the profile cfg
+// asks for.
+func newOrchestrator(reg *provisioner.Registry, cfg *config.Config, systemEnabled bool) *orchestrator.Orchestrator {
+	orch := orchestrator.New(reg, cfg.Tenants.HomeBase,
+		systemEnabled,
+		cfg.Provisioners.Web != "",
+		cfg.Provisioners.DNS != "",
+	).WithDefaultLimits(defaultResourceLimits(cfg.Tenants.Defaults))
+	if cfg.DBCluster.IsMember() {
+		// Dedicated database cluster member: ignore any non-db desired
+		// state pushed to this node.
+		orch = orch.WithDBOnlyProfile()
+	}
+	if cfg.IsDNSOnly() {
+		// DNS-only node: zones arrive through DNSService; refuse tenants.
+		orch = orch.WithDNSOnlyProfile()
+	}
+	if cfg.IsStatic() {
+		orch = orch.WithStaticProfile()
+	}
+	return orch
+}
+
+// grpcServerOptions are the options of the agent's gRPC server, which is
+// built twice on a node that registers with the panel.
+func grpcServerOptions(ctx context.Context, cfg *config.Config, store *state.Store, commandCgroupBase string) []server.Option {
+	opts := []server.Option{
+		server.WithUnaryInterceptor(tracing.UnaryServerInterceptor(cfg.Observability.ServiceName)),
+		server.WithBaseContext(ctx),
+		server.WithTenantCgroupBase(commandCgroupBase),
+	}
+	if cfg.IsStatic() {
+		opts = append(opts, server.WithStaticProfile(store))
+	}
+	return opts
 }
 
 // applyDNSOnlyProfile normalizes bootstrap selectors and disables mail

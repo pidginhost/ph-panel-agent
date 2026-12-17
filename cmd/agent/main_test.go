@@ -603,6 +603,7 @@ func TestStartControlChannel_RejectsInvalidPanelEndpoint(t *testing.T) {
 		nil, // emitter — unused on this error path
 		nil, // runtime capabilities — unused on this error path
 		nil, // dns cluster identity, unused on this error path
+		"",  // platform family, unused on this error path
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "panel_endpoint")
@@ -635,6 +636,7 @@ func TestStartControlChannel_RejectsBootstrapCertStore(t *testing.T) {
 		nil,
 		nil,
 		nil,
+		"",
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not yet registered")
@@ -1058,11 +1060,13 @@ func no() bool  { return false }
 
 func TestHostCapabilities(t *testing.T) {
 	tests := []struct {
-		name        string
-		webProvider string
-		dnsProvider string
-		wafReady    bool
-		want        []string
+		name         string
+		webProvider  string
+		dnsProvider  string
+		platformID   string
+		wafReady     bool
+		staticsReady bool
+		want         []string
 	}{
 		{name: "nginx with a converged WAF tree", webProvider: "nginx", wafReady: true, want: []string{"waf"}},
 		{name: "nginx without the WAF tree", webProvider: "nginx", wafReady: false, want: nil},
@@ -1076,11 +1080,21 @@ func TestHostCapabilities(t *testing.T) {
 		{name: "knot provisioner", webProvider: "nginx", dnsProvider: "knot", wafReady: true, want: []string{"waf", "dns_cluster_v1"}},
 		{name: "knot spelling is normalised", dnsProvider: " Knot ", want: []string{"dns_cluster_v1"}},
 		{name: "no dns provisioner", webProvider: "nginx", dnsProvider: "", wafReady: true, want: []string{"waf"}},
+		// Static sites need the nginx provisioner, a node of the Debian
+		// family and an nginx that refuses control bytes in an address.
+		{name: "static sites", webProvider: "nginx", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1"}},
+		{name: "static sites, provider spelling", webProvider: " Nginx ", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1"}},
+		{name: "static sites on an old nginx", webProvider: "nginx", platformID: "debian", want: nil},
+		{name: "static sites on rhel", webProvider: "nginx", platformID: "rhel", staticsReady: true, want: nil},
+		{name: "static sites on an unknown platform", webProvider: "nginx", staticsReady: true, want: nil},
+		{name: "static sites without nginx", webProvider: "none", platformID: "debian", staticsReady: true, want: nil},
+		{name: "everything", webProvider: "nginx", dnsProvider: "knot", platformID: "debian", wafReady: true, staticsReady: true, want: []string{"waf", "static_sites_v1", "dns_cluster_v1"}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := hostCapabilities(tt.webProvider, tt.dnsProvider, func() bool { return tt.wafReady })
+			got := hostCapabilities(tt.webProvider, tt.dnsProvider, tt.platformID, false,
+				func() bool { return tt.wafReady }, func() bool { return tt.staticsReady })
 			require.Equal(t, tt.want, got)
 		})
 	}
@@ -1090,7 +1104,8 @@ func TestHostCapabilities(t *testing.T) {
 // web provider rules the capability out anyway.
 func TestHostCapabilitiesSkipsProbeForNonNginx(t *testing.T) {
 	probed := false
-	hostCapabilities("none", "knot", func() bool { probed = true; return true })
+	probe := func() bool { probed = true; return true }
+	hostCapabilities("none", "knot", "debian", false, probe, probe)
 	require.False(t, probed)
 }
 

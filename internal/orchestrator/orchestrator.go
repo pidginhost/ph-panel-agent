@@ -73,6 +73,9 @@ type Orchestrator struct {
 	// dnsOnly refuses all tenant state. Set on a DNS-only node, which serves
 	// zones through DNSService and hosts no accounts.
 	dnsOnly bool
+	// staticOnly refuses accounts that need more than static websites. Set
+	// on a node with the static profile.
+	staticOnly bool
 }
 
 // errDNSOnlyTenants is returned when tenant state reaches a DNS-only node.
@@ -127,6 +130,22 @@ func (o *Orchestrator) refuseTenants(desired *agentv1.DesiredState) error {
 }
 
 func (o *Orchestrator) Sync(ctx context.Context, current, desired *agentv1.DesiredState) (*agentv1.SyncResult, error) {
+	desired, refused := o.SplitRefused(current, desired)
+	if current != nil && len(refused.ids) > 0 {
+		current = &agentv1.DesiredState{Tenants: refused.drop(current.Tenants)}
+	}
+	result, err := o.SyncChecked(ctx, current, desired)
+	if err != nil {
+		return nil, err
+	}
+	refused.Report(result)
+	return result, nil
+}
+
+// SyncChecked is Sync for a caller that already decided with CheckChange
+// what to apply. Every other account is the same in both states, so one that
+// this node cannot serve does not fail the change.
+func (o *Orchestrator) SyncChecked(ctx context.Context, current, desired *agentv1.DesiredState) (*agentv1.SyncResult, error) {
 	if err := o.refuseTenants(current); err != nil {
 		return nil, err
 	}
@@ -223,6 +242,17 @@ func (o *Orchestrator) Sync(ctx context.Context, current, desired *agentv1.Desir
 	}, nil
 }
 
+// checkDatabases refuses a tenant whose databases another one records. A
+// static node runs no database stage, and leftovers in its state must not
+// keep it from suspending an account.
+func (o *Orchestrator) checkDatabases(t *agentv1.Tenant, holdings *db.Holdings) error {
+	if o.staticOnly {
+		return nil
+	}
+	_, err := db.CheckTenantChange(t.Id, databaseTenantInfo(t), databaseTenantInfo(t), holdings)
+	return err
+}
+
 // Reconcile re-applies the stored desired state to fix drift.
 // Active tenants are re-provisioned; suspended tenants are re-suspended.
 // Provisioners are idempotent, so unchanged state results in no-ops.
@@ -238,8 +268,19 @@ func (o *Orchestrator) Reconcile(ctx context.Context, desired *agentv1.DesiredSt
 // desired is context for the database ownership check, which must see every
 // tenant's names. The caller holds tenantID's lock and read desired under
 // it; the drift reconciler works this way one tenant at a time. A tenant
-// missing from desired reconciles nothing.
+// missing from desired reconciles nothing. One this node cannot serve is
+// returned as an error, so the caller reports the reason.
 func (o *Orchestrator) ReconcileTenant(ctx context.Context, desired *agentv1.DesiredState, tenantID string) (*agentv1.SyncResult, error) {
+	for _, t := range desired.GetTenants() {
+		if t.GetId() != tenantID || t.GetStatus() == Removing {
+			continue
+		}
+		// reconcile checks again: there the reason is one failed row of a
+		// full pass, here it is the error the caller reports.
+		if err := o.checkStored(t); err != nil {
+			return nil, err
+		}
+	}
 	return o.reconcile(ctx, desired, func(t *agentv1.Tenant) bool { return t.GetId() == tenantID })
 }
 
@@ -252,10 +293,15 @@ func (o *Orchestrator) reconcile(ctx context.Context, desired *agentv1.DesiredSt
 
 	holdings := DatabaseHoldings(desired)
 	for _, t := range desired.Tenants {
-		if !apply(t) {
+		if !apply(t) || t.GetStatus() == Removing {
 			continue
 		}
-		if _, err := db.CheckTenantChange(t.Id, databaseTenantInfo(t), databaseTenantInfo(t), holdings); err != nil {
+		if err := o.checkStored(t); err != nil {
+			syncErrors = append(syncErrors, err.Error())
+			results = append(results, refusedRow(err))
+			continue
+		}
+		if err := o.checkDatabases(t, holdings); err != nil {
 			syncErrors = append(syncErrors, fmt.Sprintf("database ownership for %s: %v", t.Id, err))
 			results = append(results, &agentv1.ProvisionerResult{Name: "db", Errors: []string{err.Error()}})
 			continue
@@ -371,6 +417,14 @@ func (o *Orchestrator) runProvisioners(ctx context.Context, tenant *provisioner.
 			}
 		}
 		required = filtered
+	}
+	if o.staticOnly {
+		// Any other stage would only clean up mail, databases, cron or a
+		// runtime this node never ran. Asking for it would make an account
+		// that lists them impossible to remove or suspend.
+		required = slices.DeleteFunc(required, func(name string) bool {
+			return !slices.Contains(staticStages, name)
+		})
 	}
 	requiredSet := make(map[string]struct{}, len(required))
 	for _, name := range required {
@@ -600,6 +654,15 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 		di.PHPVersion = d.GetPhpVersion()
 		di.WAFMode = d.GetWafMode()
 		di.SOAMName = d.GetSoaMname()
+		if site := d.GetStaticSite(); site != nil {
+			di.StaticSite = &provisioner.StaticSiteInfo{
+				SPAMode:       site.GetSpaMode(),
+				ReleaseID:     site.GetReleaseId(),
+				Site:          site.GetSite(),
+				Placeholder:   site.GetPlaceholder(),
+				CanonicalName: site.GetCanonicalName(),
+			}
+		}
 		for _, rule := range d.DirectoryIndexRules {
 			di.DirectoryIndexRules = append(di.DirectoryIndexRules, provisioner.DirectoryIndexRuleInfo{
 				Path: rule.Path,

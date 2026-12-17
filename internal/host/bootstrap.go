@@ -45,6 +45,54 @@ import (
 //go:embed nsjail/*
 var nsjailProfilesFS embed.FS
 
+// bootstrapSteps are the steps of Bootstrap that change the host without going
+// through the platform or hostCommandOutput. A variable so tests can record
+// which of them a node takes.
+var bootstrapSteps = struct {
+	linkProtection       func(root string) error
+	maskDistroPHPFPM     func(context.Context) error
+	recoverHostCert      func(certPath, keyPath string, reload func()) error
+	phpRepo              func(context.Context, platform.Platform) error
+	rspamdRepo           func(context.Context, platform.Platform) error
+	cgroupControllers    func(roots ...string) error
+	nftables             func(context.Context) error
+	waf                  func(ctx context.Context, installer packageInstaller, platformID, modsecDir string) error
+	startKnot            func(ctx context.Context, path string, run knotCommandRunner, chown func(string) error, own knotTLSOwner, start func(ctx context.Context, identityChanged bool) error) ([]byte, bool, error)
+	wpCLI                func(context.Context) error
+	nsjail               func(context.Context, platform.Platform) error
+	mailHost             func(context.Context, config.MailProvisionerConfig, platform.Platform) error
+	csm                  func(ctx context.Context, plat platform.Platform, cfg *config.Config, agentID string) error
+	nginxBandwidthFormat func() error
+	nginxServerNamesHash func(ctx context.Context, plat platform.Platform, confDir string) error
+	packageSources       func(context.Context, platform.Platform) error
+}{
+	linkProtection:       ensureLinkProtection,
+	maskDistroPHPFPM:     EnsureDistroPHPFPMMasked,
+	recoverHostCert:      recoverHostCert,
+	phpRepo:              ensurePhpRepo,
+	rspamdRepo:           ensureRspamdRepo,
+	cgroupControllers:    enableCgroupControllers,
+	nftables:             ensureNftablesPhpanelChain,
+	waf:                  ensureWAF,
+	startKnot:            startKnotWithTLSIdentity,
+	wpCLI:                ensureWPCli,
+	nsjail:               ensureNsjail,
+	mailHost:             ensureMailHostConfig,
+	csm:                  ensureCSM,
+	nginxBandwidthFormat: ensureNginxBandwidthFormat,
+	nginxServerNamesHash: nginx.EnsureServerNamesHash,
+	packageSources:       ensurePhpanelPackageSources,
+}
+
+// RunsTenantCode reports whether accounts on the node run code of their own:
+// PHP and the other runtimes, WordPress and scheduled jobs. Bootstrap prepares
+// the host for those, and startup and the reconciler guard it against distro
+// PHP-FPM pools, only where it is true. "none" is compared as it is written
+// because the bootstrap steps around it are.
+func RunsTenantCode(cfg *config.Config) bool {
+	return cfg.Provisioners.System != "none" && !cfg.IsStatic()
+}
+
 // Bootstrap runs the full host preparation flow. cfg drives which
 // packages get installed and which subsystems get configured. defs
 // is the loaded runtime registry (php/python/node/static); the
@@ -63,12 +111,14 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	}
 	// Check before any host setup can start services or touch tenant data.
 	if !strings.EqualFold(strings.TrimSpace(cfg.Provisioners.System), "none") {
-		if err := ensureLinkProtection(""); err != nil {
+		if err := bootstrapSteps.linkProtection(""); err != nil {
 			return err
 		}
 		// Stop existing shared pools before any host setup or tenant work.
-		if err := EnsureDistroPHPFPMMasked(ctx); err != nil {
-			return err
+		if RunsTenantCode(cfg) {
+			if err := bootstrapSteps.maskDistroPHPFPM(ctx); err != nil {
+				return err
+			}
 		}
 	}
 	var bootstrapErrs []error
@@ -77,7 +127,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	if mailEnabled || DAVUsesManagedHostCert(cfg) {
 		// Finish interrupted publication before mail can generate a fallback
 		// key or the DAV listener opens the pair for its first handshake.
-		hostCertErr = recoverHostCert(hostCertPath, hostKeyPath, func() { reloadHostMailServices(ctx) })
+		hostCertErr = bootstrapSteps.recoverHostCert(hostCertPath, hostKeyPath, func() { reloadHostMailServices(ctx) })
 		if hostCertErr != nil {
 			bootstrapErrs = append(bootstrapErrs, fmt.Errorf("recover host certificate: %w", hostCertErr))
 		}
@@ -93,12 +143,14 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// so PHP versions the distro archive lacks resolve. Releases the
 	// archive does not serve (Ubuntu 26.04 ships PHP 8.5 itself) get no
 	// archive and install PHP from the distro archive.
-	if err := ensurePhpRepo(ctx, plat); err != nil {
-		slog.Warn("host bootstrap: php archive setup failed; non-LTS php versions may not install",
-			"error", err)
+	if !cfg.IsStatic() {
+		if err := bootstrapSteps.phpRepo(ctx, plat); err != nil {
+			slog.Warn("host bootstrap: php archive setup failed; non-LTS php versions may not install",
+				"error", err)
+		}
 	}
 	if rspamdNeeded(cfg.Provisioners.Mail) {
-		if err := ensureRspamdRepo(ctx, plat); err != nil {
+		if err := bootstrapSteps.rspamdRepo(ctx, plat); err != nil {
 			slog.Warn("host bootstrap: rspamd package source setup failed; DKIM signing and spam scanning may be unavailable",
 				"error", err)
 		}
@@ -123,8 +175,8 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// is in every tenant group. Mask them all, including ones installed
 	// before the agent; the platform masks a php-fpm package's unit before
 	// it installs the package.
-	if cfg.Provisioners.System != "none" {
-		if err := EnsureDistroPHPFPMMasked(ctx); err != nil {
+	if RunsTenantCode(cfg) {
+		if err := bootstrapSteps.maskDistroPHPFPM(ctx); err != nil {
 			return err
 		}
 	}
@@ -132,7 +184,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// Cgroup v2 subtree controllers — required for the runtime
 	// provisioner to write cpu.max / memory.max in per-tenant dirs.
 	if cfg.Provisioners.System != "none" {
-		if err := enableCgroupControllers("/sys/fs/cgroup", "/sys/fs/cgroup/phpanel"); err != nil {
+		if err := bootstrapSteps.cgroupControllers("/sys/fs/cgroup", "/sys/fs/cgroup/phpanel"); err != nil {
 			slog.Warn("host bootstrap: cgroup setup failed; runtime provisioner will fail with permission denied",
 				"error", err)
 		}
@@ -143,7 +195,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// the cgroup setup above, which creates the base the listener rule
 	// names.
 	if cfg.Provisioners.System != "none" {
-		if err := ensureNftablesPhpanelChain(ctx); err != nil {
+		if err := bootstrapSteps.nftables(ctx); err != nil {
 			return err
 		}
 	}
@@ -199,7 +251,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 		// unpublished, and WAF-requesting domains then fail their web
 		// provisioning closed instead of serving unprotected.
 		if wafBootstrapEnabled(cfg.Provisioners.Security.WAF) {
-			if err := ensureWAF(ctx, plat, plat.ID(), WAFModsecDir); err != nil {
+			if err := bootstrapSteps.waf(ctx, plat, plat.ID(), WAFModsecDir); err != nil {
 				slog.Warn("host bootstrap: WAF setup failed; WAF-enabled domains will fail provisioning",
 					"error", err)
 				bootstrapErrs = append(bootstrapErrs, fmt.Errorf("bootstrap WAF: %w", err))
@@ -224,7 +276,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// any external interface.
 	if cfg.Provisioners.DNS == "knot" {
 		// Repair credentials before restarting: confdb may already name them.
-		if pin, created, err := startKnotWithTLSIdentity(ctx, KnotTLSKeyPath, runKnotc, chownToKnot, defaultKnotTLSOwner, ensureKnotConfdbMode); err != nil {
+		if pin, created, err := bootstrapSteps.startKnot(ctx, KnotTLSKeyPath, runKnotc, chownToKnot, defaultKnotTLSOwner, ensureKnotConfdbMode); err != nil {
 			slog.Warn("host bootstrap: Knot configuration or transfer identity setup failed",
 				"error", err)
 		} else if created {
@@ -236,9 +288,11 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// wp-cli phar — required by the WordPress installer. Debian
 	// doesn't ship it in apt, so fetch the canonical phar to
 	// /usr/local/bin/wp. Skipped if `wp` is already on PATH.
-	if err := ensureWPCli(ctx); err != nil {
-		slog.Warn("host bootstrap: wp-cli install failed; WordPress installs will fail with 'wp not in PATH'",
-			"error", err)
+	if !cfg.IsStatic() {
+		if err := bootstrapSteps.wpCLI(ctx); err != nil {
+			slog.Warn("host bootstrap: wp-cli install failed; WordPress installs will fail with 'wp not in PATH'",
+				"error", err)
+		}
 	}
 
 	// nsjail — primary tenant-isolation layer (PID/mount/UTS/IPC
@@ -247,8 +301,8 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// NsjailLauncher iff `nsjail` is on PATH, otherwise falls back
 	// to DirectLauncher with a loud warn (see #16 in fleet ROADMAP).
 	// Idempotent: skip when nsjail is already on PATH.
-	if cfg.Provisioners.System != "none" {
-		if err := ensureNsjail(ctx, plat); err != nil {
+	if RunsTenantCode(cfg) {
+		if err := bootstrapSteps.nsjail(ctx, plat); err != nil {
 			slog.Warn("host bootstrap: nsjail install failed; tenant runtimes will run un-sandboxed via DirectLauncher",
 				"error", err)
 		}
@@ -257,7 +311,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// Default seccomp/namespace profiles per runtime — copied from
 	// the agent's bundled `configs/nsjail/` into the active config
 	// dir so tenants pick them up without operator intervention.
-	if cfg.Provisioners.System != "none" {
+	if RunsTenantCode(cfg) {
 		if err := ensureNsjailProfiles(cfg.Runtimes.NsjailProfilesDir); err != nil {
 			slog.Warn("host bootstrap: nsjail profile install failed; runtime confinement will lack per-runtime seccomp",
 				"path", cfg.Runtimes.NsjailProfilesDir, "error", err)
@@ -270,8 +324,9 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// the agent. Existing files survive untouched so customised
 	// runtimes are preserved across upgrades. Skipped under
 	// system=none (CI / dev scenarios that don't run tenant
-	// provisioning).
-	if cfg.Provisioners.System != "none" && cfg.Runtimes.DefinitionsDir != "" {
+	// provisioning) and on a static node, which reads only the
+	// embedded copies.
+	if RunsTenantCode(cfg) && cfg.Runtimes.DefinitionsDir != "" {
 		written, rerr := runtime.EnsureBuiltinDefinitionsOnDisk(cfg.Runtimes.DefinitionsDir)
 		if rerr != nil {
 			slog.Warn("host bootstrap: runtime definitions write failed; agent will fall back to embedded copies",
@@ -290,7 +345,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// rewrites the marked block in main.cf and leaves operator
 	// edits outside the markers alone.
 	if mailEnabled && hostCertErr == nil {
-		if err := ensureMailHostConfig(ctx, cfg.Provisioners.Mail, plat); err != nil {
+		if err := bootstrapSteps.mailHost(ctx, cfg.Provisioners.Mail, plat); err != nil {
 			slog.Warn("host bootstrap: mail config setup failed; per-tenant email will not deliver",
 				"error", err)
 		}
@@ -313,8 +368,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 		// only — restart is the only way to flip the listener.
 		// dovecot reads its config tree on reload.
 		for _, svc := range []string{"opendkim", "postfix"} {
-			// #nosec G204 -- svc iterates the literal slice above
-			if err := exec.CommandContext(ctx, "systemctl", "restart", svc).Run(); err != nil {
+			if _, err := hostCommandOutput(ctx, "systemctl", "restart", svc); err != nil {
 				slog.Warn("host bootstrap: service restart failed",
 					"service", svc, "error", err)
 			}
@@ -333,7 +387,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// csm.go for the rendering logic.
 	if csmEnabled(cfg) {
 		if err := bootstrapCSM(ctx, plat.ID(), func() error {
-			return ensureCSM(ctx, plat, cfg, agentID)
+			return bootstrapSteps.csm(ctx, plat, cfg, agentID)
 		}); err != nil {
 			slog.Warn("host bootstrap: CSM stack incomplete; security coverage may be degraded", "error", err)
 			bootstrapErrs = append(bootstrapErrs, fmt.Errorf("bootstrap CSM: %w", err))
@@ -366,11 +420,11 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// /etc/nginx/conf.d/ which Debian's default nginx.conf
 	// `include`s. Idempotent: last-writer-wins.
 	if nginxProvisionerEnabled(cfg.Provisioners.Web) {
-		if err := ensureNginxBandwidthFormat(); err != nil {
+		if err := bootstrapSteps.nginxBandwidthFormat(); err != nil {
 			slog.Warn("host bootstrap: nginx phpanel_usage log_format setup failed; per-tenant bandwidth accounting will not record",
 				"error", err)
 		}
-		if err := nginx.EnsureServerNamesHash(ctx, plat, "/etc/nginx/conf.d"); err != nil {
+		if err := bootstrapSteps.nginxServerNamesHash(ctx, plat, "/etc/nginx/conf.d"); err != nil {
 			slog.Warn("host bootstrap: nginx server name hash setup failed; server names longer than about 46 bytes fail nginx -t",
 				"error", err)
 		}
@@ -384,7 +438,7 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 	// binary so first-boot doesn't require an out-of-band file
 	// copy. The source is removed instead when the binary ships no
 	// signing key or the mirror does not serve it. Idempotent.
-	if err := ensurePhpanelPackageSources(ctx, plat); err != nil {
+	if err := bootstrapSteps.packageSources(ctx, plat); err != nil {
 		slog.Warn("host bootstrap: phpanel package source setup failed; agent self-update via apt/dnf will be unavailable",
 			"error", err)
 	}
@@ -465,11 +519,15 @@ func requiredPackages(cfg *config.Config, defs map[string]*runtime.Definition, d
 		// rules; restic is the backup/restore engine; gnupg dearmors
 		// the nsjail signing key on apt-based hosts. The cron
 		// provisioner writes /etc/cron.d, which only a cron daemon
-		// runs; Debian 13 cloud images ship none.
+		// runs; Debian 13 cloud images ship none. A static node has
+		// no such provisioner, and systemd timers rotate its logs.
+		gnupg, cron := "gnupg", "cron"
 		if isRHEL {
-			pkgs = append(pkgs, "nftables", "quota", "curl", "restic", "gnupg2", "cronie")
-		} else {
-			pkgs = append(pkgs, "nftables", "quota", "curl", "restic", "gnupg", "cron")
+			gnupg, cron = "gnupg2", "cronie"
+		}
+		pkgs = append(pkgs, "nftables", "quota", "curl", "restic", gnupg)
+		if RunsTenantCode(cfg) {
+			pkgs = append(pkgs, cron)
 		}
 	}
 	if nginxProvisionerEnabled(cfg.Provisioners.Web) {

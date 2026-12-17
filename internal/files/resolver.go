@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
@@ -42,24 +43,29 @@ func (r *TenantResolver) Resolve(tenantID string) (*TenantInfo, error) {
 
 	for _, t := range ds.Tenants {
 		if t.Id == tenantID {
-			if err := platform.ValidateUsername(t.Username); err != nil {
-				return nil, fmt.Errorf("resolve tenant account: %w", err)
-			}
-			info := &TenantInfo{
-				HomeDir:        filepath.Join(r.homeBase, t.Username),
-				Username:       t.Username,
-				DiskQuotaBytes: t.GetLimits().GetDiskQuotaBytes(),
-				InodesHard:     t.GetLimits().GetInodesHard(),
-			}
-			// Try to look up UID/GID from system
-			u, err := user.Lookup(t.Username)
-			if err == nil {
-				info.UID, _ = strconv.Atoi(u.Uid)
-				info.GID, _ = strconv.Atoi(u.Gid)
-			}
-			return info, nil
+			return r.Info(t)
 		}
 	}
 
 	return nil, fmt.Errorf("tenant %q not found", tenantID)
+}
+
+// Info is Resolve for a caller that has the tenant's desired state.
+func (r *TenantResolver) Info(t *agentv1.Tenant) (*TenantInfo, error) {
+	if err := platform.ValidateUsername(t.GetUsername()); err != nil {
+		return nil, fmt.Errorf("resolve tenant account: %w", err)
+	}
+	info := &TenantInfo{
+		HomeDir:        filepath.Join(r.homeBase, t.GetUsername()),
+		Username:       t.GetUsername(),
+		DiskQuotaBytes: t.GetLimits().GetDiskQuotaBytes(),
+		InodesHard:     t.GetLimits().GetInodesHard(),
+	}
+	// Try to look up UID/GID from system
+	u, err := user.Lookup(t.GetUsername())
+	if err == nil {
+		info.UID, _ = strconv.Atoi(u.Uid)
+		info.GID, _ = strconv.Atoi(u.Gid)
+	}
+	return info, nil
 }

@@ -54,6 +54,36 @@ func TestLoadDefaults(t *testing.T) {
 	assert.Equal(t, "info", cfg.Observability.LogLevel)
 	assert.False(t, cfg.Runtimes.RequireNsjail)
 	assert.Equal(t, "/var/lib/phpanel-agent/migrations", cfg.Tenants.MigrationStagingRoot)
+	assert.Equal(t, "/var/lib/phpanel-agent/static-uploads", cfg.Tenants.StaticStagingRoot)
+}
+
+// TestLoadRefusesOneRootForBothStagingAreas: each staging area's sweep removes
+// every slot directory it did not open itself, so two areas sharing a root
+// would delete each other's uploads.
+func TestLoadRefusesOneRootForBothStagingAreas(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		yaml string
+	}{
+		{name: "static set to the migration default", yaml: "tenants:\n  static_staging_root: /var/lib/phpanel-agent/migrations\n"},
+		{name: "both set alike", yaml: "tenants:\n  migration_staging_root: /srv/staging\n  static_staging_root: /srv/staging\n"},
+		{name: "same directory spelled differently", yaml: "tenants:\n  migration_staging_root: /srv/staging\n  static_staging_root: /srv/./staging/\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "agent.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0o600))
+			cfg, err := config.Load(path)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "static_staging_root")
+			assert.Nil(t, cfg)
+		})
+	}
+
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("tenants:\n  static_staging_root: /srv/static-uploads\n"), 0o600))
+	cfg, err := config.Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, "/srv/static-uploads", cfg.Tenants.StaticStagingRoot)
 }
 
 // csm_config.webui_token, upstream_url and upstream_token are deprecated.

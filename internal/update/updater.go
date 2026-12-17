@@ -19,6 +19,7 @@ const (
 // Updater handles the hot-patch update flow.
 type Updater struct {
 	gpgKeyPath string
+	profiled   func() (bool, error)
 	enrolled   func() (bool, error) // DNS cluster enrollment; nil allows any version
 }
 
@@ -51,9 +52,9 @@ func (u *Updater) Apply(ctx context.Context, version, downloadURL, sha256Checksu
 		return fmt.Errorf("gpg: %w", err)
 	}
 
-	// 4. The version the signed binary carries must pass the DNS cluster
+	// 4. The version the signed binary carries must pass the node
 	// floor too; the requested version is only what the panel asked for.
-	if err := checkBinaryFloor(newPath, u.enrolled); err != nil {
+	if err := checkBinaryFloor(newPath, u.enrolled, u.profiled); err != nil {
 		os.Remove(newPath)
 		return err
 	}

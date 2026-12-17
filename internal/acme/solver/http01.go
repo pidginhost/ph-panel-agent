@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
+	"syscall"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
@@ -141,4 +144,80 @@ func (w Webroot) open() (*tenantfs.Dir, []string, error) {
 		return nil, nil, fmt.Errorf("open webroot base: %w", err)
 	}
 	return base, append(names, challengeDir...), nil
+}
+
+// StaticWebrootBase holds one challenge directory per static site domain.
+// A static site's document root is a link the tenant replaces with every
+// version, and the solver never follows links, so its challenges are written
+// here, outside every home, and its vhost serves them from here.
+const StaticWebrootBase = "/var/lib/phpanel/static-acme"
+
+// StaticWebroot is the webroot of a static site domain: a directory named
+// after the domain below StaticWebrootBase, created 0755 and owned by the
+// agent.
+func StaticWebroot(domain string) (Webroot, error) {
+	return staticWebrootIn(StaticWebrootBase, domain)
+}
+
+func staticWebrootIn(base, domain string) (Webroot, error) {
+	if !validStaticDomain(domain) {
+		return Webroot{}, fmt.Errorf("static site challenge directory: invalid domain %q", domain)
+	}
+	dir := filepath.Join(base, domain)
+	for _, path := range []string{base, dir} {
+		if err := ensureAgentDir(path); err != nil {
+			return Webroot{}, fmt.Errorf("static site challenge directory: %w", err)
+		}
+	}
+	return Webroot{Base: dir, Dir: dir}, nil
+}
+
+// ensureAgentDir creates path, or accepts an existing directory of the agent,
+// and gives it mode 0755. Nothing but the agent writes here, so a link,
+// another kind of file or another owner is refused rather than repaired.
+func ensureAgentDir(path string) (retErr error) {
+	if err := os.Mkdir(path, 0o755); err != nil && !errors.Is(err, fs.ErrExist) { // #nosec G301 -- nginx runs as another user and serves the tokens
+		return fmt.Errorf("create %s: %w", path, err)
+	}
+	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_DIRECTORY, 0) // #nosec G304 -- the agent's own directory, named from a validated domain
+	if err != nil {
+		return fmt.Errorf("open %s: %w", path, err)
+	}
+	defer func() { retErr = errors.Join(retErr, dir.Close()) }()
+	info, err := dir.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect %s: %w", path, err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Geteuid() {
+		return fmt.Errorf("%s is not owned by the agent", path)
+	}
+	if info.Mode().Perm() != 0o755 {
+		if err := dir.Chmod(0o755); err != nil { // #nosec G302 -- a directory nginx, another user, serves the tokens from
+			return fmt.Errorf("set mode of %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// validStaticDomain accepts a DNS name without a trailing dot, the only names
+// that become directory names here.
+func validStaticDomain(domain string) bool {
+	if domain == "" || len(domain) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			if !hostnameByte(label[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hostnameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-'
 }

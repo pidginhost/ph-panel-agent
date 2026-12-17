@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -66,6 +67,16 @@ func PartitionByChallengeClass(domains []provisioner.DomainInfo, classify Domain
 	return bundles
 }
 
+// certificateNames returns the site's primary name and any aliases sharing
+// its certificate. Alias names never become installation directories.
+func certificateNames(d provisioner.DomainInfo) []string {
+	names := []string{d.Name}
+	if d.StaticSite != nil {
+		names = append(names, d.Aliases...)
+	}
+	return names
+}
+
 // ACMEHelperConfig holds dependencies for the ACME helper.
 type ACMEHelperConfig struct {
 	Issuer         acme.CertIssuer
@@ -109,6 +120,8 @@ type ACMEHelperConfig struct {
 // ACMEHelper handles ACME certificate provisioning within the SSL provisioner.
 type ACMEHelper struct {
 	cfg ACMEHelperConfig
+	// static is the owning SSL provisioner's StaticSites.
+	static StaticSites
 }
 
 // ACMEProvisionResult carries the public provisioning result plus the
@@ -201,10 +214,13 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 
 	for _, bundle := range bundles {
 		domainNames := make([]string, len(bundle.Domains))
+		var aliases []string
 		for i, d := range bundle.Domains {
 			domainNames[i] = d.Name
+			aliases = append(aliases, certificateNames(d)[1:]...)
 		}
-		bundleID := acme.BundleID(tenant.ID, bundle.ChallengeType, bundle.DNSProvider, domainNames)
+		names := slices.Concat(domainNames, aliases)
+		bundleID := acme.BundleID(tenant.ID, bundle.ChallengeType, bundle.DNSProvider, names)
 
 		// Keep failed domains on individual issuance until installation and
 		// metadata persistence finish. Read before the valid-cert shortcuts
@@ -232,7 +248,7 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 		// until at least one individual certificate needs renewal.
 		allIndividualsValid := len(bundle.Domains) > 1
 		for _, d := range bundle.Domains {
-			individualID := acme.BundleID(tenant.ID, bundle.ChallengeType, bundle.DNSProvider, []string{d.Name})
+			individualID := acme.BundleID(tenant.ID, bundle.ChallengeType, bundle.DNSProvider, certificateNames(d))
 			if !h.bundleCertsValid([]provisioner.DomainInfo{d}, existingByID[individualID]) {
 				allIndividualsValid = false
 				break
@@ -240,7 +256,7 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 		}
 		if allIndividualsValid {
 			for _, d := range bundle.Domains {
-				individualID := acme.BundleID(tenant.ID, bundle.ChallengeType, bundle.DNSProvider, []string{d.Name})
+				individualID := acme.BundleID(tenant.ID, bundle.ChallengeType, bundle.DNSProvider, certificateNames(d))
 				desiredBundleIDs[individualID] = struct{}{}
 			}
 			result.Messages = append(result.Messages, fmt.Sprintf("ACME individual certs valid: %v", domainNames))
@@ -265,7 +281,7 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 		provider := h.cfg.SolverFor(bundle.ChallengeType, bundle.DNSProvider, domainRoots)
 
 		// Issue cert
-		certPEM, keyPEM, requested, err := h.issue(ctx, bundleID, domainNames, bundle.ChallengeType, provider)
+		certPEM, keyPEM, requested, err := h.issue(ctx, bundleID, names, bundle.ChallengeType, provider)
 		if requested {
 			markPending(result, domainNames)
 			continue
@@ -316,6 +332,7 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 				TenantID:       tenant.ID,
 				TenantUsername: tenant.Username,
 				Domains:        domainNames,
+				StaticAliases:  aliases,
 				ChallengeType:  bundle.ChallengeType,
 				DNSProvider:    bundle.DNSProvider,
 				IssuedAt:       time.Now(),
@@ -337,9 +354,9 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 		if len(domainNames) > 1 {
 			// Removing or disabling a domain discards its retry state. If it
 			// later returns in a SAN bundle, also resolve its individual alert.
-			for _, domain := range domainNames {
-				individualID := acme.BundleID(tenant.ID, bundle.ChallengeType, bundle.DNSProvider, []string{domain})
-				h.emitCertIssued(individualID, []string{domain}, expiresAt, certPEM)
+			for _, domain := range bundle.Domains {
+				individualID := acme.BundleID(tenant.ID, bundle.ChallengeType, bundle.DNSProvider, certificateNames(domain))
+				h.emitCertIssued(individualID, []string{domain.Name}, expiresAt, certPEM)
 			}
 		}
 
@@ -478,7 +495,8 @@ func (h *ACMEHelper) fallbackIndividual(
 			continue
 		}
 		ct, dp := bundle.ChallengeType, bundle.DNSProvider
-		bundleID := acme.BundleID(tenant.ID, ct, dp, []string{d.Name})
+		names := certificateNames(d)
+		bundleID := acme.BundleID(tenant.ID, ct, dp, names)
 		previous, err := h.cfg.BundleStore.GetIssueFailure(tenant.ID, d.Name)
 		if err != nil {
 			failed = append(failed, fmt.Errorf("read issuance backoff %s: %w", d.Name, err))
@@ -519,7 +537,7 @@ func (h *ACMEHelper) fallbackIndividual(
 			continue
 		}
 		provider := h.cfg.SolverFor(ct, dp, domainRoots)
-		certPEM, keyPEM, requested, err := h.issue(ctx, bundleID, []string{d.Name}, ct, provider)
+		certPEM, keyPEM, requested, err := h.issue(ctx, bundleID, names, ct, provider)
 		if requested {
 			markPending(result, []string{d.Name})
 			continue
@@ -549,6 +567,7 @@ func (h *ACMEHelper) fallbackIndividual(
 				TenantID:       tenant.ID,
 				TenantUsername: tenant.Username,
 				Domains:        []string{d.Name},
+				StaticAliases:  names[1:],
 				ChallengeType:  ct,
 				DNSProvider:    dp,
 				IssuedAt:       time.Now(),
@@ -740,8 +759,13 @@ func (h *ACMEHelper) bundleCertsValid(domains []provisioner.DomainInfo, existing
 	if time.Until(existing.ExpiresAt) < h.cfg.RenewalWindow {
 		return false
 	}
+	// A move between an alias and a separate domain keeps the SANs but
+	// changes the directories in which the certificate must be installed.
+	if len(domains) != len(existing.Domains) {
+		return false
+	}
 	for _, d := range domains {
-		if !h.certExistsOnDisk(d.Name) {
+		if !slices.Contains(existing.Domains, d.Name) || !h.certExistsOnDisk(d.Name) {
 			return false
 		}
 	}
@@ -787,19 +811,27 @@ func (h *ACMEHelper) rewriteVhost(change *nginx.ConfigChange, tenant *provisione
 	if err != nil {
 		return changed || swap != nil, fmt.Errorf("write tls vhost %s: %w", d.Name, err)
 	}
+	if h.static != nil {
+		h.static.TLSVHostWritten(change, tenant, d, changed)
+	}
 	return changed || swap != nil, nil
 }
 
 // vhostDirs returns the trees TLS vhost rewrites render with; SetACMEHelper
 // aligns the WAF and log trees with the owning SSL provisioner.
 func (h *ACMEHelper) vhostDirs() nginx.VHostDirs {
-	return nginx.VHostDirs{
+	dirs := nginx.VHostDirs{
 		ConfigDir:  h.cfg.ConfigDir,
 		SocketDir:  h.cfg.SocketDir,
 		CertDir:    h.cfg.CertDir,
 		ModsecDir:  h.cfg.ModsecDir,
 		DomlogsDir: h.cfg.DomlogsDir,
 	}
+	if h.static != nil {
+		dirs.StaticDir = h.static.StaticDir()
+		dirs.SharedRequestZone = h.static.SharedRequestZone()
+	}
+	return dirs
 }
 
 // Pair publication and cleanup must not bisect nginx's separate file reads.
@@ -813,17 +845,29 @@ func (h *ACMEHelper) withCertMutation(fn func() error) error {
 	return fn()
 }
 
+// staticWebroot is replaced by tests, which cannot write the agent's tree.
+var staticWebroot = solver.StaticWebroot
+
 // webroots maps each domain to the webroot its HTTP-01 challenge is served
 // from: the document root resolved inside the tenant home, anchored at that
-// home.
+// home, or for a static site the agent-owned directory its vhost serves
+// challenges from.
 func webroots(homeDir string, domains []provisioner.DomainInfo) (map[string]solver.Webroot, error) {
 	roots := make(map[string]solver.Webroot, len(domains))
 	for _, d := range domains {
-		root, err := solver.TenantWebroot(homeDir, d.DocumentRoot)
+		var root solver.Webroot
+		var err error
+		if d.StaticSite != nil {
+			root, err = staticWebroot(d.Name)
+		} else {
+			root, err = solver.TenantWebroot(homeDir, d.DocumentRoot)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("ACME webroot for %s: %w", d.Name, err)
 		}
-		roots[d.Name] = root
+		for _, name := range certificateNames(d) {
+			roots[name] = root
+		}
 	}
 	return roots, nil
 }

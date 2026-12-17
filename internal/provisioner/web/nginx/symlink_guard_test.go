@@ -99,7 +99,7 @@ func TestRenderedTenantVHostsRefuseCrossOwnerSymlinks(t *testing.T) {
 	}
 	full := func(runtime string, domain provisioner.DomainInfo, protected []protectedDirectoryData, pages []errorPageData, pageDir string) func(*testing.T) string {
 		return func(t *testing.T) string {
-			conf, err := renderVHostFull(tenantFor(runtime), domain, "/run/phpanel", certDir, DefaultModsecDir, "/var/log/phpanel/domlogs", protected, pages, pageDir)
+			conf, err := renderVHostFull(tenantFor(runtime), domain, VHostDirs{SocketDir: "/run/phpanel", CertDir: certDir, ModsecDir: DefaultModsecDir, DomlogsDir: "/var/log/phpanel/domlogs"}, protected, pages, pageDir)
 			require.NoError(t, err)
 			return conf
 		}

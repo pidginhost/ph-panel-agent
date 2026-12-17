@@ -373,3 +373,12 @@ func (q *VFSQuota) patchFstabAddOption(mountPoint, option string) error {
 	}
 	return nil
 }
+
+// DiskLimitMB reads the applied hard block cap in MiB.
+func (q *VFSQuota) DiskLimitMB(ctx context.Context, username string) (uint64, error) {
+	limits, ok := q.currentLimits(ctx, q.resolveQuotaFilesystem(), username)
+	if !ok {
+		return 0, fmt.Errorf("read applied VFS disk limit for %s", username)
+	}
+	return limits.blockHardKB / 1024, nil
+}

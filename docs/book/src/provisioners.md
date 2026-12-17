@@ -174,6 +174,112 @@ Generates and manages nginx virtual host configurations:
 - **Fail-closed provision**: a failure to create the tenant log dir, to resolve the tenant group for it, or to add the web-server user to the tenant group fails the provision before any vhost is written; these failure modes previously produced a "successfully" provisioned tenant that served only 502/404.
 - **Upgrading from home-dir logs**: the first reconcile after the upgrade rewrites every vhost, reloads nginx, and replaces the logrotate policy, so nothing points nginx at `<home>/logs` afterwards. Files nginx wrote there before are left in place: the tenant owns that directory and nginx no longer opens anything in it. Visitor statistics, log tails, and error counts start from the new files; the month's bandwidth total carries over.
 
+### Static sites
+
+A domain with `static_site` set serves the live release of a static site,
+whatever the account's runtime. The releases come from
+[`SiteService`](grpc-services.md#siteservice) and live in the account's home:
+
+```text
+<home>/sites/<domain>/
+  releases/<release id>/    the published files
+  current                   link to the live release
+  previous                  link to the one before it
+```
+
+The node needs nginx 1.21.1 or newer on the Debian family. Older releases let
+control characters through in a requested address, which a redirect could send
+back. RHEL is not supported: the SELinux relabel refuses a document root behind a
+link. Subdomains cannot be static sites yet.
+
+`SiteService.GetAccountState` reports the user or home still present, the
+applied disk limit in MiB, and the domains loaded by nginx. When only some
+vhosts are suspended, both `serving` and `suspended` are false. Without sites,
+the account status supplies those flags. A partially removed account stays
+in the agent state until a retry of the deletion completes. The reconciler
+skips it so it cannot recreate resources in the meantime.
+
+On a dedicated static node, nginx uses one 64 MB request zone. Each account
+has its own budget of 30 requests per second per client address, shared among
+the account's sites. Other hosting nodes keep one zone per account.
+
+Before the first deployment, `placeholder: true` serves an uncached bilingual
+404 page. The agent ignores the account's files and site rules until the
+panel clears the flag. A placeholder cannot have a release ID.
+
+The optional `canonical_name` must be the domain or one of its aliases.
+Other names redirect to that address with HTTP 301, keeping the path and
+query. The redirect targets HTTPS once a certificate is present. Every name
+serves the HTTP-01 challenge directly. A static site's ACME certificate
+includes its aliases. A custom certificate must cover them too.
+
+- **Serving**: a page is found by its exact name, by its name plus `.html`, or as
+  a folder with an `index.html`. Names starting with a dot, other than
+  `.well-known`, and PHP files answer `404`. A missing script, style, image or
+  font is a `404`, never a page in its place, and so is any other file whose name
+  holds a content hash. Such a name that the live release does not have is looked
+  up in the previous release before the answer is `404`, so a page loaded just
+  before a deploy still gets its files, also while the deploy switches. A page
+  that two deploys have overtaken gets a `404` for files only its release had.
+  Every file below `_astro/`, `_next/static/`, `_nuxt/` and `_app/immutable/`
+  counts as one, and below `assets/` a name that ends in `-` and eight
+  characters before its extension.
+- **Rules file**: the redirects, headers and client-side routing of the live
+  release are rendered to `/etc/phpanel/static/<domain>.conf`, which the vhost
+  includes. `<domain>.accepted` beside it is a copy of the rules nginx last
+  accepted. Both belong to the agent; do not edit them. A missing rules file is put
+  back before every `nginx -t` the agent runs.
+- **A release with bad rules does not go live**: its rules are checked with
+  `nginx -t` first. A refusal keeps the previous release and its rules.
+- **Reloads**: a release whose rules are the same as those in force goes live
+  without a reload. Changed rules need one. Sites that change together share it,
+  and groups of changes are at least five seconds apart.
+- **When new rules apply**: the new files are served at once, the new rules once
+  nginx has reloaded and started its new workers. That is normally well under a
+  second, but `Deploy` and `Activate` can return just before it. If the file
+  worker and the reload both hang until their timeouts, new files can be served
+  with the old rules for about 85 seconds, and for about a minute more while a
+  failed change is undone. A file worker that timed out can take a second more to
+  end, each time. If the agent is killed between the switch and the
+  reload, the old rules stay until the account is applied after its restart.
+- **A switch that hangs**: while the links of a site move, no other domain's
+  config changes on the node. A switch therefore gets 3 seconds, or 10 when its
+  rules changed too, and its undo as long again. After one that ran out of time
+  the account's activations are refused for a minute, and for twice as long each
+  time it happens again, up to an hour. The agent's log names the account. A
+  `Deploy` refused that way keeps the release it unpacked, and the same call again
+  goes on from it. Without one the release counts as any other that is kept.
+- **`pidgin.toml` edited over SFTP**: an edit of a release's settings on the node
+  takes effect when that release is activated again or the agent restarts. The
+  regular passes do not look for it. They read the settings again only while the
+  site has a warning, after a switch whose outcome is unknown, or when the panel
+  names another release than the one the agent last got from it.
+- **Header paths**: an exact `for = "/page"` covers only that address, not
+  `/page.html`, `/page/` or `/page/index.html`. `for = "/page/*"` covers `/page`
+  and everything below it. Header names may hold only letters, digits and `-`, so
+  a name such as `X_Foo` is refused.
+- **Versions kept**: the live release and up to five others, the most recent ones
+  and always the previous one. Older ones are removed after a deploy and once an
+  hour. When the account's quota is full during a deploy, the agent removes the
+  oldest kept versions one by one until the new one fits, but never the live or
+  the previous one. They are gone even if the deploy fails afterwards. A full disk
+  of the node removes none.
+- **Upgrade**: static sites share `conf.d/phpanel-static-sites.conf`. The first
+  web pass after the upgrade installs it on every nginx node, also without static
+  sites, and reloads nginx once.
+- **Downgrade**: turn the static sites of the node off in the panel before you
+  install an agent without this feature, and let the accounts be applied. Such an
+  agent does not know the setting. It serves the domain like any other of the
+  account, with `sites/<domain>/current` as its document root: the redirects,
+  headers and client-side routing are gone, PHP files of the release run if the
+  account has PHP, and HTTP-01 issues and renews no certificate, as its challenge
+  does not go through a link. The releases stay in the home. After the next
+  upgrade the sites can be turned on again.
+
+A host certificate or MTA-STS change also runs `nginx -t` before its reload. A
+node whose nginx config is invalid for another reason reports that error there,
+and nginx keeps its running config.
+
 On **suspend**: replaces the vhost with a suspension page (suspension vhosts write no per-tenant logs). On **deprovision**: removes the vhost, validates and reloads, then removes the tenant logrotate policy and domlogs directory without following symlinks.
 
 Error-page reconciliation also repairs an unexpected directory, symlink or FIFO at a managed page filename without following links or replacing unrelated current pages.

@@ -37,6 +37,9 @@ implemented:
   (`DomainAccessStats`).
 - Per-domain site controls on `Domain` desired state: hotlink protection, IP
   allow/deny rules, and directory-index (autoindex) mode rendered into nginx.
+- Static sites: versioned deploys from an archive, `pidgin.toml` redirects,
+  headers and client-side routing, and going back to an earlier version
+  (Debian family).
 - Git version control: clone/init, list, pull, deploy, and delete repositories,
   all run as the tenant user with a clone-URL and protocol allowlist.
 - PostgreSQL HA bootstrap (ClusterBootstrapService): etcd quorum, Patroni
@@ -87,6 +90,10 @@ half-built:
 - WAF RHEL phase 2, and RHEL/AlmaLinux support in general (SELinux label
   persistence, the `LoadMACProfile` stub, XFS root quota, the Remi PHP path in
   the bootstrap validator). 1.0 ships Debian-family only.
+- Static sites on RHEL: the SELinux relabel refuses a document root behind a
+  link, and every static site is served through one. The label has to be set on
+  the releases instead, then proven with nginx under enforcing SELinux.
+- Static sites on subdomains: only domains can be static sites today.
 - WAF live smoke on real nodes through the release-evidence matrix.
 - `io_read_bps`/`io_write_bps` emission into `tenant_usage`, once the panel
   consumes it.

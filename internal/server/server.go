@@ -43,6 +43,8 @@ type Services struct {
 	// FailedPrecondition itself when CSM is not enabled, so it is always set
 	// in production.
 	CSM agentv1.CSMServiceServer
+	// Site serves static sites; nil on nodes without the nginx provisioner.
+	Site agentv1.SiteServiceServer
 }
 
 type Server struct {
@@ -52,9 +54,10 @@ type Server struct {
 type Option func(*serverOptions)
 
 type serverOptions struct {
-	unaryInterceptors []grpc.UnaryServerInterceptor
-	baseCtx           context.Context
-	tenantCgroupBase  string
+	unaryInterceptors  []grpc.UnaryServerInterceptor
+	streamInterceptors []grpc.StreamServerInterceptor
+	baseCtx            context.Context
+	tenantCgroupBase   string
 }
 
 func WithUnaryInterceptor(interceptor grpc.UnaryServerInterceptor) Option {
@@ -135,7 +138,7 @@ func NewWithCertStore(
 		grpc.Creds(credentials.NewTLS(cs.TLSConfig())),
 		grpc.StatsHandler(bootstrapStatsHandler{}),
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
-		grpc.ChainStreamInterceptor(recoveryStreamInterceptor, modeStreamInt),
+		grpc.ChainStreamInterceptor(append([]grpc.StreamServerInterceptor{recoveryStreamInterceptor, modeStreamInt}, o.streamInterceptors...)...),
 	)
 
 	agentv1.RegisterBootstrapServiceServer(srv, bootstrapSvc)
@@ -216,6 +219,9 @@ func NewWithCertStore(
 		if svc.CSM != nil {
 			agentv1.RegisterCSMServiceServer(srv, svc.CSM)
 		}
+		if svc.Site != nil {
+			agentv1.RegisterSiteServiceServer(srv, svc.Site)
+		}
 	}
 
 	return &Server{Server: srv}
@@ -229,7 +235,7 @@ func NewInsecure(info Info, svc *Services, opts ...Option) *Server {
 	unaryInterceptors := append([]grpc.UnaryServerInterceptor{recoveryUnaryInterceptor, loggingUnaryInterceptor}, o.unaryInterceptors...)
 	srv := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
-		grpc.ChainStreamInterceptor(recoveryStreamInterceptor),
+		grpc.ChainStreamInterceptor(append([]grpc.StreamServerInterceptor{recoveryStreamInterceptor}, o.streamInterceptors...)...),
 	)
 	agentv1.RegisterHealthServiceServer(srv, newHealthService(info))
 	if svc != nil {
@@ -270,7 +276,7 @@ func NewInsecureWithProvisioning(info Info, orch *orchestrator.Orchestrator, sto
 	unaryInterceptors := append([]grpc.UnaryServerInterceptor{recoveryUnaryInterceptor, loggingUnaryInterceptor}, o.unaryInterceptors...)
 	srv := grpc.NewServer(
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
-		grpc.ChainStreamInterceptor(recoveryStreamInterceptor),
+		grpc.ChainStreamInterceptor(append([]grpc.StreamServerInterceptor{recoveryStreamInterceptor}, o.streamInterceptors...)...),
 	)
 	agentv1.RegisterHealthServiceServer(srv, newHealthService(info))
 	ps := newProvisioningService(orch, store, idempotency)

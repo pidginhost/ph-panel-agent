@@ -38,6 +38,17 @@ type WorkerClient struct {
 	cancelGrace time.Duration
 }
 
+// waitDelay is the exec.Cmd.WaitDelay of a worker: how long after its
+// context ends the worker gets before it is killed, and how long its pipes
+// may then stay open, held by a child it left behind, before they are
+// closed and the call returns.
+func (w *WorkerClient) waitDelay() time.Duration {
+	if w.cancelGrace > 0 {
+		return w.cancelGrace
+	}
+	return writeCancelGrace
+}
+
 type BrowseResult struct {
 	Entries []FileEntry `json:"entries"`
 	Total   int         `json:"total"`
@@ -176,10 +187,7 @@ func (w *WorkerClient) Write(ctx context.Context, tenant *TenantInfo, path strin
 	// without the end frame does.
 	closeInput := sync.OnceValue(stdin.Close)
 	cmd.Cancel = closeInput
-	cmd.WaitDelay = writeCancelGrace
-	if w.cancelGrace > 0 {
-		cmd.WaitDelay = w.cancelGrace
-	}
+	cmd.WaitDelay = w.waitDelay()
 	stderr := &stderrBuffer{}
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
@@ -569,6 +577,8 @@ func RunWorker(in io.Reader, out io.Writer, op, baseDir, path, source, destinati
 		return RestorePaths(baseDir, destination, in)
 	case "import-maildir":
 		return importMaildir(in)
+	case "site":
+		return runSite(in, out, baseDir)
 	case "extract-cpanel-docroot":
 		// The tenant home is the trust anchor: the provisioner creates it and
 		// the tenant cannot replace it, so it is the deepest point still safe

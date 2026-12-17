@@ -107,6 +107,26 @@ every write inside it.
   snapshot restores directories with mode `000`. Symlinks are only unlinked;
   their targets are never visited during cleanup.
 
+## Static sites
+
+The releases of a static site, their settings and the links `current` and
+`previous` are part of the home (see
+[Static sites](provisioners.md#static-sites)). The links are relative, and a
+restore keeps them and the times that order the releases. The rules in
+`/etc/phpanel/static` are not in the backup: the agent renders them again when the
+account is resumed.
+
+- After a whole-tenant restore the site serves the release that was live at the
+  time of the backup, whichever one the panel names. Ask `ListReleases` what is
+  there. A backup from before the first deploy brings back no release: the site
+  answers `404` until the next deploy.
+- A granular overwrite restore of one release adds it at its old age. If it is
+  not among the releases a site keeps, the next hourly cleanup removes it again.
+  Activate it as soon as the account is resumed.
+- The document root of a static site is a link. Do not name it as the destination
+  of `ApplyData`: the files would go into the live release, or into a plain folder
+  that the next deploy refuses. Import into another folder and deploy from there.
+
 ## Restore preconditions
 
 - Restore only a suspended tenant. The panel checks account status, and

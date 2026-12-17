@@ -20,6 +20,24 @@ const sharedTemplate = `# Managed by phpanel-agent — included in nginx http {}
 limit_conn_zone $binary_remote_addr zone=addr:10m;
 `
 
+// Declare the variable even with no vhosts left on the node. Each server
+// sets its own value before nginx evaluates the request limit.
+const staticZone = `geo $ph_account {
+    default "";
+}
+limit_req_zone "$ph_account$binary_remote_addr" zone=phpanel_static:64m rate=30r/s;
+`
+
+// WithSharedRequestZone selects one request zone for all static accounts.
+// Set it at startup, before the first provision or TLS rewrite.
+func (p *Provisioner) WithSharedRequestZone(enabled bool) *Provisioner {
+	p.sharedRequestZone = enabled
+	return p
+}
+
+// SharedRequestZone lets the TLS provisioner render the same rate limit.
+func (p *Provisioner) SharedRequestZone() bool { return p.sharedRequestZone }
+
 // hashBucketSize holds the longest name the agent accepts (253 bytes) in
 // one nginx hash bucket: an entry takes the name padded to 8 bytes plus two
 // pointers. nginx's default (32 to 128 bytes, the CPU cache line) fits about
@@ -61,12 +79,24 @@ func confDPath(configDir string) string {
 	return filepath.Join(filepath.Dir(configDir), "conf.d")
 }
 
-func EnsureSharedHTTPConfig(change *ConfigChange, configDir string) (bool, error) {
+func EnsureSharedHTTPConfig(change *ConfigChange, configDir string, sharedRequestZone bool) (bool, error) {
 	dir := confDPath(configDir)
 	if err := os.MkdirAll(dir, 0755); err != nil { // #nosec G301 -- nginx conf.d must be readable by the nginx worker user
 		return false, fmt.Errorf("create conf.d: %w", err)
 	}
-	return change.Write(filepath.Join(dir, "phpanel-limit-conn.conf"), []byte(sharedTemplate), 0o644)
+	limits := sharedTemplate
+	if sharedRequestZone {
+		limits += staticZone
+	}
+	limitChanged, err := change.Write(filepath.Join(dir, "phpanel-limit-conn.conf"), []byte(limits), 0o644)
+	if err != nil {
+		return false, err
+	}
+	staticChanged, err := change.Write(filepath.Join(dir, staticSitesHTTPFile), []byte(staticSitesHTTPConfig), 0o644)
+	if err != nil {
+		return false, err
+	}
+	return limitChanged || staticChanged, nil
 }
 
 func WriteTenantZoneConfig(change *ConfigChange, configDir string, tenant *provisioner.TenantInfo) (bool, error) {

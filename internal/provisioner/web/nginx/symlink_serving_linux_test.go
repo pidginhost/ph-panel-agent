@@ -82,7 +82,7 @@ func TestSymlinkGuardWithLiveNginx(t *testing.T) {
 	// This isolated nginx starts unprivileged, so give it its own log dir.
 	tenant := &provisioner.TenantInfo{Username: "alice", HomeDir: home, Runtime: provisioner.RuntimeInfo{Runtime: "static"}}
 	vhost, err := renderVHostFull(tenant, provisioner.DomainInfo{Name: "guard.example", DocumentRoot: "sites/public"},
-		root, root, DefaultModsecDir, filepath.Dir(logDir), nil, nil, "")
+		VHostDirs{SocketDir: root, CertDir: root, ModsecDir: DefaultModsecDir, DomlogsDir: filepath.Dir(logDir)}, nil, nil, "")
 	require.NoError(t, err)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)

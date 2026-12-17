@@ -93,3 +93,38 @@ func seedEnrolled(t *testing.T, statePath string) {
 	require.NoError(t, store.Set("dns_cluster", "enrolled", []byte("1")))
 	require.NoError(t, store.Close())
 }
+
+func TestCheckRollbackProfile(t *testing.T) {
+	self, err := os.Executable()
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name, file, env, stored string
+		want                    int
+	}{
+		{"static", "profile: static\n", "", "", exitValidationErr},
+		{"unknown", "profile: statc\n", "", "", exitValidationErr},
+		{"uppercase", "PROFILE: future\n", "", "", exitValidationErr},
+		{"blank", "profile: '  '\n", "", "", exitOK},
+		{"stored", "", "", "static", exitValidationErr},
+		{"env", "", "static", "", exitValidationErr},
+		{"blank env", "profile: static\n", " ", "", exitValidationErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("PHPANEL_PROFILE", tc.env)
+			f := newResetFixture(t)
+			cfg, err := os.ReadFile(f.configPath)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(f.configPath, append(cfg, []byte(tc.file)...), 0600))
+			store, err := state.Open(f.statePath)
+			require.NoError(t, err)
+			require.NoError(t, store.SetNodeProfile(tc.stored))
+			require.NoError(t, store.Close())
+			var out bytes.Buffer
+			code := runCheckRollback([]string{"--config", f.configPath, "--binary", self}, &out)
+			assert.Equal(t, tc.want, code, out.String())
+			if tc.want != exitOK {
+				assert.Contains(t, out.String(), "profile")
+			}
+		})
+	}
+}

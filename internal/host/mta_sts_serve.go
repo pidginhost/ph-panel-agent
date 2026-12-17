@@ -138,7 +138,7 @@ func EnsureMTASTSServing(ctx context.Context, plat platform.Platform) error {
 		return err
 	}
 	if changed && plat != nil {
-		if err := plat.ServiceReload(ctx, "nginx"); err != nil {
+		if err := reloadNginx(ctx, plat); err != nil {
 			return fmt.Errorf("mta-sts: reload nginx: %w", err)
 		}
 		return completeMTASTSReload(mtaSTSNginxConfPath)

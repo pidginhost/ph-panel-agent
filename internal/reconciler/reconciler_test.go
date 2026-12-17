@@ -143,6 +143,30 @@ func TestReconcilerRunsOnEntry(t *testing.T) {
 		"reconciler did not run an immediate pass on entry")
 }
 
+func TestFullPassTiming(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "state.db"))
+	require.NoError(t, err)
+	defer store.Close()
+	require.NoError(t, orchestrator.SaveDesiredState(store, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{{Id: "t1", Username: "alice", Status: "active"}}}))
+	reg := provisioner.NewRegistry()
+	reg.Register(&recordingProvisioner{name: "system"})
+	orch := orchestrator.New(reg, "/home", true, false, false)
+	r, err := reconciler.New(orch, store, time.Hour, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	called := false
+	r.ObserveFullPass(func(accounts, failed int, d time.Duration) {
+		called = true
+		assert.Equal(t, 1, accounts)
+		assert.Zero(t, failed)
+		assert.Positive(t, d)
+		cancel()
+	})
+	r.Run(ctx)
+	require.True(t, called)
+}
+
 func TestReconcilerSkipsWhenNoState(t *testing.T) {
 	systemProv := &recordingProvisioner{name: "system"}
 	reg := provisioner.NewRegistry()

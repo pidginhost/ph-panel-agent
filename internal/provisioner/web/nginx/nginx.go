@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/pidginhost/ph-panel-agent/internal/acme/solver"
 	"github.com/pidginhost/ph-panel-agent/internal/domlogs"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
@@ -24,15 +25,22 @@ import (
 const defaultSuspendedDir = "/etc/phpanel/suspended"
 
 type Provisioner struct {
-	configDir     string
-	socketDir     string
-	certDir       string
-	suspendedDir  string
-	logrotateDir  string
-	modsecDir     string
-	domlogsDir    string
-	platform      platform.Platform // nil in tests = skip validate/reload
-	reloadPending bool
+	configDir    string
+	socketDir    string
+	certDir      string
+	suspendedDir string
+	logrotateDir string
+	modsecDir    string
+	domlogsDir   string
+	// staticDir holds the rules file of each static site; staticACMEBase
+	// the challenge directory of each static domain (see solver).
+	sharedRequestZone bool
+	staticDir         string
+	staticACMEBase    string
+	static            staticState
+	activations       staticQueue
+	platform          platform.Platform // nil in tests = skip validate/reload
+	reloadPending     bool
 	// Tests that assign a directory to their unprivileged process's group
 	// substitute its ID floor, as in the system provisioner.
 	checkIDs func(uid, gid int) error
@@ -57,6 +65,8 @@ func NewProvisioner(configDir, socketDir, certDir string, plat platform.Platform
 		configDir: configDir, socketDir: socketDir, certDir: certDir,
 		suspendedDir: defaultSuspendedDir, logrotateDir: defaultLogrotateDir,
 		modsecDir: DefaultModsecDir, domlogsDir: domlogs.DefaultBaseDir,
+		staticDir: DefaultStaticDir, staticACMEBase: solver.StaticWebrootBase,
+		static:   newStaticState(),
 		platform: plat,
 		checkIDs: platform.CheckTenantIDs,
 		// Disk config can already be newer than nginx after an agent restart
@@ -100,11 +110,13 @@ func (p *Provisioner) Name() string { return "web" }
 // vhostDirs returns the trees this provisioner renders tenant vhosts with.
 func (p *Provisioner) vhostDirs() VHostDirs {
 	return VHostDirs{
-		ConfigDir:  p.configDir,
-		SocketDir:  p.socketDir,
-		CertDir:    p.certDir,
-		ModsecDir:  p.modsecDir,
-		DomlogsDir: p.domlogsDir,
+		ConfigDir:         p.configDir,
+		SocketDir:         p.socketDir,
+		CertDir:           p.certDir,
+		ModsecDir:         p.modsecDir,
+		DomlogsDir:        p.domlogsDir,
+		StaticDir:         p.staticDir,
+		SharedRequestZone: p.sharedRequestZone,
 	}
 }
 
@@ -112,9 +124,12 @@ func (p *Provisioner) vhostDirs() VHostDirs {
 func (p *Provisioner) ManagesOwnTLS() bool { return false }
 
 func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
+	// A live version is read by a worker running as the tenant, which must
+	// never hold up the node-wide lock.
+	reads := p.readStaticReleases(ctx, tenant)
 	unlock := LockConfigMutation()
 	defer unlock()
-	change, pendingBefore := NewConfigChange(), p.reloadPending
+	defer p.releaseStaticReads(reads)
 
 	if err := validateLogrotateTenant(tenant); err != nil {
 		return nil, err
@@ -127,7 +142,6 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	if err := p.preflightWAF(tenant); err != nil {
 		return nil, err
 	}
-	result := &provisioner.Result{}
 
 	// Every rendered vhost points access_log/error_log at this dir, so
 	// nginx would refuse to reload without it. Fail closed.
@@ -151,19 +165,103 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 		return nil, err
 	}
 
-	sharedConfigChanged, err := EnsureSharedHTTPConfig(change, p.configDir)
+	// nginx -t refusing the rules of a live version must not fail the
+	// pass: staticRecovery checks it again with them held back.
+	recovery := &staticRecovery{p: p, tenant: tenant.Username}
+	pass, err := recovery.writeAndCheck(ctx, tenant, reads, logDir)
+	if err != nil {
+		return pass.result, err
+	}
+	if p.reloadPending {
+		if p.platform != nil {
+			if err := ReloadNode(ctx, p.platform); err != nil {
+				recovery.failed()
+				return pass.result, fmt.Errorf("nginx reload: %w", err)
+			}
+		}
+		p.reloadPending = false
+		p.NginxReloaded()
+	}
+	p.staticRulesAccepted(tenant.Username, pass.current)
+	result := pass.result
+
+	// Remove stale htpasswd and error page files only once nginx validated
+	// the vhosts that stopped naming them: a reverted vhost still does.
+	// Challenge directories follow the same rule.
+	if err := p.removeStaticACMEDirs(notStaticDomains(tenant)); err != nil {
+		return result, err
+	}
+	if err := p.cleanupProtectedDirectoryFiles(tenant, pass.authFiles); err != nil {
+		return result, err
+	}
+	if err := p.cleanupErrorPageFiles(tenant, pass.errorPageDirs); err != nil {
+		return result, err
+	}
+
+	// Keep compatibility socket links: reload only signals nginx, and old
+	// workers can still dispatch through their previous backend paths. The
+	// runtime provisioner owns the aliases and removes them at pool teardown.
+
+	p.forgetStaticDomains(tenant.Username)
+	return result, nil
+}
+
+// vhostPass is one attempt at writing and loading a tenant's vhosts.
+type vhostPass struct {
+	result        *provisioner.Result
+	authFiles     map[string]struct{}
+	errorPageDirs map[string][]errorPageData
+	// fromLive and current are what writeStaticRules returned.
+	fromLive, current []string
+	// checked is set when nginx -t ran; checkErr is its failure, after
+	// which the change is reverted when nginx refused it.
+	checked  bool
+	checkErr error
+}
+
+// writeVHosts writes the tenant's nginx config in one change and checks it
+// with nginx -t; the reload is the caller's. A failed check is the pass's
+// checkErr, not its error. A pass that stopped before its check has no
+// result.
+func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.TenantInfo, reads map[string]staticRead, logDir string) (pass *vhostPass, retErr error) {
+	change, pendingBefore := p.newChange(), p.reloadPending
+	var fromLive []string
+	// A pass that stops before its check leaves the vhosts it wrote, but no
+	// rules nginx has not accepted.
+	defer func() {
+		if err := change.abandon(); err != nil {
+			retErr = errors.Join(retErr, err)
+		}
+		if pass == nil {
+			pass = &vhostPass{fromLive: fromLive}
+		}
+	}()
+	result := &provisioner.Result{}
+	sharedConfigChanged, err := EnsureSharedHTTPConfig(change, p.configDir, p.sharedRequestZone)
 	if err != nil {
 		return nil, fmt.Errorf("ensure shared nginx config: %w", err)
 	}
 	p.markReloadPending(sharedConfigChanged)
-	tenantZoneChanged, err := WriteTenantZoneConfig(change, p.configDir, tenant)
+	var tenantZoneChanged bool
+	if !p.sharedRequestZone {
+		tenantZoneChanged, err = WriteTenantZoneConfig(change, p.configDir, tenant)
+	} else {
+		tenantZoneChanged, err = RemoveTenantZoneConfig(change, p.configDir, tenant.Username)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("write tenant zone config: %w", err)
 	}
 	p.markReloadPending(tenantZoneChanged)
 	supportingConfigChanged := sharedConfigChanged || tenantZoneChanged
 
-	if err := p.removeDroppedVHosts(change, tenant, result); err != nil {
+	formerSites, err := p.removeDroppedVHosts(change, tenant, result)
+	if err != nil {
+		return nil, err
+	}
+	// A static vhost on disk without its rules file fails nginx -t for the
+	// whole node: every rules file goes in before the vhosts of the pass.
+	fromLive, current, err := p.writeStaticRules(change, tenant, reads, result)
+	if err != nil {
 		return nil, err
 	}
 
@@ -212,11 +310,17 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 			domainChanged = wafChanged
 			p.markReloadPending(wafChanged)
 		}
+		// The vhost may stop including a site's rules, by leaving static
+		// or by moving to another site.
+		if err := p.collectIncludedStaticSite(domain.Name, formerSites); err != nil {
+			return nil, err
+		}
 		confPath := filepath.Join(p.configDir, domain.Name+".conf")
 		vhostChanged, err := change.Write(confPath, []byte(vhost), 0644)
 		if err != nil {
 			return nil, fmt.Errorf("write vhost %s: %w", confPath, err)
 		}
+		p.noteDomainVHost(change, tenant, domain, vhostChanged)
 		p.markReloadPending(vhostChanged)
 		if wafMode == provisioner.WAFModeOff {
 			wafRemoved, err := p.removeWAFRulesFile(change, domain.Name)
@@ -260,11 +364,15 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 			subdomainChanged = wafChanged
 			p.markReloadPending(wafChanged)
 		}
+		if err := p.collectIncludedStaticSite(sub.Name, formerSites); err != nil {
+			return nil, err
+		}
 		confPath := filepath.Join(p.configDir, sub.Name+".conf")
 		subChanged, err := change.Write(confPath, []byte(vhost), 0644)
 		if err != nil {
 			return nil, fmt.Errorf("write subdomain vhost %s: %w", confPath, err)
 		}
+		p.noteStaticVHost(change, tenant.Username, sub.Name, "", false, subChanged)
 		p.markReloadPending(subChanged)
 		if subWAFMode == provisioner.WAFModeOff {
 			wafRemoved, err := p.removeWAFRulesFile(change, sub.Name)
@@ -280,43 +388,35 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 			result.Messages = append(result.Messages, "vhost reconciled: "+sub.Name)
 		}
 	}
+	// Only now does no vhost of the pass include the rules of a site the
+	// tenant stopped serving.
+	if err := p.removeUnusedStaticRules(change, tenant.Username, formerSites, staticInUse(tenant), result); err != nil {
+		return nil, err
+	}
 	if supportingConfigChanged && result.Changed == 0 {
 		result.Changed++
 		result.Messages = append(result.Messages, "supporting nginx config reconciled")
 	}
 
+	pass = &vhostPass{result: result, authFiles: authFiles, errorPageDirs: errorPageDirs, fromLive: fromLive, current: current}
 	if err := p.applyRHELSELinuxContexts(ctx, tenant, logDir); err != nil {
-		return result, err
+		return pass, err
 	}
 
 	if p.reloadPending {
-		if err := p.validateAndReload(ctx, change, pendingBefore); err != nil {
-			return result, fmt.Errorf("nginx reload: %w", err)
-		}
-		p.reloadPending = false
+		pass.checked = true
+		pass.checkErr = p.validate(ctx, change, pendingBefore)
 	}
-
-	// Remove stale htpasswd and error page files only once nginx validated
-	// the vhosts that stopped naming them: a reverted vhost still does.
-	if err := p.cleanupProtectedDirectoryFiles(tenant, authFiles); err != nil {
-		return result, err
-	}
-	if err := p.cleanupErrorPageFiles(tenant, errorPageDirs); err != nil {
-		return result, err
-	}
-
-	// Keep compatibility socket links: reload only signals nginx, and old
-	// workers can still dispatch through their previous backend paths. The
-	// runtime provisioner owns the aliases and removes them at pool teardown.
-
-	return result, nil
+	return pass, nil
 }
 
 // removeDroppedVHosts removes, in change, the vhosts and WAF rules of the
 // domains and subdomains the tenant dropped. Subdomains live in the same
 // per-vhost .conf namespace as domains (keyed by fully-qualified name), so
-// the cleanup path is symmetric.
-func (p *Provisioner) removeDroppedVHosts(change *ConfigChange, tenant *provisioner.TenantInfo, result *provisioner.Result) error {
+// the cleanup path is symmetric. It returns the static sites whose rules the
+// removed vhosts included.
+func (p *Provisioner) removeDroppedVHosts(change *ConfigChange, tenant *provisioner.TenantInfo, result *provisioner.Result) (map[string]bool, error) {
+	sites := map[string]bool{}
 	for _, removed := range []struct {
 		kind  string
 		names []string
@@ -325,15 +425,20 @@ func (p *Provisioner) removeDroppedVHosts(change *ConfigChange, tenant *provisio
 		{kind: "subdomain", names: subdomainNames(tenant.RemovedSubdomains)},
 	} {
 		for _, name := range removed.names {
+			if err := p.collectIncludedStaticSite(name, sites); err != nil {
+				return nil, err
+			}
 			confPath := filepath.Join(p.configDir, name+".conf")
 			vhostRemoved, err := change.Remove(confPath)
 			if err != nil {
-				return fmt.Errorf("remove stale %s vhost %s: %w", removed.kind, confPath, err)
+				return nil, fmt.Errorf("remove stale %s vhost %s: %w", removed.kind, confPath, err)
 			}
+			p.noteStaticVHost(change, tenant.Username, name, "", false, vhostRemoved)
+			p.noteAccountVHost(change, name, accountVHost{}, vhostRemoved)
 			p.markReloadPending(vhostRemoved)
 			wafRemoved, err := p.removeWAFRulesFile(change, name)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			if vhostRemoved || wafRemoved {
 				result.Changed++
@@ -342,7 +447,7 @@ func (p *Provisioner) removeDroppedVHosts(change *ConfigChange, tenant *provisio
 			}
 		}
 	}
-	return nil
+	return sites, nil
 }
 
 // ensureTenantLogDir prepares the root-owned per-tenant directory nginx
@@ -571,7 +676,7 @@ func (o *documentRootOpener) close() error {
 func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	unlock := LockConfigMutation()
 	defer unlock()
-	change, pendingBefore := NewConfigChange(), p.reloadPending
+	change, pendingBefore := p.newChange(), p.reloadPending
 
 	if err := validateTeardownTenant(tenant); err != nil {
 		return nil, err
@@ -580,13 +685,24 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 		return nil, err
 	}
 	result := &provisioner.Result{}
+	// Every static site of the tenant loses its rules once its vhosts are
+	// gone, including one only a vhost from before a restart still names.
+	staticSites := map[string]bool{}
+	for _, want := range staticWants(tenant) {
+		staticSites[want.site] = true
+	}
 
 	for _, domain := range tenant.Domains {
+		if err := p.collectIncludedStaticSite(domain.Name, staticSites); err != nil {
+			return nil, err
+		}
 		confPath := filepath.Join(p.configDir, domain.Name+".conf")
 		vhostRemoved, err := change.Remove(confPath)
 		if err != nil {
 			return nil, fmt.Errorf("remove vhost %s: %w", confPath, err)
 		}
+		p.noteStaticVHost(change, tenant.Username, domain.Name, "", false, vhostRemoved)
+		p.noteAccountVHost(change, domain.Name, accountVHost{}, vhostRemoved)
 		p.markReloadPending(vhostRemoved)
 		wafRemoved, err := p.removeWAFRulesFile(change, domain.Name)
 		if err != nil {
@@ -599,11 +715,15 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 		}
 	}
 	for _, sub := range tenant.Subdomains {
+		if err := p.collectIncludedStaticSite(sub.Name, staticSites); err != nil {
+			return nil, err
+		}
 		confPath := filepath.Join(p.configDir, sub.Name+".conf")
 		vhostRemoved, err := change.Remove(confPath)
 		if err != nil {
 			return nil, fmt.Errorf("remove subdomain vhost %s: %w", confPath, err)
 		}
+		p.noteStaticVHost(change, tenant.Username, sub.Name, "", false, vhostRemoved)
 		p.markReloadPending(vhostRemoved)
 		wafRemoved, err := p.removeWAFRulesFile(change, sub.Name)
 		if err != nil {
@@ -614,6 +734,10 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 			result.Messages = append(result.Messages, "vhost removed: "+sub.Name)
 			p.markReloadPending(wafRemoved)
 		}
+	}
+
+	if err := p.removeUnusedStaticRules(change, tenant.Username, staticSites, nil, result); err != nil {
+		return nil, err
 	}
 
 	tenantZoneRemoved, err := RemoveTenantZoneConfig(change, p.configDir, tenant.Username)
@@ -635,6 +759,7 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 			return result, fmt.Errorf("nginx reload after deprovision: %w", err)
 		}
 		p.reloadPending = false
+		p.NginxReloaded()
 	}
 
 	// A rejected removal can restore vhosts that still write tenant logs.
@@ -653,6 +778,10 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 	if err := domlogs.RemoveTenantDir(p.domlogsDir, tenant.Username); err != nil {
 		return result, fmt.Errorf("remove tenant log dir: %w", err)
 	}
+	if err := p.removeStaticACMEDirs(append(domainNames(tenant.Domains), domainNames(tenant.RemovedDomains)...)); err != nil {
+		return result, err
+	}
+	p.forgetStaticDomains(tenant.Username)
 
 	return result, nil
 }
@@ -691,7 +820,7 @@ func removeFileIfExists(path string) (bool, error) {
 func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	unlock := LockConfigMutation()
 	defer unlock()
-	change, pendingBefore := NewConfigChange(), p.reloadPending
+	change, pendingBefore := p.newChange(), p.reloadPending
 
 	if err := validateTeardownTenant(tenant); err != nil {
 		return nil, err
@@ -721,8 +850,14 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 
 	// A domain dropped while the tenant is suspended, or in the change that
 	// suspends it, is withdrawn here: no later pass sees that removal.
-	if err := p.removeDroppedVHosts(change, tenant, result); err != nil {
+	staticSites, err := p.removeDroppedVHosts(change, tenant, result)
+	if err != nil {
 		return nil, err
+	}
+	// No suspended vhost includes rules: they go once the vhosts that did
+	// are replaced, and Resume rebuilds them from the live version.
+	for _, want := range staticWants(tenant) {
+		staticSites[want.site] = true
 	}
 
 	// Suspended tenants also reconcile after an upgrade. Rewrite their
@@ -747,6 +882,21 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 			return nil, fmt.Errorf("write suspended page %s: %w", indexPath, err)
 		}
 
+		// Keep every static alias on its owner's suspension page. Silently
+		// dropping a name would send its requests to the default vhost.
+		serverNames := domain.Name
+		if domain.StaticSite != nil {
+			for _, alias := range domain.Aliases {
+				if err := validateHostname(alias); err != nil {
+					return nil, fmt.Errorf("suspended alias %q: %w", alias, err)
+				}
+				serverNames += " " + alias
+			}
+		}
+		serverIdentity := "server_name " + serverNames + ";"
+		if p.sharedRequestZone {
+			serverIdentity += "\n    set $ph_account " + tenant.Username + ";"
+		}
 		var suspended string
 		certChanged := false
 		if domain.SSLEnabled && hasCertificate(p.certDir, domain.Name) {
@@ -762,7 +912,7 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 			suspended = fmt.Sprintf(`# Suspended by phpanel-agent
 server {
     listen 80;
-    server_name %[1]s;
+    %[1]s
     root %[2]s;
     disable_symlinks if_not_owner from=%[3]s;
     error_page 503 /index.html;
@@ -771,7 +921,7 @@ server {
 }
 server {
 %[5]s
-    server_name %[1]s;
+    %[1]s
     %[4]s
     root %[2]s;
     disable_symlinks if_not_owner from=%[3]s;
@@ -779,30 +929,39 @@ server {
     location = /index.html { internal; }
     location / { return 503; }
 }
-`, domain.Name, docRoot, symlinkCheckFrom, certificates,
+`, serverIdentity, docRoot, symlinkCheckFrom, certificates,
 				TLSListen(legacyHTTP2.Load(), "443"))
 		} else {
 			suspended = fmt.Sprintf(`# Suspended by phpanel-agent
 server {
     listen 80;
-    server_name %[1]s;
+    %[1]s
     root %[2]s;
     disable_symlinks if_not_owner from=%[3]s;
     error_page 503 /index.html;
     location = /index.html { internal; }
     location / { return 503; }
 }
-`, domain.Name, docRoot, symlinkCheckFrom)
+`, serverIdentity, docRoot, symlinkCheckFrom)
+		}
+		if err := p.collectIncludedStaticSite(domain.Name, staticSites); err != nil {
+			return nil, err
 		}
 		confPath := filepath.Join(p.configDir, domain.Name+".conf")
 		suspendChanged, err := change.Write(confPath, []byte(suspended), 0644)
 		if err != nil {
 			return nil, fmt.Errorf("write suspended vhost %s: %w", confPath, err)
 		}
+		p.noteStaticVHost(change, tenant.Username, domain.Name, "", false, suspendChanged)
+		p.noteAccountVHost(change, domain.Name, accountVHost{id: tenant.ID, suspended: true}, suspendChanged)
 		p.markReloadPending(suspendChanged)
 		if pageChanged || suspendChanged || certChanged {
 			result.Changed++
 		}
+	}
+
+	if err := p.removeUnusedStaticRules(change, tenant.Username, staticSites, nil, result); err != nil {
+		return nil, err
 	}
 
 	if p.reloadPending {
@@ -810,7 +969,12 @@ server {
 			return result, err
 		}
 		p.reloadPending = false
+		p.NginxReloaded()
 	}
+	if err := p.removeStaticACMEDirs(domainNames(tenant.RemovedDomains)); err != nil {
+		return result, err
+	}
+	p.forgetStaticDomains(tenant.Username)
 
 	// Suspended vhosts no longer use authentication files. Keep them until
 	// reload succeeds in case nginx still serves the active vhost.
@@ -865,7 +1029,7 @@ func (p *Provisioner) validateAndReload(ctx context.Context, change *ConfigChang
 	if p.platform == nil {
 		return nil
 	}
-	if err := p.platform.ServiceReload(ctx, "nginx"); err != nil {
+	if err := ReloadNode(ctx, p.platform); err != nil {
 		return fmt.Errorf("nginx reload: %w", err)
 	}
 	return nil

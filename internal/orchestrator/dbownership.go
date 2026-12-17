@@ -52,6 +52,11 @@ func (o *Orchestrator) preflightDatabases(ctx context.Context, store *state.Stor
 			seen[t.Id] = true
 		}
 	}
+	if o.staticOnly {
+		// No change here reaches a database server, and an account with
+		// leftovers must still be removed and suspended.
+		return nil
+	}
 	beforeByID := tenantsByID(current)
 	afterByID := tenantsByID(desired)
 	holdings := DatabaseHoldings(current, desired)

@@ -149,6 +149,21 @@ and ACME token links, including a document root or ancestor replaced after
 nginx starts. It requires no running nginx service and leaves host nginx
 configuration untouched.
 
+The static site tests use the same opt-in and need nginx 1.21.1 or newer:
+
+```bash
+GOWORK=off PHPANEL_TEST_NGINX=/usr/sbin/nginx go test -race ./internal/provisioner/web/nginx -run 'Static.*WithLiveNginx' -count=1
+GOWORK=off PHPANEL_TEST_NGINX=/usr/sbin/nginx go test -race ./internal/sites -run 'TestDeployUnderLoadWithLiveNginx|TestNeighbourUndisturbedByRuleChanges' -count=1
+```
+
+The first checks how a static site and its rules are served. The second deploys
+with a real nginx master and the real file worker, which runs as two accounts
+the test creates, `alice` and `bob`, and removes again:
+visitors load pages and their scripts during a hundred deploys, and a neighbour
+site is requested while fifty sites change their rules. Both listen on port 80,
+so use a disposable Debian or Ubuntu container or VM with nothing on that port.
+CI does not run them.
+
 **Testing conventions:**
 
 - Framework: `github.com/stretchr/testify` (`assert` + `require`).

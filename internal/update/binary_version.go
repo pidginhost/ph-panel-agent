@@ -95,11 +95,11 @@ func BinaryVersion(path string) string {
 	return BuildVersion(info)
 }
 
-// checkBinaryFloor applies CheckClusterFloor to the version the binary at
-// path carries. A binary without one counts as older than 1.2.0.
-func checkBinaryFloor(path string, enrolled func() (bool, error)) error {
+// checkBinaryFloor applies CheckNodeFloor to the version the binary at
+// path carries. A binary without one is below both floors.
+func checkBinaryFloor(path string, enrolled, profiled func() (bool, error)) error {
 	version := BinaryVersion(path)
-	if err := CheckClusterFloor(version, enrolled); err != nil {
+	if err := CheckNodeFloor(version, enrolled, profiled); err != nil {
 		return fmt.Errorf("downloaded binary is version %q: %w", version, err)
 	}
 	return nil

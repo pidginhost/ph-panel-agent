@@ -25,6 +25,12 @@ func TestProvisionReportsIncludedConfigDrift(t *testing.T) {
 			},
 		},
 		{
+			name: "shared static sites config",
+			path: func(configDir, _ string) string {
+				return filepath.Join(confDPath(configDir), "phpanel-static-sites.conf")
+			},
+		},
+		{
 			name: "tenant rate-limit zone",
 			path: func(configDir, username string) string {
 				return filepath.Join(confDPath(configDir), "phpanel-zone-"+username+".conf")

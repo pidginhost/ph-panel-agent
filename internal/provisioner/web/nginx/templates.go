@@ -13,6 +13,7 @@ import (
 	"text/template"
 	"unicode"
 
+	"github.com/pidginhost/ph-panel-agent/internal/acme/solver"
 	"github.com/pidginhost/ph-panel-agent/internal/domlogs"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
@@ -59,9 +60,24 @@ type vhostData struct {
 	SocketPath     string
 	IsStatic       bool
 	IsPHP          bool
-	TLSReady       bool
-	LegacyHTTP2    bool // HTTP/2 form of the TLS listen lines, see TLSListen
-	Certificates   string
+	// IsStaticSite serves the domain's live version whatever the runtime:
+	// see staticServer. StaticRulesFile is the site's rules include,
+	// StaticPrevious the version before the live one, and StaticDirTry the
+	// try_files entry for a folder: $uri/ where listing is on.
+	IsStaticSite      bool
+	Placeholder       bool
+	CanonicalName     string
+	RedirectNames     string
+	SharedRequestZone bool
+	StaticRulesFile   string
+	StaticPrevious    string
+	StaticDirTry      string
+	// ACMERoot serves HTTP-01 challenges: the document root, or for a static
+	// site the agent-owned directory its challenges are written to.
+	ACMERoot     string
+	TLSReady     bool
+	LegacyHTTP2  bool // HTTP/2 form of the TLS listen lines, see TLSListen
+	Certificates string
 	// AccessLogPath, ErrorLogPath, and BandwidthLogPath live in the
 	// tenant's root-owned domlogs dir. nginx's master opens them as
 	// root, so they must never resolve inside the tenant home.
@@ -131,14 +147,54 @@ type directoryIndexRuleData struct {
 }
 
 const vhostTemplate = `# Managed by phpanel-agent — do not edit manually
+{{- if .RedirectNames }}
+server {
+{{- template "requestAccount" . }}
+    listen 80;
+{{- template "staticTLS" . }}
+    server_name {{ .RedirectNames }};
+{{ template "staticChallenge" . }}
+    location / {
+        return 301 {{ if .TLSReady }}https{{ else }}http{{ end }}://{{ .CanonicalName }}$request_uri;
+    }
+}
+{{- end }}
+{{- if .Placeholder }}
+server {
+{{- template "requestAccount" . }}
+    listen 80;
+{{- template "staticTLS" . }}
+    server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
+    access_log {{ .AccessLogPath }};
+    access_log {{ .BandwidthLogPath }} phpanel_usage;
+    error_log  {{ .ErrorLogPath }};
+    limit_req zone={{ .LimitReqZone }} burst=20 nodelay;
+    limit_conn addr 100;
+{{ template "staticChallenge" . }}
+    location / {
+        default_type text/html;
+        add_header Cache-Control no-store always;
+        return 404 '<!doctype html><meta charset="utf-8"><title>404</title><p lang="ro">Nu a fost publicat încă nimic aici.</p><p lang="en">Nothing has been published here yet.</p>';
+    }
+}
+{{- else }}
 {{- if .TLSReady }}
 server {
+{{- template "requestAccount" . }}
     listen 80;
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
+{{- if .CanonicalName }}
+{{ template "staticChallenge" . }}
+    location / {
+        return 301 https://{{ .CanonicalName }}$request_uri;
+    }
+{{- else }}
     return 301 https://$host$request_uri;
+{{- end }}
 }
 
 server {
+{{- template "requestAccount" . }}
 {{ tlsListen .LegacyHTTP2 "443" }}
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
     {{ .Certificates }}
@@ -146,6 +202,7 @@ server {
     ssl_ciphers HIGH:!aNULL:!MD5;
 {{- else }}
 server {
+{{- template "requestAccount" . }}
     listen 80;
     server_name {{ .ServerName }}{{ if .Aliases }} {{ .Aliases }}{{ end }};
 {{- end }}
@@ -196,8 +253,14 @@ server {
 {{- range .IPRules }}
     {{ .Action }} {{ .CIDR }};
 {{- end }}
+{{- if .IsStaticSite }}
+{{- template "staticServer" . }}
+{{- end }}
 {{- range .ErrorPages }}
     error_page {{ .StatusCode }} /__phpanel_errors/{{ .FileName }};
+{{- end }}
+{{- if .IsStaticSite }}
+    error_page 404 /404.html;
 {{- end }}
 {{- if .RootAuth }}
     auth_basic {{ authRealm .RootAuth.Realm }};
@@ -217,7 +280,7 @@ server {
         # deny rules applied at the server level above.
         allow all;
 {{- end }}
-        root {{ .DocumentRoot }};
+        root {{ .ACMERoot }};
     }
 {{- if .ErrorPages }}
 
@@ -254,6 +317,12 @@ server {
         deny all;
 {{- else if and $.IsPHP (phpPath .ExactPath) }}
 {{- template "fastcgi" $ }}
+{{- else if $.IsStaticSite }}
+{{- $try := staticExact .ExactPath $.Hotlink $.StaticDirTry }}
+        {{ $try }}
+{{- if eq $try staticFileTry }}
+{{- template "staticFileGone" $ }}
+{{- end }}
 {{- else if $.IsStatic }}
         try_files $uri $uri/ =404;
 {{- else if $.IsPHP }}
@@ -266,7 +335,9 @@ server {
     location ^~ {{ .PrefixPath }} {
         auth_basic {{ authRealm .Realm }};
         auth_basic_user_file {{ .UserFile }};
-{{- if $.IsStatic }}
+{{- if $.IsStaticSite }}
+        try_files $uri $ph_html {{ $.StaticDirTry }} @ph_fallback;
+{{- else if $.IsStatic }}
         try_files $uri $uri/ =404;
 {{- else if $.IsPHP }}
         try_files $uri $uri/ /index.php?$args;
@@ -286,7 +357,9 @@ server {
     # requests that match no regex location.
     location {{ .PrefixPath }} {
         autoindex {{ .Autoindex }};
-{{- if .Enabled }}
+{{- if $.IsStaticSite }}
+        try_files $uri $ph_html {{ if .Enabled }}$uri/{{ else }}$uri/index.html{{ end }} @ph_fallback;
+{{- else if .Enabled }}
         try_files $uri $uri/ =404;
 {{- else if $.IsStatic }}
         try_files $uri $uri/ =404;
@@ -302,6 +375,10 @@ server {
     location ^~ / {
         return {{ .RootRedirect.StatusCode }} {{ .RootRedirect.TargetURL }}$request_uri;
     }
+{{- else if .IsStaticSite }}
+    location / {
+        try_files $uri $ph_html {{ .StaticDirTry }} @ph_fallback;
+    }
 {{- else if .IsStatic }}
     location / {
         try_files $uri $uri/ =404;
@@ -316,7 +393,19 @@ server {
         try_files $uri $uri/ @backend;
     }
 {{- end }}
-{{- if not (or .IsStatic .IsPHP) }}
+{{- if .IsStaticSite }}
+
+    # A content-hashed name the live version lacks is the same file in the
+    # version before it, which a page loaded before the switch still asks for.
+    location @ph_previous {
+        if ($ph_hashed = "") {
+            return 404;
+        }
+        root {{ .StaticPrevious }};
+        try_files $uri =404;
+    }
+{{- end }}
+{{- if not (or .IsStatic .IsPHP .IsStaticSite) }}
 
     location @backend {
         proxy_pass http://unix:{{ .SocketPath }};
@@ -330,11 +419,35 @@ server {
     }
 {{- end }}
 }
-{{define "requestHandlers"}}{{- if .IsPHP }}
+{{- end }}
+{{define "requestAccount"}}
+{{- if .SharedRequestZone }}
+    set $ph_account {{ .Username }};
+{{- end }}{{end}}{{define "staticTLS"}}
+{{- if .TLSReady }}
+{{ tlsListen .LegacyHTTP2 "443" }}
+    {{ .Certificates }}
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;
+{{- end }}{{end}}{{define "staticChallenge"}}    location ^~ /.well-known/acme-challenge/ {
+        root {{ .ACMERoot }};
+    }{{end}}{{define "requestHandlers"}}{{- if .IsPHP }}
 
 {{ .LocationIndent }}# Block access to dotfiles (.env, .htaccess, etc.)
 {{ .LocationIndent }}location ~ /\. {
 {{ .LocationIndent }}    deny all;
+{{ .LocationIndent }}}
+{{- end }}
+{{- if .IsStaticSite }}
+
+{{ .LocationIndent }}# Dotfiles other than .well-known, and PHP files, are never served: a
+{{ .LocationIndent }}# static site would send PHP source as text.
+{{ .LocationIndent }}location ~ /\.(?!well-known(?:/|$)) {
+{{ .LocationIndent }}    return 404;
+{{ .LocationIndent }}}
+
+{{ .LocationIndent }}location ~* \.php(?:$|/) {
+{{ .LocationIndent }}    return 404;
 {{ .LocationIndent }}}
 {{- end }}
 {{- if .Hotlink }}
@@ -342,7 +455,10 @@ server {
 {{ .LocationIndent }}# Hotlink protection: gate the protected media extensions by Referer.
 {{ .LocationIndent }}location ~* \.({{ .Hotlink.ExtAlternation }})$ {
 {{- template "hotlinkGate" . }}
-{{- if .IsStatic }}
+{{- if .IsStaticSite }}
+{{ .LocationIndent }}    {{ staticFileTry }}
+{{- template "staticFileGone" . }}
+{{- else if .IsStatic }}
 {{ .LocationIndent }}    try_files $uri =404;
 {{- else if .IsPHP }}
 {{ .LocationIndent }}    try_files $uri $uri/ /index.php?$args;
@@ -356,7 +472,69 @@ server {
 {{ .LocationIndent }}location ~ \.php(?:$|/) {
 {{- template "fastcgi" . }}
 {{ .LocationIndent }}}
-{{- end }}{{end}}
+{{- end }}
+{{- if .IsStaticSite }}
+
+{{ .LocationIndent }}# A missing script, style, image or font is a 404, never a page in its
+{{ .LocationIndent }}# place, unless its hashed name is still in the previous version. So is a
+{{ .LocationIndent }}# hashed name of any other extension: a page in its place would be cached
+{{ .LocationIndent }}# for a year.
+{{ .LocationIndent }}location ~* \.(?:{{ staticAssetExtensions }})$ {
+{{ .LocationIndent }}    {{ staticFileTry }}
+{{- template "staticFileGone" . }}
+{{ .LocationIndent }}}
+{{ .LocationIndent }}location ~ "{{ staticBroadHash }}" {
+{{ .LocationIndent }}    {{ staticFileTry }}
+{{- template "staticFileGone" . }}
+{{ .LocationIndent }}}
+{{- end }}{{end}}{{define "staticFileGone"}}
+{{- /* An error_page in a location drops all of the server's, so those for the
+other codes follow. The 404 pages still apply in @ph_previous. */}}
+{{ .LocationIndent }}    # Found, but gone when opened: a deploy moved current in between.
+{{ .LocationIndent }}    error_page 404 = @ph_previous;
+{{- range .ErrorPages }}
+{{- if ne .StatusCode 404 }}
+{{ $.LocationIndent }}    error_page {{ .StatusCode }} /__phpanel_errors/{{ .FileName }};
+{{- end }}
+{{- end }}
+{{ .LocationIndent }}    log_not_found off;{{end}}{{define "staticServer"}}
+
+    # Static site. $ph_uri is the decoded path of the original request,
+    # which the site's rules match: a 404 page runs these directives again
+    # with its own $uri. It and $ph_hashed are set before the include, whose
+    # break for certificate challenges skips what follows it.
+    if ($ph_uri = "") {
+        set $ph_uri $uri;
+    }
+    # A content-hashed name has the same content in every version, so one
+    # the live version lacks is looked up in the previous version (2). Only
+    # a name that is surely a hash is cached for a year once found (1): in
+    # assets/, eight characters with an upper-case letter after the first
+    # and a character that is not one.
+    if ($ph_uri ~ "{{ staticBroadHash }}") {
+        set $ph_hashed 2;
+    }
+    if ($ph_uri ~ "{{ staticStrictHash }}") {
+        set $ph_hashed 1;
+    }
+    # A page is also found by its name plus .html. An address ending in /
+    # has no name: its .html would be a dot file. Set on every pass, so a
+    # 404 page gets its own.
+    set $ph_html $uri.html;
+    if ($uri ~ "/$") {
+        set $ph_html $uri;
+    }
+    add_header Cache-Control $ph_cc always;
+    gzip on;
+    gzip_vary on;
+    gzip_types text/plain text/css text/xml text/javascript application/javascript application/json application/manifest+json application/xml application/rss+xml application/atom+xml application/wasm image/svg+xml;
+    include {{ .StaticRulesFile }};
+    # After the site's redirects, so they win. A folder with an index gets
+    # its final slash, or the page's relative links would break; a dot
+    # folder other than .well-known does not, and answers 404.
+    if (-f $document_root$uri/index.html) {
+        rewrite "^(?!.*/\.(?!well-known(?:/|$)))(.*[^/])$" $1/ permanent;
+    }{{end}}
 {{define "fastcgi"}}
 {{ .LocationIndent }}    try_files $fastcgi_script_name =404;
 {{ .LocationIndent }}    fastcgi_split_path_info ^(.+?\.php)(/.*)$;
@@ -384,23 +562,82 @@ const maxFileNameLen = 255
 
 var phpRequestPath = regexp.MustCompile(`\.php(?:$|/)`)
 
+// staticAssetExtensions are the names a static site answers with the file or
+// a 404, never with the client-side router's page: scripts, styles, maps,
+// data, wasm, images, fonts and media.
+const staticAssetExtensions = "js|mjs|css|map|json|wasm|" +
+	"avif|bmp|gif|ico|jpe?g|png|svg|webp|" +
+	"eot|otf|ttf|woff2?|" +
+	"aac|flac|m4a|mov|mp3|mp4|oga|ogg|ogv|wav|webm"
+
+// The content-hashed names of a static site, matched against the decoded
+// path. Broad: a file below the framework build folders, or a name in assets/
+// ending in -<8 characters>.<extension>. Strict, cached for a year: the same, but in
+// assets/ the eight characters hold an upper-case letter after the first
+// and a character that is not one, which a word such as -settings or
+// -Settings does not.
+const (
+	staticBroadHash  = `^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/.*[^/]\z|assets/(?:[^/]*/)*[^/]*-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)`
+	staticStrictHash = `^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/.*[^/]\z|assets/(?:[^/]*/)*[^/]*-(?=[A-Za-z0-9_-]{1,7}[A-Z])(?=[A-Za-z0-9_-]{0,7}[a-z0-9_-])[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)`
+)
+
+var (
+	staticAssetPath = regexp.MustCompile(`(?i)\.(?:` + staticAssetExtensions + `)$`)
+	staticPHPPath   = regexp.MustCompile(`(?i)\.php(?:$|/)`)
+	staticDotPath   = regexp.MustCompile(`/\.`)
+	// Every strict name is a broad one too.
+	staticHashedPath = regexp.MustCompile(staticBroadHash)
+)
+
+// staticFileTry looks for an asset in the live version, then in the one
+// before it. The template adds "staticFileGone" wherever it stands.
+const staticFileTry = "try_files $uri @ph_previous;"
+
+// staticExactHandler is what a static site does for an exact location,
+// which nginx matches before every regex location: the same as the regex
+// locations would for that path.
+func staticExactHandler(path string, hotlink *hotlinkData, dirTry string) string {
+	hidden := false
+	for _, m := range staticDotPath.FindAllStringIndex(path, -1) {
+		rest := path[m[0]+2:]
+		if rest != "well-known" && !strings.HasPrefix(rest, "well-known/") {
+			hidden = true
+		}
+	}
+	switch {
+	case hidden || staticPHPPath.MatchString(path):
+		return "return 404;"
+	case staticAssetPath.MatchString(path) || staticHashedPath.MatchString(path) || hotlinkExtension(path, hotlink):
+		return staticFileTry
+	default:
+		return "try_files $uri $ph_html " + dirTry + " @ph_fallback;"
+	}
+}
+
+func hotlinkExtension(path string, hotlink *hotlinkData) bool {
+	if hotlink == nil {
+		return false
+	}
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
+	return slices.Contains(strings.Split(hotlink.ExtAlternation, "|"), ext)
+}
+
 var tmpl = template.Must(template.New("vhost").Funcs(template.FuncMap{
 	"nestedLocations": func(data vhostData) vhostData {
 		data.LocationIndent += "    "
 		return data
 	},
-	"phpPath": phpRequestPath.MatchString,
-	"dotPath": func(path string) bool { return strings.Contains(path, "/.") },
-	"hotlinkPath": func(path string, hotlink *hotlinkData) bool {
-		if hotlink == nil {
-			return false
-		}
-		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
-		return slices.Contains(strings.Split(hotlink.ExtAlternation, "|"), ext)
-	},
-	"tlsListen":      TLSListen,
-	"authRealm":      quoteAuthRealm,
-	"hashBucketSize": func() string { return hashBucketSize },
+	"phpPath":               phpRequestPath.MatchString,
+	"dotPath":               func(path string) bool { return strings.Contains(path, "/.") },
+	"hotlinkPath":           hotlinkExtension,
+	"tlsListen":             TLSListen,
+	"authRealm":             quoteAuthRealm,
+	"hashBucketSize":        func() string { return hashBucketSize },
+	"staticExact":           staticExactHandler,
+	"staticFileTry":         func() string { return staticFileTry },
+	"staticAssetExtensions": func() string { return staticAssetExtensions },
+	"staticBroadHash":       func() string { return staticBroadHash },
+	"staticStrictHash":      func() string { return staticStrictHash },
 }).Parse(vhostTemplate))
 
 func hasCertificate(certDir, domain string) bool {
@@ -428,7 +665,7 @@ func certificateDirectives(certDir, domain string) (string, error) {
 
 // RenderVHost generates an nginx server block for a tenant domain.
 func RenderVHost(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, socketDir, certDir string) (string, error) {
-	return renderVHostFull(tenant, domain, socketDir, certDir, DefaultModsecDir, domlogs.DefaultBaseDir, nil, nil, "")
+	return renderVHostFull(tenant, domain, VHostDirs{SocketDir: socketDir, CertDir: certDir, ModsecDir: DefaultModsecDir, DomlogsDir: domlogs.DefaultBaseDir}, nil, nil, "")
 }
 
 // VHostDirs names the agent-owned trees a tenant domain vhost refers to.
@@ -441,7 +678,14 @@ type VHostDirs struct {
 	CertDir    string
 	ModsecDir  string
 	DomlogsDir string
+	// StaticDir holds the rules file of each static site, <site>.conf,
+	// which its vhosts include. Empty means DefaultStaticDir.
+	StaticDir         string
+	SharedRequestZone bool
 }
+
+// DefaultStaticDir is where the rules files of static sites live.
+const DefaultStaticDir = "/etc/phpanel/static"
 
 // RenderVHostWithDirs shares the web and SSL plans so TLS rewrites preserve
 // authentication, error pages and WAF settings. It changes no files, so web
@@ -455,7 +699,7 @@ func RenderVHostWithDirs(tenant *provisioner.TenantInfo, domain provisioner.Doma
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
-	return renderVHostFull(tenant, domain, dirs.SocketDir, dirs.CertDir, dirs.ModsecDir, dirs.DomlogsDir,
+	return renderVHostFull(tenant, domain, dirs,
 		protectedDirectoryEntries(protected), errorPageEntries(errorPages), errorPageDir)
 }
 
@@ -484,7 +728,7 @@ func renderSubdomainVHost(tenant *provisioner.TenantInfo, sub provisioner.Subdom
 		return "", err
 	}
 	asDomain.WAFMode = wafMode
-	return renderVHostFull(tenant, asDomain, socketDir, certDir, modsecDir, domlogsDir, nil, nil, "")
+	return renderVHostFull(tenant, asDomain, VHostDirs{SocketDir: socketDir, CertDir: certDir, ModsecDir: modsecDir, DomlogsDir: domlogsDir}, nil, nil, "")
 }
 
 // vhostSocketPath resolves the backend socket a vhost passes requests
@@ -511,7 +755,7 @@ func vhostSocketPath(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 // auth_basic directives for panel-managed protected directories plus
 // error_page directives for panel-managed custom error pages.
 func RenderVHostWithAuth(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, socketDir, certDir string, protected []protectedDirectoryData, errorPages []errorPageData, errorPageDir string) (string, error) {
-	return renderVHostFull(tenant, domain, socketDir, certDir, DefaultModsecDir, domlogs.DefaultBaseDir, protected, errorPages, errorPageDir)
+	return renderVHostFull(tenant, domain, VHostDirs{SocketDir: socketDir, CertDir: certDir, ModsecDir: DefaultModsecDir, DomlogsDir: domlogs.DefaultBaseDir}, protected, errorPages, errorPageDir)
 }
 
 // ValidateVHostInputs shares the renderer's name and document root checks
@@ -560,10 +804,61 @@ func vhostDocumentRoot(tenant *provisioner.TenantInfo, domain provisioner.Domain
 	if err != nil {
 		return "", fmt.Errorf("document root of %s: %w", domain.Name, err)
 	}
+	if domain.StaticSite != nil {
+		if err := validateStaticDocumentRoot(tenant, domain, docRoot); err != nil {
+			return "", err
+		}
+	}
 	return docRoot, nil
 }
 
-func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, socketDir, certDir, modsecDir, domlogsDir string, protected []protectedDirectoryData, errorPages []errorPageData, errorPageDir string) (string, error) {
+// validateStaticDocumentRoot keeps a static site's vhost on its own tree: the
+// rules file and the previous version it names assume the document root is
+// the site's current link.
+func validateStaticDocumentRoot(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, docRoot string) error {
+	if domain.StaticSite.Placeholder && domain.StaticSite.ReleaseID != "" {
+		return fmt.Errorf("static site %s: a placeholder cannot have a release", domain.Name)
+	}
+	if name := domain.StaticSite.CanonicalName; name != "" && name != domain.Name && !slices.Contains(domain.Aliases, name) {
+		return fmt.Errorf("static site %s: canonical name %q is not a name of this domain", domain.Name, name)
+	}
+	site := domain.StaticSite.Site
+	// The site names a folder under sites/ and the rules file <site>.conf.
+	if strings.HasSuffix(site, ".") || validateWAFDomainName(site) != nil {
+		return fmt.Errorf("static site of %s: %q is not a domain name", domain.Name, site)
+	}
+	// The domain names its challenge directory, which solver.StaticWebroot
+	// creates only for a name without the final dot.
+	if strings.HasSuffix(domain.Name, ".") {
+		return fmt.Errorf("static site %s: write the domain without its final dot", domain.Name)
+	}
+	// The site is one of the account's own domains, served as that site: a
+	// rules file and its record belong to one account.
+	if !ownsStaticSite(tenant, site) {
+		return fmt.Errorf("static site of %s: %s is not a static site of this account", domain.Name, site)
+	}
+	want, err := provisioner.ResolveDocumentRoot(tenant.HomeDir, provisioner.StaticDocumentRoot(site))
+	if err != nil {
+		return fmt.Errorf("static site of %s: %w", domain.Name, err)
+	}
+	if docRoot != want {
+		return fmt.Errorf("static site of %s: document root %s is not %s", domain.Name, docRoot, want)
+	}
+	return nil
+}
+
+// ownsStaticSite reports whether site names a domain of tenant that is
+// itself that static site.
+func ownsStaticSite(tenant *provisioner.TenantInfo, site string) bool {
+	for _, domain := range tenant.Domains {
+		if domain.Name == site {
+			return domain.StaticSite != nil && domain.StaticSite.Site == site
+		}
+	}
+	return false
+}
+
+func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, dirs VHostDirs, protected []protectedDirectoryData, errorPages []errorPageData, errorPageDir string) (string, error) {
 	docRoot, err := vhostDocumentRoot(tenant, domain)
 	if err != nil {
 		return "", fmt.Errorf("render vhost: %w", err)
@@ -620,7 +915,7 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	if err := checkLocationConflicts(redirects, protectedDirs, indexRules, len(errorPages) > 0); err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
-	socketPath, err := vhostSocketPath(tenant, domain, socketDir)
+	socketPath, err := vhostSocketPath(tenant, domain, dirs.SocketDir)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
@@ -630,9 +925,9 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	}
 	wafRulesFile := ""
 	if wafMode != provisioner.WAFModeOff {
-		wafRulesFile = wafRulesFilePath(modsecDir, domain.Name)
+		wafRulesFile = wafRulesFilePath(dirs.ModsecDir, domain.Name)
 	}
-	logDir, err := domlogs.TenantDir(domlogsDir, tenant.Username)
+	logDir, err := domlogs.TenantDir(dirs.DomlogsDir, tenant.Username)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
@@ -645,12 +940,31 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
 
-	tlsReady := domain.SSLEnabled && hasCertificate(certDir, domain.Name)
+	tlsReady := domain.SSLEnabled && hasCertificate(dirs.CertDir, domain.Name)
 	var certificates string
 	if tlsReady {
-		certificates, err = certificateDirectives(certDir, domain.Name)
+		certificates, err = certificateDirectives(dirs.CertDir, domain.Name)
 		if err != nil {
 			return "", fmt.Errorf("render certificates for %s: %w", domain.Name, err)
+		}
+	}
+	staticSite := domain.StaticSite != nil
+	acmeRoot := docRoot
+	var staticRules, staticPrevious, staticDirTry string
+	if staticSite {
+		staticDir := dirs.StaticDir
+		if staticDir == "" {
+			staticDir = DefaultStaticDir
+		}
+		site := domain.StaticSite.Site
+		staticRules = filepath.Join(staticDir, site+".conf")
+		staticPrevious = filepath.Join(filepath.Dir(docRoot), "previous")
+		// The certificate solver writes as root and refuses links, so it
+		// cannot write behind current; a parked domain has its own directory.
+		acmeRoot = filepath.Join(solver.StaticWebrootBase, domain.Name)
+		staticDirTry = "$uri/index.html"
+		if indexMode == "enabled" {
+			staticDirTry = "$uri/"
 		}
 	}
 	data := vhostData{
@@ -661,8 +975,13 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 		Username:            tenant.Username,
 		HomeDir:             tenant.HomeDir,
 		SocketPath:          socketPath,
-		IsStatic:            kind == kindStatic,
-		IsPHP:               kind == kindFastCGI,
+		IsStatic:            kind == kindStatic && !staticSite,
+		IsPHP:               kind == kindFastCGI && !staticSite,
+		IsStaticSite:        staticSite,
+		StaticRulesFile:     staticRules,
+		StaticPrevious:      staticPrevious,
+		StaticDirTry:        staticDirTry,
+		ACMERoot:            acmeRoot,
 		TLSReady:            tlsReady,
 		LegacyHTTP2:         legacyHTTP2.Load(),
 		Certificates:        certificates,
@@ -684,6 +1003,20 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 		DirectoryIndexRules: indexRules,
 		WAFRulesFile:        wafRulesFile,
 		SymlinkCheckFrom:    filepath.Clean(tenant.HomeDir),
+	}
+
+	if dirs.SharedRequestZone {
+		data.SharedRequestZone = true
+		data.LimitReqZone = "phpanel_static"
+	}
+	if site := domain.StaticSite; site != nil {
+		data.Placeholder = site.Placeholder
+		if name := site.CanonicalName; name != "" {
+			data.ServerName, data.Aliases, data.CanonicalName = name, "", name
+			names := append([]string{domain.Name}, domain.Aliases...)
+			others := slices.DeleteFunc(names, func(n string) bool { return strings.EqualFold(name, n) })
+			data.RedirectNames = strings.Join(others, " ")
+		}
 	}
 
 	var buf bytes.Buffer

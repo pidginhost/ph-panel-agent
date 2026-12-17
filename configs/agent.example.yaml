@@ -6,6 +6,10 @@
 # After registration, the bootstrap block is removed automatically.
 # All other fields have sensible defaults.
 
+# Set to "static" on a dedicated static hosting node before its first start.
+# Leave blank for the usual provisioner settings.
+profile: ""
+
 # ── Bootstrap (first boot only) ──────────────────────────────────────
 # Core connects to this agent and provisions mTLS certs.
 # Both fields are removed automatically after successful registration.
@@ -147,6 +151,8 @@ provisioners:
 tenants:
   home_base: "/home"
   socket_dir: "/run/phpanel"            # root-owned; tenant sockets live in <socket_dir>/<username>/
+  migration_staging_root: "/var/lib/phpanel-agent/migrations"    # staged account migration archives
+  static_staging_root: "/var/lib/phpanel-agent/static-uploads"   # static site deploy uploads; must differ from the migration root
   default_limits:
     cpu_cores: 1
     memory_mb: 512

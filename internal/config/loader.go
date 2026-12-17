@@ -2,6 +2,8 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/knadh/koanf/parsers/yaml"
@@ -17,7 +19,7 @@ import (
 var ErrDNSClusterConfigRemoved = errors.New("dns_cluster is no longer read by the agent; configure DNS clustering in the panel (Settings > Nameservers)")
 
 func Load(path string) (*Config, error) {
-	k, err := load(path)
+	k, named, err := load(path)
 	if err != nil {
 		return nil, err
 	}
@@ -25,9 +27,18 @@ func Load(path string) (*Config, error) {
 		return nil, ErrDNSClusterConfigRemoved
 	}
 
-	var cfg Config
+	cfg := Config{named: named}
 	if err := k.Unmarshal("", &cfg); err != nil {
 		return nil, err
+	}
+	if err := cfg.validateProfile(); err != nil {
+		return nil, err
+	}
+	// Each staging area's sweep removes every slot directory it did not open,
+	// so two areas in one directory would delete each other's archives.
+	if filepath.Clean(cfg.Tenants.StaticStagingRoot) == filepath.Clean(cfg.Tenants.MigrationStagingRoot) {
+		return nil, fmt.Errorf("tenants.static_staging_root %q must differ from tenants.migration_staging_root",
+			cfg.Tenants.StaticStagingRoot)
 	}
 	return &cfg, nil
 }
@@ -36,15 +47,17 @@ func Load(path string) (*Config, error) {
 // environment, as Load does, without validating anything else. Recovery
 // tooling uses it so a key an older agent accepted cannot hide the state.
 func StatePath(path string) (string, error) {
-	k, err := load(path)
+	k, _, err := load(path)
 	if err != nil {
 		return "", err
 	}
 	return k.String("state.path"), nil
 }
 
-// load merges the defaults, the file at path and the PHPANEL_ environment.
-func load(path string) (*koanf.Koanf, error) {
+// load merges the defaults, the file at path and the PHPANEL_ environment. It
+// also returns the keys the file or the environment set, lower-cased because
+// Unmarshal matches a key without a default in any case.
+func load(path string) (*koanf.Koanf, map[string]struct{}, error) {
 	k := koanf.New(".")
 
 	// Defaults
@@ -65,6 +78,7 @@ func load(path string) (*koanf.Koanf, error) {
 		"tenants.home_base":                              "/home",
 		"tenants.socket_dir":                             "/run/phpanel",
 		"tenants.migration_staging_root":                 "/var/lib/phpanel-agent/migrations",
+		"tenants.static_staging_root":                    "/var/lib/phpanel-agent/static-uploads",
 		"tenants.default_limits.cpu_cores":               1,
 		"tenants.default_limits.memory_mb":               512,
 		"tenants.default_limits.disk_gb":                 10,
@@ -109,12 +123,20 @@ func load(path string) (*koanf.Koanf, error) {
 		"apps.redis.acl_admin_password":                  "",
 	}
 	if err := k.Load(confmap.Provider(defaults, "."), nil); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// File
-	if err := k.Load(file.Provider(path), yaml.Parser()); err != nil {
-		return nil, err
+	fromFile := koanf.New(".")
+	if err := fromFile.Load(file.Provider(path), yaml.Parser()); err != nil {
+		return nil, nil, err
+	}
+	if err := k.Merge(fromFile); err != nil {
+		return nil, nil, err
+	}
+	named := make(map[string]struct{})
+	for _, key := range fromFile.Keys() {
+		named[strings.ToLower(key)] = struct{}{}
 	}
 
 	// Environment variables use "__" (double underscore) as nesting separator.
@@ -130,10 +152,31 @@ func load(path string) (*koanf.Koanf, error) {
 			key := strings.TrimPrefix(k, "PHPANEL_")
 			key = strings.ToLower(key)
 			key = strings.ReplaceAll(key, "__", ".")
+			// An empty variable must not blank the profile in the file: the
+			// node would come up as a full hosting node.
+			if key == "profile" && strings.TrimSpace(v) == "" {
+				return "", nil
+			}
+			named[key] = struct{}{}
 			return key, v
 		},
 	}), nil); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return k, nil
+	return k, named, nil
+}
+
+// ProfileRequested is for update and recovery checks. Even an unknown
+// profile must keep older agents from starting a full hosting node.
+func ProfileRequested(path string) (bool, error) {
+	k, _, err := load(path)
+	if err != nil {
+		return false, err
+	}
+	for key, value := range k.Raw() {
+		if strings.EqualFold(key, "profile") && value != nil && strings.TrimSpace(fmt.Sprint(value)) != "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }

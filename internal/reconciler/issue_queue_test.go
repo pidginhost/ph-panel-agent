@@ -65,6 +65,10 @@ func TestReconcilerIssuesQueuedTenant(t *testing.T) {
 		assert.Equal(t, []bool{false, false}, prov.deferred, "reconciler passes may issue certificates")
 		prov.mu.Unlock()
 		assert.Equal(t, drift, emitter.snapshot(), "issuing a queued certificate is not drift")
+
+		queue.Add("t1")
+		synctest.Wait()
+		require.Len(t, prov.getActions(), 3, "and again when asked again")
 	})
 }
 

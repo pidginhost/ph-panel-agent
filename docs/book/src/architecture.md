@@ -90,6 +90,28 @@ The agent stores its state in an embedded [bbolt](https://github.com/etcd-io/bbo
 
 **Encryption:** Sensitive values are encrypted with AES-256-GCM under a data key that is stored wrapped by a key derived from the state key file (`state.key_path`, default `/etc/phpanel/state.key`). The state key is created once and never rotates, so certificate renewal does not affect it. The state file and its snapshots need the matching state key, or the original identity key and machine ID for a retained legacy wrapping; see [Backups and restore](backups-restore.md#state-key).
 
+## Static sites
+
+A static site goes live outside the provisioner order above. `SiteService`
+receives the archive into an agent-owned staging directory, the file worker
+unpacks it into a release in the tenant's home as the tenant, and the web
+provisioner checks the release's rules with `nginx -t`, has the worker switch the
+`current` link, and reloads nginx only if the rules changed. Deploys of one site
+run one after the other, and sites that change rules at the same time share a
+reload.
+
+Whether a domain is served as a static site is desired state, like everything
+else about a domain. Which release is live is not: the links in the tenant's home
+record it. The agent reads the live release from there after a start, and again
+after a warning, after a switch whose outcome is unknown, or when the panel names
+another release than the one the agent last got from it. Every web pass writes the
+rules of the release it knows, so drift in the rules file is repaired like drift
+in a vhost.
+
+See [SiteService](grpc-services.md#siteservice),
+[Static sites](provisioners.md#static-sites) and
+[Static site releases](security.md#static-site-releases).
+
 ## DAV storage
 
 Agent-local CalDAV and CardDAV data is stored under each tenant home in
@@ -201,6 +223,7 @@ If the agent loses connectivity to core:
 | Orchestrator | `internal/orchestrator/` | Computes state diffs, coordinates provisioners |
 | Provisioner registry | `internal/provisioner/` | Registers and looks up provisioners by name |
 | Platform | `internal/platform/` | OS detection (Debian/RHEL), command execution abstraction |
+| Static sites | `internal/sites/` | Uploads, releases and activation of static sites, `pidgin.toml` parsing |
 | State store | `internal/state/` | bbolt persistence, AES-256-GCM encryption, event queue |
 | DAV store/backend | `internal/dav/` | Tenant-local CalDAV/CardDAV file layout and go-webdav backend |
 | Identity | `internal/identity/` | Keypair generation, CSR, bootstrap registration |

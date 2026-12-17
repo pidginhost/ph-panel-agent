@@ -270,6 +270,136 @@ bounded stdout/stderr, hooks disabled, and an explicit protocol allowlist of
 Git, embedded credentials are rejected, and branch names reject option-like and
 invalid ref forms.
 
+### SiteService
+
+Stores, activates and removes the releases of static sites. A customer mistake,
+such as a damaged archive, is returned as a `SiteError` with gRPC status OK. Any
+other failure is a gRPC error. Offer static sites only on nodes that report the
+[`static_sites_v1`](control-channel.md#node-capabilities) capability. For how
+the sites are served, see [Static sites](provisioners.md#static-sites).
+
+| RPC | Type | Description |
+|-----|------|-------------|
+| `UploadArchive` | Client streaming | Receives an archive; an empty `staging_id` starts a slot, otherwise the upload continues at `offset` |
+| `GetUploadStatus` | Unary | Reports how many bytes a slot holds; `found=false` when the slot is gone |
+| `Deploy` | Unary | Unpacks an uploaded archive (checked against its SHA-256) into a release and makes it live |
+| `GetAccountState` | Unary | Returns the applied quota, presence, loaded domains and whether they are serving or suspended. An unknown ID returns `present=false`. |
+| `GetSite` | Unary | Returns the live release, whether the vhost is loaded, and the settings in force |
+| `ListReleases` | Unary | Lists the releases kept for a domain |
+| `Activate` | Unary | Makes an existing release live |
+| `DeleteRelease` | Unary | Removes a release that is not live |
+| `RemoveSite` | Unary | Removes every release of the site |
+
+**Upload.** An archive is a `.zip` or a `.tar.gz` of at most 512 MiB. Set
+`max_bytes` in the first message of every stream to the real size of the whole
+archive. The node checks that this much would fit on its disk; it reserves
+nothing. Without `max_bytes` it checks for 512 MiB and can refuse a small archive
+on a nearly full disk. Keep each message below gRPC's default limit of 4 MiB. A
+slot lives for two hours after its last use and does not survive an agent
+restart.
+
+The `staging_id` comes only in the response, when the stream has ended. If the
+connection of a stream without a `staging_id` is cut, its slot is deleted and the
+upload starts over. To be able to continue, send a short first stream with the
+first part of the archive, close it and keep the `staging_id` it returns. Send
+the rest in streams that carry that id. When one of those is cut, ask
+`GetUploadStatus` for the size and continue at that `offset`.
+
+**Deploy.** The order is: upload, `Deploy`, then set `static_site` on the domain
+in the desired state. The release then exists before nginx serves the domain.
+`release_id` is a lower-case UUID that the caller picks. `sha256` is checked
+against the whole upload. `max_extracted_bytes` and `max_entries` can only lower
+the node's limits of 2 GiB and 50,000 entries. Make the deploys of one site one
+after the other.
+
+A node unpacks two to four archives at a time, depending on its processors, and
+one per account. Other deploys wait for their turn for up to two minutes, as far
+as their deadline allows, and then answer `UNAVAILABLE`. So does one whose
+archive took more than 15 minutes to unpack. Before it writes anything, the node
+checks that the version fits on the disk of the homes with 1 GiB kept free. If
+not, the answer is `RESOURCE_EXHAUSTED`, as for a full disk.
+
+**Archive limits.** A path may have 1,024 bytes and 64 names, folders included.
+Every folder counts as an entry, also one the archive names only as part of other
+paths. The targets of all links together may take 4 MiB.
+
+Some limits differ between the formats:
+
+- A `.zip` whose list of files is larger than 16 MiB is refused, whatever its
+  number of entries. A `.tar.gz` has no such list.
+- What a `.tar.gz` holds besides the data of its files, such as headers and
+  extended attributes, may take 4 KiB for each entry allowed, about 196 MiB for
+  50,000, whatever the number of entries it has.
+- In a `.tar.gz`, files that the deploy leaves out still count against the limit
+  on the extracted size, because the stream has to be read through them. In a
+  `.zip` they do not count.
+
+**Reading a site.** `GetSite` returns the live release and the settings in
+force, with `spa_source` naming who chose client-side routing: `file`, `panel`
+or `auto`. `vhost_loaded` is true once nginx was reloaded with the domain's
+current vhost. `warning` says why the rules of the live release are not in
+force. It can quote the customer's file.
+
+**Removing a site.** Take the static site off the domain first and let that
+change apply. While nginx may still serve the site, `RemoveSite` answers
+`FAILED_PRECONDITION`. After a start of the agent it answers `UNAVAILABLE` until
+nginx was reloaded once, because nginx may still run vhosts from before the
+start. The first account that is applied without an error reloads nginx, also one
+without static sites. The call asks for its own account to be applied, so repeat
+it a little later. If the answer stays, the agent's log says why accounts cannot
+be applied.
+
+Responses without an `error` field (`GetSite`, `ListReleases`, `RemoveSite`)
+report a customer mistake as `FAILED_PRECONDITION` with the same message.
+
+A `SiteError` is the customer's to solve; repeating the same call does not help.
+`message` is written for the customer and `line` is the line of `pidgin.toml`, or
+0. After one from `Deploy`, see [below](#after-a-siteerror-from-deploy).
+
+| Code | Meaning |
+|------|---------|
+| `bad_archive` | The archive is damaged, of another format, or holds a name or link that is not allowed |
+| `checksum_mismatch` | The upload does not have the announced SHA-256 |
+| `missing_index` | The published folder has no `index.html` |
+| `limit_exceeded` | Over one of the limits above: too many entries, too large once extracted, a path that is too deep, or too much besides the files |
+| `quota_exceeded` | The account's quota is full, for disk space or for the number of files, also after older versions were removed to make room. `Activate` can return it too, because switching versions needs a new link. A full disk of the node is `RESOURCE_EXHAUSTED` |
+| `config_invalid` | A mistake in `pidgin.toml` |
+| `rules_rejected` | nginx refused the redirects or headers of `pidgin.toml` |
+| `release_missing` | The release does not exist |
+| `release_live` | The release is live, so it cannot be deleted |
+| `upload_lost` | The upload expired or went with an agent restart; upload again |
+| `path_conflict` | Something else is in the way of the site's folder, or another account has a static site for the domain |
+
+gRPC errors:
+
+| Status | Meaning | Repeat the same call? |
+|--------|---------|-----------------------|
+| `INVALID_ARGUMENT` | Malformed release id or checksum, no tenant id, no data, or an `offset` past the end of what the slot holds | No |
+| `NOT_FOUND` | Unknown account, domain or upload slot | No |
+| `PERMISSION_DENIED` | The upload belongs to another account | No |
+| `OUT_OF_RANGE` | The archive is larger than `max_bytes` or 512 MiB | No |
+| `FAILED_PRECONDITION` | The account is suspended, the domain is served from another domain's site, the site is still served, or the upload slot is in use by another call | Once the cause is gone |
+| `FAILED_PRECONDITION` from `UploadArchive` for an expired slot | The slot is over | No; start a new upload |
+| `ABORTED` | A later activation of the same site took its place; this release did not go live. A safeguard: the calls for one site run one after the other, so it is not expected | No |
+| `RESOURCE_EXHAUSTED` from `UploadArchive` | The node has no room for the upload | Later, or with the real `max_bytes` |
+| `RESOURCE_EXHAUSTED` from other calls | The node's disk is full, or the version does not fit with the reserve kept free, whatever the account's quota. The live release stays, and the upload is kept for its two hours | Later |
+| `UNAVAILABLE` | Another call is at work on the site, the node is busy unpacking other archives, unpacking took too long, a removal needs more time, the account has to wait after a [switch that hung](provisioners.md#static-sites), nginx was not reloaded since the agent started, or the connection was cut | Yes; for a cut upload see **Upload** above |
+| `INTERNAL` | A failure on the node; the agent's log has the reason | Yes |
+| `CANCELLED`, `DEADLINE_EXCEEDED` | The caller gave up | Yes |
+
+`Deploy` can be repeated with the same `release_id` after a gRPC error. A call
+that was cut off goes on from what is already done. For two hours a finished one
+returns the same answer again and changes nothing. A repeated deploy does not put
+its release over a later one: it succeeds with `release.live = false`. Read that
+field instead of assuming that success means live.
+
+#### After a SiteError from Deploy
+
+The archive is deleted with the error, and the agent keeps the error for two
+hours. The same call returns it again, whatever the customer changed meanwhile.
+An agent restart forgets it; the same call then normally returns `upload_lost`.
+A new attempt therefore always needs a new upload and a new `release_id`.
+
 ### DNSService
 
 Manages Knot DNS zones, records, and cluster operations.
