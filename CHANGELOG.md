@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Agent settings given through environment variables are no longer readable by tenant processes while the agent works in tenant files.
+- Tenants can no longer copy root-only files or other tenants' files into their own backups by swapping folders for links mid-backup.
+
 ## [1.6.0] - 2026-12-17
 
 Paired with PH Panel 1.6.0. Use the static profile on a new node to host multiple static sites. Existing hosting nodes keep their current profile.

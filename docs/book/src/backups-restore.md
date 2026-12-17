@@ -84,6 +84,19 @@ reload.
 
 ## Home directory
 
+The home must be a real directory at `/home/<username>` for the tenant's
+account. The agent rejects a different account, a nested directory or a
+path containing `..` before it stages any database dumps.
+
+On Linux the root agent runs `restic backup` in a private mount namespace.
+It binds the home read-only and blocks symlink traversal. Symlinks are
+still backed up as links. If a directory changes into a link during the
+backup, restic cannot follow it to read files elsewhere.
+
+An invalid home, an unavailable or unverified view, or a partial backup
+(restic exit code 3) fails the `restic_backup` step. A root agent never
+retries with direct access to the home. The next scheduled backup retries.
+
 A restore replaces everything in `/home/<user>` with the snapshot's copy.
 The tenant owns every entry in its home and can swap any of them for a
 symlink at any time, so the agent never writes there as root: it reads the
