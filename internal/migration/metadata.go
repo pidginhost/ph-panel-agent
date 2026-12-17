@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"strings"
@@ -20,21 +21,50 @@ import (
 // must not be asked to buffer it.
 const metadataLimitBytes = 64 << 20
 
-// metadataHeaderBytes is what one emitted entry costs before its body. A tar
-// header is one 512-byte block, plus the name again in a PAX extended header
-// when it is too long for the fixed field. Counting it matters because a
-// database dump contributes a name and no body at all: without this an archive
-// naming a few million dumps produces an unbounded header-only tar that the
-// panel still has to buffer.
 const metadataHeaderBytes = 512
+
+// metadataWriter counts the uncompressed tar, including PAX records,
+// padding and end blocks. A header alone cannot predict what tar.Writer emits.
+type metadataWriter struct {
+	dst            io.Writer
+	limit, written int64
+}
+
+func (w *metadataWriter) check(size int64) error {
+	if size > w.limit-w.written {
+		return status.Errorf(codes.ResourceExhausted, "metadata exceeds %d bytes", w.limit)
+	}
+	return nil
+}
+
+func (w *metadataWriter) Write(p []byte) (int, error) {
+	if err := w.check(int64(len(p))); err != nil {
+		return 0, err
+	}
+	n, err := w.dst.Write(p)
+	w.written += int64(n)
+	return n, err
+}
 
 const metadataChunkBytes = 64 << 10
 
+// .htaccess files travel with their bodies so the panel can report what the
+// site relied on. A file over htaccessMaxBytes, or past the htaccessMaxFiles
+// first ones, goes as its name only, marked with why under
+// htaccessOmittedPAXKey; the panel reports it as not checked.
+const (
+	htaccessMaxBytes        = 256 << 10
+	htaccessMaxFiles        = 2000
+	htaccessOmittedPAXKey   = "PHPANEL.omitted"
+	htaccessOmittedTooLarge = "too-large"
+	htaccessOmittedTooMany  = "too-many"
+)
+
 // FilterMetadata copies from a cPanel backup only what the panel's parser
-// reads: cPanel's configuration entries verbatim, plus a zero-length entry for
-// every database dump. The parser discovers databases from the dump entry's
-// name and never opens its body, so dropping the body loses nothing and keeps
-// the transfer small. If that ever changes, the panel-side contract test
+// reads: cPanel's configuration entries and the account's .htaccess files
+// verbatim, plus a zero-length entry for every database dump. The parser
+// discovers databases from the dump entry's name and never opens its body, so
+// dropping the body loses nothing and keeps the transfer small. If that ever changes, the panel-side contract test
 // catches it.
 func FilterMetadata(src io.Reader, dst io.Writer) error {
 	return filterMetadata(src, dst, metadataLimitBytes)
@@ -51,10 +81,11 @@ func filterMetadata(src io.Reader, dst io.Writer, limit int64) error {
 	defer gzr.Close() //nolint:errcheck
 
 	gzw := gzip.NewWriter(dst)
-	tw := tar.NewWriter(gzw)
+	budget := &metadataWriter{dst: gzw, limit: limit}
+	tw := tar.NewWriter(budget)
 	tr := tar.NewReader(gzr)
 
-	var written int64
+	htaccessFiles := 0
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -67,27 +98,42 @@ func filterMetadata(src io.Reader, dst io.Writer, limit int64) error {
 			continue
 		}
 
-		keepBody := isConfigEntry(hdr.Name)
-		keepName := keepBody || isDumpEntry(hdr.Name)
+		var keepBody bool
+		omitted := ""
+		if isHtaccessEntry(hdr.Name) {
+			htaccessFiles++
+			switch {
+			case htaccessFiles > htaccessMaxFiles:
+				omitted = htaccessOmittedTooMany
+			case hdr.Size > htaccessMaxBytes:
+				omitted = htaccessOmittedTooLarge
+			default:
+				keepBody = true
+			}
+		} else {
+			keepBody = isConfigEntry(hdr.Name)
+		}
+		keepName := keepBody || omitted != "" || isDumpEntry(hdr.Name)
 		if !keepName {
 			continue
 		}
 
 		out := *hdr
 		out.Size = 0
-		// Every emitted entry is charged its header and its name, not only its
-		// body, so the budget bounds the whole filtered tar rather than the
-		// config bodies alone.
-		written += metadataHeaderBytes + int64(len(hdr.Name))
+		if _, forged := out.PAXRecords[htaccessOmittedPAXKey]; forged {
+			// The mark is the agent's to set; the archive is the tenant's.
+			out.PAXRecords = maps.Clone(out.PAXRecords)
+			delete(out.PAXRecords, htaccessOmittedPAXKey)
+		}
+		if omitted != "" {
+			out.PAXRecords = map[string]string{htaccessOmittedPAXKey: omitted}
+			out.Format = tar.FormatPAX
+		}
 		if keepBody {
 			out.Size = hdr.Size
-			written += hdr.Size
-		}
-		if written > limit {
-			// Coded, because this travels back out of ExtractMetadata through
-			// the pipe and is a refusal the panel has to act on rather than
-			// retry.
-			return status.Errorf(codes.ResourceExhausted, "metadata exceeds %d bytes", limit)
+			if err := budget.check(out.Size); err != nil {
+				return err
+			}
 		}
 		if err := tw.WriteHeader(&out); err != nil {
 			return fmt.Errorf("write metadata header %s: %w", hdr.Name, err)
@@ -139,6 +185,18 @@ func isConfigEntry(name string) bool {
 		}
 	}
 	return false
+}
+
+// isHtaccessEntry reports an .htaccess file in the account's home: a
+// "homedir" directory at the archive root, anchored like isConfigEntry, at any
+// depth below it.
+func isHtaccessEntry(name string) bool {
+	segs := strings.Split(path.Clean(name), "/")
+	n := len(segs)
+	if segs[n-1] != ".htaccess" {
+		return false
+	}
+	return (n >= 2 && segs[0] == "homedir") || (n >= 3 && segs[1] == "homedir")
 }
 
 // isDumpEntry reports a database dump, whose name is kept and body dropped.

@@ -672,13 +672,14 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 		di.SOAMName = d.GetSoaMname()
 		if site := d.GetStaticSite(); site != nil {
 			di.StaticSite = &provisioner.StaticSiteInfo{
-				SPAMode:       site.GetSpaMode(),
-				ReleaseID:     site.GetReleaseId(),
-				Site:          site.GetSite(),
-				Placeholder:   site.GetPlaceholder(),
-				CanonicalName: site.GetCanonicalName(),
+				SPAMode:     site.GetSpaMode(),
+				ReleaseID:   site.GetReleaseId(),
+				Site:        site.GetSite(),
+				Placeholder: site.GetPlaceholder(),
 			}
 		}
+		di.CanonicalName = d.GetCanonicalName()
+		di.SiteRules = siteRulesInfo(d.GetSiteRules())
 		for _, rule := range d.DirectoryIndexRules {
 			di.DirectoryIndexRules = append(di.DirectoryIndexRules, provisioner.DirectoryIndexRuleInfo{
 				Path: rule.Path,
@@ -1028,6 +1029,25 @@ func databaseUserInfoFromProto(user *agentv1.DatabaseUser) provisioner.DatabaseU
 			DatabaseName: grant.GetDatabaseName(),
 			Privileges:   append([]string(nil), grant.GetPrivileges()...),
 		})
+	}
+	return info
+}
+
+// siteRulesInfo copies a domain's own rules out of the panel's message.
+func siteRulesInfo(r *agentv1.SiteRules) provisioner.SiteRulesInfo {
+	info := provisioner.SiteRulesInfo{
+		DenyPaths:  r.GetDenyPaths(),
+		AssetCache: r.GetAssetCache(),
+	}
+	for _, h := range r.GetHeaders() {
+		rule := provisioner.SiteHeaderRuleInfo{Path: h.GetPath()}
+		for _, v := range h.GetValues() {
+			rule.Values = append(rule.Values, provisioner.SiteHeaderInfo{Name: v.GetName(), Value: v.GetValue()})
+		}
+		info.Headers = append(info.Headers, rule)
+	}
+	for _, fc := range r.GetFrontControllers() {
+		info.FrontControllers = append(info.FrontControllers, provisioner.FrontControllerInfo{Path: fc.GetPath(), Script: fc.GetScript()})
 	}
 	return info
 }

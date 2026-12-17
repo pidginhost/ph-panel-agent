@@ -20,6 +20,11 @@ import (
 
 func selfSignedPEM(t *testing.T, cn string) ([]byte, []byte) {
 	t.Helper()
+	return selfSignedForName(t, cn, cn)
+}
+
+func selfSignedForName(t *testing.T, cn, name string) ([]byte, []byte) {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	tmpl := &x509.Certificate{
@@ -27,7 +32,7 @@ func selfSignedPEM(t *testing.T, cn string) ([]byte, []byte) {
 		Subject:      pkix.Name{CommonName: cn},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
-		DNSNames:     []string{cn},
+		DNSNames:     []string{name},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	require.NoError(t, err)
@@ -207,6 +212,73 @@ func TestPendingReloadingCertRejectsIncompletePairs(t *testing.T) {
 			cert, err = rc.GetCertificate(nil)
 			require.NoError(t, err)
 			assert.Equal(t, "host.example.com", leafCN(t, cert))
+		})
+	}
+}
+
+// The _caldavs/_carddavs SRV records send clients to mail.<domain>, so
+// DAV presents that domain's pair from the mail/ directory beside its
+// default certificate, and the default for any other name.
+func TestReloadingCertSelectsMailDomainBySNI(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := filepath.Join(dir, "host.crt"), filepath.Join(dir, "host.key")
+	writeSelfSigned(t, certPath, keyPath, "node1.example.net")
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "mail"), 0o700))
+	writeSelfSigned(t, filepath.Join(dir, "mail", "alpha.example.crt"), filepath.Join(dir, "mail", "alpha.example.key"), "mail.alpha.example")
+
+	r, err := NewReloadingCert(certPath, keyPath)
+	require.NoError(t, err)
+	get := func(name string) string {
+		t.Helper()
+		c, err := r.GetCertificate(&tls.ClientHelloInfo{ServerName: name})
+		require.NoError(t, err)
+		return leafCN(t, c)
+	}
+
+	assert.Equal(t, "mail.alpha.example", get("mail.alpha.example"))
+	assert.Equal(t, "mail.alpha.example", get("MAIL.Alpha.Example"))
+	assert.Equal(t, "node1.example.net", get(""))
+	assert.Equal(t, "node1.example.net", get("mail.beta.example"), "no pair: the default")
+	assert.Equal(t, "node1.example.net", get("alpha.example"))
+	assert.Equal(t, "node1.example.net", get("mail.../host"), "never a path outside the directory")
+
+	// A renewal is picked up, and a removed pair falls back.
+	time.Sleep(10 * time.Millisecond)
+	renewed, key := selfSignedForName(t, "mail.alpha.example renewed", "mail.alpha.example")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "mail", "alpha.example.crt"), renewed, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "mail", "alpha.example.key"), key, 0o600))
+	future := time.Now().Add(time.Minute)
+	for _, p := range []string{"alpha.example.crt", "alpha.example.key"} {
+		require.NoError(t, os.Chtimes(filepath.Join(dir, "mail", p), future, future))
+	}
+	assert.Equal(t, "mail.alpha.example renewed", get("mail.alpha.example"))
+	require.NoError(t, os.Remove(filepath.Join(dir, "mail", "alpha.example.crt")))
+	assert.Equal(t, "node1.example.net", get("mail.alpha.example"))
+}
+
+func TestDAVMailFallbackForUnusablePair(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := filepath.Join(dir, "host.crt"), filepath.Join(dir, "host.key")
+	writeSelfSigned(t, cert, key, "host.example")
+	r, err := NewReloadingCert(cert, key)
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(r.mailDir, 0o700))
+	for _, domain := range []string{"wrong.example", "missing.example"} {
+		t.Run(domain, func(t *testing.T) {
+			c, k := filepath.Join(r.mailDir, domain+".crt"), filepath.Join(r.mailDir, domain+".key")
+			hello := &tls.ClientHelloInfo{ServerName: "mail." + domain}
+			if domain == "missing.example" {
+				writeSelfSigned(t, c, k, hello.ServerName)
+				got, err := r.GetCertificate(hello)
+				require.NoError(t, err)
+				assert.Equal(t, hello.ServerName, leafCN(t, got))
+				require.NoError(t, os.Remove(k))
+			} else {
+				writeSelfSigned(t, c, k, "mail.other.example")
+			}
+			got, err := r.GetCertificate(hello)
+			require.NoError(t, err)
+			assert.Equal(t, "host.example", leafCN(t, got))
 		})
 	}
 }

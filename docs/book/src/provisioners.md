@@ -175,6 +175,57 @@ Generates and manages nginx virtual host configurations:
 - **Fail-closed provision**: a failure to create the tenant log dir, to resolve the tenant group for it, or to add the web-server user to the tenant group fails the provision before any vhost is written; these failure modes previously produced a "successfully" provisioned tenant that served only 502/404.
 - **Upgrading from home-dir logs**: the first reconcile after the upgrade rewrites every vhost, reloads nginx, and replaces the logrotate policy, so nothing points nginx at `<home>/logs` afterwards. Files nginx wrote there before are left in place: the tenant owns that directory and nginx no longer opens anything in it. Visitor statistics, log tails, and error counts start from the new files; the month's bandwidth total carries over.
 
+### Site rules
+
+Each domain carries its own rules, which the vhost renders as server-level
+directives. They are panel input, checked with the same code as a static
+site's `pidgin.toml`, so both accept and refuse the same paths, targets and
+headers. A path is exact, or ends in `/*` for a folder and everything below
+it. No rule touches `/.well-known/acme-challenge/`.
+
+- **Redirects**: a redirect whose source ends in `/*`, whose target is a path
+  on the domain, or whose target uses `:splat` becomes a server-level rule
+  matched against the raw request. The request's query string follows
+  unless the target has its own. Such a redirect cannot also preserve the
+  path. Other redirects keep their exact or prefix locations and match
+  the normalized path. Exact redirects take priority over folders, even
+  for external targets. A more specific prefix or folder wins over a
+  broader wildcard. Repeating an exact source or a wildcard is an error.
+- **Denied paths** (`site_rules.deny_paths`) answer `403` before any redirect,
+  with the domain's 403 page if it has one, even with a catch-all
+  redirect. Use a password or IP restrictions to close a whole site.
+  The agent refuses `/*`.
+- **Headers** (`site_rules.headers`) are set on every answer for the paths
+  they name, from the decoded path of the original request, so an error page
+  gets the headers of the address asked for. Redirects and denials keep
+  those headers too. A later rule's value wins. If the application also
+  sends the header, it appears twice. Only successful responses and
+  redirects receive `Cache-Control`.
+- **Asset caching** (`site_rules.asset_cache`) sends
+  `Cache-Control: public, max-age=2592000` for scripts, styles, images,
+  fonts and media served directly as files. This default skips application
+  responses, redirects, authenticated requests, hotlink-protected files
+  and sites with IP access rules. An explicit `Cache-Control` header
+  overrides the default.
+- **Front controllers** (`site_rules.front_controllers`, PHP sites only):
+  requests for missing files in the folder go to its script, as WordPress in
+  a subfolder expects. Path `/` changes the script of the whole site, which is
+  `/index.php` by default. Protected folders, folders with listing
+  disabled and requests that pass hotlink checks use the deepest matching
+  folder's script. Enabling directory listing suppresses the folder fallback.
+  The agent refuses a front controller at or inside a protected folder to
+  preserve password protection. Paths and scripts may hold letters, digits
+  and `- . _ ~ /`. Scripts end in `.php`.
+
+The optional `canonical_name` on a domain must be the domain or one of its
+aliases. Other names redirect to that address with HTTP 301, keeping the path
+and query. The redirect targets HTTPS once a certificate is present. Every
+name serves the HTTP-01 challenge directly, with the same symlink guard as
+the site. The domain's ACME certificate includes its aliases, and a custom
+certificate must cover them too. A suspended account keeps every alias on
+its suspension page. The agent checks all aliases before replacing any
+site with that page.
+
 ### Static sites
 
 A domain with `static_site` set serves the live release of a static site,
@@ -208,11 +259,8 @@ Before the first deployment, `placeholder: true` serves an uncached bilingual
 404 page. The agent ignores the account's files and site rules until the
 panel clears the flag. A placeholder cannot have a release ID.
 
-The optional `canonical_name` must be the domain or one of its aliases.
-Other names redirect to that address with HTTP 301, keeping the path and
-query. The redirect targets HTTPS once a certificate is present. Every name
-serves the HTTP-01 challenge directly. A static site's ACME certificate
-includes its aliases. A custom certificate must cover them too.
+A static site takes its headers from `pidgin.toml` and ignores the
+domain's `site_rules`, including denied paths. Domain redirects still apply.
 
 - **Serving**: a page is found by its exact name, by its name plus `.html`, or as
   a folder with an `index.html`. Names starting with a dot, other than

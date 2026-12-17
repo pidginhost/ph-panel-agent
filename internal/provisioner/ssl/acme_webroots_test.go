@@ -41,3 +41,15 @@ func TestWebrootsServeStaticDomainsFromAgentDirectory(t *testing.T) {
 		"php.example":        {Base: home, Dir: filepath.Join(home, "sites", "php")},
 	}, roots)
 }
+
+// A canonical name gives any site an alias, which shares its certificate.
+func TestWebrootsServeAliasesOfEverySite(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "alice")
+	roots, err := webroots(home, []provisioner.DomainInfo{
+		{Name: "php.example", Aliases: []string{"www.php.example"}, DocumentRoot: "sites/php", CanonicalName: "www.php.example"},
+	})
+	require.NoError(t, err)
+	root := solver.Webroot{Base: home, Dir: filepath.Join(home, "sites", "php")}
+	assert.Equal(t, map[string]solver.Webroot{"php.example": root, "www.php.example": root}, roots)
+	assert.Equal(t, []string{"php.example", "www.php.example"}, certificateNames(provisioner.DomainInfo{Name: "php.example", Aliases: []string{"www.php.example"}}))
+}

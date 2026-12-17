@@ -79,7 +79,8 @@ func TestDedicatedAddressStaticCanonicalRedirect(t *testing.T) {
 	dirs := VHostDirs{ConfigDir: filepath.Join(root, "conf"), SocketDir: "/run/phpanel", CertDir: filepath.Join(root, "certs"), DomlogsDir: "/var/log/phpanel/domlogs", StaticDir: filepath.Join(root, "static")}
 	plain := goldenDomains()["plain"]
 	plain.DocumentRoot = "sites/plain.example/current"
-	plain.StaticSite = &provisioner.StaticSiteInfo{Site: "plain.example", CanonicalName: "www.plain.example"}
+	plain.StaticSite = &provisioner.StaticSiteInfo{Site: "plain.example"}
+	plain.CanonicalName = "www.plain.example"
 	vhost, err := RenderVHostWithDirs(dedicatedTenant(false, plain), plain, dirs)
 	require.NoError(t, err)
 	blocks := strings.Split(vhost, "\nserver {")
