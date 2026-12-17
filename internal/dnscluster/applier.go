@@ -407,12 +407,14 @@ func (a *Applier) await(ctx context.Context, j *job) (*agentv1.ApplyDNSClusterRe
 		defer t.Stop()
 		timeout = t.C
 	}
+	// The job is accepted and runs on regardless of the caller, so a
+	// caller that stops waiting, even past its deadline, gets in progress.
 	select {
 	case <-j.done:
 	case <-timeout:
 		return &agentv1.ApplyDNSClusterResponse{Generation: j.gen, State: applyInProgress}, nil
 	case <-ctx.Done():
-		return nil, status.FromContextError(ctx.Err()).Err()
+		return &agentv1.ApplyDNSClusterResponse{Generation: j.gen, State: applyInProgress}, nil
 	}
 	if j.stored {
 		if rec, err := a.st.Result(j.gen); err == nil {

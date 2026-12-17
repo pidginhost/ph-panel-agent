@@ -1308,6 +1308,23 @@ func TestNewerGenerationWaitsForApplyPass(t *testing.T) {
 	f.a.shutdown()
 }
 
+// An accepted generation keeps applying whatever the caller's deadline, so
+// a reply that comes after it says so rather than failing the call.
+func TestAcceptedGenerationPastDeadlineReportsProgress(t *testing.T) {
+	for range 50 {
+		f := newFixture(t)
+		gate := make(chan struct{})
+		f.knot.gate = gate
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		resp, err := f.a.Apply(ctx, snapReq(t, 1))
+		cancel()
+		require.NoError(t, err)
+		require.Equal(t, stProgress, resp.GetState())
+		close(gate)
+		f.waitIdle()
+	}
+}
+
 // A primary role being withdrawn leaves tenant provisioning waiting from
 // the moment the generation is accepted, not only once its pass reaches
 // the policy step: phc-primary may already be on its way out.
