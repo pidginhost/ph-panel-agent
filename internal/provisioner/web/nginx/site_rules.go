@@ -65,6 +65,15 @@ func prepareRuleRedirects(in []provisioner.HTTPRedirectInfo) ([]siteconfig.Redir
 		}
 		out = append(out, rule)
 	}
+	// The panel keeps no order, and the first matching rule wins: an exact
+	// path goes before a folder, a deeper folder before its parent.
+	sort.SliceStable(out, func(i, j int) bool {
+		wi, wj := strings.HasSuffix(out[i].From, "/*"), strings.HasSuffix(out[j].From, "/*")
+		if wi != wj {
+			return !wi
+		}
+		return len(out[i].From) > len(out[j].From)
+	})
 	return out, nil
 }
 

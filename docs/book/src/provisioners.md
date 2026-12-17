@@ -184,7 +184,8 @@ it. No rule touches `/.well-known/acme-challenge/`.
 
 - **Redirects**: a redirect whose source ends in `/*`, whose target is a path
   on the domain, or whose target uses `:splat` becomes a server-level rule
-  matched against the raw request, in order, before any location. The
+  matched against the raw request before any location. Exact paths go
+  first, then folders from the deepest. The
   request's query string follows unless the target has its own. Such a
   redirect cannot also preserve the path. Other redirects keep their exact or
   prefix locations.

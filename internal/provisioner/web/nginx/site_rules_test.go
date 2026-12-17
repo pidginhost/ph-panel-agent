@@ -265,3 +265,22 @@ func TestSiteRulesPassLiveNginx(t *testing.T) {
 		})
 	}
 }
+
+// Panel redirects have no order of their own: an exact path wins over a
+// folder, and a deeper folder over the one it sits in.
+func TestSiteRedirectsMostSpecificFirst(t *testing.T) {
+	d := siteRulesDomain()
+	d.Redirects = []provisioner.HTTPRedirectInfo{
+		{SourcePath: "/docs/*", TargetURL: "/manual/:splat"},
+		{SourcePath: "/docs/api/*", TargetURL: "/api/:splat"},
+		{SourcePath: "/docs/old", TargetURL: "/new"},
+	}
+	vhost, err := renderWithSiteRules(t, "php", d)
+	require.NoError(t, err)
+	exact := strings.Index(vhost, `/docs/old(?:\?|$)`)
+	deeper := strings.Index(vhost, `/docs/api(?:[/`)
+	folder := strings.Index(vhost, `/docs(?:[/`)
+	require.True(t, exact > 0 && deeper > 0 && folder > 0, vhost)
+	assert.Less(t, exact, deeper)
+	assert.Less(t, deeper, folder)
+}
