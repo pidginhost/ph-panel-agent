@@ -24,9 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Unresponsive applications no longer appear ready when the agent rechecks them.
-- Requests waiting for a crashed application survive routine checks while it restarts.
-
 - A compromised hosting node can no longer crash the DNS servers of other nodes by sending them an oversized zone.
 - Tenants can no longer read other tenants' scheduled task commands, including any passwords or tokens they contain.
 - Mail forwarding files can no longer run commands or write files, which let tenants escape their resource limits and suspension.
@@ -39,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MariaDB tenant logins can no longer see the statements other tenants are running.
 - PostgreSQL tenant databases now accept connections only from their own logins, not from every role on the server.
 - Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
+- Requests to a site whose application crashed now wait while it restarts instead of failing.
 - Node.js applications now start with the built-in runtime definition instead of failing at launch.
 
 ## [1.5.0] - 2026-12-09
