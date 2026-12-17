@@ -95,7 +95,7 @@ func checkSitePath(p string) error {
 // renderSiteRules assigns headers before any return, including a denial or
 // redirect. A static site takes only the redirects. Its pidgin.toml has the
 // rest. The text starts on a new line and is indented for the server block.
-func renderSiteRules(redirects []siteconfig.Redirect, rules provisioner.SiteRulesInfo, staticSite bool, hotlink *hotlinkData) (string, error) {
+func renderSiteRules(redirects []siteconfig.Redirect, locations []redirectData, rules provisioner.SiteRulesInfo, staticSite bool, hotlink *hotlinkData) (string, error) {
 	var b strings.Builder
 	if !staticSite {
 		if err := writeSiteHeaders(&b, rules, hotlink); err != nil {
@@ -110,7 +110,7 @@ func renderSiteRules(redirects []siteconfig.Redirect, rules provisioner.SiteRule
 		// $request_uri: a denied path would redirect instead of showing
 		// its 403 page. $ph_ru is set on every pass.
 		b.WriteString("set $ph_ru $request_uri;\nif ($uri ~ \"^/(?:__phpanel_errors|\\.well-known/acme-challenge)/\") {\n    set $ph_ru \"\";\n}\n")
-		if err := writeRedirects(&b, redirects, "$ph_ru", redirectGuard); err != nil {
+		if err := writePanelRedirects(&b, redirects, locations); err != nil {
 			return "", siteRuleError(err)
 		}
 	}
@@ -124,6 +124,53 @@ func renderSiteRules(redirects []siteconfig.Redirect, rules provisioner.SiteRule
 		out.WriteString(line)
 	}
 	return out.String(), nil
+}
+
+// writePanelRedirects lets nginx handle more specific location redirects.
+// Check exact locations before all wildcards, then interleave prefix
+// locations by length. A raw request can normalize into a different folder,
+// so the two configured paths need not share a prefix. Blanking $ph_ru
+// skips the remaining wildcards but keeps a static site's own directives.
+func writePanelRedirects(b *strings.Builder, rules []siteconfig.Redirect, locations []redirectData) error {
+	seen := make(map[string]bool, len(rules))
+	for _, rule := range rules {
+		if seen[rule.From] {
+			return fmt.Errorf("duplicate redirect source %s", rule.From)
+		}
+		seen[rule.From] = true
+	}
+	before := make([][]redirectData, len(rules))
+	for _, loc := range locations {
+		if !loc.PreservePath && seen[loc.SourcePath] {
+			return fmt.Errorf("duplicate redirect source %s", loc.SourcePath)
+		}
+		if loc.PreservePath && loc.SourcePath == "/" {
+			continue // The whole-site redirect is the fallback.
+		}
+		i := sort.Search(len(rules), func(i int) bool {
+			folder, wild := strings.CutSuffix(rules[i].From, "*")
+			return wild && (!loc.PreservePath || len(folder) <= len(loc.SourcePath))
+		})
+		if i < len(rules) {
+			before[i] = append(before[i], loc)
+		}
+	}
+	for i := range rules {
+		for _, loc := range before[i] {
+			pattern := headerPattern(loc.SourcePath)
+			if loc.PreservePath {
+				pattern = strings.TrimSuffix(pattern, `\z`)
+			}
+			if len(pattern)+2 > maxStaticToken {
+				return errors.New("redirect source is too long for the web server once escaped")
+			}
+			fmt.Fprintf(b, "if ($uri ~ \"%s\") {\n    set $ph_ru \"\";\n}\n", pattern)
+		}
+		if err := writeRedirects(b, rules[i:i+1], "$ph_ru", redirectGuard); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func writeSiteDeny(b *strings.Builder, paths []string) error {

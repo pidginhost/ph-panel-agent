@@ -284,3 +284,50 @@ func TestSiteRedirectsMostSpecificFirst(t *testing.T) {
 	assert.Less(t, exact, deeper)
 	assert.Less(t, deeper, folder)
 }
+
+func TestSiteRedirectsRejectAmbiguousSources(t *testing.T) {
+	for _, tc := range []struct{ source, otherTarget string }{
+		{"/old", "/another"},
+		{"/old", "https://other.example/"},
+		{"/old/*", "https://other.example/:splat"},
+	} {
+		d := siteRulesDomain()
+		d.Redirects = []provisioner.HTTPRedirectInfo{
+			{SourcePath: tc.source, TargetURL: "/new"},
+			{SourcePath: " " + tc.source + " ", TargetURL: tc.otherTarget},
+		}
+		_, err := renderWithSiteRules(t, "php", d)
+		assert.ErrorContains(t, err, "duplicate redirect", tc)
+	}
+}
+
+func TestSiteRedirectLocationPrecedence(t *testing.T) {
+	d := siteRulesDomain()
+	d.Redirects = []provisioner.HTTPRedirectInfo{
+		{SourcePath: "/*", TargetURL: "https://default.example/:splat"},
+		{SourcePath: "/docs", TargetURL: "https://docs.example"},
+		{SourcePath: "/docs/v1/", TargetURL: "https://archive.example", PreservePath: true},
+		{SourcePath: "/docs/*", TargetURL: "/manual/:splat"},
+		{SourcePath: "/docs/v1/api/*", TargetURL: "/api/:splat"},
+	}
+	vhost, err := renderWithSiteRules(t, "php", d)
+	require.NoError(t, err)
+	last := -1
+	for _, part := range []string{
+		`if ($uri ~ "^/docs\z") {` + "\n" + `        set $ph_ru "";`,
+		`/docs/v1/api(?:[/`,
+		`if ($uri ~ "^/docs/v1/") {` + "\n" + `        set $ph_ru "";`,
+		`/docs(?:[/`,
+		`return 301 "https://default.example/`,
+		"location = /docs {",
+		"location ^~ /docs/v1/ {",
+	} {
+		i := strings.Index(vhost, part)
+		require.Greater(t, i, last, "missing or out of order: %s", part)
+		last = i
+	}
+
+	d.Redirects[2].SourcePath = "/docs/" + strings.Repeat("+", maxStaticToken/4)
+	_, err = renderWithSiteRules(t, "php", d)
+	assert.ErrorContains(t, err, "too long")
+}

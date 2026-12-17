@@ -942,7 +942,7 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
-	siteRules, err := renderSiteRules(ruleRedirects, rules, domain.StaticSite != nil, hotlink)
+	siteRules, err := renderSiteRules(ruleRedirects, redirects, rules, domain.StaticSite != nil, hotlink)
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}

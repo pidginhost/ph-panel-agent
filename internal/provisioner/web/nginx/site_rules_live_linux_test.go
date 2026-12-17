@@ -51,6 +51,11 @@ func TestSiteRulesServedByLiveNginx(t *testing.T) {
 		Name: "rules.example", DocumentRoot: "public_html",
 		Redirects: []provisioner.HTTPRedirectInfo{
 			{SourcePath: "/docs/*", TargetURL: "https://example.org/manual/:splat", StatusCode: 308},
+			{SourcePath: "/docs/v1/", TargetURL: "https://archive.example", PreservePath: true},
+			{SourcePath: "/docs/v1/api/*", TargetURL: "/api/:splat"},
+			{SourcePath: "/docs/v1/api/ref.html", TargetURL: "https://ref.example/start", StatusCode: 302},
+			{SourcePath: "/docs/v1/api/old", TargetURL: "/new"},
+			{SourcePath: "/docs/ref", TargetURL: "https://ref.example/overview"},
 			{SourcePath: "/old", TargetURL: "/pages/a.html"},
 			{SourcePath: "/private/*", TargetURL: "/"},
 			{SourcePath: "/legacy/*", TargetURL: "https://example.org/:splat"},
@@ -181,6 +186,23 @@ func TestSiteRulesServedByLiveNginx(t *testing.T) {
 	assert.Equal(t, "https://example.org/manual/a/b?q=1", resp.Header.Get("Location"))
 	resp, _ = get("/docs?q=1")
 	assert.Equal(t, "https://example.org/manual/?q=1", resp.Header.Get("Location"))
+	for _, tc := range []struct {
+		path, location string
+		status         int
+	}{
+		{"/docs/v1/api/ref.html?q=1", "https://ref.example/start", 302},
+		{"/docs/v1/api/%72ef.html", "https://ref.example/start", 302},
+		{"/docs/v1/api/../../ref", "https://ref.example/overview", 301},
+		{"/docs/v1/api/refXhtml", "http://rules.example/api/refXhtml", 301},
+		{"/docs/v1/api/old?q=1", "http://rules.example/new?q=1", 301},
+		{"/docs/v1/api/x%20y?q=1", "http://rules.example/api/x%20y?q=1", 301},
+		{"/docs/v1/other?q=1", "https://archive.example/docs/v1/other?q=1", 301},
+		{"/docs/v10/other", "https://example.org/manual/v10/other", 308},
+	} {
+		resp, _ = get(tc.path)
+		assert.Equal(t, tc.status, resp.StatusCode, tc.path)
+		assert.Equal(t, tc.location, resp.Header.Get("Location"), tc.path)
+	}
 	resp, _ = get("/old?x=1")
 	assert.Equal(t, http.StatusMovedPermanently, resp.StatusCode)
 	assert.Equal(t, "http://rules.example/pages/a.html?x=1", resp.Header.Get("Location"))

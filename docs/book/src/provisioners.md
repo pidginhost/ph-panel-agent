@@ -184,11 +184,12 @@ it. No rule touches `/.well-known/acme-challenge/`.
 
 - **Redirects**: a redirect whose source ends in `/*`, whose target is a path
   on the domain, or whose target uses `:splat` becomes a server-level rule
-  matched against the raw request before any location. Exact paths go
-  first, then folders from the deepest. The
-  request's query string follows unless the target has its own. Such a
-  redirect cannot also preserve the path. Other redirects keep their exact or
-  prefix locations.
+  matched against the raw request. The request's query string follows
+  unless the target has its own. Such a redirect cannot also preserve the
+  path. Other redirects keep their exact or prefix locations and match
+  the normalized path. Exact redirects take priority over folders, even
+  for external targets. A more specific prefix or folder wins over a
+  broader wildcard. Repeating an exact source or a wildcard is an error.
 - **Denied paths** (`site_rules.deny_paths`) answer `403` before any redirect,
   with the domain's 403 page if it has one, even with a catch-all
   redirect. Use a password or IP restrictions to close a whole site.
