@@ -18,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
 - Requests now wait while a crashed site application restarts, and recovery is reported only once it answers.
 - Node.js applications now start with the built-in runtime definition instead of failing at launch.
+- PHP, Python and Node.js sites can now write large files and keep many files open at once.
+- Tenant sites can no longer read other tenants' account names, website settings, mail routing or other host configuration.
+- PHP sites on RHEL servers now start with the PHP version selected for them, with its extensions.
+- Tenant tools the agent runs, such as wp-cli and database clients, can no longer list other users' processes.
 
 ## [1.6.0] - 2026-12-17
 

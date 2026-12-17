@@ -32,6 +32,13 @@ root agent runs the runtime there as the tenant's uid and gid or refuses it.
 The agent binds every runtime socket in a tenant directory the tenant cannot
 write and passes the listener to the runtime, so a tenant cannot point its
 vhost backend at another socket (`TestTenantCannotRedirectItsBackendSocket`).
+Runtime jails get a generated read-only `/etc` (own account, host name
+resolution, an allowlist of host paths) instead of the host `/etc`. Tenant
+cron jobs, wp-cli, git, app setup scripts and database clients still run
+outside a jail as the tenant, with the host `/etc`; the agent's children see
+only their own processes (`ProtectProc=invisible`), cron jobs the host
+`/proc`. Jailed processes still see host-wide `/proc/net` socket tables
+(shared network namespace).
 
 With system provisioning enabled, startup requires verified tenant listener
 protection. Missing nftables support or an ineffective input chain stops

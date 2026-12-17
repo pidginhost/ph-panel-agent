@@ -386,3 +386,25 @@ func TestOpenSharedSocketDir(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestReadJailHostFilesFollowsLinksAndBoundsSize(t *testing.T) {
+	etc := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(etc, "hosts"), []byte("127.0.0.1 localhost\n"), 0o644))
+	real := filepath.Join(t.TempDir(), "stub-resolv.conf")
+	require.NoError(t, os.WriteFile(real, []byte("nameserver 192.0.2.53\n"), 0o644))
+	require.NoError(t, os.Symlink(real, filepath.Join(etc, "resolv.conf")))
+
+	files, err := readJailHostFiles(etc)
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1 localhost\n", string(files.Hosts))
+	assert.Equal(t, "nameserver 192.0.2.53\n", string(files.Resolv), "resolv.conf is usually a link to the resolver's stub file")
+
+	require.NoError(t, os.Remove(filepath.Join(etc, "resolv.conf")))
+	files, err = readJailHostFiles(etc)
+	require.NoError(t, err)
+	assert.Empty(t, files.Resolv, "a host without resolv.conf gives the jail none either")
+
+	require.NoError(t, os.WriteFile(filepath.Join(etc, "hosts"), make([]byte, maxJailHostFile+1), 0o644))
+	_, err = readJailHostFiles(etc)
+	require.Error(t, err)
+}

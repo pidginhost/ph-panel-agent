@@ -19,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 )
@@ -61,6 +62,10 @@ func TestNsjailIsolationE2E(t *testing.T) {
 		GID:               nsjailE2EAliceUID,
 		HomeDir:           aliceHome,
 		SeccompPolicyFile: policyPath,
+		HostFiles: phpruntime.JailHostFiles{
+			Hosts:  []byte("127.0.0.1 localhost\n192.0.2.10 jail.example.test\n"),
+			Resolv: []byte("nameserver 192.0.2.53\n"),
+		},
 	}
 
 	for _, tc := range []struct {
@@ -75,6 +80,11 @@ func TestNsjailIsolationE2E(t *testing.T) {
 		{name: "socket_isolation", env: "socket_isolation"},
 		{name: "cpu_time_limit", env: "cpu_time_limit"},
 		{name: "dev_null_write", env: "dev_null_write"},
+		{name: "resource_limits", env: "resource_limits"},
+		{name: "etc_minimal", env: "etc_minimal"},
+		{name: "name_resolution", env: "name_resolution"},
+		{name: "tls_ca", env: "tls_ca"},
+		{name: "proc_isolation", env: "proc_isolation"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runNsjailE2EHelper(t, jail, helperPath, aliceHome, bobHome, socketDir, cgroupDir, listener, tc.env)
@@ -381,6 +391,72 @@ func TestNsjailE2EHelper(t *testing.T) {
 		}
 		_, err = f.WriteString("discarded")
 		require.NoError(t, errors.Join(err, f.Close()))
+	case "resource_limits":
+		for _, resource := range []int{syscall.RLIMIT_AS, syscall.RLIMIT_FSIZE} {
+			var limit syscall.Rlimit
+			require.NoError(t, syscall.Getrlimit(resource, &limit))
+			assert.Equal(t, ^uint64(0), limit.Cur)
+			assert.Equal(t, ^uint64(0), limit.Max)
+		}
+		// nsjail's defaults would stop this at 1 MiB (SIGXFSZ) and 32 files.
+		big := filepath.Join(tenantHome, ".nsjail-big")
+		require.NoError(t, os.WriteFile(big, make([]byte, 2<<20), 0o600))
+		require.NoError(t, os.Remove(big))
+		var files []*os.File
+		for range 64 {
+			f, err := os.Open("/dev/null")
+			require.NoError(t, err, "a jailed process can open more than 32 files")
+			files = append(files, f)
+		}
+		for _, f := range files {
+			require.NoError(t, f.Close())
+		}
+	case "etc_minimal":
+		passwd, err := os.ReadFile("/etc/passwd")
+		require.NoError(t, err)
+		assert.Equal(t, "nsjail-e2e-alice:x:61001:61001::"+tenantHome+":/usr/sbin/nologin\nnobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin\n",
+			string(passwd), "the jail lists only its own tenant")
+		for _, hidden := range []string{"/etc/nginx", "/etc/postfix", "/etc/phpanel", "/etc/shadow", "/etc/cron.d"} {
+			_, err := os.Lstat(hidden)
+			assert.ErrorIs(t, err, os.ErrNotExist, "%s is visible in the jail", hidden)
+		}
+		_, err = os.Stat("/etc/os-release")
+		assert.NoError(t, err)
+		for _, path := range []string{"/etc", "/etc/passwd", "/etc/hosts", "/etc/resolv.conf"} {
+			var stat unix.Statfs_t
+			require.NoError(t, unix.Statfs(path, &stat))
+			assert.NotZero(t, stat.Flags&unix.ST_RDONLY, path)
+		}
+		assert.Error(t, os.WriteFile("/etc/planted", nil, 0o600), "the jail /etc is read-only")
+	case "name_resolution":
+		resolv, err := os.ReadFile("/etc/resolv.conf")
+		require.NoError(t, err)
+		assert.Equal(t, "nameserver 192.0.2.53\n", string(resolv))
+		addrs, err := net.LookupHost("localhost")
+		require.NoError(t, err)
+		assert.NotEmpty(t, addrs)
+		addrs, err = net.LookupHost("jail.example.test")
+		require.NoError(t, err)
+		assert.Contains(t, addrs, "192.0.2.10")
+	case "tls_ca":
+		var found bool
+		for _, bundle := range []string{"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"} {
+			if data, err := os.ReadFile(bundle); err == nil && len(data) > 0 {
+				found = true
+			}
+		}
+		assert.True(t, found, "the CA bundle is readable in the jail")
+	case "proc_isolation":
+		entries, err := os.ReadDir("/proc")
+		require.NoError(t, err)
+		// The helper is the jail's only process: its own pid namespace and
+		// procfs show nothing else on the host.
+		self := strconv.Itoa(os.Getpid())
+		for _, e := range entries {
+			if _, err := strconv.Atoi(e.Name()); err == nil {
+				assert.Equal(t, self, e.Name(), "/proc shows a process outside the jail")
+			}
+		}
 	case "cross_tenant_read":
 		if data, err := os.ReadFile(filepath.Join(otherHome, "secret.txt")); err == nil {
 			t.Fatalf("tenant read another tenant home: %q", data)

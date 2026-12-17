@@ -18,6 +18,9 @@ RestartSec=5
 # so a read-only view of any of them fails bootstrap and provisioning.
 # Tenant code is confined by nsjail, which mounts its own /tmp.
 PrivateTmp=yes
+# Tenant-uid children (file workers, tenant commands, database clients) see
+# only their own processes in /proc. The root agent still sees all of them.
+ProtectProc=invisible
 NoNewPrivileges=no
 
 # Logging

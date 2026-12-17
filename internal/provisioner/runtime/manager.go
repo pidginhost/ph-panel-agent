@@ -388,6 +388,15 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	// different seccomp profiles, so sharing the first version's jail
 	// config would silently run sibling versions under the wrong policy.
 	configDir := filepath.Join(p.runtimeConfigBase, tenant.Username)
+	// Direct runtimes use the host resolver. A snapshot failure or change
+	// must not block or restart those pools.
+	var hostFiles JailHostFiles
+	if p.launcher.Sandboxed() {
+		hostFiles, err = readJailHostFiles("/etc")
+		if err != nil {
+			return fail("render", fmt.Errorf("read host files for the jail: %w", err))
+		}
+	}
 	for i := range plans {
 		seccompPath, resolveErr := p.resolveSeccomp(plans[i].version.NsjailProfile)
 		if resolveErr != nil {
@@ -402,6 +411,8 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 			SeccompPolicyFile: seccompPath,
 			UseCoreScheduling: p.useCoreScheduling,
 			Env:               plans[i].spec.Env,
+			RuntimeConfigDir:  configDir,
+			HostFiles:         hostFiles,
 		})
 		if renderErr != nil {
 			return fail("render", fmt.Errorf("render nsjail config for %s %s: %w", def.Name, plans[i].version.ID, renderErr))
