@@ -913,6 +913,10 @@ type Domain struct {
 	// SiteService deploys whatever the account's runtime. document_root must
 	// then be sites/<site>/current.
 	StaticSite *StaticSite `protobuf:"bytes,19,opt,name=static_site,json=staticSite,proto3" json:"static_site,omitempty"`
+	// True while the panel has not verified the tenant owns this domain.
+	// The agent then leaves it out of local delivery, forwarders, sender
+	// permissions and DKIM signing; its mailboxes and their storage stay.
+	MailUnverified bool `protobuf:"varint,20,opt,name=mail_unverified,json=mailUnverified,proto3" json:"mail_unverified,omitempty"`
 	// The domain's own redirects, headers, denied paths, front controllers
 	// and asset caching.
 	SiteRules *SiteRules `protobuf:"bytes,22,opt,name=site_rules,json=siteRules,proto3" json:"site_rules,omitempty"`
@@ -1085,6 +1089,13 @@ func (x *Domain) GetStaticSite() *StaticSite {
 		return x.StaticSite
 	}
 	return nil
+}
+
+func (x *Domain) GetMailUnverified() bool {
+	if x != nil {
+		return x.MailUnverified
+	}
+	return false
 }
 
 func (x *Domain) GetSiteRules() *SiteRules {
@@ -5624,7 +5635,7 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\x0esubject_prefix\x18\x02 \x01(\tR\rsubjectPrefix\x12\x1c\n" +
 	"\tallowlist\x18\x03 \x03(\tR\tallowlist\x12\x1c\n" +
 	"\tblocklist\x18\x04 \x03(\tR\tblocklist\x12'\n" +
-	"\x0fscore_threshold\x18\x05 \x01(\x01R\x0escoreThreshold\"\xf5\a\n" +
+	"\x0fscore_threshold\x18\x05 \x01(\x01R\x0escoreThreshold\"\x9e\b\n" +
 	"\x06Domain\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12#\n" +
 	"\rdocument_root\x18\x02 \x01(\tR\fdocumentRoot\x12\x1f\n" +
@@ -5651,7 +5662,8 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\bwaf_mode\x18\x11 \x01(\tR\awafMode\x12\x1b\n" +
 	"\tsoa_mname\x18\x12 \x01(\tR\bsoaMname\x125\n" +
 	"\vstatic_site\x18\x13 \x01(\v2\x14.agent.v1.StaticSiteR\n" +
-	"staticSite\x122\n" +
+	"staticSite\x12'\n" +
+	"\x0fmail_unverified\x18\x14 \x01(\bR\x0emailUnverified\x122\n" +
 	"\n" +
 	"site_rules\x18\x16 \x01(\v2\x13.agent.v1.SiteRulesR\tsiteRules\x12%\n" +
 	"\x0ecanonical_name\x18\x17 \x01(\tR\rcanonicalName\"\xd8\x01\n" +

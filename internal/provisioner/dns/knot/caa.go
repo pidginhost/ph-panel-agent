@@ -65,15 +65,22 @@ func parseCAA(data string) (caaRecord, error) {
 }
 
 // String renders the record the way knotc zone-read prints it: decimal
-// flags, the tag as written, and the value quoted, with '"' and '\'
-// escaped and every byte outside printable ASCII written as \DDD.
+// flags, the tag as written, and the value quoted by writeQuoted.
 func (c caaRecord) String() string {
 	var b strings.Builder
 	b.WriteString(strconv.Itoa(int(c.flags)))
 	b.WriteByte(' ')
 	b.WriteString(c.tag)
-	b.WriteString(` "`)
-	for _, ch := range c.value {
+	b.WriteByte(' ')
+	writeQuoted(&b, c.value)
+	return b.String()
+}
+
+// writeQuoted writes value as a quoted string the way Knot prints one: '"'
+// and '\' escaped and every byte outside printable ASCII written as \DDD.
+func writeQuoted(b *strings.Builder, value []byte) {
+	b.WriteByte('"')
+	for _, ch := range value {
 		switch {
 		case ch == '"' || ch == '\\':
 			b.WriteByte('\\')
@@ -81,11 +88,10 @@ func (c caaRecord) String() string {
 		case ch >= 0x20 && ch < 0x7f:
 			b.WriteByte(ch)
 		default:
-			fmt.Fprintf(&b, `\%03d`, ch)
+			fmt.Fprintf(b, `\%03d`, ch)
 		}
 	}
 	b.WriteByte('"')
-	return b.String()
 }
 
 // canonicalCAA returns data in the form Knot prints it, or ok false when

@@ -64,6 +64,12 @@ Both serialize per tenant, with each other and with the drift reconciler: a call
 (ModSecurity blocking), `detect` (DetectionOnly). Subdomains follow their
 parent domain; enabling on a host without the nginx ModSecurity module fails
 the web provisioning closed.
+`Domain.mail_unverified` is true while the panel has not verified the tenant
+owns the domain. The agent withholds local delivery, forwarders, sender
+permissions, MTA-STS and DKIM signing. It keeps mailboxes and existing keys.
+A repeated tenant CREATE refreshes this flag on included domains.
+Older panels leave it false.
+
 `Domain.site_rules` holds the domain's headers, denied paths, PHP front
 controllers and asset caching, and `Domain.canonical_name` the name the
 domain's other names redirect to; see

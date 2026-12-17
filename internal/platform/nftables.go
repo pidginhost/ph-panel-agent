@@ -13,6 +13,8 @@ import (
 const (
 	SMTPPort             = 25
 	OpenDKIMMilterPort   = 8891
+	SRSForwardPort       = 10001
+	SRSReversePort       = 10002
 	RspamdProxyPort      = 11332
 	RspamdNormalPort     = 11333
 	RspamdControllerPort = 11334
@@ -46,6 +48,10 @@ func tenantNftRules(uid int) []tenantNftRule {
 		{chain: "output", match: []string{"meta", "skuid", id, "ip", "daddr", "169.254.0.0/16", "drop"}, comment: "phpanel-uid-" + id + "-metadata"},
 		{chain: "output", match: []string{"meta", "skuid", id, "ip6", "daddr", "{ fe80::/10, fd00:ec2::254 }", "drop"}, comment: "phpanel-uid-" + id + "-metadata-v6"},
 		{chain: "output", match: []string{"meta", "skuid", id, "tcp", "dport", nftSet(TenantBlockedTCPPorts), "drop"}, comment: "phpanel-uid-" + id + "-mail"},
+		// The unauthenticated postsrsd 1.x tables listen only on IPv4
+		// loopback. Keep remote ports available and give this match its
+		// own comment so an existing mail rule cannot mask it on upgrade.
+		{chain: "output", match: []string{"meta", "skuid", id, "ip", "daddr", "127.0.0.1", "tcp", "dport", nftSet([]int{SRSForwardPort, SRSReversePort}), "drop"}, comment: "phpanel-uid-" + id + "-srs"},
 	}
 }
 

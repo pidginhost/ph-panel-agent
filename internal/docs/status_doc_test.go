@@ -167,10 +167,12 @@ func TestStatusDocQualifiesRuntimeIsolationMode(t *testing.T) {
 }
 
 // A known gap is listed in STATUS.md next to the test that pins it, so the
-// entry and the test change together when the gap closes.
+// entry and the test change together when the gap closes. A closed gap names
+// the regression test that keeps it closed.
 func TestStatusDocListsPinnedGaps(t *testing.T) {
 	status := readDoc(t, filepath.Join(repoRoot(t), "docs", "STATUS.md"))
-	assert.Contains(t, status, "TestKnownGapTenantCanRedirectItsBackendSocket")
+	assert.NotContains(t, status, "TestKnownGapTenantCanRedirectItsBackendSocket")
+	assert.Contains(t, status, "TestTenantCannotRedirectItsBackendSocket")
 }
 
 func readDoc(t *testing.T, path string) string {

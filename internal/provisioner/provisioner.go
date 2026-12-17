@@ -127,17 +127,21 @@ type RuntimeInfo struct {
 }
 
 type DomainInfo struct {
-	Name          string
-	DocumentRoot  string
-	SSLEnabled    bool
-	MailRouting   string
-	Aliases       []string
-	Redirects     []HTTPRedirectInfo
-	ProtectedDirs []ProtectedDirectoryInfo
-	ErrorPages    []ErrorPageInfo
-	CustomCert    []byte // Custom cert PEM from core (not persisted)
-	CustomKey     []byte // Custom key PEM from core (not persisted)
-	DNSRecords    []DNSRecord
+	Name         string
+	DocumentRoot string
+	SSLEnabled   bool
+	MailRouting  string
+	// MailUnverified marks a domain whose ownership the panel has not
+	// verified: no local delivery, forwarders, sending as it or DKIM.
+	// Its mailboxes stay, so no storage is purged.
+	MailUnverified bool
+	Aliases        []string
+	Redirects      []HTTPRedirectInfo
+	ProtectedDirs  []ProtectedDirectoryInfo
+	ErrorPages     []ErrorPageInfo
+	CustomCert     []byte // Custom cert PEM from core (not persisted)
+	CustomKey      []byte // Custom key PEM from core (not persisted)
+	DNSRecords     []DNSRecord
 	// MTASTSMode is the MTA-STS policy mode for this domain's mail:
 	// "none"/"testing"/"enforce". Empty is treated as none.
 	MTASTSMode string

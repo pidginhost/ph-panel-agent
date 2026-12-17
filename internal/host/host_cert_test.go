@@ -19,14 +19,14 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/config"
 )
 
-// TestReadMailDomainSANs covers the parser used by EnsureHostCert
-// to derive the SAN list from /etc/phpanel/mail/domains. The file
+// TestReadMailDomains covers the parser used by EnsureHostCert
+// to derive the per-domain mail certificates from /etc/phpanel/mail/domains. The file
 // is the postfix virtual_mailbox_domains source: one domain per
 // line, optionally followed by a status word after a tab. We've
 // shipped a bug here before (missed the trailing-tab format), so
 // the table-driven cases lock down the format the mail provisioner
 // emits today.
-func TestReadMailDomainSANs(t *testing.T) {
+func TestReadMailDomains(t *testing.T) {
 	cases := []struct {
 		name string
 		body string
@@ -40,22 +40,22 @@ func TestReadMailDomainSANs(t *testing.T) {
 		{
 			name: "single domain with OK suffix",
 			body: "example.com\tOK\n",
-			want: []string{"mail.example.com"},
+			want: []string{"example.com"},
 		},
 		{
 			name: "multiple domains, mixed whitespace",
 			body: "alpha.example\tOK\nbeta.example OK\ngamma.example\n",
-			want: []string{"mail.alpha.example", "mail.beta.example", "mail.gamma.example"},
+			want: []string{"alpha.example", "beta.example", "gamma.example"},
 		},
 		{
 			name: "comments and blanks ignored",
 			body: "# header comment\n\nalpha.example\tOK\n# trailing\n",
-			want: []string{"mail.alpha.example"},
+			want: []string{"alpha.example"},
 		},
 		{
 			name: "duplicates collapsed (different cases)",
 			body: "Alpha.Example\tOK\nalpha.example\tOK\n",
-			want: []string{"mail.alpha.example"},
+			want: []string{"alpha.example"},
 		},
 	}
 
@@ -67,19 +67,21 @@ func TestReadMailDomainSANs(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			got := readMailDomainSANs(path)
+			got, err := readMailDomains(path)
+			require.NoError(t, err)
 			if !equalStringSlices(got, tc.want) {
-				t.Errorf("readMailDomainSANs(%q) = %v, want %v", tc.body, got, tc.want)
+				t.Errorf("readMailDomains(%q) = %v, want %v", tc.body, got, tc.want)
 			}
 		})
 	}
 }
 
-// TestReadMailDomainSANs_NonexistentFile checks the missing-file
+// TestReadMailDomains_NonexistentFile checks the missing-file
 // path doesn't surface as an error — bootstrap on a host with no
 // mail provisioner should still issue a host-only cert.
-func TestReadMailDomainSANs_NonexistentFile(t *testing.T) {
-	got := readMailDomainSANs(filepath.Join(t.TempDir(), "does-not-exist"))
+func TestReadMailDomains_NonexistentFile(t *testing.T) {
+	got, err := readMailDomains(filepath.Join(t.TempDir(), "does-not-exist"))
+	require.NoError(t, err)
 	if got != nil {
 		t.Errorf("expected nil for missing file, got %v", got)
 	}
@@ -102,7 +104,7 @@ func TestCertCoversAllSANs(t *testing.T) {
 		want   bool
 	}{
 		{"covers everything requested", []string{hostCN, mailA}, true},
-		{"covers via CN even without SAN", []string{hostCN}, true},
+		{"covers the primary SAN", []string{hostCN}, true},
 		{"missing tenant SAN", []string{hostCN, mailA, mailB}, false},
 		{"case-insensitive match", []string{"PHPanel-Test-Agent.Example.net", "Mail.Alpha.Example"}, true},
 		{"empty wanted set: trivially true", []string{}, true},

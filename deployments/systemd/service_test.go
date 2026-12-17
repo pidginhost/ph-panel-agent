@@ -123,3 +123,10 @@ func TestAgentUnitCreatesDomlogsTree(t *testing.T) {
 	assert.Contains(t, unit, "LogsDirectory=phpanel/domlogs\n", "systemd must create the root-owned log tree")
 	assert.Contains(t, unit, "LogsDirectoryMode=0755\n")
 }
+
+// Tenant-uid children of the agent (file workers, tenant commands, database
+// clients) must not list other users' processes. The root agent itself still
+// sees every process.
+func TestAgentUnitHidesOtherUsersProcesses(t *testing.T) {
+	assert.Contains(t, readAgentUnit(t), "\nProtectProc=invisible\n")
+}
