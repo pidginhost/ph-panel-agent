@@ -289,6 +289,14 @@ bounded stdout/stderr, hooks disabled, and an explicit protocol allowlist of
 Git, embedded credentials are rejected, and branch names reject option-like and
 invalid ref forms.
 
+### CacheService
+
+Empties an account's nginx page cache. See [Page Cache](page-cache.md).
+
+| RPC | Type | Description |
+|-----|------|-------------|
+| `PurgePageCache` | Unary | Deletes cached pages of `tenant_id`: all of them when `domains` and `urls` are empty, else the pages of each domain and the names below it, and each absolute `http`/`https` URL. At most 100 domains and 100 URLs; an invalid one returns `INVALID_ARGUMENT`, an unknown tenant `NOT_FOUND`. Returns how many entries were deleted. |
+
 ### SiteService
 
 Stores, activates and removes the releases of static sites. A customer mistake,

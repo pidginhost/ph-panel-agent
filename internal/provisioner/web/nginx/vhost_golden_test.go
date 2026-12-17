@@ -51,6 +51,7 @@ func goldenDomains() map[string]provisioner.DomainInfo {
 			},
 			WAFMode: "on",
 		},
+		"pagecache": {Name: "pagecache.example", DocumentRoot: "public_html", PageCache: true},
 		"root": {
 			Name:         "root.example",
 			DocumentRoot: "public_html",
@@ -67,7 +68,7 @@ func goldenTenant(runtime, version string, domains ...provisioner.DomainInfo) *p
 		Username: "alice",
 		HomeDir:  "/home/alice",
 		Runtime:  provisioner.RuntimeInfo{Runtime: runtime, Version: version},
-		Limits:   provisioner.ResourceLimits{BandwidthKBps: 512},
+		Limits:   provisioner.ResourceLimits{BandwidthKBps: 512, PageCacheMaxBytes: 64 << 20},
 		Domains:  domains,
 	}
 }

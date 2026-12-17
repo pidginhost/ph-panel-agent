@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1068,27 +1069,27 @@ func TestHostCapabilities(t *testing.T) {
 		staticsReady bool
 		want         []string
 	}{
-		{name: "nginx with a converged WAF tree", webProvider: "nginx", wafReady: true, want: []string{"waf"}},
-		{name: "nginx without the WAF tree", webProvider: "nginx", wafReady: false, want: nil},
-		{name: "provider spelling is normalised", webProvider: "  NGINX ", wafReady: true, want: []string{"waf"}},
+		{name: "nginx with a converged WAF tree", webProvider: "nginx", wafReady: true, want: []string{"waf", "page_cache_v1"}},
+		{name: "nginx without the WAF tree", webProvider: "nginx", wafReady: false, want: []string{"page_cache_v1"}},
+		{name: "provider spelling is normalised", webProvider: "  NGINX ", wafReady: true, want: []string{"waf", "page_cache_v1"}},
 		// Only the nginx provisioner renders ModSecurity directives, so no
 		// other web provider can serve a per-domain WAF however ready the
 		// host tree looks.
 		{name: "non-nginx web provider", webProvider: "none", wafReady: true, want: nil},
 		// The DNS cluster token means the RPC is supported, not that the
 		// node is ready, so it follows configuration alone.
-		{name: "knot provisioner", webProvider: "nginx", dnsProvider: "knot", wafReady: true, want: []string{"waf", "dns_cluster_v1"}},
+		{name: "knot provisioner", webProvider: "nginx", dnsProvider: "knot", wafReady: true, want: []string{"waf", "dns_cluster_v1", "page_cache_v1"}},
 		{name: "knot spelling is normalised", dnsProvider: " Knot ", want: []string{"dns_cluster_v1"}},
-		{name: "no dns provisioner", webProvider: "nginx", dnsProvider: "", wafReady: true, want: []string{"waf"}},
+		{name: "no dns provisioner", webProvider: "nginx", dnsProvider: "", wafReady: true, want: []string{"waf", "page_cache_v1"}},
 		// Static sites need the nginx provisioner, a node of the Debian
 		// family and an nginx that refuses control bytes in an address.
-		{name: "static sites", webProvider: "nginx", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1"}},
-		{name: "static sites, provider spelling", webProvider: " Nginx ", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1"}},
-		{name: "static sites on an old nginx", webProvider: "nginx", platformID: "debian", want: nil},
-		{name: "static sites on rhel", webProvider: "nginx", platformID: "rhel", staticsReady: true, want: nil},
-		{name: "static sites on an unknown platform", webProvider: "nginx", staticsReady: true, want: nil},
+		{name: "static sites", webProvider: "nginx", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1", "page_cache_v1"}},
+		{name: "static sites, provider spelling", webProvider: " Nginx ", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1", "page_cache_v1"}},
+		{name: "static sites on an old nginx", webProvider: "nginx", platformID: "debian", want: []string{"page_cache_v1"}},
+		{name: "static sites on rhel", webProvider: "nginx", platformID: "rhel", staticsReady: true, want: []string{"page_cache_v1"}},
+		{name: "static sites on an unknown platform", webProvider: "nginx", staticsReady: true, want: []string{"page_cache_v1"}},
 		{name: "static sites without nginx", webProvider: "none", platformID: "debian", staticsReady: true, want: nil},
-		{name: "everything", webProvider: "nginx", dnsProvider: "knot", platformID: "debian", wafReady: true, staticsReady: true, want: []string{"waf", "static_sites_v1", "dns_cluster_v1"}},
+		{name: "everything", webProvider: "nginx", dnsProvider: "knot", platformID: "debian", wafReady: true, staticsReady: true, want: []string{"waf", "static_sites_v1", "dns_cluster_v1", "page_cache_v1"}},
 	}
 
 	for _, tt := range tests {
@@ -1468,6 +1469,27 @@ func TestRuntimeHealthEmitterConfirmsEnqueue(t *testing.T) {
 				require.NoError(t, proto.Unmarshal(entries[0].Data, &event))
 				assert.Equal(t, "runtime_recovered", event.EventType)
 			}
+		})
+	}
+}
+
+// The page cache needs the nginx provisioner and CacheService, which the
+// static profile refuses.
+func TestHostCapabilitiesPageCache(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		webProvider   string
+		staticProfile bool
+		want          bool
+	}{
+		{name: "nginx", webProvider: "nginx", want: true},
+		{name: "provider spelling", webProvider: " NGINX ", want: true},
+		{name: "static profile", webProvider: "nginx", staticProfile: true, want: false},
+		{name: "no web provider", webProvider: "none", want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := hostCapabilities(tt.webProvider, "", "debian", tt.staticProfile, no, no)
+			require.Equal(t, tt.want, slices.Contains(got, capabilityPageCache), got)
 		})
 	}
 }

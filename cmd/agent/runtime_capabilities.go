@@ -2,6 +2,8 @@ package main
 
 import (
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -60,6 +62,75 @@ func installedRuntimeCapabilities(defs map[string]*phpruntime.Definition, platfo
 	for token, available := range availableTokens {
 		if available {
 			caps = append(caps, token)
+		}
+	}
+	slices.Sort(caps)
+	return caps
+}
+
+// phpDefaultExtensions are the extensions the built-in PHP catalog installs
+// for every version beyond the distro base set. The heartbeat reports which
+// of them each installed version loads.
+var phpDefaultExtensions = []string{"gmp", "igbinary", "imagick", "redis", "soap", "sqlite3"}
+
+// phpConfRoot holds the per-version ini trees of Debian's PHP packages.
+const phpConfRoot = "/etc/php"
+
+var (
+	phpVersionPattern  = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
+	phpEnabledModuleRe = regexp.MustCompile(`^[0-9]+-([a-z0-9_]+)\.ini$`)
+)
+
+// phpExtensionCapability is the heartbeat token for one extension a PHP
+// version loads. Wire contract with the panel (service.PHPExtensionCapability).
+func phpExtensionCapability(version, ext string) string {
+	return "php-ext-" + strings.ReplaceAll(strings.TrimSpace(version), ".", "_") + "-" + ext
+}
+
+// installedPHPExtensionCapabilities reports, for every PHP version already
+// in runtimeCaps, the default extensions its FPM SAPI enables. Tenant pools
+// run that SAPI, and phpenmod enables a module there by linking its ini as
+// fpm/conf.d/<priority>-<module>.ini. Only the Debian family uses that layout.
+func installedPHPExtensionCapabilities(defs map[string]*phpruntime.Definition, runtimeCaps []string, platformID, confRoot string) []string {
+	php := defs["php"]
+	if platformID != "debian" || php == nil {
+		return nil
+	}
+	var caps []string
+	seen := make(map[string]bool)
+	for i := range php.Versions {
+		v := &php.Versions[i]
+		if seen[v.ID] {
+			continue
+		}
+		seen[v.ID] = true
+		version := strings.TrimSpace(v.ID)
+		// No-process and custom binaries need not use Debian's FPM ini tree.
+		if v.SocketType == "none" || v.BinaryForPlatform("php", platformID) != "/usr/sbin/php-fpm"+version {
+			continue
+		}
+		// The version names a directory: only a plain major.minor does.
+		if !phpVersionPattern.MatchString(version) || !slices.Contains(runtimeCaps, runtimeCapability("php", version)) {
+			continue
+		}
+		dir := filepath.Join(confRoot, version, "fpm", "conf.d")
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			m := phpEnabledModuleRe.FindStringSubmatch(entry.Name())
+			if m == nil || !slices.Contains(phpDefaultExtensions, m[1]) {
+				continue
+			}
+			// Follow phpenmod links, but ignore broken links and non-files.
+			info, err := os.Stat(filepath.Join(dir, entry.Name()))
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if token := phpExtensionCapability(version, m[1]); validRuntimeCapabilityToken(token) && !slices.Contains(caps, token) {
+				caps = append(caps, token)
+			}
 		}
 	}
 	slices.Sort(caps)

@@ -14,11 +14,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Any site can now have folder-wide redirects, custom headers, blocked paths, browser caching for static files, subfolder PHP apps and a preferred www or bare name.
 - Accounts with a dedicated IP have their sites served on it, with the main domain answering requests for the bare address.
 - Accounts with a dedicated IP send their mail from it when the address has a reverse DNS name.
+- Every PHP version now has the imagick, redis, igbinary, soap, gmp and sqlite3 extensions, and each node reports which ones are enabled.
+- PHP domains can turn on a page cache that serves visitors who are not logged in without running PHP, and cached pages can be cleared.
 
 ### Changed
 
 - Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.
 - Mail clients and servers connecting to a hosted domain now see a certificate for that domain only, and nodes with many mail domains keep renewing their certificates.
+- Upgraded nodes now install new built-in PHP packages, and runtime definitions an operator edited or replaced stay as they are.
 
 ### Fixed
 

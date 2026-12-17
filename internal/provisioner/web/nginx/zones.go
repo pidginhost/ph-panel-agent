@@ -96,7 +96,11 @@ func EnsureSharedHTTPConfig(change *ConfigChange, configDir string, sharedReques
 	if err != nil {
 		return false, err
 	}
-	return limitChanged || staticChanged, nil
+	cacheChanged, err := change.Write(filepath.Join(dir, pageCacheHTTPFile), []byte(pageCacheHTTPConfig), 0o644)
+	if err != nil {
+		return false, err
+	}
+	return limitChanged || staticChanged || cacheChanged, nil
 }
 
 func WriteTenantZoneConfig(change *ConfigChange, configDir string, tenant *provisioner.TenantInfo) (bool, error) {

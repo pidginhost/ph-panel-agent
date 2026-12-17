@@ -45,6 +45,9 @@ type Services struct {
 	CSM agentv1.CSMServiceServer
 	// Site serves static sites; nil on nodes without the nginx provisioner.
 	Site agentv1.SiteServiceServer
+	// Cache purges page caches; nil on nodes without the nginx provisioner.
+	// WordPress updates purge through it too.
+	Cache *CacheService
 }
 
 type Server struct {
@@ -177,6 +180,9 @@ func NewWithCertStore(
 		if sharedDB != nil {
 			aps = aps.withSharedDB(sharedDB)
 		}
+		if svc != nil && svc.Cache != nil {
+			aps.pageCache = svc.Cache.purger
+		}
 		agentv1.RegisterAppInstallerServiceServer(srv, aps)
 	}
 	if store != nil && homeBase != "" {
@@ -221,6 +227,9 @@ func NewWithCertStore(
 		}
 		if svc.Site != nil {
 			agentv1.RegisterSiteServiceServer(srv, svc.Site)
+		}
+		if svc.Cache != nil {
+			agentv1.RegisterCacheServiceServer(srv, svc.Cache)
 		}
 	}
 

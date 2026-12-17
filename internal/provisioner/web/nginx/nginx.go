@@ -32,6 +32,7 @@ type Provisioner struct {
 	logrotateDir string
 	modsecDir    string
 	domlogsDir   string
+	pageCacheDir string
 	// staticDir holds the rules file of each static site; staticACMEBase
 	// the challenge directory of each static domain (see solver).
 	sharedRequestZone bool
@@ -65,7 +66,8 @@ func NewProvisioner(configDir, socketDir, certDir string, plat platform.Platform
 		configDir: configDir, socketDir: socketDir, certDir: certDir,
 		suspendedDir: defaultSuspendedDir, logrotateDir: defaultLogrotateDir,
 		modsecDir: DefaultModsecDir, domlogsDir: domlogs.DefaultBaseDir,
-		staticDir: DefaultStaticDir, staticACMEBase: solver.StaticWebrootBase,
+		pageCacheDir: DefaultPageCacheDir,
+		staticDir:    DefaultStaticDir, staticACMEBase: solver.StaticWebrootBase,
 		static:   newStaticState(),
 		platform: plat,
 		checkIDs: platform.CheckTenantIDs,
@@ -185,6 +187,13 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	p.staticRulesAccepted(tenant.Username, pass.current)
 	result := pass.result
 
+	// nginx no longer loads a zone for a cache that was turned off.
+	if !provisioner.TenantPageCache(tenant) {
+		if err := p.removeTenantPageCache(tenant.Username); err != nil {
+			return result, err
+		}
+	}
+
 	// Remove stale htpasswd and error page files only once nginx validated
 	// the vhosts that stopped naming them: a reverted vhost still does.
 	// Challenge directories follow the same rule.
@@ -252,7 +261,18 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 		return nil, fmt.Errorf("write tenant zone config: %w", err)
 	}
 	p.markReloadPending(tenantZoneChanged)
+	// Publish a zone before its first reference. Keep an existing zone
+	// until the last reference is gone, even on a partial write.
+	cacheEnabled := provisioner.TenantPageCache(tenant)
 	supportingConfigChanged := sharedConfigChanged || tenantZoneChanged
+	if cacheEnabled {
+		changed, err := p.writeTenantPageCacheConfig(change, tenant)
+		if err != nil {
+			return nil, err
+		}
+		p.markReloadPending(changed)
+		supportingConfigChanged = supportingConfigChanged || changed
+	}
 
 	formerSites, err := p.removeDroppedVHosts(change, tenant, result)
 	if err != nil {
@@ -392,6 +412,13 @@ func (p *Provisioner) writeVHosts(ctx context.Context, tenant *provisioner.Tenan
 	// tenant stopped serving.
 	if err := p.removeUnusedStaticRules(change, tenant.Username, formerSites, staticInUse(tenant), result); err != nil {
 		return nil, err
+	}
+	if !cacheEnabled {
+		removed, err := p.removePageCacheConfig(change, tenant.Username)
+		if err != nil {
+			return nil, err
+		}
+		supportingConfigChanged = supportingConfigChanged || removed
 	}
 	if supportingConfigChanged && result.Changed == 0 {
 		result.Changed++
@@ -744,7 +771,11 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 	if err != nil {
 		return nil, err
 	}
-	if tenantZoneRemoved {
+	pageCacheRemoved, err := p.removePageCacheConfig(change, tenant.Username)
+	if err != nil {
+		return nil, err
+	}
+	if tenantZoneRemoved || pageCacheRemoved {
 		p.markReloadPending(true)
 		if result.Changed == 0 {
 			result.Changed++
@@ -770,6 +801,10 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 		return result, err
 	}
 	if err := p.cleanupErrorPageFiles(tenant, nil); err != nil {
+		return result, err
+	}
+
+	if err := p.removeTenantPageCache(tenant.Username); err != nil {
 		return result, err
 	}
 
@@ -963,12 +998,22 @@ server {
 		return nil, err
 	}
 
+	removed, err := p.removePageCacheConfig(change, tenant.Username)
+	if err != nil {
+		return nil, err
+	}
+	if removed && result.Changed == 0 {
+		result.Changed++
+	}
 	if p.reloadPending {
 		if err := p.validateAndReload(ctx, change, pendingBefore); err != nil {
 			return result, err
 		}
 		p.reloadPending = false
 		p.NginxReloaded()
+	}
+	if err := p.removeTenantPageCache(tenant.Username); err != nil {
+		return result, err
 	}
 	if err := p.removeStaticACMEDirs(domainNames(tenant.RemovedDomains)); err != nil {
 		return result, err

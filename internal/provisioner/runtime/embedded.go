@@ -25,11 +25,13 @@ import (
 //go:embed builtin/*.yaml
 var builtinDefinitionsFS embed.FS
 
-// staleStockDefinitions maps the SHA-256 of every python and node definition
-// file earlier agents wrote to the on-disk layer to its file name. Those
-// copies bind the socket path, which the agent now owns. An unmodified copy
-// is the old stock file, not an operator override, so it yields to the
-// builtin definition when loaded and is replaced on disk at bootstrap.
+// staleStockDefinitions maps the SHA-256 of every built-in definition file
+// earlier agents wrote to the on-disk layer to its file name. Older python
+// and node copies bind the socket path, which the agent now owns; older php
+// copies lack the current packages. An unmodified copy is the old stock
+// file, not an operator override, so it yields to the builtin definition
+// when loaded and is replaced on disk at bootstrap. Add the outgoing hash
+// whenever a built-in file changes.
 var staleStockDefinitions = map[string]string{
 	"f7b3e4a1dc7fea03f8c40da0570491aced9c788c09095e889d88880d01d9bc6b": "python.yaml",
 	"b644f33d9272652b6cc43125cc110cd3682333e359d784c0012b701a38631c1f": "python.yaml",
@@ -38,6 +40,11 @@ var staleStockDefinitions = map[string]string{
 	"9eb9a555c79e908602831e11c91db4ae68ed053d4ba3dffc65728e3c548fb63a": "python.yaml",
 	"2907f94a4d435db76309b00af520c278dad4ca7f8ec234ae0e8c3633ed4e3d91": "node.yaml",
 	"aacfff73f6fb212c80faaea13bfc7d22104bf57eb21cbd52e378cbc4e670f4d4": "node.yaml",
+	"c46d4008bfd2f180ae23a6b1c6779cbd603cb838dc65958a9e346ec63c2e3d0b": "php.yaml",
+	"3bec2926e9d11566a5791a9c2aa96d2c58e8368fbeb4188d33ed129d17f68516": "php.yaml",
+	"ba9d0e00a9c61978af85e1b1e266c222f08c2c13854374e7447d6fad5cbe0dce": "php.yaml",
+	"781e8903fbf60e4e8c8d55e6abc37a53f2efc48af5759b5b999cf38042a3897a": "php.yaml",
+	"773b74c0621047da22b214429b929c20dad37502e1f8337a497541871d80d898": "php.yaml",
 }
 
 // isStaleStockDefinition reports whether data is an unmodified stock copy of
@@ -124,7 +131,8 @@ func mergeDir(dst map[string]*Definition, path string, requireDir bool) {
 			continue
 		}
 		data, rerr := os.ReadFile(filepath.Join(path, e.Name())) // #nosec G304 -- runtime definition layer under the agent's configured dir
-		if rerr != nil || isStaleStockDefinition(e.Name(), data) {
+		// A symlink is an explicit override, even to an old stock copy.
+		if rerr != nil || (e.Type().IsRegular() && isStaleStockDefinition(e.Name(), data)) {
 			continue
 		}
 		var def *Definition

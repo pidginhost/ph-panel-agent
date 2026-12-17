@@ -31,6 +31,12 @@ func TestProvisionReportsIncludedConfigDrift(t *testing.T) {
 			},
 		},
 		{
+			name: "shared page cache config",
+			path: func(configDir, _ string) string {
+				return filepath.Join(confDPath(configDir), "phpanel-page-cache.conf")
+			},
+		},
+		{
 			name: "tenant rate-limit zone",
 			path: func(configDir, username string) string {
 				return filepath.Join(confDPath(configDir), "phpanel-zone-"+username+".conf")

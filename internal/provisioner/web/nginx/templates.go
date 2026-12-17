@@ -130,6 +130,9 @@ type vhostData struct {
 	// skips it and checks every component below it, the document root
 	// included, since the tenant can replace any of them with a link.
 	SymlinkCheckFrom string
+	// PageCacheZone, when set, caches the vhost's PHP responses in the
+	// tenant's fastcgi_cache zone. Bypass rules live in pageCacheHTTPConfig.
+	PageCacheZone string
 }
 
 type redirectData struct {
@@ -227,6 +230,10 @@ server {
     disable_symlinks if_not_owner from={{ .SymlinkCheckFrom }};
 {{- if .IsPHP }}
     index index.php index.html;
+{{- if .PageCacheZone }}
+    # Evaluate the map on the original decoded path before internal redirects.
+    set $ph_cache_bypass $ph_cache_skip;
+{{- end }}
 {{- end }}
     access_log {{ .AccessLogPath }};
     # Per-tenant bandwidth accounting log. One file per tenant
@@ -579,6 +586,19 @@ other codes follow. The 404 pages still apply in @ph_previous. */}}
 {{ .LocationIndent }}    fastcgi_param PATH_INFO $fastcgi_path_info;
 {{- if .ErrorPages }}
 {{ .LocationIndent }}    fastcgi_intercept_errors on;
+{{- end }}
+{{- if .PageCacheZone }}
+{{ .LocationIndent }}    # Page cache: anonymous GET and HEAD only. nginx never stores a
+{{ .LocationIndent }}    # response that sets a cookie or says private or no-store.
+{{ .LocationIndent }}    fastcgi_cache {{ .PageCacheZone }};
+{{ .LocationIndent }}    fastcgi_cache_key "{{ pageCacheKey }}";
+{{ .LocationIndent }}    fastcgi_cache_valid 200 301 302 10m;
+{{ .LocationIndent }}    fastcgi_cache_bypass $ph_cache_bypass;
+{{ .LocationIndent }}    fastcgi_no_cache $ph_cache_bypass;
+{{ .LocationIndent }}    fastcgi_cache_use_stale error timeout updating http_500 http_503;
+{{ .LocationIndent }}    fastcgi_cache_background_update on;
+{{ .LocationIndent }}    fastcgi_cache_lock on;
+{{ .LocationIndent }}    add_header X-Cache $upstream_cache_status always;
 {{- end }}{{end}}
 {{define "hotlinkGate"}}
 {{ .LocationIndent }}    valid_referers {{ if .Hotlink.AllowEmptyReferer }}none {{ end }}blocked server_names{{ range .Hotlink.AllowedHosts }} {{ . }}{{ end }};
@@ -678,6 +698,7 @@ var tmpl = template.Must(template.New("vhost").Funcs(template.FuncMap{
 	"staticAssetExtensions": func() string { return staticAssetExtensions },
 	"staticBroadHash":       func() string { return staticBroadHash },
 	"staticStrictHash":      func() string { return staticStrictHash },
+	"pageCacheKey":          func() string { return pageCacheKey },
 }).Parse(vhostTemplate))
 
 func hasCertificate(certDir, domain string) bool {
@@ -768,6 +789,7 @@ func renderSubdomainVHost(tenant *provisioner.TenantInfo, sub provisioner.Subdom
 		return "", err
 	}
 	asDomain.WAFMode = wafMode
+	asDomain.PageCache = provisioner.SubdomainPageCache(tenant, sub.Name)
 	return renderVHostFull(tenant, asDomain, VHostDirs{SocketDir: socketDir, CertDir: certDir, ModsecDir: modsecDir, DomlogsDir: domlogsDir}, nil, nil, "")
 }
 
@@ -1081,6 +1103,9 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 		SymlinkCheckFrom:    filepath.Clean(tenant.HomeDir),
 		Listen:              accountListens(tenant, domain.Name),
 		SharedListen:        accountListens(tenant, ""),
+	}
+	if data.IsPHP && provisioner.DomainPageCache(tenant, domain) {
+		data.PageCacheZone = provisioner.PageCacheZone(tenant.Username)
 	}
 
 	if dirs.SharedRequestZone {

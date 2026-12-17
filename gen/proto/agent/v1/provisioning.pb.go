@@ -713,8 +713,13 @@ type ResourceLimits struct {
 	// Per-tenant php-fpm pm.max_children ceiling. Zero keeps the
 	// built-in default (10). Sourced from plan.max_entry_procs.
 	MaxEntryProcs uint32 `protobuf:"varint,15,opt,name=max_entry_procs,json=maxEntryProcs,proto3" json:"max_entry_procs,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Per-tenant page cache ceiling in bytes (nginx max_size). The cache
+	// lives outside the tenant home and is not charged to disk_quota_bytes.
+	// Zero turns the page cache off for every domain. Sourced from
+	// plan.page_cache_mb.
+	PageCacheMaxBytes uint64 `protobuf:"varint,16,opt,name=page_cache_max_bytes,json=pageCacheMaxBytes,proto3" json:"page_cache_max_bytes,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ResourceLimits) Reset() {
@@ -848,6 +853,13 @@ func (x *ResourceLimits) GetIoWriteIops() uint64 {
 func (x *ResourceLimits) GetMaxEntryProcs() uint32 {
 	if x != nil {
 		return x.MaxEntryProcs
+	}
+	return 0
+}
+
+func (x *ResourceLimits) GetPageCacheMaxBytes() uint64 {
+	if x != nil {
+		return x.PageCacheMaxBytes
 	}
 	return 0
 }
@@ -992,6 +1004,12 @@ type Domain struct {
 	// The agent then leaves it out of local delivery, forwarders, sender
 	// permissions and DKIM signing; its mailboxes and their storage stay.
 	MailUnverified bool `protobuf:"varint,20,opt,name=mail_unverified,json=mailUnverified,proto3" json:"mail_unverified,omitempty"`
+	// Per-domain page cache: nginx caches anonymous GET and HEAD responses
+	// of the PHP runtime in a per-tenant zone sized by
+	// ResourceLimits.page_cache_max_bytes. Ignored when that is zero, for
+	// static sites and for non-PHP runtimes. Subdomains follow their parent
+	// domain (longest suffix match on the FQDN).
+	PageCache bool `protobuf:"varint,21,opt,name=page_cache,json=pageCache,proto3" json:"page_cache,omitempty"`
 	// The domain's own redirects, headers, denied paths, front controllers
 	// and asset caching.
 	SiteRules *SiteRules `protobuf:"bytes,22,opt,name=site_rules,json=siteRules,proto3" json:"site_rules,omitempty"`
@@ -1169,6 +1187,13 @@ func (x *Domain) GetStaticSite() *StaticSite {
 func (x *Domain) GetMailUnverified() bool {
 	if x != nil {
 		return x.MailUnverified
+	}
+	return false
+}
+
+func (x *Domain) GetPageCache() bool {
+	if x != nil {
+		return x.PageCache
 	}
 	return false
 }
@@ -5687,7 +5712,7 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\rprimary_color\x18\x03 \x01(\tR\fprimaryColor\x12#\n" +
 	"\rcontact_email\x18\x04 \x01(\tR\fcontactEmail\x12\x1f\n" +
 	"\vcontact_url\x18\x05 \x01(\tR\n" +
-	"contactUrl\"\xc8\x04\n" +
+	"contactUrl\"\xf9\x04\n" +
 	"\x0eResourceLimits\x12 \n" +
 	"\fcpu_quota_us\x18\x01 \x01(\x04R\n" +
 	"cpuQuotaUs\x12\"\n" +
@@ -5709,13 +5734,14 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\fio_read_iops\x18\r \x01(\x04R\n" +
 	"ioReadIops\x12\"\n" +
 	"\rio_write_iops\x18\x0e \x01(\x04R\vioWriteIops\x12&\n" +
-	"\x0fmax_entry_procs\x18\x0f \x01(\rR\rmaxEntryProcs\"\xce\x01\n" +
+	"\x0fmax_entry_procs\x18\x0f \x01(\rR\rmaxEntryProcs\x12/\n" +
+	"\x14page_cache_max_bytes\x18\x10 \x01(\x04R\x11pageCacheMaxBytes\"\xce\x01\n" +
 	"\x0eMailSpamPolicy\x120\n" +
 	"\x04mode\x18\x01 \x01(\x0e2\x1c.agent.v1.MailSpamFilterModeR\x04mode\x12%\n" +
 	"\x0esubject_prefix\x18\x02 \x01(\tR\rsubjectPrefix\x12\x1c\n" +
 	"\tallowlist\x18\x03 \x03(\tR\tallowlist\x12\x1c\n" +
 	"\tblocklist\x18\x04 \x03(\tR\tblocklist\x12'\n" +
-	"\x0fscore_threshold\x18\x05 \x01(\x01R\x0escoreThreshold\"\x9e\b\n" +
+	"\x0fscore_threshold\x18\x05 \x01(\x01R\x0escoreThreshold\"\xbd\b\n" +
 	"\x06Domain\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12#\n" +
 	"\rdocument_root\x18\x02 \x01(\tR\fdocumentRoot\x12\x1f\n" +
@@ -5743,7 +5769,9 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\tsoa_mname\x18\x12 \x01(\tR\bsoaMname\x125\n" +
 	"\vstatic_site\x18\x13 \x01(\v2\x14.agent.v1.StaticSiteR\n" +
 	"staticSite\x12'\n" +
-	"\x0fmail_unverified\x18\x14 \x01(\bR\x0emailUnverified\x122\n" +
+	"\x0fmail_unverified\x18\x14 \x01(\bR\x0emailUnverified\x12\x1d\n" +
+	"\n" +
+	"page_cache\x18\x15 \x01(\bR\tpageCache\x122\n" +
 	"\n" +
 	"site_rules\x18\x16 \x01(\v2\x13.agent.v1.SiteRulesR\tsiteRules\x12%\n" +
 	"\x0ecanonical_name\x18\x17 \x01(\tR\rcanonicalName\"\xd8\x01\n" +

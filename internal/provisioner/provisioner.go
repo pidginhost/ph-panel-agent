@@ -60,10 +60,13 @@ type ResourceLimits struct {
 	CPUPeriodUS         uint64
 	MemoryMaxBytes      uint64
 	RedisMaxMemoryBytes uint64
-	IOReadBPS           uint64
-	IOWriteBPS          uint64
-	PidsMax             uint32
-	DiskQuotaBytes      uint64
+	// PageCacheMaxBytes bounds the tenant's nginx page cache on disk.
+	// Zero turns the page cache off.
+	PageCacheMaxBytes uint64
+	IOReadBPS         uint64
+	IOWriteBPS        uint64
+	PidsMax           uint32
+	DiskQuotaBytes    uint64
 	// BandwidthKBps caps egress per-connection via nginx's
 	// limit_rate. Zero = no cap. Sourced from plan.bandwidth_mb;
 	// the panel hook translates MB/month into a steady-state
@@ -186,6 +189,9 @@ type DomainInfo struct {
 	// controllers and asset caching. Untrusted panel input; a static site
 	// ignores them.
 	SiteRules SiteRulesInfo
+	// PageCache turns on nginx's page cache for the domain's PHP pages.
+	// Resolve through DomainPageCache, never read directly.
+	PageCache bool
 }
 
 // SiteRulesInfo holds a domain's own rules. Paths are exact or end in "/*".

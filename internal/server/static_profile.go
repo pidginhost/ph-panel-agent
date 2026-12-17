@@ -28,6 +28,7 @@ var staticRefusedServices = map[string]string{
 	"agent.v1.AgentDAVService":           "webmail",
 	"agent.v1.AgentWebmailImportService": "webmail",
 	"agent.v1.AppInstallerService":       "applications",
+	"agent.v1.CacheService":              "page cache",
 	"agent.v1.ClusterBootstrapService":   "database clusters",
 	"agent.v1.DNSService":                "DNS zones",
 	"agent.v1.DatabaseService":           "databases",

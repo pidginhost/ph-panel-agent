@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"sort"
@@ -288,7 +289,7 @@ func TestLoadLayeredIncludesOperatorDir(t *testing.T) {
 // node tenant would stop at the listen contract after an upgrade; a file the
 // operator changed is still theirs.
 func TestStaleStockDefinitionsYieldToBuiltin(t *testing.T) {
-	for _, name := range []string{"python.yaml", "node.yaml"} {
+	for _, name := range []string{"python.yaml", "node.yaml", "php.yaml"} {
 		t.Run(name, func(t *testing.T) {
 			stale, err := os.ReadFile(filepath.Join("testdata", "stale-stock", name))
 			require.NoError(t, err)
@@ -344,5 +345,17 @@ func TestUpgradeStockLeavesOtherNamesIntact(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, stale, got)
 		})
+	}
+}
+
+// The hashes name earlier releases only: the current copy is never stale.
+func TestStaleStockHashesAreEarlierReleases(t *testing.T) {
+	for sum, name := range staleStockDefinitions {
+		body, err := builtinDefinitionsFS.ReadFile("builtin/" + name)
+		require.NoError(t, err, name)
+		require.Len(t, sum, 64, name)
+		_, err = hex.DecodeString(sum)
+		require.NoError(t, err, name)
+		require.False(t, isStaleStockDefinition(name, body), "current %s listed as stale", name)
 	}
 }

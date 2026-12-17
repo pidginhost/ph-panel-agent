@@ -228,7 +228,7 @@ restarts must not lose that work, even after all bundle records are removed.
 - Uses buf v2 (`api/proto/buf.yaml`, `api/proto/buf.gen.yaml`)
 - Agent-hosted services: `AlertService`, `AppInstallerService`,
   `AgentDAVService`, `AgentWebmailImportService`, `BootstrapService`,
-  `ClusterBootstrapService`, `CSMService`, `DatabaseService`, `DNSService`,
+  `CacheService`, `ClusterBootstrapService`, `CSMService`, `DatabaseService`, `DNSService`,
   `EventService`, `FileService`, `GitService`, `HealthService`, `LogService`,
   `MailService`, `MigrationService`, `ProvisioningService`, `SiteService`,
   `UpdateService`.
