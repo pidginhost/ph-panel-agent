@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `SiteService.GetAccountState` reports account presence, the applied disk limit, and the domains and suspension state loaded by nginx.
 - Each GitHub release now includes its release notes, packages, binaries and signed checksums, and release candidates are marked as prereleases.
 - A domain can be served as a static site: archives are published as versions, with an optional `pidgin.toml` for redirects, headers and client-side routing, and an earlier version can be made live again.
+- A cPanel migration now sends the account's .htaccess files to the panel, so the migration review can list the rules each site used.
 
 ### Changed
 
