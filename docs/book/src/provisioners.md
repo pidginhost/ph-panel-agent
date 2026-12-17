@@ -73,7 +73,7 @@ statted or sysfs cannot resolve a valid device (including when `/sys` is absent)
 
 Manages application sandboxes and process supervision:
 
-- **nsjail sandboxing** (Linux) — PID, mount, UTS, IPC namespaces + seccomp + cgroups v2. Each tenant process runs in its own sandbox. Wall-clock and cumulative CPU-time limits are disabled for long-running runtimes; CPU bandwidth remains enforced by the tenant cgroup. The jail's read-only `/dev` tmpfs is mode 755: the tmpfs default 1777 made the kernel refuse every `O_CREAT` open of `/dev/null` (`fopen("/dev/null", "w")`, shell `> /dev/null`) by the tenant. Existing jail configs are updated on the next reconcile, restarting each affected pool once. Unchanged pools keep running on subsequent passes.
+- **nsjail sandboxing** (Linux) — PID, mount, UTS, IPC namespaces + seccomp + cgroups v2. Each tenant process runs in its own sandbox. Wall-clock and cumulative CPU-time limits are disabled for long-running runtimes; CPU bandwidth remains enforced by the tenant cgroup. nsjail's own file size, address space and open file caps (1 MiB, 4 GiB, 32 files) are lifted too: the file limit follows the disk quota, memory the tenant cgroup, and open files the host's hard limit. The jail's read-only `/dev` tmpfs is mode 755: the tmpfs default 1777 made the kernel refuse every `O_CREAT` open of `/dev/null` (`fopen("/dev/null", "w")`, shell `> /dev/null`) by the tenant. Existing jail configs are updated on the next reconcile, restarting each affected pool once. Unchanged pools keep running on subsequent passes.
 - **Direct launcher** (macOS, or Linux without nsjail): no jail; a root agent runs the runtime as the tenant's uid and gid or refuses the launch.
 - **Process supervision** — starts, monitors, and restarts runtime processes with exponential backoff from 1 to 60 seconds. After five failures in a row the supervisor reports the runtime degraded and stops restarting it until the next reconcile pass. A run that stays up for 60 seconds or more starts a new count.
 - **Config rendering** — generates runtime-specific configs (PHP-FPM pool, gunicorn, node) from templates.
@@ -581,6 +581,14 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
   domains after a partial failure until reconciliation withdraws the claim.
   See [Security](security.md#outbound-mail-senders) for the Postfix
   restrictions that read them.
+- **Forwarded senders (SRS)** -- the same pass writes `srs_exclude`, a
+  regexp table that returns every `@<domain>` and kept address in
+  `login_senders` unchanged. Bootstrap builds the table from the published
+  sender policy before enabling SRS. Postfix tries the full address in every
+  table before an `@<domain>` key. The regexp matches the full address so
+  hosted senders keep their envelopes. A change reloads Postfix with the
+  other maps. See
+  [Security](security.md#forwarded-mail-srs).
 - **Mailbox suspension** -- each tenant contributes rows to three more hash
   maps: `suspended_recipients` (`check_recipient_access`) and
   `suspended_transport` (`transport_maps`, the delivery backstop) for its

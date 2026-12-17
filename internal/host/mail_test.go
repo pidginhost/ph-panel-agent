@@ -127,7 +127,7 @@ func TestPostfixSettingsRetireStaticVmailIdentity(t *testing.T) {
 func TestMailMapSourcesIncludePostfixOwnerMaps(t *testing.T) {
 	assert.ElementsMatch(t,
 		[]string{"domains", "mailboxes", "aliases", "uid_map", "gid_map", "sender_logins", "login_senders",
-			"suspended_recipients", "suspended_transport", "suspended_logins", "passwd"},
+			"suspended_recipients", "suspended_transport", "suspended_logins", "srs_exclude", "passwd"},
 		mailMapSourceFiles(),
 	)
 }

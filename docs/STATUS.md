@@ -32,6 +32,13 @@ root agent runs the runtime there as the tenant's uid and gid or refuses it.
 The agent binds every runtime socket in a tenant directory the tenant cannot
 write and passes the listener to the runtime, so a tenant cannot point its
 vhost backend at another socket (`TestTenantCannotRedirectItsBackendSocket`).
+Runtime jails get a generated read-only `/etc` (own account, host name
+resolution, an allowlist of host paths) instead of the host `/etc`. Tenant
+cron jobs, wp-cli, git, app setup scripts and database clients still run
+outside a jail as the tenant, with the host `/etc`; the agent's children see
+only their own processes (`ProtectProc=invisible`), cron jobs the host
+`/proc`. Jailed processes still see host-wide `/proc/net` socket tables
+(shared network namespace).
 
 With system provisioning enabled, startup requires verified tenant listener
 protection. Missing nftables support or an ineffective input chain stops
@@ -105,7 +112,7 @@ Orchestrator order: system, cron, runtime, web, dns, ssl, db, mail
 | SSL | Custom certs and ACME (HTTP-01, DNS-01 for Knot and Cloudflare), persisted issuance retries and alerts, background renewal | SHIPPED |
 | DNS (Knot) | Zones, records, clustering (primary/secondary, TSIG, XFR-over-TLS), DNSSEC lifecycle, secondary zone expiry and empty-zone events to the panel; unknown health preserves alerts and failed enqueues retry; zone deletion serializes its purge and thaws after cancellation; SOA MNAME from the panel's published nameserver (invalid value fails only that zone) and a 14-day SOA expire, rewritten on agent-managed primary SOAs only | SHIPPED |
 | Database | MariaDB and PostgreSQL, safe escaping, tenant DB/user creation, bounded SQL execution; reserved server names refused, no name another tenant records, no adoption of existing unrecorded objects | SHIPPED |
-| Mail | Postfix virtual maps, Dovecot, OpenDKIM (verify), rspamd (DKIM signing on every mail node, optional spam filtering), Sieve, mailbox archive, queue management; mailbox cleanup survives failed applies and restarts; DKIM signing covers catch-all-only domains, follows validated mailbox and alias maps and requires matching envelope, From and login domains; envelope senders limited to the tenant's own domains on submission and sendmail; Sieve nonempty envelope senders stay on the mailbox; vacation ignores inherited user email aliases through an empty setting accepted by Dovecot 2.3 and 2.4; conflicting domain claims fail before publication, including forwarder-only tenants; rspamd bootstrap retries failed config activation; spam-off disables default network modules, including client reverse DNS | SHIPPED |
+| Mail | Postfix virtual maps, Dovecot, OpenDKIM (verify), rspamd (DKIM signing on every mail node, optional spam filtering), Sieve, mailbox archive, queue management; mailbox cleanup survives failed applies and restarts; DKIM signing covers catch-all-only domains, follows validated mailbox and alias maps and requires matching envelope, From and login domains; envelope senders limited to the tenant's own domains on submission and sendmail; Sieve nonempty envelope senders stay on the mailbox; vacation ignores inherited user email aliases through an empty setting accepted by Dovecot 2.3 and 2.4; conflicting domain claims fail before publication, including forwarder-only tenants; rspamd bootstrap retries failed config activation; spam-off disables default network modules, including client reverse DNS; forwarded mail from other servers leaves with an SRS sender on the node hostname (postsrsd, debian family), hosted senders unchanged | SHIPPED |
 | Cron | Tenant cron scheduling and cleanup; percent signs and repeated backslashes survive Debian cron and Cronie; output mail disabled | SHIPPED |
 
 **Static profile.** A dedicated Debian or Ubuntu node with `profile: static`

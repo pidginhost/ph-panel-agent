@@ -87,3 +87,20 @@ func TestNsjailTimeLimitMigrationRestartsPoolsOnce(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectPoolOmitsJailResolverSnapshots(t *testing.T) {
+	h := newMultiPoolHarness(t)
+	h.launcher.SetSandboxed(false)
+	tenant := multiPHPTenant(t, h.dir, provisioner.DomainInfo{Name: "example.test"})
+	t.Cleanup(func() {
+		_, err := h.p.Deprovision(context.Background(), tenant)
+		require.NoError(t, err)
+	})
+	_, err := h.p.Provision(context.Background(), tenant)
+	require.NoError(t, err)
+	cfg, err := os.ReadFile(filepath.Join(h.dir, "runtime", "alice", "nsjail.cfg"))
+	require.NoError(t, err)
+	for _, name := range []string{"hosts", "resolv.conf"} {
+		assert.False(t, strings.Contains(string(cfg), `dst: "/etc/`+name+`"`), name)
+	}
+}
