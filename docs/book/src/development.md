@@ -266,6 +266,11 @@ The agent is designed for Linux but supports macOS for development:
 
 ## Packaging
 
+For untagged builds, CI gives Debian and RPM packages the version
+`0.0.0+gitYYYYMMDDhhmmss.<short SHA>`. The timestamp is the commit time
+in UTC. CI accepts `Z` or a signed `HH:MM` offset and rejects invalid dates,
+seconds outside 00 to 59 and years outside 0001 to 9999 before or after conversion.
+
 ```bash
 make package-deb    # Build .deb packages (requires dpkg-deb, Linux only)
 make clean          # Remove bin/, dist/
