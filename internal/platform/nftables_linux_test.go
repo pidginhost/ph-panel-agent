@@ -48,7 +48,7 @@ func TestTenantNftRulesBlockMailPortsLive(t *testing.T) {
 	if public := hostIPv4(t); public != "" {
 		hosts = append(hosts, public)
 	}
-	ports := append(append([]int(nil), TenantBlockedTCPPorts...), 587)
+	ports := append(append([]int(nil), TenantBlockedTCPPorts...), 587, 10001, 10002)
 	for _, host := range hosts {
 		for _, port := range ports {
 			address := net.JoinHostPort(host, strconv.Itoa(port))
@@ -61,7 +61,7 @@ func TestTenantNftRulesBlockMailPortsLive(t *testing.T) {
 			}
 			t.Run(address, func(t *testing.T) {
 				assert.True(t, tcpConnects(t, 0, host, port), "root must reach %s", address)
-				blocked := port != 587
+				blocked := port != 587 && (host == "127.0.0.1" || (port != 10001 && port != 10002))
 				assert.Equal(t, !blocked, tcpConnects(t, uid, host, port), "tenant uid reaching %s", address)
 			})
 		}

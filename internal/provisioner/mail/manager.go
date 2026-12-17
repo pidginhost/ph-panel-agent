@@ -751,6 +751,9 @@ func (p *Provisioner) rebuildAggregates(ctx context.Context) (bool, error) {
 		// submitting user, so both stay world-readable like the other maps.
 		{filepath.Join(p.dataDir, senderLoginMapFile), senderMap, 0644, ""},
 		{filepath.Join(p.dataDir, loginSenderMapFile), loginSenders.String(), 0644, ""},
+		// SRS exclusions: a regexp table, read at Postfix reload, so it
+		// is not compiled.
+		{filepath.Join(p.dataDir, srsExcludeMapFile), renderSRSExclude(loginSenders.String()), 0644, ""},
 		// passwd: 0640 root:dovecot. 0640 root:root — what we used to
 		// write — looks tight but dovecot's auth user is gid `dovecot`
 		// (not root), so it returned "Permission denied" with

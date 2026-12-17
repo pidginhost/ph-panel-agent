@@ -664,6 +664,11 @@ func validateMailHost(ctx context.Context, opts BootstrapValidationOptions, exec
 	if rspamdNeeded(cfg.Provisioners.Mail) {
 		services = append(services, "rspamd")
 	}
+	// Bootstrap points main.cf at postsrsd only while it answers; from
+	// then on a stopped daemon defers inbound mail.
+	if strings.Contains(string(postfixBody), srsMapsFor(1).forward) || strings.Contains(string(postfixBody), srsMapsFor(2).forward) {
+		services = append(services, "postsrsd")
+	}
 	for _, svc := range services {
 		if err := systemctlOK(ctx, exec, "is-enabled", svc); err != nil {
 			add("mail host config", ValidationStatusFail, err.Error())

@@ -1072,6 +1072,11 @@ table:
   are `platform.TenantBlockedTCPPorts`; a test checks them against the milter
   ports host bootstrap renders. Existing nodes get the rule on the next
   reconcile.
+- Tenant processes cannot connect to the postsrsd 1.x tables on
+  127.0.0.1 ports 10001 and 10002. These ports remain available on
+  remote hosts. PostSRSd 2.x uses a socket in the Postfix spool at
+  `phpanel-srs/srs`. Before each start, systemd restricts the directory
+  to root and the Postfix group.
 - Per-uid rules are applied during provisioning and removed during
   deprovisioning.
 - Each per-uid rule is installed only when it is not already in its chain, so
@@ -1239,6 +1244,52 @@ envelope sender on every path a tenant can reach.
   From that matches that envelope and get signed for the forged domain.
   Redirects and notifications retain an incoming null envelope sender;
   rspamd does not sign those messages. Vacation does not reply to them.
+
+## Forwarded mail (SRS)
+
+A forwarder or catch-all relays mail from other servers. Kept as it is, the
+original envelope sender fails SPF at the receiver, since the node is not
+in that domain's SPF record. On the Debian family bootstrap installs the
+distro `postsrsd` (1.x on Debian 13 and Ubuntu 24.04, 2.x on Ubuntu 26.04)
+and configures it with the node hostname (`postconf -h myhostname`) as the
+SRS domain. A relayed message from `alice@example.org` leaves with a sender
+such as `SRS0=HHHH=TT=example.org=alice@<hostname>`.
+
+- Senders in `/etc/phpanel/mail/srs_exclude` are not rewritten: every domain
+  of a tenant with a mailbox or forwarder, remote-routed ones included, and
+  each kept address. Their mail keeps its envelope and its SPF and DKIM
+  alignment. Sieve redirects already use the mailbox address and are not
+  rewritten either.
+- A bounce to an SRS address is accepted at RCPT and goes back to the
+  original sender. An address with a wrong signature is refused with 550.
+  SRS addresses are valid for 21 days.
+- Mail delivered to a mailbox on the node gets the original sender back
+  (`lmtp_generic_maps`), so only mail that leaves over SMTP carries SRS.
+- The node does not re-sign forwarded mail; the original DKIM signature
+  carries DMARC alignment when it survives.
+
+The agent owns `sender_canonical_maps`, `sender_canonical_classes`,
+`recipient_canonical_maps`, `recipient_canonical_classes` and
+`lmtp_generic_maps` in `main.cf`. Bootstrap checks that postsrsd rewrites
+a sender to the node hostname and restores the original address. If setup
+or either lookup fails, bootstrap removes the settings and logs a warning.
+Forwarded mail then keeps its original sender. Bootstrap retries an
+interrupted service update on the next start. While the settings are active,
+bootstrap validation checks that `postsrsd` is enabled and running. Systemd
+restarts it on failure. Postfix defers inbound mail during that outage.
+RHEL nodes run without SRS.
+
+The secret that signs SRS addresses is `/etc/postsrsd.secret` (`0600 root`,
+the path the distro AppArmor profile allows). Bootstrap keeps an existing
+secret and creates one only when it is missing or empty. It refuses links,
+unexpected owners, oversized files and malformed primary keys. Anyone who reads it
+can relay mail through the node. For the SRS domain to pass SPF, publish
+`v=spf1 a -all` (or the node addresses) on the node hostname; the panel's
+preflight warns when that record is missing. Bounces return to the node
+that forwarded the message, so a tenant moved to another node needs no
+secret transfer. Keep a retired node's hostname and secret reachable for
+21 days, and copy `/etc/postsrsd.secret` to a node rebuilt under the same
+hostname.
 
 rspamd signs outbound DKIM on every mail node, whether or not spam filtering
 is on; OpenDKIM only verifies inbound signatures. `dkim_signing` signs a

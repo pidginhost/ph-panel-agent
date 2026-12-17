@@ -570,6 +570,12 @@ func requiredPackages(cfg *config.Config, defs map[string]*runtime.Definition, d
 		// queues forever. opendkim verifies inbound signatures;
 		// openssl ships with the host cert renderer.
 		pkgs = append(pkgs, "postfix", "openssl", "opendkim", "opendkim-tools")
+		// postsrsd rewrites forwarded senders (SRS). The supported
+		// postsrsd releases are Debian-family packages; RHEL nodes run
+		// without SRS.
+		if !isRHEL {
+			pkgs = append(pkgs, "postsrsd")
+		}
 	}
 	if cfg.Provisioners.Mail.IMAP == "dovecot" {
 		if isRHEL {

@@ -83,7 +83,7 @@ func TestRemoveNftablesRuleTolerantOfMissingChain(t *testing.T) {
 				})
 				p := nftTestProvider(distro, exec)
 				require.NoError(t, p.RemoveNftablesRule(context.Background(), 1001))
-				require.Len(t, exec.History(), 3, "each rule's chain is inspected and nothing is deleted")
+				require.Len(t, exec.History(), 4, "each rule's chain is inspected and nothing is deleted")
 			})
 		}
 	}
@@ -132,6 +132,9 @@ func TestRemoveNftablesRuleToleratesMissingRuleDuringDelete(t *testing.T) {
 				case 6:
 					assert.Equal(t, []string{"delete", "rule", "inet", "phpanel", "output", "handle", "45"}, args)
 					return platform.CmdResult{ExitCode: 1, Stderr: "Error: Could not process rule: No such file or directory"}, nil
+				case 7:
+					assert.Equal(t, []string{"-a", "list", "chain", "inet", "phpanel", "output"}, args)
+					return platform.CmdResult{}, nil
 				default:
 					t.Fatalf("unexpected nft call %d: %v", call, args)
 					return platform.CmdResult{}, nil
@@ -139,7 +142,7 @@ func TestRemoveNftablesRuleToleratesMissingRuleDuringDelete(t *testing.T) {
 			})
 			p := nftTestProvider(distro, exec)
 			require.NoError(t, p.RemoveNftablesRule(context.Background(), 1001))
-			require.Len(t, exec.History(), 6)
+			require.Len(t, exec.History(), 7)
 		})
 	}
 }
@@ -157,7 +160,7 @@ func TestRemoveNftablesRuleMatchesExactComment(t *testing.T) {
 
 	p := platform.NewDebianProvider("debian", "12", exec)
 	require.NoError(t, p.RemoveNftablesRule(context.Background(), 1001))
-	require.Len(t, exec.History(), 3, "uid 1001 cleanup must not delete the uid 10010 rules")
+	require.Len(t, exec.History(), 4, "uid 1001 cleanup must not delete the uid 10010 rules")
 }
 
 func TestAddNftablesRuleMatchesExactComment(t *testing.T) {
@@ -178,10 +181,11 @@ func TestAddNftablesRuleMatchesExactComment(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, added)
 	history := exec.History()
-	require.Len(t, history, 6, "uid 10010 rules must not satisfy uid 1001")
+	require.Len(t, history, 8, "uid 10010 rules must not satisfy uid 1001")
 	assert.Equal(t, "add", history[1].Args[0])
 	assert.Equal(t, "add", history[3].Args[0])
 	assert.Equal(t, "add", history[5].Args[0])
+	assert.Equal(t, "add", history[7].Args[0])
 }
 
 // fakeNft keeps rules per chain the way nft prints them, so add, list and
@@ -240,6 +244,7 @@ func TestNftablesRulesBlockMetadataEgressPerTenant(t *testing.T) {
 				{"add", "rule", "inet", "phpanel", "output", "meta", "skuid", "1001", "ip", "daddr", "169.254.0.0/16", "drop", "comment", "phpanel-uid-1001-metadata"},
 				{"add", "rule", "inet", "phpanel", "output", "meta", "skuid", "1001", "ip6", "daddr", "{ fe80::/10, fd00:ec2::254 }", "drop", "comment", "phpanel-uid-1001-metadata-v6"},
 				{"add", "rule", "inet", "phpanel", "output", "meta", "skuid", "1001", "tcp", "dport", "{ 25, 8891, 11332, 11333, 11334 }", "drop", "comment", "phpanel-uid-1001-mail"},
+				{"add", "rule", "inet", "phpanel", "output", "meta", "skuid", "1001", "ip", "daddr", "127.0.0.1", "tcp", "dport", "{ 10001, 10002 }", "drop", "comment", "phpanel-uid-1001-srs"},
 			}, adds)
 
 			require.NoError(t, p.RemoveNftablesRule(context.Background(), 1001))
@@ -267,10 +272,11 @@ func TestAddNftablesRuleAddsOnlyTheMissingRule(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, added)
 	history := exec.History()
-	require.Len(t, history, 6)
+	require.Len(t, history, 8)
 	assert.Equal(t, []string{"add", "rule", "inet", "phpanel", "output"}, history[1].Args[:5])
 	assert.Equal(t, []string{"add", "rule", "inet", "phpanel", "output"}, history[3].Args[:5])
 	assert.Equal(t, []string{"add", "rule", "inet", "phpanel", "output"}, history[5].Args[:5])
+	assert.Equal(t, "phpanel-uid-1001-srs", history[7].Args[len(history[7].Args)-1])
 }
 
 func TestAddNftablesRuleAddsIPv6ToExistingIPv4Protection(t *testing.T) {
@@ -287,7 +293,7 @@ func TestAddNftablesRuleAddsIPv6ToExistingIPv4Protection(t *testing.T) {
 			require.NoError(t, err)
 			assert.True(t, added)
 			history := exec.History()
-			require.Len(t, history, 5)
+			require.Len(t, history, 7)
 			assert.Equal(t, []string{
 				"add", "rule", "inet", "phpanel", "output", "meta", "skuid", "1001",
 				"ip6", "daddr", "{ fe80::/10, fd00:ec2::254 }", "drop", "comment", "phpanel-uid-1001-metadata-v6",
@@ -347,7 +353,29 @@ func TestAddNftablesRuleAddsMailRuleToConvergedNode(t *testing.T) {
 					adds = append(adds, call.Args)
 				}
 			}
-			assert.Equal(t, [][]string{{"add", "rule", "inet", "phpanel", "output", "meta", "skuid", "1001", "tcp", "dport", "{ 25, 8891, 11332, 11333, 11334 }", "drop", "comment", "phpanel-uid-1001-mail"}}, adds)
+			assert.Equal(t, [][]string{
+				{"add", "rule", "inet", "phpanel", "output", "meta", "skuid", "1001", "tcp", "dport", "{ 25, 8891, 11332, 11333, 11334 }", "drop", "comment", "phpanel-uid-1001-mail"},
+				{"add", "rule", "inet", "phpanel", "output", "meta", "skuid", "1001", "ip", "daddr", "127.0.0.1", "tcp", "dport", "{ 10001, 10002 }", "drop", "comment", "phpanel-uid-1001-srs"},
+			}, adds)
 		})
 	}
+}
+
+func TestSRSRuleUpgradesExistingMailProtection(t *testing.T) {
+	exec := platform.NewMockExecutor()
+	exec.RegisterFunc("nft", func(args []string) (platform.CmdResult, error) {
+		if args[0] == "-a" {
+			return platform.CmdResult{Stdout: `comment "phpanel-uid-1001-metadata" # handle 1
+comment "phpanel-uid-1001-metadata-v6" # handle 2
+comment "phpanel-uid-1001-mail" # handle 3
+`}, nil
+		}
+		return platform.CmdResult{}, nil
+	})
+	added, err := nftTestProvider("debian", exec).AddNftablesRule(context.Background(), 1001)
+	require.NoError(t, err)
+	require.True(t, added)
+	calls := exec.History()
+	require.Len(t, calls, 5)
+	assert.Equal(t, "add rule inet phpanel output meta skuid 1001 ip daddr 127.0.0.1 tcp dport { 10001, 10002 } drop comment phpanel-uid-1001-srs", strings.Join(calls[4].Args, " "))
 }

@@ -581,6 +581,14 @@ firewall refuses tenant uids SMTP on port 25 and the milter and rspamd ports
   domains after a partial failure until reconciliation withdraws the claim.
   See [Security](security.md#outbound-mail-senders) for the Postfix
   restrictions that read them.
+- **Forwarded senders (SRS)** -- the same pass writes `srs_exclude`, a
+  regexp table that returns every `@<domain>` and kept address in
+  `login_senders` unchanged. Bootstrap builds the table from the published
+  sender policy before enabling SRS. Postfix tries the full address in every
+  table before an `@<domain>` key. The regexp matches the full address so
+  hosted senders keep their envelopes. A change reloads Postfix with the
+  other maps. See
+  [Security](security.md#forwarded-mail-srs).
 - **Mailbox suspension** -- each tenant contributes rows to three more hash
   maps: `suspended_recipients` (`check_recipient_access`) and
   `suspended_transport` (`transport_maps`, the delivery backstop) for its
