@@ -219,15 +219,23 @@ func startRacer(t *testing.T, lt liveTenant) {
 	require.NoError(t, cmd.Start())
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Kill()
-		t.Logf("racer stopped: %v", <-exited)
-	})
 	select {
 	case err := <-exited:
 		t.Fatalf("racer exited early: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
+	// Only the running case still owes a receive. A racer that dies during
+	// the backups invalidates the run even if all snapshots look clean.
+	t.Cleanup(func() {
+		err := cmd.Process.Kill()
+		if err != nil && !errors.Is(err, os.ErrProcessDone) {
+			t.Fatalf("stop racer: %v", err)
+		}
+		waitErr := <-exited
+		if err != nil || cmd.ProcessState == nil || cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+			t.Errorf("racer exited during backup: %v", waitErr)
+		}
+	})
 }
 
 // A tenant that swaps a directory in its home for a link to a root-only
@@ -321,16 +329,22 @@ func TestSourceViewRefusesLinksLive(t *testing.T) {
 	lt.symlink(t, secretDir, "l")
 	through := filepath.Join(lt.home, "l", "marker")
 
+	// Ask restic to stat the single target for its device before building
+	// the archive. Otherwise restic 0.18 can panic while collecting parent
+	// metadata before it reports ELOOP. Use the same probe outside the view.
+	probe := []string{"backup", "--json", "--one-file-system", through}
 	self, err := os.Executable()
 	require.NoError(t, err)
-	view := exec.Command(self, backup.SourceViewFlag, lt.home, "--", "backup", "--json", through) // #nosec G204 -- the test's own binary
+	args := append([]string{backup.SourceViewFlag, lt.home, "--"}, probe...)
+	view := exec.Command(self, args...) // #nosec G204 -- the test's own binary
 	view.Env = repo.env
 	out, err := view.CombinedOutput()
 	require.Error(t, err, "restic must fail to read through the link: %s", out)
 	assert.Contains(t, string(out), "too many levels of symbolic links")
+	assert.NotContains(t, string(out), "panic:")
 	assert.NotContains(t, string(out), secret)
 
-	repo.restic(t, "backup", through)
+	repo.restic(t, probe...)
 	snapshots := repo.snapshots(t)
 	require.Len(t, snapshots, 1, "only the direct read may produce a snapshot")
 	assert.NotEmpty(t, repo.filesHolding(t, snapshots[0].ID, secret),
@@ -350,7 +364,7 @@ func TestSourceViewRefusesLinkedHomeLive(t *testing.T) {
 	require.NoError(t, os.Symlink(target, home))
 	t.Cleanup(func() { require.NoError(t, os.Remove(home)) })
 
-	_, step, err := repo.runner.Backup(t.Context(), backup.TenantSpec{ID: "tenant-x", Username: "x", HomeDir: home, RetentionClass: "daily"})
+	_, step, err := repo.runner.Backup(t.Context(), backup.TenantSpec{ID: "tenant-x", Username: filepath.Base(home), HomeDir: home, RetentionClass: "daily"})
 	require.Error(t, err)
 	assert.Equal(t, "restic_backup", step)
 	assert.Contains(t, err.Error(), "is not a directory")

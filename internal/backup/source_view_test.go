@@ -22,6 +22,9 @@ func TestParseSourceViewArgs(t *testing.T) {
 		"outside home":    {"/etc", "--", "backup"},
 		"unclean home":    {"/home/alice/", "--", "backup"},
 		"dot-dot home":    {"/home/alice/../bob", "--", "backup"},
+		"nested home":     {"/home/alice/subdir", "--", "backup"},
+		"invalid account": {"/home/not an account", "--", "backup"},
+		"system account":  {"/home/root", "--", "backup"},
 		"not a backup":    {"/home/alice", "--", "restore", "latest"},
 		"second home arg": {"/home/alice", "/home/bob", "--", "backup"},
 	} {

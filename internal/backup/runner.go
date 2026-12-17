@@ -105,15 +105,10 @@ func (r *Runner) Backup(ctx context.Context, t TenantSpec) (*Result, string, err
 	if r.cfg == nil || !r.cfg.IsConfigured() {
 		return nil, "", errors.New("backup: not configured")
 	}
-	home := ""
-	if t.HomeDir != "" {
-		home = filepath.Clean(t.HomeDir)
-		if err := validateTenantHomeDir(home); err != nil {
-			return nil, "", err
-		}
-		if r.sourceViewErr != nil {
-			return nil, "", r.sourceViewErr
-		}
+	home, err := r.backupHome(t)
+	if err != nil {
+		r.emitTenantProgress(t, "backup", "restic_backup", ProgressStatusFailed, err.Error())
+		return nil, "restic_backup", err
 	}
 	startedAt := time.Now().UTC()
 
