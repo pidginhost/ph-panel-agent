@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.
+
+### Fixed
+
+- Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
+- Requests now wait while a crashed site application restarts, and recovery is reported only once it answers.
+- Node.js applications now start with the built-in runtime definition instead of failing at launch.
+
 ## [1.6.0] - 2026-12-17
 
 Paired with PH Panel 1.6.0. Use the static profile on a new node to host multiple static sites. Existing hosting nodes keep their current profile.
@@ -24,7 +34,6 @@ Paired with PH Panel 1.6.0. Use the static profile on a new node to host multipl
 - On the first account update after the upgrade, the agent installs a shared configuration file and reloads nginx once, even on nodes without static sites. Websites stay up during the reload.
 - A failed cleanup of staged uploads is now logged as `staging sweep failed` with its directory, instead of `migration staging sweep failed`.
 - Host certificate and MTA-STS changes check the nginx config with `nginx -t` before they reload nginx.
-- Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.
 
 ### Fixed
 
@@ -41,9 +50,6 @@ Paired with PH Panel 1.6.0. Use the static profile on a new node to host multipl
 - Changing the login that owns a MariaDB database now completes instead of failing on every attempt.
 - MariaDB tenant logins can no longer see the statements other tenants are running.
 - PostgreSQL tenant databases now accept connections only from their own logins, not from every role on the server.
-- Tenants can no longer send their site's requests to another tenant's PHP, Python or Node.js application.
-- Requests now wait while a crashed site application restarts, and recovery is reported only once it answers.
-- Node.js applications now start with the built-in runtime definition instead of failing at launch.
 
 ## [1.5.0] - 2026-12-09
 
