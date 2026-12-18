@@ -131,3 +131,21 @@ func TestResumeKeepsAccountLockedWhenCgroupCreationFails(t *testing.T) {
 	require.ErrorContains(t, err, "cgroup")
 	assert.NotContains(t, mock.actions, "unlock-user:alice")
 }
+
+func TestStaticProfileHome(t *testing.T) {
+	for _, static := range []bool{false, true} {
+		home := t.TempDir()
+		tenant := newTenant()
+		tenant.HomeDir = home
+		tenant.Runtime = provisioner.RuntimeInfo{Runtime: "static"}
+		p := system.New(&mockPlatform{absentBeforeCreate: true}, "/home", &fakeQuota{}).WithStaticProfile(static)
+		_, err := p.Provision(t.Context(), tenant)
+		require.NoError(t, err)
+		if static {
+			require.NoDirExists(t, filepath.Join(home, "public_html"))
+		} else {
+			require.DirExists(t, filepath.Join(home, "public_html"))
+		}
+		require.DirExists(t, filepath.Join(home, "logs"))
+	}
+}

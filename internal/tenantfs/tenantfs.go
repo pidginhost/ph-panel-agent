@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -509,6 +510,22 @@ func (d *Dir) removeContents() error {
 		}
 	}
 	return nil
+}
+
+// EmptySubdir reports whether a direct child is verifiably an empty
+// directory. Read at most one name and never follow a tenant-controlled link.
+func (d *Dir) EmptySubdir(name string) bool {
+	path, err := d.entry(name)
+	if err != nil {
+		return false
+	}
+	fd, err := unix.Openat(d.fd, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	child := os.NewFile(uintptr(fd), path)
+	names, readErr := child.Readdirnames(1)
+	return child.Close() == nil && len(names) == 0 && errors.Is(readErr, io.EOF)
 }
 
 // ReadDirNames lists the entries of d in lexical order. The listing uses a

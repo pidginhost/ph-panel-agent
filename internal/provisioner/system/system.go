@@ -40,10 +40,11 @@ type tenantGroupRemover interface {
 }
 
 type Provisioner struct {
-	platform platform.Platform
-	homeBase string
-	quota    quota.Backend
-	identity IdentityStore
+	staticProfile bool
+	platform      platform.Platform
+	homeBase      string
+	quota         quota.Backend
+	identity      IdentityStore
 	// checkIDs is the tenant id floor, platform.CheckTenantIDs outside
 	// tests. Tests that must chown to the test process's own ids replace
 	// it through export_test.go.
@@ -63,6 +64,13 @@ func New(plat platform.Platform, homeBase string, q quota.Backend) *Provisioner 
 // the ZFS backend keys on Username + HomeDir, the VFS backend on UID.
 func (p *Provisioner) ref(t *provisioner.TenantInfo) quota.TenantRef {
 	return quota.TenantRef{Username: t.Username, UID: t.UID, GID: t.GID, HomeDir: t.HomeDir}
+}
+
+// WithStaticProfile skips PHP's document root on dedicated static nodes.
+// Existing home contents are always left in place.
+func (p *Provisioner) WithStaticProfile(enabled bool) *Provisioner {
+	p.staticProfile = enabled
+	return p
 }
 
 // WithIdentityStore wires a persistence seam that records the host-resolved
@@ -171,9 +179,11 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	// both entries and can make them unusable at will (a symbolic
 	// link is refused below); failing the provision would let it
 	// block the nftables rule and quota steps that follow.
-	if err := ensureTenantSubdir(tenant.HomeDir, "public_html", tenant.UID, tenant.GID); err != nil {
-		slog.Warn("public_html seed failed; runtime spawn will likely fail",
-			"tenant", tenant.Username, "error", err)
+	if !p.staticProfile {
+		if err := ensureTenantSubdir(tenant.HomeDir, "public_html", tenant.UID, tenant.GID); err != nil {
+			slog.Warn("public_html seed failed; runtime spawn will likely fail",
+				"tenant", tenant.Username, "error", err)
+		}
 	}
 	if err := ensureTenantSubdir(tenant.HomeDir, "logs", tenant.UID, tenant.GID); err != nil {
 		slog.Warn("logs seed failed", "tenant", tenant.Username, "error", err)

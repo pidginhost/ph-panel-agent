@@ -76,7 +76,11 @@ func (w *WorkerClient) Browse(ctx context.Context, tenant *TenantInfo, path stri
 }
 
 func (w *WorkerClient) BrowsePage(ctx context.Context, tenant *TenantInfo, path string, opts BrowseOptions) ([]FileEntry, int, error) {
-	output, err := w.run(ctx, tenant, nil, "browse",
+	op := "browse"
+	if opts.StaticProfile {
+		op = "browse-static"
+	}
+	output, err := w.run(ctx, tenant, nil, op,
 		"--file-path", path,
 		"--file-offset", strconv.Itoa(opts.Offset),
 		"--file-limit", strconv.Itoa(opts.Limit),
@@ -534,8 +538,8 @@ func workerCredential(tenant *TenantInfo, euid int, goos string, checkIDs func(u
 
 func RunWorker(in io.Reader, out io.Writer, op, baseDir, path, source, destination string, mode os.FileMode, pattern, format string, offset, limit int, hideHidden bool) error {
 	switch op {
-	case "browse":
-		entries, total, err := BrowsePage(baseDir, path, BrowseOptions{Offset: offset, Limit: limit, HideHidden: hideHidden})
+	case "browse", "browse-static":
+		entries, total, err := BrowsePage(baseDir, path, BrowseOptions{Offset: offset, Limit: limit, HideHidden: hideHidden, StaticProfile: op == "browse-static"})
 		if err != nil {
 			return err
 		}
