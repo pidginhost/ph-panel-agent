@@ -575,7 +575,26 @@ other codes follow. The 404 pages still apply in @ph_previous. */}}
         if ($ph_preference ~* ^ro$) {
             set $ph_page_language ro;
             set $ph_page_prefix ro-;
-        }{{end}}{{define "staticServer"}}
+        }{{end}}{{define "unavailable"}}
+    root {{ .Root }};
+    disable_symlinks if_not_owner from={{ .Guard }};
+    add_header Cache-Control no-store always;
+{{- template "staticLanguageHeaders" }}
+    error_page 503 /__phpanel_errors/unavailable;
+    location = /__phpanel_errors/unavailable {
+        internal;
+{{- template "staticLanguage" }}
+        default_type text/html;
+        alias {{ .Root }}/${ph_page_prefix}index.html;
+    }
+{{- if .Challenge }}
+    location ~ ^/\.well-known/acme-challenge/[A-Za-z0-9_-]+$ {
+        root {{ .Challenge }};
+        disable_symlinks on;
+        try_files $uri =404;
+    }
+{{- end }}
+    location / { return 503; }{{end}}{{define "staticServer"}}
 
     # Static site. $ph_uri is the decoded path of the original request,
     # which the site's rules match: a 404 page runs these directives again

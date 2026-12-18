@@ -60,3 +60,53 @@ func TestStaticPageDefaults(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedPageBudget(t *testing.T) {
+	brand := &provisioner.TenantBranding{BrandName: "Example Hosting"}
+	check := func(name string, b []byte) {
+		t.Helper()
+		assert.LessOrEqual(t, len(b), 4096, "%s uncompressed", name)
+		for _, asset := range []string{"<script", "<link", "<animate", "@import", "@font-face", "@keyframes", "onerror=", "<img"} {
+			assert.NotContains(t, string(b), asset, name)
+		}
+	}
+	d := staticDomain("docs.example", "docs.example")
+	for _, placeholder := range []bool{false, true} {
+		d.StaticSite.Placeholder = placeholder
+		pages, err := staticDefaults(brand, d, nil)
+		require.NoError(t, err)
+		require.NotEmpty(t, pages)
+		for _, page := range pages {
+			check(page.FileName, page.body)
+		}
+	}
+	for _, ro := range []bool{false, true} {
+		page, err := renderSuspendedPage(brand, d.Name, ro)
+		require.NoError(t, err)
+		check("unavailable", page)
+	}
+}
+
+func TestManagedPageLogo(t *testing.T) {
+	b := &provisioner.TenantBranding{BrandName: "Acme", LogoURL: "https://cdn.example/brand.svg"}
+	check := func(body []byte) {
+		t.Helper()
+		page := string(body)
+		assert.Contains(t, page, `src="https://cdn.example/brand.svg"`)
+		assert.Contains(t, page, `decoding="async"`)
+		assert.Contains(t, page, `content="no-referrer"`)
+		assert.Contains(t, page, "background:#fff")
+		assert.Contains(t, page, "object-fit:contain")
+		assert.NotContains(t, page, "onerror=")
+	}
+	pages, err := staticDefaults(b, staticDomain("a.example", "a.example"), nil)
+	require.NoError(t, err)
+	for _, page := range pages {
+		check(page.body)
+	}
+	for _, ro := range []bool{false, true} {
+		page, err := renderSuspendedPage(b, "a.example", ro)
+		require.NoError(t, err)
+		check(page)
+	}
+}

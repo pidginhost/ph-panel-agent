@@ -21,7 +21,7 @@ func TestRenderSuspendedPage_BrandedFields(t *testing.T) {
 		ContactURL:   "https://acme.example",
 	}
 
-	out, err := renderSuspendedPage(b)
+	out, err := renderSuspendedPage(b, "example.org", false)
 	require.NoError(t, err)
 	page := string(out)
 
@@ -31,7 +31,7 @@ func TestRenderSuspendedPage_BrandedFields(t *testing.T) {
 	assert.Contains(t, page, "mailto:help@acme.example", "contact email button must appear when set")
 	assert.Contains(t, page, `href="https://acme.example"`, "contact url button must appear when set")
 	// The fixed generic message is always present.
-	assert.Contains(t, page, "temporarily paused")
+	assert.Contains(t, page, "sign in to your hosting account")
 }
 
 func TestRenderSuspendedPage_InvalidPrimaryColorFallsBack(t *testing.T) {
@@ -41,7 +41,7 @@ func TestRenderSuspendedPage_InvalidPrimaryColorFallsBack(t *testing.T) {
 		PrimaryColor: "red; } body { display:none }",
 	}
 
-	out, err := renderSuspendedPage(b)
+	out, err := renderSuspendedPage(b, "example.org", false)
 	require.NoError(t, err)
 	page := string(out)
 
@@ -51,7 +51,7 @@ func TestRenderSuspendedPage_InvalidPrimaryColorFallsBack(t *testing.T) {
 
 func TestRenderSuspendedPage_ValidRGBAccepted(t *testing.T) {
 	b := &provisioner.TenantBranding{PrimaryColor: "rgb(12, 34, 56)"}
-	out, err := renderSuspendedPage(b)
+	out, err := renderSuspendedPage(b, "example.org", false)
 	require.NoError(t, err)
 	assert.Contains(t, string(out), "rgb(12, 34, 56)")
 }
@@ -59,7 +59,7 @@ func TestRenderSuspendedPage_ValidRGBAccepted(t *testing.T) {
 func TestRenderSuspendedPage_EmptyContactsHideButtons(t *testing.T) {
 	b := &provisioner.TenantBranding{BrandName: "Acme", PrimaryColor: "#123abc"}
 
-	out, err := renderSuspendedPage(b)
+	out, err := renderSuspendedPage(b, "example.org", false)
 	require.NoError(t, err)
 	page := string(out)
 
@@ -72,11 +72,12 @@ func TestRenderSuspendedPage_EmptyContactsHideButtons(t *testing.T) {
 }
 
 func TestRenderSuspendedPage_NilBrandingGeneric(t *testing.T) {
-	out, err := renderSuspendedPage(nil)
+	out, err := renderSuspendedPage(nil, "example.org", false)
 	require.NoError(t, err)
 	page := string(out)
 
-	assert.Contains(t, page, defaultSuspendedBrandName, "nil branding must use the neutral brand fallback")
+	assert.Contains(t, page, "example.org")
+	assert.NotContains(t, page, "Powered by")
 	assert.Contains(t, page, defaultSuspendedPrimaryColor, "nil branding must use the default accent color")
 	assert.NotContains(t, page, "mailto:", "nil branding must not render contact buttons")
 	assert.NotContains(t, page, "<img", "nil branding must not render a logo img")
@@ -84,7 +85,7 @@ func TestRenderSuspendedPage_NilBrandingGeneric(t *testing.T) {
 
 func TestRenderSuspendedPage_EmptyLogoOmitsImg(t *testing.T) {
 	b := &provisioner.TenantBranding{BrandName: "Acme", PrimaryColor: "#123abc"}
-	out, err := renderSuspendedPage(b)
+	out, err := renderSuspendedPage(b, "example.org", false)
 	require.NoError(t, err)
 	assert.NotContains(t, string(out), "<img", "empty logo must omit the img tag (no empty src)")
 }
@@ -129,8 +130,8 @@ func TestNginxSuspendServesBrandedPage(t *testing.T) {
 	confBytes, err := os.ReadFile(confPath)
 	require.NoError(t, err)
 	conf := string(confBytes)
-	assert.Contains(t, conf, "error_page 503 /index.html;", "must intercept 503 to serve the page")
-	assert.Contains(t, conf, "location = /index.html { internal; }", "internal location gates the served file")
+	assert.Contains(t, conf, "error_page 503 /__phpanel_errors/unavailable;", "must intercept 503 to serve the page")
+	assert.Contains(t, conf, "location = /__phpanel_errors/unavailable {\n        internal;", "internal location gates the served file")
 	assert.Contains(t, conf, "return 503;", "requests must still error with 503")
 	assert.Contains(t, conf, "root "+filepath.Join(suspendedDir, "dave.example.com"), "vhost must root at the per-domain suspended docroot")
 }
@@ -155,12 +156,12 @@ func TestNginxSuspendGenericPageWhenNoBranding(t *testing.T) {
 
 	page, err := os.ReadFile(filepath.Join(suspendedDir, "erin.example.com", "index.html"))
 	require.NoError(t, err)
-	assert.Contains(t, string(page), defaultSuspendedBrandName, "generic page must use the neutral brand")
+	assert.Contains(t, string(page), "erin.example.com")
 	assert.Contains(t, string(page), defaultSuspendedPrimaryColor)
 
 	conf, err := os.ReadFile(filepath.Join(configDir, "erin.example.com.conf"))
 	require.NoError(t, err)
-	assert.Contains(t, string(conf), "error_page 503 /index.html;")
+	assert.Contains(t, string(conf), "error_page 503 /__phpanel_errors/unavailable;")
 }
 
 // An alias, which a canonical name gives any site, stays on the suspension
@@ -204,5 +205,28 @@ func TestSuspendChecksAllAliasesBeforeWriting(t *testing.T) {
 				assert.Empty(t, entries, dir)
 			}
 		})
+	}
+}
+
+func TestSuspendedPagesProtectAccountDetails(t *testing.T) {
+	p := NewProvisioner(t.TempDir(), "/run/phpanel", t.TempDir(), nil).WithSuspendedDir(t.TempDir()).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+	tenant := &provisioner.TenantInfo{Username: "dave", HomeDir: t.TempDir(), Domains: []provisioner.DomainInfo{{Name: "one.example"}, {Name: "two.example"}}, Branding: &provisioner.TenantBranding{BrandName: "North & West", ContactURL: "https://help.example.org", ContactEmail: "help@example.org"}}
+	_, err := p.Suspend(t.Context(), tenant)
+	require.NoError(t, err)
+	for _, domain := range tenant.Domains {
+		for _, file := range []string{"index.html", "ro-index.html"} {
+			b, err := os.ReadFile(filepath.Join(p.suspendedDir, domain.Name, file))
+			require.NoError(t, err)
+			page := string(b)
+			assert.Contains(t, page, domain.Name)
+			assert.Contains(t, page, "North &amp; West")
+			for _, word := range []string{"paused", "suspend", "billing", "plată", "factur", "dave"} {
+				assert.NotContains(t, page, word)
+			}
+			if file == "ro-index.html" {
+				assert.Contains(t, page, "Contactați echipa de asistență")
+				assert.NotContains(t, page, "Powered by")
+			}
+		}
 	}
 }

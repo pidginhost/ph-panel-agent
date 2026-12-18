@@ -54,16 +54,21 @@ func staticPublicURL(raw string) string {
 	return u.String()
 }
 
+func publicContactEmail(raw string) string {
+	email := strings.TrimSpace(raw)
+	if addr, err := mail.ParseAddress(email); err == nil && addr.Address == email && !strings.ContainsAny(email, "?#%&") {
+		return email
+	}
+	return ""
+}
+
 func staticDefaults(b *provisioner.TenantBranding, d provisioner.DomainInfo, pages []errorPageFile) ([]errorPageFile, error) {
 	data := staticPage{Domain: d.Name, Unpublished: d.StaticSite.Placeholder, Color: defaultSuspendedPrimaryColor}
 	if b != nil {
 		data.Brand = strings.TrimSpace(b.BrandName)
 		data.Logo = staticPublicURL(b.LogoURL)
 		data.Contact = staticPublicURL(b.ContactURL)
-		email := strings.TrimSpace(b.ContactEmail)
-		if addr, err := mail.ParseAddress(email); err == nil && addr.Address == email && !strings.ContainsAny(email, "?#%&") {
-			data.Email = email
-		}
+		data.Email = publicContactEmail(b.ContactEmail)
 		if color := strings.TrimSpace(b.PrimaryColor); primaryColorRe.MatchString(color) {
 			data.Color = template.CSS(color) // #nosec G203 -- restricted to hex or numeric rgb/rgba by the anchored color pattern.
 		}
