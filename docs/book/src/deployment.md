@@ -69,11 +69,23 @@ a release.
 ## Bootstrap (first boot)
 
 For a dedicated static node, start with a clean Ubuntu or Debian host.
-In PH Panel 1.6.0, select **Static** in **Nodes** and use the panel installer.
+In PH Panel 1.6.0 or later, select **Static** in **Nodes** and use the panel installer.
 It writes `profile: "static"` and the bootstrap settings. Keep the generated
 configuration. After enrollment, run `phpanel-agent --validate-bootstrap`
 and check that the heartbeat reports both `static_sites_v1` and
 `node_profile_static_v1` before assigning accounts.
+
+### Verify a static node after upgrading to 1.7.0
+
+Check the heartbeat and `nginx -t` before publishing. On a disposable account,
+verify that a hold returns HTTP 503 at the root, at `/index.html` and on a deep
+link. Request both English and Romanian. The provider name in the footer is
+the only permitted link. Confirm that legitimate HTTP-01 challenges still
+work, and that lifting the hold restores the previous release on every site.
+
+Check the origin and the public hostname separately. A customer CDN may keep
+serving cached files after the origin stops serving them. Coordinate a purge
+with the CDN owner when immediate withdrawal is required.
 
 ### Manual configuration
 
