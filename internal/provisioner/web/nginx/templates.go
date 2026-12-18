@@ -187,10 +187,15 @@ server {
     limit_req zone={{ .LimitReqZone }} burst=20 nodelay;
     limit_conn addr 100;
 {{ template "staticChallenge" . }}
-    location / {
+    add_header Cache-Control no-store always;
+    error_page 404 /__phpanel_errors/unpublished.html;
+    location = /__phpanel_errors/unpublished.html {
+        internal;
         default_type text/html;
-        add_header Cache-Control no-store always;
-        return 404 '<!doctype html><meta charset="utf-8"><title>404</title><p lang="ro">Nu a fost publicat încă nimic aici.</p><p lang="en">Nothing has been published here yet.</p>';
+        alias {{ .ErrorPageDir }}/unpublished.html;
+    }
+    location / {
+        return 404;
     }
 }
 {{- else }}
@@ -289,8 +294,17 @@ server {
 {{- range .ErrorPages }}
     error_page {{ .StatusCode }} /__phpanel_errors/{{ .FileName }};
 {{- end }}
-{{- if .IsStaticSite }}
-    error_page 404 /404.html;
+{{- range .ErrorPages }}
+{{- if .TryRelease }}
+    location = /__phpanel_errors/{{ .FileName }} {
+        internal;
+        # Re-enter the normal URI handler so protected files stay protected.
+        if (-f {{ $.DocumentRoot }}/{{ .StatusCode }}.html) {
+            rewrite ^ /{{ .StatusCode }}.html last;
+        }
+        alias {{ $.ErrorPageDir }}/{{ .FileName }};
+    }
+{{- end }}
 {{- end }}
 {{- if .RootAuth }}
     auth_basic {{ authRealm .RootAuth.Realm }};

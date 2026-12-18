@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>{{.Code}} · {{.Title}} — {{.Domain}}</title>
+<style>
+:root{color-scheme:light dark;--accent:{{.Color}};--paper:#f8f9fc;--ink:#172038;--muted:#526079;--line:#dce1ed}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+main{width:min(90%,58rem);margin:auto;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;justify-content:center;padding:3rem 0}
+header,footer,nav{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
+header{padding-bottom:1.4rem;border-bottom:1px solid var(--line);font-size:1.08rem;font-weight:650;overflow-wrap:anywhere}
+img{max-width:min(100%,13rem);max-height:2.6rem;object-fit:contain}
+section{display:grid;grid-template-columns:1fr 2fr;align-items:center;gap:6%;margin:clamp(3rem,10vw,6rem) 0}
+figure{margin:0;position:relative;text-align:center;color:var(--accent)}
+svg{width:100%;display:block}
+strong{position:absolute;inset:0;display:grid;place-items:center;letter-spacing:-.07em;font:750 clamp(3rem,7vw,5rem)/1 system-ui,sans-serif;color:var(--ink)}
+h1{font-size:clamp(2rem,4vw,3.2rem);line-height:1.1;letter-spacing:-.045em;margin:0 0 1.1rem;text-wrap:balance}
+p{margin:.5rem 0;color:var(--muted);max-width:48ch}
+p[lang=ro]{font-size:.92rem}
+footer{justify-content:space-between;border-top:1px solid var(--line);padding-top:1.25rem;font-size:.92rem}
+a{color:inherit;text-underline-offset:.25em;text-decoration-color:var(--accent);overflow-wrap:anywhere}
+a:hover{text-decoration-thickness:2px}
+.home{display:inline-block;margin-top:1rem;font-weight:650}
+@media(max-width:640px){section{display:block}figure{width:10rem;margin-bottom:2rem}main{width:85%}}
+@media(prefers-color-scheme:dark){:root{--ink:#f3f5ff;--paper:#111524;--muted:#bec7dc;--line:#343c52}}
+</style>
+</head>
+<body>
+<main>
+<header>{{if .Logo}}<img src="{{.Logo}}" alt="">{{end}}{{if .Brand}}{{.Brand}}{{else}}{{.Domain}}{{end}}</header>
+<section>
+<figure aria-hidden="true">
+<svg viewBox="0 0 240 200" fill="none" stroke="currentColor" stroke-width="2">
+<circle cx="120" cy="100" r="95" fill="currentColor" fill-opacity=".06" stroke="none"/>
+<rect x="36" y="33" width="168" height="134" rx="13"/>
+<path d="M36 58h168M53 46h1m8 0h1m8 0h1M90 146h60" stroke-linecap="round" stroke-width="3"/>
+<path d="M12 128h16m-8-8v16M211 70h21m-10-10v20" stroke-linecap="round"/>
+</svg>
+<strong>{{.Code}}</strong>
+</figure>
+<div>
+<h1>{{.Title}}</h1>
+<p>{{.Detail}}</p>
+<p lang="ro">{{.Romanian}}</p>
+{{if and (not .Unpublished) (eq .Code 404)}}<a class="home" href="/">Back to home &rarr;</a>{{end}}
+</div>
+</section>
+{{if or .Brand .Contact .Email}}
+<footer><span>{{.Domain}}</span><nav>{{if .Contact}}<a href="{{.Contact}}">Contact support</a>{{end}}{{if .Email}}<a href="mailto:{{.Email}}">{{.Email}}</a>{{end}}</nav></footer>
+{{end}}
+</main>
+</body>
+</html>

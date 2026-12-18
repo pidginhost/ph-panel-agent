@@ -240,6 +240,30 @@ whatever the account's runtime. The releases come from
   previous                  link to the one before it
 ```
 
+Before the first deployment, the site returns HTTP 404 with a bilingual
+unpublished page and `Cache-Control: no-store`. The page uses the effective
+owner or reseller identity in the tenant push. With no branding it shows
+the domain alone. Changes take effect when the agent receives the updated
+tenant and reconciles the vhost.
+
+After publishing, a site can supply any of these HTML files at the root of
+its build. Use root-relative links for assets. The original HTTP status is
+preserved, and switching versions also switches the files.
+
+| File | Used for |
+| --- | --- |
+| `403.html` | Access denied |
+| `404.html` | Missing pages and assets |
+| `500.html` | Internal server errors |
+| `503.html` | Temporary unavailability |
+
+For a 404, `not_found` in `pidgin.toml` takes precedence. An explicit error
+page configured in the panel comes next, then the matching file in the
+current release. Otherwise nginx serves the agent's branded page. SPA
+routes still serve the application. Suspension uses a separate page that
+published files cannot override. The agent stores defaults outside the
+tenant's home and keeps branding values out of the nginx configuration.
+
 The node needs nginx 1.21.1 or newer on the Debian family. Older releases let
 control characters through in a requested address, which a redirect could send
 back. RHEL is not supported: the SELinux relabel refuses a document root behind a

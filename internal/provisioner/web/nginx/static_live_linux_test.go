@@ -529,7 +529,7 @@ func TestStaticSiteWithLiveNginx(t *testing.T) {
 		link(name, "current", "new")
 		link(name, "previous", "old")
 	}
-	site("off.test", map[string]string{"404.html": "version 404"})
+	site("off.test", map[string]string{"404.html": "version 404", "403.html": "version 403", "500.html": "version 500", "503.html": "version 503"})
 	site("on.test", nil)
 	site("auth.test", nil)
 	site("pages.test", map[string]string{"nf.html": "rules 404", "404.html": "version 404"})
@@ -618,7 +618,8 @@ values = { X-Docs = "1" }
 	domains[9].HotlinkProtection = &provisioner.HotlinkProtectionInfo{Enabled: true, AllowEmptyReferer: true, ProtectedExtensions: []string{"jpg"}}
 	tenant := &provisioner.TenantInfo{
 		Username: "alice", HomeDir: home, Domains: domains,
-		Runtime: provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"},
+		Branding: &provisioner.TenantBranding{BrandName: "North & West"},
+		Runtime:  provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"},
 	}
 
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -657,6 +658,11 @@ values = { X-Docs = "1" }
 		// The vhost logs errors only; the uninitialized variable warning
 		// would not be written at that level.
 		vhost = strings.ReplaceAll(vhost, "-error.log;", "-error.log info;")
+		// Trigger real error handling without breaking the worker or rate limiting other cases.
+		vhost = strings.Replace(vhost, "    location / {", `    location = /trigger403 { return 403; }
+    location = /trigger500 { return 500; }
+    location = /trigger503 { return 503; }
+    location / {`, 1)
 		vhosts.WriteString(vhost)
 		// The same vhost once more, for requests a switch overtakes. mirror
 		// reads the body of a request after try_files chose the file and
@@ -865,6 +871,14 @@ http {
 		{"parked.test", "/about", "", want{status: 200, body: "about page", headers: map[string]string{"X-Site": "off"}}},
 		{"parked.test", "/.well-known/acme-challenge/ptok", "", want{status: 200, body: "agent parked.test"}},
 		{"parked.test", "/.well-known/acme-challenge/tok", "", want{status: 404}},
+		{"off.test", "/trigger403", "", want{status: 403, body: "version 403"}},
+		{"off.test", "/trigger500", "", want{status: 500, body: "version 500"}},
+		{"off.test", "/trigger503", "", want{status: 503, body: "version 503"}},
+		{"bare.test", "/missing", "", want{status: 404, contains: "North &amp; West"}},
+		{"on.test", "/missing.js", "", want{status: 404, contains: "Page not found", notBody: "index new"}},
+		{"bare.test", "/trigger403", "", want{status: 403, contains: "Access denied"}},
+		{"bare.test", "/trigger500", "", want{status: 500, contains: "Server error"}},
+		{"bare.test", "/trigger503", "", want{status: 503, contains: "Temporarily unavailable"}},
 		// not_found wins over the panel's page, which wins over 404.html.
 		{"pages.test", "/none", "", want{status: 404, body: "rules 404"}},
 		// .well-known is the one dot folder that gets its final slash.
