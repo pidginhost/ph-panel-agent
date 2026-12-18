@@ -266,3 +266,37 @@ func writeTarGz(t *testing.T, archivePath string, files map[string]string) {
 	require.NoError(t, tw.Close())
 	require.NoError(t, gw.Close())
 }
+
+func TestStaticProfileBrowse(t *testing.T) {
+	home := t.TempDir()
+	for _, dir := range []string{"public_html", "sites", "sites/public_html"} {
+		require.NoError(t, os.Mkdir(filepath.Join(home, dir), 0755))
+	}
+	opts := files.BrowseOptions{StaticProfile: true, Limit: 1}
+	for _, root := range []string{"", ".", "./"} {
+		entries, total, err := files.BrowsePage(home, root, opts)
+		require.NoError(t, err)
+		require.Equal(t, 1, total)
+		require.Len(t, entries, 1)
+		require.Equal(t, "sites", entries[0].Name)
+	}
+	entries, err := files.Browse(home, ".")
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	nested, total, err := files.BrowsePage(home, "sites", opts)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Equal(t, "public_html", nested[0].Name)
+	require.NoError(t, os.WriteFile(filepath.Join(home, "public_html", ".hidden"), []byte("existing"), 0600))
+	opts.HideHidden = true
+	entries, total, err = files.BrowsePage(home, ".", opts)
+	require.NoError(t, err)
+	require.Equal(t, 2, total)
+	require.Equal(t, "public_html", entries[0].Name)
+	links := t.TempDir()
+	require.NoError(t, os.Symlink("elsewhere", filepath.Join(links, "public_html")))
+	entries, total, err = files.BrowsePage(links, ".", opts)
+	require.NoError(t, err)
+	require.Equal(t, 1, total)
+	require.Equal(t, "public_html", entries[0].Name)
+}

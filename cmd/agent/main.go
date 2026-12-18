@@ -892,7 +892,7 @@ func run(configPath string) (err error) {
 	if err != nil {
 		return fmt.Errorf("create file worker client: %w", err)
 	}
-	fileSvc := files.NewService(files.NewTenantResolver(store, cfg.Tenants.HomeBase), fileWorker)
+	fileSvc := files.NewService(files.NewTenantResolver(store, cfg.Tenants.HomeBase), fileWorker).WithStaticProfile(cfg.IsStatic())
 
 	// Log service
 	logResolver := &logTenantResolver{fileResolver: files.NewTenantResolver(store, cfg.Tenants.HomeBase)}
@@ -2158,7 +2158,7 @@ func defaultResourceLimits(defaults config.DefaultLimits) provisioner.ResourceLi
 func registerAccountProvisioners(reg *provisioner.Registry, cfg *config.Config, plat platform.Platform, quotaBackend quota.Backend, store *state.Store) {
 	sysProv := system.New(plat, cfg.Tenants.HomeBase, quotaBackend).
 		WithIdentityStore(store).
-		WithCgroupBase(tenantCgroupBase)
+		WithCgroupBase(tenantCgroupBase).WithStaticProfile(cfg.IsStatic())
 	reg.Register(sysProv)
 	if cfg.IsStatic() {
 		return

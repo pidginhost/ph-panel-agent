@@ -24,6 +24,7 @@ Paired with PH Panel 1.7.0. Static hosting now includes localized error pages an
 
 ### Changed
 
+- Dedicated static nodes no longer create a PHP folder. File Manager hides an older public_html directory only while it is empty.
 - Unavailable sites show a lightweight English or Romanian page with the domain and optional provider branding. Visitors see no account details. Static sites still answer certificate challenges while suspended.
 
 - Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.

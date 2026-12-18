@@ -75,6 +75,11 @@ configuration. After enrollment, run `phpanel-agent --validate-bootstrap`
 and check that the heartbeat reports both `static_sites_v1` and
 `node_profile_static_v1` before assigning accounts.
 
+A dedicated static node serves published versions from `sites/<domain>/current`.
+It skips the PHP `public_html` directory. File Manager omits an empty legacy
+directory at the top of the home. Even a hidden file keeps it visible.
+No existing files or directories are removed. General hosting keeps its PHP layout.
+
 ### Verify a static node after upgrading to 1.7.0
 
 Check the heartbeat and `nginx -t` before publishing. On a disposable account,

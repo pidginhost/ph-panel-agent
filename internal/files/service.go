@@ -28,12 +28,19 @@ type tenantResolver interface {
 // Service implements the FileService gRPC handler.
 type Service struct {
 	agentv1.UnimplementedFileServiceServer
-	resolver tenantResolver
-	worker   *WorkerClient
+	staticProfile bool
+	resolver      tenantResolver
+	worker        *WorkerClient
 }
 
 func NewService(resolver *TenantResolver, worker *WorkerClient) *Service {
 	return &Service{resolver: resolver, worker: worker}
+}
+
+// WithStaticProfile applies the dedicated node layout to File Manager.
+func (s *Service) WithStaticProfile(enabled bool) *Service {
+	s.staticProfile = enabled
+	return s
 }
 
 func (s *Service) resolve(tenantID string) (*TenantInfo, error) {
@@ -46,9 +53,10 @@ func (s *Service) Browse(ctx context.Context, req *agentv1.BrowseRequest) (*agen
 		return nil, err
 	}
 	entries, total, err := s.worker.BrowsePage(ctx, info, req.Path, BrowseOptions{
-		Offset:     int(req.Offset),
-		Limit:      int(req.Limit),
-		HideHidden: req.HideHidden,
+		Offset:        int(req.Offset),
+		Limit:         int(req.Limit),
+		HideHidden:    req.HideHidden,
+		StaticProfile: s.staticProfile,
 	})
 	if err != nil {
 		return nil, err

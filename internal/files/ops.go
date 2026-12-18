@@ -28,9 +28,10 @@ type FileEntry struct {
 }
 
 type BrowseOptions struct {
-	Offset     int
-	Limit      int
-	HideHidden bool
+	StaticProfile bool
+	Offset        int
+	Limit         int
+	HideHidden    bool
 }
 
 // Browse lists the contents of a directory within baseDir.
@@ -61,6 +62,11 @@ func BrowsePage(baseDir, relPath string, opts BrowseOptions) (_ []FileEntry, _ i
 		}
 		info, err := dir.Lstat(name)
 		if err != nil {
+			continue
+		}
+		// Older nodes seeded public_html for PHP. Hide only a proven-empty
+		// directory before pagination. Keep files, links and unreadable entries.
+		if opts.StaticProfile && parent == "." && name == "public_html" && info.IsDir() && dir.EmptySubdir(name) {
 			continue
 		}
 		result = append(result, entryFromInfo(name, remoteJoin(parent, name), info))
