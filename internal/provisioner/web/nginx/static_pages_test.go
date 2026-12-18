@@ -30,7 +30,20 @@ func TestStaticPageDefaults(t *testing.T) {
 			for _, page := range pages {
 				bodies[page.FileName] = string(page.body)
 			}
-			require.Len(t, bodies, 4)
+			require.Len(t, bodies, 8)
+			for file, title := range map[string]string{"static-403.html": "Acces interzis", "static-404.html": "Pagina nu a fost găsită", "static-500.html": "Eroare de server", "static-503.html": "Site indisponibil temporar"} {
+				ro := bodies["ro-"+file]
+				assert.Contains(t, ro, `<html lang="ro">`)
+				assert.Contains(t, ro, title)
+				assert.NotContains(t, bodies[file], title)
+				assert.NotContains(t, ro, "Contact support")
+				if tc.name == "branded" {
+					assert.Contains(t, ro, "Contactați echipa de asistență")
+					assert.Contains(t, ro, "Acme &amp; Co")
+				}
+			}
+			assert.Contains(t, bodies["ro-static-404.html"], "Înapoi la pagina principală")
+			assert.NotContains(t, bodies["ro-static-404.html"], "Back to home")
 			for file, title := range map[string]string{"static-403.html": "Access denied", "static-404.html": "Page not found", "static-500.html": "Server error", "static-503.html": "Temporarily unavailable"} {
 				assert.Contains(t, bodies[file], title)
 			}

@@ -17,20 +17,30 @@ var staticPageHTML string
 
 var staticPageTemplate = template.Must(template.New("static").Parse(staticPageHTML))
 
+type staticText struct {
+	Title, Detail string
+}
+
 type staticMessage struct {
-	Code                    uint32
-	Title, Detail, Romanian string
+	Code              uint32
+	English, Romanian staticText
 }
 
 var staticMessages = []staticMessage{
-	{403, "Access denied", "You don’t have permission to view this page.", "Nu aveți permisiunea de a accesa această pagină."},
-	{404, "Page not found", "The page may have moved. Check the address or start from the home page.", "Pagina nu a fost găsită. Verificați adresa sau reveniți la pagina principală."},
-	{500, "Server error", "We couldn’t load this page. Please try again in a few minutes.", "Pagina nu a putut fi încărcată. Încercați din nou peste câteva minute."},
-	{503, "Temporarily unavailable", "This site is taking a short break. Please try again in a few minutes.", "Site-ul este temporar indisponibil. Încercați din nou peste câteva minute."},
+	{403, staticText{"Access denied", "You don’t have permission to view this page."},
+		staticText{"Acces interzis", "Nu aveți permisiunea de a accesa această pagină."}},
+	{404, staticText{"Page not found", "The page may have moved. Check the address or start from the home page."},
+		staticText{"Pagina nu a fost găsită", "Verificați adresa sau reveniți la pagina principală."}},
+	{500, staticText{"Server error", "We couldn’t load this page. Please try again in a few minutes."},
+		staticText{"Eroare de server", "Pagina nu a putut fi încărcată. Încercați din nou peste câteva minute."}},
+	{503, staticText{"Temporarily unavailable", "This site is taking a short break. Please try again in a few minutes."},
+		staticText{"Site indisponibil temporar", "Încercați din nou peste câteva minute."}},
 }
 
 type staticPage struct {
-	staticMessage
+	staticText
+	Code                                uint32
+	Language, HomeLabel, ContactLabel   string
 	Domain, Brand, Logo, Contact, Email string
 	Color                               template.CSS
 	Unpublished                         bool
@@ -61,22 +71,41 @@ func staticDefaults(b *provisioner.TenantBranding, d provisioner.DomainInfo, pag
 	messages := staticMessages
 	if data.Unpublished {
 		pages = nil
-		messages = []staticMessage{{404, "Site not published", "Nothing has been published here yet.", "Nu a fost publicat încă nimic aici."}}
+		messages = []staticMessage{{404,
+			staticText{"Site not published", "Nothing has been published here yet."},
+			staticText{"Site nepublicat", "Nu a fost publicat încă nimic aici."},
+		}}
 	}
 	for _, msg := range messages {
 		if hasPageFor(pages, msg.Code) {
 			continue
 		}
-		data.staticMessage = msg
-		var buf bytes.Buffer
-		if err := staticPageTemplate.Execute(&buf, data); err != nil {
-			return nil, fmt.Errorf("render static %d page: %w", msg.Code, err)
-		}
 		file := fmt.Sprintf("static-%d.html", msg.Code)
 		if data.Unpublished {
 			file = "unpublished.html"
 		}
-		pages = append(pages, errorPageFile{errorPageData: errorPageData{StatusCode: msg.Code, FileName: file, TryRelease: !data.Unpublished}, body: buf.Bytes()})
+		data.Code = msg.Code
+		for _, locale := range []struct {
+			language, prefix, home, contact string
+			text                            staticText
+		}{
+			{"en", "", "Back to home", "Contact support", msg.English},
+			{"ro", "ro-", "Înapoi la pagina principală", "Contactați echipa de asistență", msg.Romanian},
+		} {
+			data.staticText = locale.text
+			data.Language, data.HomeLabel, data.ContactLabel = locale.language, locale.home, locale.contact
+			var buf bytes.Buffer
+			if err := staticPageTemplate.Execute(&buf, data); err != nil {
+				return nil, fmt.Errorf("render static %d page in %s: %w", msg.Code, locale.language, err)
+			}
+			pages = append(pages, errorPageFile{
+				errorPageData: errorPageData{
+					StatusCode: msg.Code, FileName: locale.prefix + file,
+					TryRelease: !data.Unpublished, Variant: locale.prefix != "",
+				},
+				body: buf.Bytes(),
+			})
+		}
 	}
 	return pages, nil
 }

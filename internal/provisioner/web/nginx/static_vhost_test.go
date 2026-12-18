@@ -370,10 +370,13 @@ func TestStaticPlaceholder(t *testing.T) {
 		}
 		_, pages, err := planErrorPages(dirs.ConfigDir, tenant, d)
 		require.NoError(t, err)
-		require.Len(t, pages, 1)
+		require.Len(t, pages, 2)
 		assert.Equal(t, "unpublished.html", pages[0].FileName)
 		assert.Contains(t, string(pages[0].body), "Nothing has been published")
-		assert.Contains(t, string(pages[0].body), "Nu a fost publicat")
+		assert.NotContains(t, string(pages[0].body), "Nu a fost publicat")
+		assert.Equal(t, "ro-unpublished.html", pages[1].FileName)
+		assert.Contains(t, string(pages[1].body), "Nu a fost publicat")
+		assert.NotContains(t, string(pages[1].body), "Nothing has been published")
 		assert.Equal(t, tls, strings.Contains(conf, "listen 443"))
 	}
 }

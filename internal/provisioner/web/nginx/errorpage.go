@@ -27,6 +27,7 @@ type errorPageData struct {
 	StatusCode uint32
 	FileName   string
 	TryRelease bool
+	Variant    bool // Written and retained alongside the primary file, never a separate error_page route.
 }
 
 // errorPageFile is one custom error page: its vhost entry and the HTML the

@@ -234,6 +234,7 @@ func TestStaticCanonicalWithLiveNginx(t *testing.T) {
 	d.SSLEnabled = true
 	n.provision(n.tenant(d))
 	client := &http.Client{Timeout: time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }, Transport: &http.Transport{DisableKeepAlives: true}}
+	language := "en"
 	request := func(host, path string, status int, location, content string) {
 		t.Helper()
 		require.Eventually(t, func() bool {
@@ -242,16 +243,23 @@ func TestStaticCanonicalWithLiveNginx(t *testing.T) {
 				return false
 			}
 			req.Host = host
+			req.Header.Set("Accept-Language", language)
 			resp, err := client.Do(req)
 			if err != nil {
 				return false
 			}
 			defer resp.Body.Close()
 			data, err := io.ReadAll(resp.Body)
-			return err == nil && resp.StatusCode == status && resp.Header.Get("Location") == location && strings.Contains(string(data), content) && (status != 404 || resp.Header.Get("Cache-Control") == "no-store")
+			if status == http.StatusNotFound && (resp.Header.Get("Cache-Control") != "no-store" ||
+				resp.Header.Get("Content-Language") != language || resp.Header.Get("Vary") != "Accept-Language") {
+				return false
+			}
+			return err == nil && resp.StatusCode == status && resp.Header.Get("Location") == location && strings.Contains(string(data), content)
 		}, 5*time.Second, 30*time.Millisecond, "%s%s should answer %d %s", host, path, status, location)
 	}
 	request("www.x.ro", "/a.js", 404, "", "Nothing has been published")
+	language = "ro"
+	request("www.x.ro", "/", 404, "", "Site nepublicat")
 	request("x.ro", "/a?b=1", 301, "http://www.x.ro/a?b=1", "")
 	cert, key := selfSignedPEM(t, "x.ro")
 	_, err := provisioner.InstallCertPair(filepath.Join(n.root, "certs", "x.ro"), cert, key)

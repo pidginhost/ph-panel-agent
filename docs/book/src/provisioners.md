@@ -240,11 +240,18 @@ whatever the account's runtime. The releases come from
   previous                  link to the one before it
 ```
 
-Before the first deployment, the site returns HTTP 404 with a bilingual
+Before the first deployment, the site returns HTTP 404 with an
 unpublished page and `Cache-Control: no-store`. The page uses the effective
 owner or reseller identity in the tenant push. With no branding it shows
 the domain alone. Changes take effect when the agent receives the updated
 tenant and reconciles the vhost.
+
+The built-in pages use the first supported language in the browser’s
+`Accept-Language` list, skipping entries with zero weight. Romanian
+(`ro`, including `ro-RO` and `ro-MD`) and English (`en`) are supported.
+English is the fallback. nginx sends `Content-Language` and
+`Vary: Accept-Language` for these pages, so the browser needs no JavaScript.
+Custom pages keep their own text and language settings.
 
 After publishing, a site can supply any of these HTML files at the root of
 its build. Use root-relative links for assets. The original HTTP status is

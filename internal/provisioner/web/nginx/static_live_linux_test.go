@@ -789,6 +789,29 @@ http {
 		}
 	}
 
+	for _, tc := range []struct{ accept, language, title, other string }{
+		{"", "en", "Page not found", "Pagina nu a fost găsită"},
+		{"ro-RO,ro;q=0.9,en-US;q=0.8", "ro", "Pagina nu a fost găsită", "Page not found"},
+		{"en-GB,ro;q=0.5", "en", "Page not found", "Pagina nu a fost găsită"},
+		{"de, RO-MD;q=0.8, en;q=0.6", "ro", "Pagina nu a fost găsită", "Page not found"},
+		{"ro;q=0.000,en", "en", "Page not found", "Pagina nu a fost găsită"},
+		{"en;q=0,ro", "ro", "Pagina nu a fost găsită", "Page not found"},
+		{"rom,fr-RO,*", "en", "Page not found", "Pagina nu a fost găsită"},
+	} {
+		t.Run("language "+tc.accept, func(t *testing.T) {
+			resp, body := client.getWith(t, "bare.test", "/missing", "Accept-Language: "+tc.accept+"\r\n")
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+			assert.Contains(t, body, tc.title)
+			assert.NotContains(t, body, tc.other)
+			assert.Equal(t, tc.language, resp.Header.Get("Content-Language"))
+			assert.Contains(t, resp.Header.Values("Vary"), "Accept-Language")
+			assert.Equal(t, "no-cache", resp.Header.Get("Cache-Control"))
+		})
+	}
+	for host, body := range map[string]string{"off.test": "version 404", "panel.test": "panel 404", "pages.test": "rules 404"} {
+		check(t, host, "/none", "Accept-Language: ro\r\n", want{status: 404, body: body, headers: map[string]string{"Content-Language": "", "Vary": ""}})
+	}
+
 	// The table of the design, without and with client-side routing, then
 	// with routing inside protected directories, with credentials.
 	type row struct {
