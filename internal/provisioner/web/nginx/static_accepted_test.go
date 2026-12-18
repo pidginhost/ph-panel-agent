@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -445,31 +444,20 @@ func TestStaticRulesOfAnUnfinishedCheck(t *testing.T) {
 	}
 }
 
-// copyFiles returns the regular files of dirs, and a function that makes
-// dirs hold exactly them again.
+// copyFiles snapshots the vhost, rules and any per-domain page directories
+// at the instant nginx checks them. Only used with the test node's temp dirs.
 func copyFiles(t *testing.T, dirs ...string) (restore func()) {
 	t.Helper()
-	files := map[string][]byte{}
+	snapshots := make(map[string]string, len(dirs))
 	for _, dir := range dirs {
-		entries, err := os.ReadDir(dir)
-		require.NoError(t, err)
-		for _, entry := range entries {
-			path := filepath.Join(dir, entry.Name())
-			data, err := os.ReadFile(path)
-			require.NoError(t, err)
-			files[path] = data
-		}
+		snapshot := t.TempDir()
+		require.NoError(t, os.CopyFS(snapshot, os.DirFS(dir)))
+		snapshots[dir] = snapshot
 	}
 	return func() {
-		for _, dir := range dirs {
-			entries, err := os.ReadDir(dir)
-			require.NoError(t, err)
-			for _, entry := range entries {
-				require.NoError(t, os.Remove(filepath.Join(dir, entry.Name())))
-			}
-		}
-		for path, data := range files {
-			require.NoError(t, os.WriteFile(path, data, 0o644))
+		for dir, snapshot := range snapshots {
+			require.NoError(t, os.RemoveAll(dir))
+			require.NoError(t, os.CopyFS(dir, os.DirFS(snapshot)))
 		}
 	}
 }

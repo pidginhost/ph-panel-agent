@@ -26,6 +26,7 @@ var errorPageStatusCodes = map[uint32]struct{}{403: {}, 404: {}, 500: {}}
 type errorPageData struct {
 	StatusCode uint32
 	FileName   string
+	TryRelease bool
 }
 
 // errorPageFile is one custom error page: its vhost entry and the HTML the
@@ -115,6 +116,12 @@ func planErrorPages(configDir string, tenant *provisioner.TenantInfo, domain pro
 	dir, err := confinedErrorPagePath(configDir, tenant, errorPageDirName(domain.Name))
 	if err != nil {
 		return "", nil, err
+	}
+	if domain.StaticSite != nil {
+		pages, err = staticDefaults(tenant.Branding, domain, pages)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	return dir, pages, nil
 }

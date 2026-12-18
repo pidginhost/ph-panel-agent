@@ -281,8 +281,8 @@ func TestStaticVHostListing(t *testing.T) {
 }
 
 // TestStaticVHostErrorPageOrder: nginx uses the first error_page of a
-// status, so the rules file's not_found comes first, then the panel's
-// page, then 404.html of the version.
+// status, so not_found comes first. An explicit panel page replaces the
+// default route that would otherwise try the version's 404.html.
 func TestStaticVHostErrorPageOrder(t *testing.T) {
 	dirs := staticDirs(t)
 	domain := staticDomain("static.example", "static.example")
@@ -291,10 +291,14 @@ func TestStaticVHostErrorPageOrder(t *testing.T) {
 	require.NoError(t, err)
 	include := strings.Index(vhost, "include /etc/phpanel/static/static.example.conf;")
 	panel := strings.Index(vhost, "error_page 404 /__phpanel_errors/404.html;")
-	version := strings.Index(vhost, "error_page 404 /404.html;")
-	require.True(t, include >= 0 && panel >= 0 && version >= 0, vhost)
+	require.True(t, include >= 0 && panel >= 0, vhost)
 	assert.Less(t, include, panel)
-	assert.Less(t, panel, version)
+	assert.NotContains(t, vhost, "static-404.html")
+	domain.ErrorPages = nil
+	vhost, err = RenderVHostWithDirs(goldenTenant("php", "8.4", domain), domain, dirs)
+	require.NoError(t, err)
+	assert.Contains(t, vhost, "error_page 404 /__phpanel_errors/static-404.html;")
+	assert.Contains(t, vhost, "rewrite ^ /404.html last;")
 }
 
 func TestStaticVHostRefusesOtherDocumentRoot(t *testing.T) {
@@ -361,9 +365,15 @@ func TestStaticPlaceholder(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotContains(t, conf, "/home/")
 		assert.NotContains(t, conf, "/etc/phpanel/static/")
-		for _, line := range []string{"return 404", "Cache-Control", "no-store", "Nothing has been published", "Nu a fost publicat", "root /var/lib/phpanel/static-acme/x.ro;"} {
+		for _, line := range []string{"return 404", "Cache-Control", "no-store", "error_page 404 /__phpanel_errors/unpublished.html;", "root /var/lib/phpanel/static-acme/x.ro;"} {
 			assert.Contains(t, conf, line)
 		}
+		_, pages, err := planErrorPages(dirs.ConfigDir, tenant, d)
+		require.NoError(t, err)
+		require.Len(t, pages, 1)
+		assert.Equal(t, "unpublished.html", pages[0].FileName)
+		assert.Contains(t, string(pages[0].body), "Nothing has been published")
+		assert.Contains(t, string(pages[0].body), "Nu a fost publicat")
 		assert.Equal(t, tls, strings.Contains(conf, "listen 443"))
 	}
 }

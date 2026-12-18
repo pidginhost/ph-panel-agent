@@ -607,7 +607,7 @@ func (p *Provisioner) applyRHELSELinuxContexts(ctx context.Context, tenant *prov
 		if err := addDocumentRoot(domain.Name, domain.DocumentRoot); err != nil {
 			return err
 		}
-		if hasRenderableErrorPage(domain.ErrorPages) {
+		if domain.StaticSite != nil || hasRenderableErrorPage(domain.ErrorPages) {
 			errorPageDir, err := p.errorPageDir(tenant, domain.Name)
 			if err != nil {
 				return err
