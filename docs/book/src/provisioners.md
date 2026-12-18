@@ -363,7 +363,9 @@ and nginx keeps its running config.
 
 On **suspend**, nginx serves an agent-managed HTTP 503 page for the domain
 and its aliases. It shows the primary domain and optional provider branding.
-The reason stays private. Browser language selection follows the built-in
+Only the provider name in the footer links to a configured contact URL.
+The page omits support buttons, email addresses and the reason for the hold.
+Browser language selection follows the built-in
 static pages, with English as the fallback. The response carries
 `Cache-Control: no-store`, `Content-Language` and `Vary: Accept-Language`.
 A CDN may still hold responses cached before suspension.

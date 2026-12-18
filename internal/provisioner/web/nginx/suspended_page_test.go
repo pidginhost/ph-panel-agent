@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -28,8 +29,9 @@ func TestRenderSuspendedPage_BrandedFields(t *testing.T) {
 	assert.Contains(t, page, "Acme Hosting", "brand name must appear")
 	assert.Contains(t, page, "#ff8800", "valid primary color must be injected into --brand")
 	assert.Contains(t, page, "https://cdn.example.com/logo.png", "logo url must appear when set")
-	assert.Contains(t, page, "mailto:help@acme.example", "contact email button must appear when set")
-	assert.Contains(t, page, `href="https://acme.example"`, "contact url button must appear when set")
+	assert.NotContains(t, page, "help@acme.example")
+	assert.Contains(t, page, `<footer>Powered by <a href="https://acme.example">Acme Hosting</a></footer>`)
+	assert.Equal(t, 1, strings.Count(page, "<a "))
 	// The fixed generic message is always present.
 	assert.Contains(t, page, "sign in to your hosting account")
 }
@@ -123,7 +125,8 @@ func TestNginxSuspendServesBrandedPage(t *testing.T) {
 	page := string(pageBytes)
 	assert.Contains(t, page, "Dave Hosting")
 	assert.Contains(t, page, "#0a84ff")
-	assert.Contains(t, page, "mailto:support@dave.example")
+	assert.NotContains(t, page, "support@dave.example")
+	assert.NotContains(t, page, "<a ")
 
 	// The vhost uses the error_page pattern so the 503 carries the body.
 	confPath := filepath.Join(configDir, "dave.example.com.conf")
@@ -220,13 +223,28 @@ func TestSuspendedPagesProtectAccountDetails(t *testing.T) {
 			page := string(b)
 			assert.Contains(t, page, domain.Name)
 			assert.Contains(t, page, "North &amp; West")
-			for _, word := range []string{"paused", "suspend", "billing", "plată", "factur", "dave"} {
+			assert.Equal(t, 1, strings.Count(page, "<a "))
+			for _, word := range []string{"<nav", "mailto:", "help@example.org", "Contact support", "Contactați", "Asistență online", "Support website", "paused", "suspend", "billing", "plată", "factur", "dave"} {
 				assert.NotContains(t, page, word)
 			}
 			if file == "ro-index.html" {
-				assert.Contains(t, page, "Contactați echipa de asistență")
+				assert.Contains(t, page, `<footer>Găzduire oferită de <a href="https://help.example.org">North &amp; West</a></footer>`)
 				assert.NotContains(t, page, "Powered by")
 			}
 		}
+	}
+}
+
+func TestUnavailableFooterOnlyLinksNamedProviders(t *testing.T) {
+	for _, tc := range []struct{ name, link string }{
+		{"", "https://example.org"},
+		{"Brand", "javascript:alert(1)"},
+		{"Brand", "https://user:pass@example.org"},
+	} {
+		b := &provisioner.TenantBranding{BrandName: tc.name, ContactURL: tc.link, ContactEmail: "hidden@example.org"}
+		page, err := renderSuspendedPage(b, "example.org", false)
+		require.NoError(t, err)
+		assert.NotContains(t, string(page), "<a ")
+		assert.NotContains(t, string(page), "hidden@example.org")
 	}
 }

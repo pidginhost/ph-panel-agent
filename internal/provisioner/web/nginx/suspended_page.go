@@ -32,8 +32,7 @@ type suspendedPageData struct {
 	LogoURL        string
 	PrimaryColor   template.CSS
 	Title, Message string
-	ContactEmail   string
-	ContactURL     string
+	BrandURL       string
 }
 
 //go:embed suspended_page.html
@@ -61,8 +60,7 @@ func renderSuspendedPage(b *provisioner.TenantBranding, domain string, romanian 
 			data.BrandName = name
 		}
 		data.LogoURL = staticPublicURL(b.LogoURL)
-		data.ContactEmail = publicContactEmail(b.ContactEmail)
-		data.ContactURL = staticPublicURL(b.ContactURL)
+		data.BrandURL = staticPublicURL(b.ContactURL)
 		if color := strings.TrimSpace(b.PrimaryColor); primaryColorRe.MatchString(color) {
 			// #nosec G203 -- color is validated against the anchored
 			// primaryColorRe (hex or rgb()/rgba() only) before this cast, so

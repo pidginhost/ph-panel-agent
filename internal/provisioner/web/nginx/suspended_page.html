@@ -16,9 +16,8 @@ img{display:block;margin:0 auto .75rem;max-width:100%;height:3rem;object-fit:con
 svg{display:block;width:clamp(7rem,20vh,10rem);max-width:100%;margin:1rem auto;color:var(--accent)}
 h1{font-size:clamp(1.35rem,4vw,1.8rem);line-height:1.2;letter-spacing:-.03em;text-wrap:balance;margin:0}
 p{max-width:40ch;margin:.75rem auto 0;color:var(--muted)}
-nav,footer{margin-top:1.25rem}
+footer{margin-top:1.25rem}
 a{color:inherit;text-underline-offset:.2em;text-decoration-color:var(--accent)}
-nav a{display:inline-block;padding:.65rem}
 footer{color:var(--muted);font-size:.875rem}
 @media(prefers-color-scheme:dark){:root{--bg:#0e1428;--card:#161e32;--ink:#eef2fb;--muted:#bec7dc;--line:#343c52}}
 </style>
@@ -34,13 +33,7 @@ footer{color:var(--muted);font-size:.875rem}
 </svg>
 <h1>{{.Title}}</h1>
 <p>{{.Message}}</p>
-{{if or .ContactEmail .ContactURL}}
-<nav>
-{{if .ContactEmail}}<a href="mailto:{{.ContactEmail}}">{{if .Romanian}}Contactați echipa de asistență{{else}}Contact support{{end}}</a>{{end}}
-{{if .ContactURL}}<a href="{{.ContactURL}}">{{if .Romanian}}Asistență online{{else}}Support website{{end}}</a>{{end}}
-</nav>
-{{end}}
-{{if .BrandName}}<footer>{{if .Romanian}}Găzduire oferită de{{else}}Powered by{{end}} {{.BrandName}}</footer>{{end}}
+{{if .BrandName}}<footer>{{if .Romanian}}Găzduire oferită de{{else}}Powered by{{end}} {{if .BrandURL}}<a href="{{.BrandURL}}">{{.BrandName}}</a>{{else}}{{.BrandName}}{{end}}</footer>{{end}}
 </main>
 </body>
 </html>
