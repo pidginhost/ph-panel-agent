@@ -187,12 +187,14 @@ server {
     limit_req zone={{ .LimitReqZone }} burst=20 nodelay;
     limit_conn addr 100;
 {{ template "staticChallenge" . }}
+{{- template "staticLanguageHeaders" }}
     add_header Cache-Control no-store always;
     error_page 404 /__phpanel_errors/unpublished.html;
     location = /__phpanel_errors/unpublished.html {
         internal;
         default_type text/html;
-        alias {{ .ErrorPageDir }}/unpublished.html;
+{{- template "staticLanguage" }}
+        alias {{ .ErrorPageDir }}/${ph_page_prefix}unpublished.html;
     }
     location / {
         return 404;
@@ -292,17 +294,20 @@ server {
 {{- template "staticServer" . }}
 {{- end }}
 {{- range .ErrorPages }}
+{{- if not .Variant }}
     error_page {{ .StatusCode }} /__phpanel_errors/{{ .FileName }};
 {{- end }}
+{{- end }}
 {{- range .ErrorPages }}
-{{- if .TryRelease }}
+{{- if and .TryRelease (not .Variant) }}
     location = /__phpanel_errors/{{ .FileName }} {
         internal;
         # Re-enter the normal URI handler so protected files stay protected.
         if (-f {{ $.DocumentRoot }}/{{ .StatusCode }}.html) {
             rewrite ^ /{{ .StatusCode }}.html last;
         }
-        alias {{ $.ErrorPageDir }}/{{ .FileName }};
+{{- template "staticLanguage" }}
+        alias {{ $.ErrorPageDir }}/${ph_page_prefix}{{ .FileName }};
     }
 {{- end }}
 {{- end }}
@@ -548,11 +553,29 @@ other codes follow. The 404 pages still apply in @ph_previous. */}}
 {{ .LocationIndent }}    # Found, but gone when opened: a deploy moved current in between.
 {{ .LocationIndent }}    error_page 404 = @ph_previous;
 {{- range .ErrorPages }}
-{{- if ne .StatusCode 404 }}
+{{- if and (ne .StatusCode 404) (not .Variant) }}
 {{ $.LocationIndent }}    error_page {{ .StatusCode }} /__phpanel_errors/{{ .FileName }};
 {{- end }}
 {{- end }}
-{{ .LocationIndent }}    log_not_found off;{{end}}{{define "staticServer"}}
+{{ .LocationIndent }}    log_not_found off;{{end}}{{define "staticLanguageHeaders"}}
+    # Keep header inheritance intact. Only managed pages set these values.
+    set $ph_page_language "";
+    set $ph_page_vary "";
+    add_header Content-Language $ph_page_language always;
+    add_header Vary $ph_page_vary always;{{end}}{{define "staticLanguage"}}
+        # First supported language in browser order, excluding q=0.
+        # Only constant prefixes may select a file.
+        set $ph_page_vary Accept-Language;
+        set $ph_page_language en;
+        set $ph_page_prefix "";
+        set $ph_preference "";
+        if ($http_accept_language ~* "(?:^|,)\s*(ro|en)(?:-[a-z0-9]+)*\s*(?:;\s*q\s*=\s*(?!0(?:\.0*)?\s*(?:,|$))[01](?:\.[0-9]{0,3})?\s*)?(?:,|$)") {
+            set $ph_preference $1;
+        }
+        if ($ph_preference ~* ^ro$) {
+            set $ph_page_language ro;
+            set $ph_page_prefix ro-;
+        }{{end}}{{define "staticServer"}}
 
     # Static site. $ph_uri is the decoded path of the original request,
     # which the site's rules match: a 404 page runs these directives again
@@ -579,6 +602,7 @@ other codes follow. The 404 pages still apply in @ph_previous. */}}
     if ($uri ~ "/$") {
         set $ph_html $uri;
     }
+{{- template "staticLanguageHeaders" }}
     add_header Cache-Control $ph_cc always;
     gzip on;
     gzip_vary on;
