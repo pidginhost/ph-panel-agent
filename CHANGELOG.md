@@ -21,6 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Unavailable sites show a lightweight English or Romanian page with the domain and optional provider branding. Visitors see no account details. Static sites still answer certificate challenges while suspended.
+
 - Custom runtime definitions must serve the socket the agent hands them; a definition that binds the socket path itself is refused. See the runtimes guide.
 - Mail clients and servers connecting to a hosted domain now see a certificate for that domain only, and nodes with many mail domains keep renewing their certificates.
 - Upgraded nodes now install new built-in PHP packages, and runtime definitions an operator edited or replaced stay as they are.

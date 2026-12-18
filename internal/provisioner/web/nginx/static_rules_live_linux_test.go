@@ -342,3 +342,52 @@ func TestStaticRequestZoneWithLiveNginx(t *testing.T) {
 	assert.Positive(t, limited)
 	assert.Less(t, limited, 60)
 }
+
+func TestSuspendedStaticSiteWithLiveNginx(t *testing.T) {
+	n := newLiveStaticNode(t)
+	n.p.WithSuspendedDir(filepath.Join(n.root, "suspended"))
+	d := staticSite("site.example", "site.example", releaseOne, "auto")
+	d.Aliases = []string{"www.site.example"}
+	dir := filepath.Join(n.acmeDir, d.Name, ".well-known", "acme-challenge")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "check"), []byte("token"), 0644))
+	_, err := n.p.Suspend(t.Context(), n.tenant(d))
+	require.NoError(t, err)
+	n.startLiveNginx()
+	client := &http.Client{Timeout: 2 * time.Second}
+	for _, tc := range []struct {
+		path, accept, language, body string
+		status                       int
+	}{
+		{"/", "ro-RO,en;q=0.8", "ro", "Acest site nu este disponibil momentan", 503},
+		{"/index.html", "ro;q=0,en", "en", "This website is currently unavailable", 503},
+		{"/ro-index.html", "fr", "en", "sign in to your hosting account", 503},
+		{"/503.html", "ro", "ro", "autentificați-vă", 503},
+		{"/deep/link", "", "en", "sign in to your hosting account", 503},
+		{"/.well-known/acme-challenge/check", "ro", "", "token", 200},
+		{"/.well-known/acme-challenge/missing", "en", "", "", 404},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1"+tc.path, nil)
+			require.NoError(t, err)
+			req.Host = d.Aliases[0]
+			req.Header.Set("Accept-Language", tc.accept)
+			res, err := client.Do(req)
+			require.NoError(t, err)
+			defer res.Body.Close()
+			body, err := io.ReadAll(res.Body)
+			require.NoError(t, err)
+			assert.Equal(t, tc.status, res.StatusCode)
+			assert.Equal(t, "no-store", res.Header.Get("Cache-Control"))
+			assert.Equal(t, tc.language, res.Header.Get("Content-Language"))
+			if tc.language != "" {
+				assert.Equal(t, "Accept-Language", res.Header.Get("Vary"))
+				assert.Contains(t, string(body), tc.body)
+				assert.Contains(t, string(body), d.Name)
+				assert.NotContains(t, string(body), "Powered by")
+			} else if tc.status == 200 {
+				assert.Equal(t, "token", string(body))
+			}
+		})
+	}
+}

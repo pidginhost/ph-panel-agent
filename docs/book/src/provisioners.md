@@ -361,7 +361,21 @@ A host certificate or MTA-STS change also runs `nginx -t` before its reload. A
 node whose nginx config is invalid for another reason reports that error there,
 and nginx keeps its running config.
 
-On **suspend**: replaces the vhost with a suspension page (suspension vhosts write no per-tenant logs). On **deprovision**: removes the vhost, validates and reloads, then removes the tenant logrotate policy and domlogs directory without following symlinks.
+On **suspend**, nginx serves an agent-managed HTTP 503 page for the domain
+and its aliases. It shows the primary domain and optional provider branding.
+Only the provider name in the footer links to a configured contact URL.
+The page omits support buttons, email addresses and the reason for the hold.
+Browser language selection follows the built-in
+static pages, with English as the fallback. The response carries
+`Cache-Control: no-store`, `Content-Language` and `Vary: Accept-Language`.
+A CDN may still hold responses cached before suspension.
+
+The page needs no scripts, web fonts or external styles. A configured logo
+is optional. Customer files, including `index.html` and `503.html`, cannot
+replace it. Static domains continue serving HTTP-01 tokens from the agent's
+own challenge directory. Suspension vhosts write no per-tenant logs.
+
+On **deprovision**: removes the vhost, validates and reloads, then removes the tenant logrotate policy and domlogs directory without following symlinks.
 
 Error-page reconciliation also repairs an unexpected directory, symlink or FIFO at a managed page filename without following links or replacing unrelated current pages.
 

@@ -837,21 +837,9 @@ func removeFileIfExists(path string) (bool, error) {
 	return true, nil
 }
 
-// Suspend replaces every tenant vhost with a maintenance vhost that
-// serves a branded "account suspended" placeholder page under a 503
-// status. The page is rendered once from tenant.Branding (nil → generic
-// page) and written per domain to <suspendedDir>/<domain>/index.html; the
-// vhost roots at that dir and uses the standard error_page pattern so the
-// HTML body is returned WITH the 503 code:
-//
-//	location / { return 503; }         # every request errors 503
-//	error_page 503 /index.html;        # intercept → internal redirect
-//	location = /index.html { internal; } # servable only via that redirect
-//
-// nginx preserves the original 503 status while serving the intercepted
-// file, so clients receive the branded page with HTTP 503. Resume() calls
-// Provision(), which overwrites <domain>.conf with the live vhost, so the
-// suspended root is never referenced by an active vhost.
+// Suspend replaces each tenant vhost with a neutral 503 page. Static
+// certificate checks still use the agent-owned directory. No location
+// reads a tenant release until Resume provisions the live vhost again.
 func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	unlock := LockConfigMutation()
 	defer unlock()
@@ -884,11 +872,6 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 	}
 	result := &provisioner.Result{}
 
-	page, err := renderSuspendedPage(tenant.Branding)
-	if err != nil {
-		return nil, fmt.Errorf("render suspended page: %w", err)
-	}
-
 	// A domain dropped while the tenant is suspended, or in the change that
 	// suspends it, is withdrawn here: no later pass sees that removal.
 	staticSites, err := p.removeDroppedVHosts(change, tenant, result)
@@ -917,10 +900,25 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 		if err := os.MkdirAll(docRoot, 0755); err != nil { // #nosec G301 -- nginx worker must traverse+read the suspended docroot
 			return nil, fmt.Errorf("create suspended docroot %s: %w", docRoot, err)
 		}
-		indexPath := filepath.Join(docRoot, "index.html")
-		pageChanged, err := writeManagedFileAtomically(indexPath, page, 0o644)
-		if err != nil {
-			return nil, fmt.Errorf("write suspended page %s: %w", indexPath, err)
+		pageChanged := false
+		for _, file := range []string{"index.html", "ro-index.html"} {
+			page, err := renderSuspendedPage(tenant.Branding, domain.Name, file == "ro-index.html")
+			if err != nil {
+				return nil, fmt.Errorf("render unavailable page for %s: %w", domain.Name, err)
+			}
+			changed, err := writeManagedFileAtomically(filepath.Join(docRoot, file), page, 0o644)
+			if err != nil {
+				return nil, fmt.Errorf("write unavailable page for %s: %w", domain.Name, err)
+			}
+			pageChanged = pageChanged || changed
+		}
+		var routes strings.Builder
+		paths := struct{ Root, Guard, Challenge string }{Root: docRoot, Guard: symlinkCheckFrom}
+		if domain.StaticSite != nil {
+			paths.Challenge = filepath.Join(p.staticACMEBase, domain.Name)
+		}
+		if err := tmpl.ExecuteTemplate(&routes, "unavailable", paths); err != nil {
+			return nil, fmt.Errorf("render unavailable routes for %s: %w", domain.Name, err)
 		}
 
 		// Keep every alias on its owner's suspension page. Silently
@@ -931,7 +929,10 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 			serverIdentity += "\n    set $ph_account " + tenant.Username + ";"
 		}
 		listens := accountListens(tenant, domain.Name)
-		var suspended string
+		server := func(listen, certificates string) string {
+			return fmt.Sprintf("server {\n%s\n    %s%s%s\n}\n", listen, serverIdentity, certificates, routes.String())
+		}
+		suspended := "# Suspended by phpanel-agent\n" + server(httpListen(listens.HTTP), "")
 		certChanged := false
 		if domain.SSLEnabled && hasCertificate(p.certDir, domain.Name) {
 			certChanged, err = p.prepareCertificateConfig(change, domain.Name, true)
@@ -942,41 +943,7 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 			if err != nil {
 				return nil, fmt.Errorf("render suspended certificates for %s: %w", domain.Name, err)
 			}
-			// SSL domain with cert — serve the branded 503 on both HTTP and HTTPS
-			suspended = fmt.Sprintf(`# Suspended by phpanel-agent
-server {
-%[6]s
-    %[1]s
-    root %[2]s;
-    disable_symlinks if_not_owner from=%[3]s;
-    error_page 503 /index.html;
-    location = /index.html { internal; }
-    location / { return 503; }
-}
-server {
-%[5]s
-    %[1]s
-    %[4]s
-    root %[2]s;
-    disable_symlinks if_not_owner from=%[3]s;
-    error_page 503 /index.html;
-    location = /index.html { internal; }
-    location / { return 503; }
-}
-`, serverIdentity, docRoot, symlinkCheckFrom, certificates,
-				TLSListen(legacyHTTP2.Load(), listens.TLS...), httpListen(listens.HTTP))
-		} else {
-			suspended = fmt.Sprintf(`# Suspended by phpanel-agent
-server {
-%[4]s
-    %[1]s
-    root %[2]s;
-    disable_symlinks if_not_owner from=%[3]s;
-    error_page 503 /index.html;
-    location = /index.html { internal; }
-    location / { return 503; }
-}
-`, serverIdentity, docRoot, symlinkCheckFrom, httpListen(listens.HTTP))
+			suspended += server(TLSListen(legacyHTTP2.Load(), listens.TLS...), "\n    "+certificates)
 		}
 		if err := p.collectIncludedStaticSite(domain.Name, staticSites); err != nil {
 			return nil, err

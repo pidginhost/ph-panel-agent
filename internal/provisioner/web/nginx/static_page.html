@@ -9,12 +9,12 @@
 <style>
 :root{color-scheme:light dark;--accent:{{.Color}};--paper:#f8f9fc;--ink:#172038;--muted:#526079;--line:#dce1ed}
 *{box-sizing:border-box}
-body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 system-ui,sans-serif}
+body{margin:0;background:var(--paper);color:var(--ink);overflow-wrap:anywhere;font:1rem/1.6 system-ui,sans-serif}
 main{width:min(90%,58rem);margin:auto;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;justify-content:center;padding:3rem 0}
-header,footer,nav{display:flex;align-items:center;gap:1rem;flex-wrap:wrap}
-header{padding-bottom:1.4rem;border-bottom:1px solid var(--line);font-size:1.08rem;font-weight:650;overflow-wrap:anywhere}
-img{max-width:min(100%,13rem);max-height:2.6rem;object-fit:contain}
-section{display:grid;grid-template-columns:1fr 2fr;align-items:center;gap:6%;margin:clamp(3rem,10vw,6rem) 0}
+header,footer,nav{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;min-width:0}
+header{padding-bottom:1.4rem;border-bottom:1px solid var(--line);font-size:1.08rem;font-weight:650}
+img{max-width:100%;height:3rem;object-fit:contain;background:#fff;border-radius:.4rem;padding:.25rem .5rem;width:8rem}
+section{display:grid;grid-template-columns:1fr 2fr;align-items:center;gap:clamp(1rem,5vw,4rem);margin:clamp(3rem,10vw,6rem) 0}
 figure{margin:0;position:relative;text-align:center;color:var(--accent)}
 svg{width:100%;display:block}
 strong{position:absolute;inset:0;display:grid;place-items:center;letter-spacing:-.07em;font:750 clamp(3rem,7vw,5rem)/1 system-ui,sans-serif;color:var(--ink)}
@@ -24,13 +24,13 @@ footer{justify-content:space-between;border-top:1px solid var(--line);padding-to
 a{color:inherit;text-underline-offset:.25em;text-decoration-color:var(--accent);overflow-wrap:anywhere}
 a:hover{text-decoration-thickness:2px}
 .home{display:inline-block;margin-top:1rem;font-weight:650}
-@media(max-width:640px){section{display:block}figure{width:10rem;margin-bottom:2rem}main{width:85%}}
+@media(max-width:640px){section{display:block;margin:2rem 0}figure{width:min(100%,10rem);margin-bottom:2rem}main{width:85%;padding:1.5rem 0}}
 @media(prefers-color-scheme:dark){:root{--ink:#f3f5ff;--paper:#111524;--muted:#bec7dc;--line:#343c52}}
 </style>
 </head>
 <body>
 <main>
-<header>{{if .Logo}}<img src="{{.Logo}}" alt="">{{end}}{{if .Brand}}{{.Brand}}{{else}}{{.Domain}}{{end}}</header>
+<header>{{if .Logo}}<img src="{{.Logo}}" alt="" decoding="async">{{end}}{{if .Brand}}{{.Brand}}{{else}}{{.Domain}}{{end}}</header>
 <section>
 <figure aria-hidden="true">
 <svg viewBox="0 0 240 200" fill="none" stroke="currentColor" stroke-width="2">
