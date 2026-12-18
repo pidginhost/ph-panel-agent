@@ -7,10 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-18
+
+Paired with PH Panel 1.7.0. Static hosting now includes localized error pages and a private, branded page while a site is unavailable. Certificate checks continue during an account hold.
+
 ### Added
 
 - Static sites inherit the hosting brand before publishing and on errors. Built-in pages follow the browser’s language preference for Romanian or English. Publish 403.html, 404.html, 500.html or 503.html to replace individual defaults.
-
 - Forwarded mail can now pass SPF checks at other providers, and bounces still reach the original sender.
 - A cPanel migration now sends the account's .htaccess files to the panel, so the migration review can list the rules each site used.
 - Any site can now have folder-wide redirects, custom headers, blocked paths, browser caching for static files, subfolder PHP apps and a preferred www or bare name.
