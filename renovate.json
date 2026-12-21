@@ -1,5 +1,22 @@
 {
   "extends": ["local>infrastructure/renovate"],
+  "customManagers": [
+    {
+      "description": "Tool versions pinned in the Makefile.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^Makefile$/"],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s+\\w+_VERSION\\s*:=\\s*(?<currentValue>\\S+)"
+      ]
+    },
+    {
+      "description": "Tools the CI jobs install with go install.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.gitlab-ci\\.yml$/"],
+      "matchStrings": ["go install (?<depName>\\S+?)/cmd/\\S+@(?<currentValue>v\\S+)"],
+      "datasourceTemplate": "go"
+    }
+  ],
   "packageRules": [
     {
       "description": "Production runs PostgreSQL 18; adopt a new major on purpose, not through Renovate.",
@@ -7,6 +24,11 @@
       "matchPackageNames": ["postgres"],
       "matchUpdateTypes": ["major"],
       "enabled": false
+    },
+    {
+      "description": "The lint job image and the Makefile pin are one tool.",
+      "matchPackageNames": ["golangci/golangci-lint", "github.com/golangci/golangci-lint/v2"],
+      "groupName": "golangci-lint"
     }
   ]
 }

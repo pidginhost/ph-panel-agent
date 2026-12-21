@@ -1,11 +1,16 @@
 .PHONY: build build-linux build-all test lint sec vuln vet fmt fmt-check proto ci tools clean package-deb
 
-# Pinned tool versions — bump deliberately, keep in sync with .gitlab-ci.yml.
-GOLANGCI_LINT_VERSION := v2.15.0
+# Pinned tool versions — Renovate raises them together with .gitlab-ci.yml.
+# renovate: datasource=go depName=github.com/golangci/golangci-lint/v2
+GOLANGCI_LINT_VERSION := v2.16.0
+# renovate: datasource=go depName=github.com/securego/gosec/v2
 GOSEC_VERSION         := v2.30.0
-GOVULNCHECK_VERSION   := v1.10.0
-GOIMPORTS_VERSION     := v0.53.0
-BUF_VERSION           := v1.75.0
+# renovate: datasource=go depName=golang.org/x/vuln
+GOVULNCHECK_VERSION   := v1.11.0
+# renovate: datasource=go depName=golang.org/x/tools
+GOIMPORTS_VERSION     := v0.54.0
+# renovate: datasource=go depName=github.com/bufbuild/buf
+BUF_VERSION           := v1.76.0
 
 BINARY        := phpanel-agent
 TOOL_BINARY   := phpanel-agent-tool
