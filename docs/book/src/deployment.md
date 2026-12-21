@@ -80,6 +80,20 @@ It skips the PHP `public_html` directory. File Manager omits an empty legacy
 directory at the top of the home. Even a hidden file keeps it visible.
 No existing files or directories are removed. General hosting keeps its PHP layout.
 
+### Upgrade a static node to 1.8.0
+
+Back up existing releases before the first cleanup. Each site keeps its live
+release and one rollback. Leave `tenants.static_release_root` unset to keep
+using home storage. Moving rollback data to a separate volume requires the
+[managed storage migration](provisioners.md#managed-release-storage).
+
+After upgrading both components, check the node heartbeat and compare its
+storage readings with the mounted filesystems. On a disposable site, publish
+a directory, change one file and publish again. Repeat the same publish
+and confirm that the release ID stays the same. Roll back and verify the
+original file at the origin. Check monthly traffic after a fresh request
+to the origin, since a CDN cache hit does not reach the node.
+
 ### Verify a static node after upgrading to 1.7.0
 
 Check the heartbeat and `nginx -t` before publishing. On a disposable account,
