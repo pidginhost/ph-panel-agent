@@ -7,20 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-21
+
+Paired with PH Panel 1.8.0. Back up any older releases you need before upgrading. Each static site now keeps one previous release for rollback.
+
 ### Added
 
 - Report disk space and inode use for static sites, uploads and managed releases. Count shared filesystems once and flag unavailable storage.
-
 - Serve a white-label traffic pause page in English or Romanian. Visitors see the domain without billing details or account limits.
-
 - Track exact monthly origin traffic across nginx log rotation and restarts. Include per-site bytes and late previous-month totals.
 - Dedicated static nodes can use an independent volume for rollback and incoming releases. The editable site stays in the account's home with its original hard quota.
-
 - Verify incremental static deployments against the live release, clone unchanged files where supported and accept explicitly authorized uploads up to 1,100 MiB.
 
 ### Changed
 
-- Keep one rollback per site. Back up older history before upgrading because the next cleanup can remove it.
+- The next cleanup can remove older release history. Direct edits and restores remain available on the live site.
 
 ## [1.7.0] - 2026-12-18
 
