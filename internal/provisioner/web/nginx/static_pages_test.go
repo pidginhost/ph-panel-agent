@@ -81,7 +81,7 @@ func TestManagedPageBudget(t *testing.T) {
 		}
 	}
 	for _, ro := range []bool{false, true} {
-		page, err := renderSuspendedPage(brand, d.Name, ro)
+		page, err := renderUnavailablePage(brand, d.Name, ro, false)
 		require.NoError(t, err)
 		check("unavailable", page)
 	}
@@ -105,7 +105,7 @@ func TestManagedPageLogo(t *testing.T) {
 		check(page.body)
 	}
 	for _, ro := range []bool{false, true} {
-		page, err := renderSuspendedPage(b, "a.example", ro)
+		page, err := renderUnavailablePage(b, "a.example", ro, false)
 		require.NoError(t, err)
 		check(page)
 	}

@@ -255,6 +255,9 @@ message Tenant {
   // Dedicated addresses of the account. Absent in an UPDATE means keep the
   // stored ones; present with no ips releases them.
   TenantAddresses addresses = 15;
+  // Select a neutral pause page for a traffic-only suspension. This flag
+  // travels with status and never authorizes or releases a suspension.
+  bool traffic_paused = 16;
 }
 
 // TenantAddresses are the account's dedicated IPs. Every vhost of the

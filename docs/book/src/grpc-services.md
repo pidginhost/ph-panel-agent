@@ -86,6 +86,12 @@ agent-managed SOAs on primary zones are rewritten (see
 inherits `Tenant.runtime.version`; the value is only meaningful when the tenant
 runtime family is `php` and is ignored otherwise. Subdomains follow their
 parent domain (longest suffix match on the FQDN).
+`Tenant.traffic_paused` selects the pause page only while status is
+`suspended`. An explicit status replaces the previous flag, including
+when a billing or manual hold takes over. A partial update without a
+status leaves both values unchanged. Older panels omit this flag and
+older agents ignore it. The status alone controls access.
+
 `Tenant.addresses` lists the account's dedicated IPs, at most one IPv4 and
 one IPv6, plus the reverse DNS name its mail announces (`helo_name`) and the
 domain that answers requests for a bare address (`default_domain`). An UPDATE
@@ -317,7 +323,31 @@ the sites are served, see [Static sites](provisioners.md#static-sites).
 | `DeleteRelease` | Unary | Removes a release that is not live |
 | `RemoveSite` | Unary | Removes every release of the site |
 
-**Upload.** An archive is a `.zip` or a `.tar.gz` of at most 512 MiB. Set
+**Incremental publishing.** Call `ListReleases` with `inventory_only` for the
+tenant and primary domain. A compatible node returns `inventory_format=phd1`,
+the live UUID (empty before first publish) and up to 50,000 concatenated
+SHA-256 digests of the relative path, one zero byte and contents. An empty
+format indicates an older node. Treat inventories as private site data.
+When `inventory_complete` is true the records include the root settings
+file, if present. Clients may skip an exact match after confirming the same
+release is still live. Partial inventories permit individual file reuse only.
+
+A PHD1 upload begins with ASCII `PHD1` and the 36-byte live UUID followed
+by a ZIP. Literal entries have no comment. References use an empty stored
+entry with a `hex_digest:decimal_length` comment. Always send settings as
+literal bytes. The tenant worker pins the source to this site's live release
+and verifies the contents as it builds a separate version. Omitted entries
+are absent. The full tree counts toward extraction limits. A stale base or
+mismatched file aborts the operation. Ordinary ZIP comments have no effect.
+
+On Linux the worker attempts a bounded copy-on-write clone for references
+and verifies the destination. Other filesystems can require a full copy.
+Tenant-writable releases never share a writable inode. Budget for the whole
+version even on a filesystem that supports clones. A failed incremental
+extraction leaves previous versions in place on quota exhaustion.
+
+**Upload.** ZIP, tar.gz and PHD1 uploads default to 512 MiB. The panel
+can explicitly allow up to 1,100 MiB per upload. Set
 `max_bytes` in the first message of every stream to the real size of the whole
 archive. The node checks that this much would fit on its disk; it reserves
 nothing. Without `max_bytes` it checks for 512 MiB and can refuse a small archive
@@ -404,7 +434,7 @@ gRPC errors:
 | `INVALID_ARGUMENT` | Malformed release id or checksum, no tenant id, no data, or an `offset` past the end of what the slot holds | No |
 | `NOT_FOUND` | Unknown account, domain or upload slot | No |
 | `PERMISSION_DENIED` | The upload belongs to another account | No |
-| `OUT_OF_RANGE` | The archive is larger than `max_bytes` or 512 MiB | No |
+| `OUT_OF_RANGE` | The archive exceeds the effective upload limit | No |
 | `FAILED_PRECONDITION` | The account is suspended, the domain is served from another domain's site, the site is still served, or the upload slot is in use by another call | Once the cause is gone |
 | `FAILED_PRECONDITION` from `UploadArchive` for an expired slot | The slot is over | No; start a new upload |
 | `ABORTED` | A later activation of the same site took its place; this release did not go live. A safeguard: the calls for one site run one after the other, so it is not expected | No |

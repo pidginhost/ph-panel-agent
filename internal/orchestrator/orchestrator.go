@@ -549,11 +549,12 @@ func (o *Orchestrator) verifyHomeCleanup(ctx context.Context, tenant *provisione
 
 func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 	info := &provisioner.TenantInfo{
-		ID:       t.Id,
-		Username: t.Username,
-		Status:   t.Status,
-		HomeDir:  filepath.Join(o.homeBase, t.Username),
-		Limits:   o.defaultLimits,
+		ID:            t.Id,
+		Username:      t.Username,
+		Status:        t.Status,
+		TrafficPaused: t.Status == "suspended" && t.GetTrafficPaused(),
+		HomeDir:       filepath.Join(o.homeBase, t.Username),
+		Limits:        o.defaultLimits,
 	}
 
 	if t.Limits != nil {

@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-// KeepOthers is how many versions besides the live one a site keeps;
-// previous is always one of them.
-const KeepOthers = 5
+// KeepOthers reserves one rollback slot for the version that was live
+// immediately before the current one, even after a manual rollback.
+const KeepOthers = 1
 
 const (
 	linkCurrent  = "current"
@@ -55,6 +55,7 @@ type site struct {
 
 // link is what current or previous names.
 type link struct {
+	managed bool
 	id      string // the release id in the link, "" when there is no link
 	present bool
 	exists  bool // whether that version is there
@@ -150,6 +151,11 @@ func (s *site) readLink(name string) (link, error) {
 	target, err := s.dir.Readlink(name)
 	if err != nil {
 		return link{}, fmt.Errorf("read %s: %w", shown, err)
+	}
+	// Managed links are never followed through the home. Only the
+	// managed worker can resolve them against its separate, trusted root.
+	if id, ok := strings.CutPrefix(target, "managed/"); ok && ValidReleaseID(id) {
+		return link{id: id, present: true, managed: true}, nil
 	}
 	id, ok := strings.CutPrefix(target, "releases/")
 	if !ok || !ValidReleaseID(id) {
@@ -267,8 +273,12 @@ var makeLink = (*os.Root).Symlink
 // name and renamed over the old one, so a reader always finds one of the
 // two.
 func (s *site) point(name, id string) error {
+	return s.pointTo(name, "releases/"+id)
+}
+
+func (s *site) pointTo(name, target string) error {
 	tmp := tmpPrefix + name
-	if err := makeLink(s.dir, "releases/"+id, tmp); err != nil {
+	if err := makeLink(s.dir, target, tmp); err != nil {
 		if quotaFull(err) {
 			// A link takes a file of the quota too.
 			return refuse(CodeQuotaExceeded, "The account has no disk space or number of files left to switch versions; delete something and try again.")
@@ -486,6 +496,7 @@ func (s *site) settings(id string) ([]byte, error) {
 // tally counts what a version holds, up to MaxEntries entries: the tenant
 // can fill a version by hand, and no archive could hold more.
 type tally struct {
+	inventory            *Inventory
 	entries, files, html int
 	bytes                uint64
 }
@@ -512,6 +523,9 @@ func (t *tally) walk(v *os.Root, dir string) error {
 	f, err := v.Open(name)
 	if errors.Is(err, fs.ErrNotExist) {
 		// Removed meanwhile.
+		if t.inventory != nil {
+			t.inventory.Complete = false
+		}
 		return nil
 	}
 	if err != nil {
@@ -532,6 +546,16 @@ func (t *tally) walk(v *os.Root, dir string) error {
 					_ = f.Close() // read-only
 					return fmt.Errorf("inspect %s: %w", join(dir, e.Name()), err)
 				}
+				if t.inventory != nil {
+					if !fitsBytes(info.Size(), MaxExtractedBytes-t.bytes) {
+						_ = f.Close() // read-only
+						return tooLarge(Limits{ExtractedBytes: MaxExtractedBytes})
+					}
+					if hashErr := t.inventory.add(v, join(dir, e.Name()), info.Size()); hashErr != nil {
+						_ = f.Close() // read-only
+						return hashErr
+					}
+				}
 				t.files++
 				t.bytes += uint64(info.Size()) // #nosec G115 -- a file size is never negative
 				if t.html < 2 && isHTML(e.Name()) {
@@ -540,6 +564,12 @@ func (t *tally) walk(v *os.Root, dir string) error {
 			case e.IsDir():
 				if p := join(dir, e.Name()); len(p) <= maxPathBytes {
 					subdirs = append(subdirs, p)
+				} else if t.inventory != nil {
+					t.inventory.Complete = false
+				}
+			default:
+				if t.inventory != nil {
+					t.inventory.Complete = false
 				}
 			}
 		}

@@ -25,7 +25,8 @@ type TenantInfo struct {
 	// Branding is the panel-resolved whitelabel identity used to render
 	// the branded "account suspended" placeholder page. nil means the
 	// agent renders a generic, unbranded page.
-	Branding *TenantBranding
+	Branding      *TenantBranding
+	TrafficPaused bool
 
 	// Addresses are the account's dedicated IPs; nil means the node's
 	// shared address only.

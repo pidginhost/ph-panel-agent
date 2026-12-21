@@ -106,14 +106,14 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 			return errors.New("site operation extract needs the archive")
 		}
 		ids = []string{req.ReleaseID}
-	case sitefs.OpActivate, sitefs.OpDeleteRelease:
+	case sitefs.OpActivate, sitefs.OpPrepare, sitefs.OpCommit, sitefs.OpDeleteRelease:
 		ids = []string{req.ReleaseID}
 	case sitefs.OpInspect:
 		// Without a release id it describes the live version.
 		if req.ReleaseID != "" {
 			ids = []string{req.ReleaseID}
 		}
-	case sitefs.OpSetLinks:
+	case sitefs.OpSetLinks, sitefs.OpUndo:
 		if req.Links == nil {
 			return errors.New("site operation set-links needs the links")
 		}
@@ -136,6 +136,14 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 // knows how to show, or that the node is full, or the result the operation
 // promises, with names the agent can use.
 func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
+	if inv := resp.Inventory; inv != nil {
+		if req.Op != sitefs.OpInventory || !reflect.DeepEqual(resp, &sitefs.Response{Done: true, Inventory: inv}) ||
+			(inv.Base != "" && !sitefs.ValidReleaseID(inv.Base)) || (inv.Base == "" && len(inv.Hashes) > 0) ||
+			(inv.Complete && len(inv.Hashes) == 0) ||
+			len(inv.Hashes)%32 != 0 || len(inv.Hashes) > 32*sitefs.MaxEntries {
+			return errors.New("invalid live site inventory")
+		}
+	}
 	if mistake := resp.Error; mistake != nil {
 		switch {
 		case resp.Done || resp.NodeFull || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil ||
@@ -167,13 +175,17 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		return fmt.Errorf("its answer has an unfinished note of %d bytes", len(resp.Unfinished))
 	}
 	switch req.Op {
+	case sitefs.OpInventory:
+		if resp.Inventory == nil {
+			return errors.New("missing site inventory")
+		}
 	case sitefs.OpExtract:
 		if resp.Extracted == nil {
 			return errors.New("its answer has no extracted version")
 		}
 	case sitefs.OpInspect:
 		return checkInspected(req.ReleaseID, resp.Release)
-	case sitefs.OpActivate:
+	case sitefs.OpActivate, sitefs.OpPrepare, sitefs.OpCommit, sitefs.OpUndo:
 		if resp.Links == nil {
 			return errors.New("its answer has no links")
 		}
@@ -274,7 +286,17 @@ func runSite(in io.Reader, out io.Writer, baseDir string) error {
 		archive = os.NewFile(siteArchiveFD, "archive")
 		defer archive.Close() //nolint:errcheck // read-only
 	}
-	resp, err := sitefs.Run(home, req, archive, time.Now())
+	var resp *sitefs.Response
+	if req.ManagedRoot != "" {
+		store, e := openManagedVolume(home, req.ManagedRoot)
+		if e != nil {
+			return e
+		}
+		defer store.Close() //nolint:errcheck // directory handle
+		resp, err = sitefs.RunManaged(home, store, req, archive, time.Now())
+	} else {
+		resp, err = sitefs.Run(home, req, archive, time.Now())
+	}
 	if err != nil {
 		return err
 	}

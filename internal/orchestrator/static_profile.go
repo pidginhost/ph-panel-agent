@@ -123,6 +123,7 @@ func (o *Orchestrator) CheckChange(stored, desired *agentv1.Tenant, req *agentv1
 func suspendOnly(stored, desired *agentv1.Tenant, reason error) (*agentv1.Tenant, error) {
 	suspended := proto.Clone(stored).(*agentv1.Tenant)
 	suspended.Status = "suspended"
+	suspended.TrafficPaused = desired.GetTrafficPaused()
 	have, want := suspended.ProtoReflect(), desired.ProtoReflect()
 	var withheld []string
 	fields := want.Descriptor().Fields()

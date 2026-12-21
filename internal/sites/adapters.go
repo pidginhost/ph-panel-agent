@@ -18,7 +18,12 @@ type liveReader struct{ s *Service }
 // Live implements nginx.StaticReleases. The account comes from the pass: its
 // desired state may not be stored yet.
 func (r liveReader) Live(ctx context.Context, t *provisioner.TenantInfo, site, wanted string) (*nginx.LiveRelease, error) {
-	home := &files.TenantInfo{HomeDir: t.HomeDir, Username: t.Username, UID: t.UID, GID: t.GID}
+	home := &files.TenantInfo{TenantID: t.ID, DiskQuotaBytes: t.Limits.DiskQuotaBytes, HomeDir: t.HomeDir, Username: t.Username, UID: t.UID, GID: t.GID}
+	if r.s.releaseRoot != "" {
+		if _, err := r.s.run(ctx, home, sitefs.Request{Op: sitefs.OpRecover, Domain: site}, nil); err != nil {
+			return nil, err
+		}
+	}
 	version, err := r.s.inspect(ctx, home, site, "")
 	if err != nil {
 		return nil, err

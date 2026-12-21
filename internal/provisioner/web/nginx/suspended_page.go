@@ -28,6 +28,7 @@ var primaryColorRe = regexp.MustCompile(`^#[0-9A-Fa-f]{3,8}$|^rgba?\([0-9.,%/\s]
 type suspendedPageData struct {
 	Domain         string
 	Romanian       bool
+	TrafficPaused  bool
 	BrandName      string
 	LogoURL        string
 	PrimaryColor   template.CSS
@@ -42,19 +43,28 @@ var suspendedTemplate = template.Must(template.New("suspended").Parse(suspendedP
 
 // Only the public domain and optional white-label settings belong on this
 // page. The signed-in control panel explains why the site is unavailable.
-func renderSuspendedPage(b *provisioner.TenantBranding, domain string, romanian bool) ([]byte, error) {
+func renderUnavailablePage(b *provisioner.TenantBranding, domain string, romanian, trafficPaused bool) ([]byte, error) {
 	data := suspendedPageData{
-		Domain:       domain,
-		Romanian:     romanian,
-		PrimaryColor: defaultSuspendedPrimaryColor,
-		Title:        "This website is currently unavailable",
-		Message:      "If you manage this site, sign in to your hosting account for details.",
+		TrafficPaused: trafficPaused,
+		Domain:        domain,
+		Romanian:      romanian,
+		PrimaryColor:  defaultSuspendedPrimaryColor,
+		Title:         "This website is currently unavailable",
+		Message:       "If you manage this site, sign in to your hosting account for details.",
 	}
 	if romanian {
 		data.Title = "Acest site nu este disponibil momentan"
 		data.Message = "Dacă administrați acest site, autentificați-vă în contul de găzduire pentru detalii."
 	}
 
+	if trafficPaused {
+		data.Title = "This website is taking a break"
+		data.Message = "Please try again later. If you manage this site, sign in to your hosting account to review usage."
+		if romanian {
+			data.Title = "Acest site ia o pauză"
+			data.Message = "Reveniți mai târziu. Dacă administrați acest site, verificați consumul în contul de găzduire."
+		}
+	}
 	if b != nil {
 		if name := strings.TrimSpace(b.BrandName); name != "" {
 			data.BrandName = name

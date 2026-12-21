@@ -77,7 +77,17 @@ func (w *fakeWorker) Site(ctx context.Context, t *files.TenantInfo, req sitefs.R
 		return nil, err
 	}
 	defer home.Close() //nolint:errcheck // a test's read handle
-	resp, err := sitefs.Run(home, req, archive, time.Now())
+	var resp *sitefs.Response
+	if req.ManagedRoot != "" {
+		store, e := os.OpenRoot(req.ManagedRoot)
+		if e != nil {
+			return nil, e
+		}
+		defer store.Close() //nolint:errcheck // read-only handle
+		resp, err = sitefs.RunManaged(home, store, req, archive, time.Now())
+	} else {
+		resp, err = sitefs.Run(home, req, archive, time.Now())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -249,18 +259,20 @@ func (h homes) Resolve(tenantID string) (*files.TenantInfo, error) {
 
 func (h homes) Info(t *agentv1.Tenant) (*files.TenantInfo, error) {
 	id := h.ids[t.GetUsername()]
-	return &files.TenantInfo{HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: id, GID: id}, nil
+	return &files.TenantInfo{TenantID: t.GetId(), DiskQuotaBytes: t.GetLimits().GetDiskQuotaBytes(), HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: id, GID: id}, nil
 }
 
 // node is an agent with two accounts, reached over gRPC.
 type node struct {
-	t      *testing.T
-	root   string
-	store  *state.Store
-	worker *fakeWorker
-	web    *fakeWeb
-	nginx  WebServer // used in place of web when set
-	logs   slog.Handler
+	managedRoot string
+	homeBase    string
+	t           *testing.T
+	root        string
+	store       *state.Store
+	worker      *fakeWorker
+	web         *fakeWeb
+	nginx       WebServer // used in place of web when set
+	logs        slog.Handler
 	// process is used in place of worker when set, and ids are the system
 	// users of the accounts, each with a group of the same number.
 	process Worker
@@ -319,7 +331,8 @@ func (n *node) start() {
 	}
 	n.svc = NewService(Deps{
 		Store:       n.store,
-		Tenants:     homes{store: n.store, base: filepath.Join(n.root, "home"), ids: n.ids},
+		ReleaseRoot: n.managedRoot,
+		Tenants:     homes{store: n.store, base: filepath.Dir(n.home("alice")), ids: n.ids},
 		Worker:      worker,
 		Web:         web,
 		StagingRoot: filepath.Join(n.root, "staging"),
@@ -364,7 +377,12 @@ func (n *node) restart() {
 	n.start()
 }
 
-func (n *node) home(user string) string { return filepath.Join(n.root, "home", user) }
+func (n *node) home(user string) string {
+	if n.homeBase != "" {
+		return filepath.Join(n.homeBase, user)
+	}
+	return filepath.Join(n.root, "home", user)
+}
 
 func (n *node) save(tenants ...*agentv1.Tenant) {
 	n.t.Helper()

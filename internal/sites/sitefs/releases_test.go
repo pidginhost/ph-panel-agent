@@ -494,9 +494,9 @@ func TestPrune(t *testing.T) {
 		live, previous int
 		kept, removed  []int
 	}{
-		{"previous is the oldest", 5, 1, []int{1, 5, 7, 8, 9, 10}, []int{2, 3, 4, 6}},
-		{"previous among the newest", 5, 9, []int{5, 6, 7, 8, 9, 10}, []int{1, 2, 3, 4}},
-		{"live is the newest", 10, 9, []int{5, 6, 7, 8, 9, 10}, []int{1, 2, 3, 4}},
+		{"previous is the oldest", 5, 1, []int{1, 5}, []int{2, 3, 4, 6, 7, 8, 9, 10}},
+		{"previous among the newest", 5, 9, []int{5, 9}, []int{1, 2, 3, 4, 6, 7, 8, 10}},
+		{"live is the newest", 10, 9, []int{9, 10}, []int{1, 2, 3, 4, 5, 6, 7, 8}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -1047,6 +1047,14 @@ func TestPruneKeepsSettingsOfKeptVersions(t *testing.T) {
 			maxScanned = MaxEntries
 			require.NoError(t, err)
 			for i := 1; i <= 3; i++ {
+				if i == 1 {
+					_, err := os.Stat(filepath.Join(releasesDir(home), rid(i)))
+					if errors.Is(err, os.ErrNotExist) {
+						assert.NoFileExists(t, filepath.Join(releasesDir(home), rid(i)+".toml"))
+						continue
+					}
+					require.NoError(t, err)
+				}
 				assert.FileExists(t, filepath.Join(releasesDir(home), rid(i)+".toml"), "limit %d", limit)
 			}
 		}
@@ -1087,7 +1095,7 @@ func TestSettingsFolderIsAConflict(t *testing.T) {
 		home, root := setup(t)
 		removed, err := Prune(root, testDomain, KeepOthers)
 		conflict(t, err)
-		assert.Equal(t, []string{rid(2), rid(3), rid(4)}, removed, "the others go")
+		assert.Equal(t, []string{rid(2), rid(3), rid(4), rid(5), rid(6), rid(7), rid(8)}, removed, "the others go")
 		assert.DirExists(t, filepath.Join(releasesDir(home), rid(1)), "the version stays whole")
 		assert.DirExists(t, filepath.Join(releasesDir(home), rid(1)+".toml", "mine"))
 	})
@@ -1109,7 +1117,7 @@ func TestRunPruneReportsWhatItRemoved(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, resp.Error)
 	assert.True(t, resp.Done)
-	assert.Len(t, resp.Removed, 74-35, "every version without a conflict, but the newest five")
+	assert.Len(t, resp.Removed, 78-35, "all but the live version, one rollback and the conflicts")
 	assert.Contains(t, resp.Unfinished, "is not a file")
 	assert.LessOrEqual(t, len(resp.Unfinished), MaxUnfinishedBytes, "35 conflicts are cut short")
 	assert.True(t, utf8.ValidString(resp.Unfinished))

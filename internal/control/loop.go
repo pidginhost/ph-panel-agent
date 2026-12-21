@@ -86,6 +86,7 @@ type HostLoad struct {
 	CPUCount       int32
 	MemTotalBytes  uint64
 	DiskTotalBytes uint64
+	Storage        []storageUsage
 
 	// Populated is true when the sampler successfully collected the
 	// values above. When false, the loop omits the Load field on the
@@ -245,6 +246,12 @@ func (l *Loop) sendOnce(ctx context.Context) {
 			CpuCount:       snap.Load.CPUCount,
 			MemTotalBytes:  snap.Load.MemTotalBytes,
 			DiskTotalBytes: snap.Load.DiskTotalBytes,
+		}
+		for _, v := range snap.Load.Storage {
+			req.Load.Storage = append(req.Load.Storage, &panelv1.StorageVolume{
+				Roles: v.Roles, UsedBytes: v.UsedBytes, AvailableBytes: v.AvailableBytes,
+				UsedInodes: v.UsedInodes, FreeInodes: v.FreeInodes, Unavailable: v.Unavailable,
+			})
 		}
 	}
 

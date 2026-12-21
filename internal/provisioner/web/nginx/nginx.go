@@ -902,7 +902,7 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 		}
 		pageChanged := false
 		for _, file := range []string{"index.html", "ro-index.html"} {
-			page, err := renderSuspendedPage(tenant.Branding, domain.Name, file == "ro-index.html")
+			page, err := renderUnavailablePage(tenant.Branding, domain.Name, file == "ro-index.html", tenant.TrafficPaused)
 			if err != nil {
 				return nil, fmt.Errorf("render unavailable page for %s: %w", domain.Name, err)
 			}

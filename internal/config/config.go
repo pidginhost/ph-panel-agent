@@ -244,6 +244,17 @@ func (c *Config) validateMail() error {
 // contradict the static one. Load calls it too: some commands never call
 // Validate, and a misspelt profile must not pass for a hosting node.
 func (c *Config) validateProfile() error {
+	if root := c.Tenants.StaticReleaseRoot; root != "" {
+		if !c.IsStatic() || !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
+			return errors.New("tenants.static_release_root needs a dedicated static node and a clean, absolute mount path")
+		}
+		for _, dir := range []string{c.Tenants.HomeBase, c.Tenants.StaticStagingRoot, c.Tenants.MigrationStagingRoot} {
+			d := filepath.Clean(dir)
+			if strings.HasPrefix(d+"/", root+"/") || strings.HasPrefix(root+"/", d+"/") {
+				return errors.New("tenants.static_release_root must be separate from homes and staging")
+			}
+		}
+	}
 	if strings.TrimSpace(c.Profile) == "" {
 		return nil
 	}
@@ -728,6 +739,8 @@ type TenantsConfig struct {
 	// MigrationStagingRoot: each area's sweep removes the slots it did not
 	// open.
 	StaticStagingRoot string `koanf:"static_staging_root"`
+	// StaticReleaseRoot holds dedicated, independently limited tenant volumes.
+	StaticReleaseRoot string `koanf:"static_release_root"`
 }
 
 type DefaultLimits struct {

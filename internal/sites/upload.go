@@ -19,7 +19,8 @@ const (
 	archiveName = "archive"
 	// maxArchiveBytes is the upper bound of one archive; a request may ask
 	// for less.
-	maxArchiveBytes = 512 << 20
+	maxArchiveBytes     = 1100 << 20
+	defaultArchiveBytes = 512 << 20
 	// uploadTTL is how long a slot lives after the last call that used it:
 	// the hour a ticket is valid and the hour the panel repeats a deploy.
 	uploadTTL = 2 * time.Hour
@@ -38,7 +39,7 @@ func (s *Service) UploadArchive(stream agentv1.SiteService_UploadArchiveServer) 
 			return staging.Chunk{}, status.Errorf(codes.Unavailable, "receive upload chunk: %v", err)
 		}
 		if limit == 0 {
-			limit = lowered(req.GetMaxBytes(), maxArchiveBytes)
+			limit = archiveCeiling(req.GetMaxBytes())
 		}
 		// Staging answers this as it does a node without room, which is
 		// worth a retry; an archive past its limit never fits.
@@ -97,4 +98,12 @@ func uploadGone(err error) bool {
 
 func uploadLost() error {
 	return &sitefs.Error{Code: sitefs.CodeUploadLost, Message: "The server no longer has the uploaded archive; upload it again."}
+}
+
+// Only an explicit bounded request from the panel may raise the default.
+func archiveCeiling(n uint64) uint64 {
+	if n == 0 || n > maxArchiveBytes {
+		return defaultArchiveBytes
+	}
+	return n
 }

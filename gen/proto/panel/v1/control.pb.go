@@ -383,10 +383,8 @@ type HostLoad struct {
 	CpuPct float64 `protobuf:"fixed64,1,opt,name=cpu_pct,json=cpuPct,proto3" json:"cpu_pct,omitempty"`
 	// Physical memory utilisation. (total - available) / total * 100.
 	MemPct float64 `protobuf:"fixed64,2,opt,name=mem_pct,json=memPct,proto3" json:"mem_pct,omitempty"`
-	// Root-filesystem utilisation. (total - free) / total * 100 on the
-	// mountpoint the agent runs out of. Multi-disk hosts surface their
-	// non-root mounts through the Prometheus /metrics surface; a
-	// single scalar here keeps the heartbeat small.
+	// Root-filesystem utilisation, including on agents that also
+	// report separate storage volumes.
 	DiskPct float64 `protobuf:"fixed64,3,opt,name=disk_pct,json=diskPct,proto3" json:"disk_pct,omitempty"`
 	// Number of logical CPUs on the host. Reported once (value is
 	// stable per-process) but included here rather than in a separate
@@ -396,8 +394,11 @@ type HostLoad struct {
 	MemTotalBytes uint64 `protobuf:"varint,5,opt,name=mem_total_bytes,json=memTotalBytes,proto3" json:"mem_total_bytes,omitempty"`
 	// Total bytes on the filesystem measured by disk_pct.
 	DiskTotalBytes uint64 `protobuf:"varint,6,opt,name=disk_total_bytes,json=diskTotalBytes,proto3" json:"disk_total_bytes,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// Static nodes only. One snapshot per filesystem, at most four.
+	// Empty on older agents. No tenant names, paths or device IDs.
+	Storage       []*StorageVolume `protobuf:"bytes,7,rep,name=storage,proto3" json:"storage,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *HostLoad) Reset() {
@@ -472,6 +473,102 @@ func (x *HostLoad) GetDiskTotalBytes() uint64 {
 	return 0
 }
 
+func (x *HostLoad) GetStorage() []*StorageVolume {
+	if x != nil {
+		return x.Storage
+	}
+	return nil
+}
+
+type StorageVolume struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Each role occurs once across the snapshot, in priority order
+	// system, homes, releases (optional), uploads. The first is the key.
+	Roles     []string `protobuf:"bytes,1,rep,name=roles,proto3" json:"roles,omitempty"`
+	UsedBytes uint64   `protobuf:"varint,2,opt,name=used_bytes,json=usedBytes,proto3" json:"used_bytes,omitempty"`
+	// Bytes available to ordinary writers, excluding reserved blocks.
+	AvailableBytes uint64 `protobuf:"varint,3,opt,name=available_bytes,json=availableBytes,proto3" json:"available_bytes,omitempty"`
+	// Both zero if no inode accounting is available.
+	UsedInodes uint64 `protobuf:"varint,4,opt,name=used_inodes,json=usedInodes,proto3" json:"used_inodes,omitempty"`
+	FreeInodes uint64 `protobuf:"varint,5,opt,name=free_inodes,json=freeInodes,proto3" json:"free_inodes,omitempty"`
+	// A failed check is distinct from a healthy, empty volume.
+	Unavailable   bool `protobuf:"varint,6,opt,name=unavailable,proto3" json:"unavailable,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StorageVolume) Reset() {
+	*x = StorageVolume{}
+	mi := &file_panel_v1_control_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StorageVolume) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StorageVolume) ProtoMessage() {}
+
+func (x *StorageVolume) ProtoReflect() protoreflect.Message {
+	mi := &file_panel_v1_control_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StorageVolume.ProtoReflect.Descriptor instead.
+func (*StorageVolume) Descriptor() ([]byte, []int) {
+	return file_panel_v1_control_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *StorageVolume) GetRoles() []string {
+	if x != nil {
+		return x.Roles
+	}
+	return nil
+}
+
+func (x *StorageVolume) GetUsedBytes() uint64 {
+	if x != nil {
+		return x.UsedBytes
+	}
+	return 0
+}
+
+func (x *StorageVolume) GetAvailableBytes() uint64 {
+	if x != nil {
+		return x.AvailableBytes
+	}
+	return 0
+}
+
+func (x *StorageVolume) GetUsedInodes() uint64 {
+	if x != nil {
+		return x.UsedInodes
+	}
+	return 0
+}
+
+func (x *StorageVolume) GetFreeInodes() uint64 {
+	if x != nil {
+		return x.FreeInodes
+	}
+	return 0
+}
+
+func (x *StorageVolume) GetUnavailable() bool {
+	if x != nil {
+		return x.Unavailable
+	}
+	return false
+}
+
 // HeartbeatResponse is intentionally small. It echoes the panel's wall
 // clock so agents can detect significant drift.
 type HeartbeatResponse struct {
@@ -484,7 +581,7 @@ type HeartbeatResponse struct {
 
 func (x *HeartbeatResponse) Reset() {
 	*x = HeartbeatResponse{}
-	mi := &file_panel_v1_control_proto_msgTypes[3]
+	mi := &file_panel_v1_control_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -496,7 +593,7 @@ func (x *HeartbeatResponse) String() string {
 func (*HeartbeatResponse) ProtoMessage() {}
 
 func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_panel_v1_control_proto_msgTypes[3]
+	mi := &file_panel_v1_control_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -509,7 +606,7 @@ func (x *HeartbeatResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HeartbeatResponse.ProtoReflect.Descriptor instead.
 func (*HeartbeatResponse) Descriptor() ([]byte, []int) {
-	return file_panel_v1_control_proto_rawDescGZIP(), []int{3}
+	return file_panel_v1_control_proto_rawDescGZIP(), []int{4}
 }
 
 func (x *HeartbeatResponse) GetServerTime() *timestamppb.Timestamp {
@@ -535,7 +632,7 @@ type ReportEventsRequest struct {
 
 func (x *ReportEventsRequest) Reset() {
 	*x = ReportEventsRequest{}
-	mi := &file_panel_v1_control_proto_msgTypes[4]
+	mi := &file_panel_v1_control_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -547,7 +644,7 @@ func (x *ReportEventsRequest) String() string {
 func (*ReportEventsRequest) ProtoMessage() {}
 
 func (x *ReportEventsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_panel_v1_control_proto_msgTypes[4]
+	mi := &file_panel_v1_control_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -560,7 +657,7 @@ func (x *ReportEventsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportEventsRequest.ProtoReflect.Descriptor instead.
 func (*ReportEventsRequest) Descriptor() ([]byte, []int) {
-	return file_panel_v1_control_proto_rawDescGZIP(), []int{4}
+	return file_panel_v1_control_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *ReportEventsRequest) GetNodeId() string {
@@ -592,7 +689,7 @@ type ReportEventsResponse struct {
 
 func (x *ReportEventsResponse) Reset() {
 	*x = ReportEventsResponse{}
-	mi := &file_panel_v1_control_proto_msgTypes[5]
+	mi := &file_panel_v1_control_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -604,7 +701,7 @@ func (x *ReportEventsResponse) String() string {
 func (*ReportEventsResponse) ProtoMessage() {}
 
 func (x *ReportEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_panel_v1_control_proto_msgTypes[5]
+	mi := &file_panel_v1_control_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -617,7 +714,7 @@ func (x *ReportEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReportEventsResponse.ProtoReflect.Descriptor instead.
 func (*ReportEventsResponse) Descriptor() ([]byte, []int) {
-	return file_panel_v1_control_proto_rawDescGZIP(), []int{5}
+	return file_panel_v1_control_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *ReportEventsResponse) GetAcceptedEventIds() []string {
@@ -646,7 +743,7 @@ type CertRenewalRequest struct {
 
 func (x *CertRenewalRequest) Reset() {
 	*x = CertRenewalRequest{}
-	mi := &file_panel_v1_control_proto_msgTypes[6]
+	mi := &file_panel_v1_control_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -658,7 +755,7 @@ func (x *CertRenewalRequest) String() string {
 func (*CertRenewalRequest) ProtoMessage() {}
 
 func (x *CertRenewalRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_panel_v1_control_proto_msgTypes[6]
+	mi := &file_panel_v1_control_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -671,7 +768,7 @@ func (x *CertRenewalRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertRenewalRequest.ProtoReflect.Descriptor instead.
 func (*CertRenewalRequest) Descriptor() ([]byte, []int) {
-	return file_panel_v1_control_proto_rawDescGZIP(), []int{6}
+	return file_panel_v1_control_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *CertRenewalRequest) GetNodeId() string {
@@ -707,7 +804,7 @@ type CertRenewalResponse struct {
 
 func (x *CertRenewalResponse) Reset() {
 	*x = CertRenewalResponse{}
-	mi := &file_panel_v1_control_proto_msgTypes[7]
+	mi := &file_panel_v1_control_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -719,7 +816,7 @@ func (x *CertRenewalResponse) String() string {
 func (*CertRenewalResponse) ProtoMessage() {}
 
 func (x *CertRenewalResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_panel_v1_control_proto_msgTypes[7]
+	mi := &file_panel_v1_control_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -732,7 +829,7 @@ func (x *CertRenewalResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CertRenewalResponse.ProtoReflect.Descriptor instead.
 func (*CertRenewalResponse) Descriptor() ([]byte, []int) {
-	return file_panel_v1_control_proto_rawDescGZIP(), []int{7}
+	return file_panel_v1_control_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *CertRenewalResponse) GetCertPem() []byte {
@@ -759,27 +856,24 @@ type Event struct {
 	// same underlying condition.
 	EventId string `protobuf:"bytes,1,opt,name=event_id,json=eventId,proto3" json:"event_id,omitempty"`
 	// Machine-readable category. Values the agent sends:
-	//
-	//	service_down, service_up,
-	//	cert_renewal_started, cert_renewed, cert_renewal_failed,
-	//	drift_fixed, reconcile_failed,
-	//	runtime_progress, runtime_degraded, runtime_recovered,
-	//	dns_zone_expiring, dns_zone_ok,
-	//	backup_progress, restore_progress, backup_forget_progress,
-	//	agent_update_started, agent_update_succeeded, agent_update_failed,
-	//	state_key_unavailable,
-	//	tenant_usage, mailbox_usage (usage samples),
-	//	mail_queue_metrics, mail_queue_message, rspamd_metrics (telemetry),
-	//	webmail.* (webmail index changes)
-	//
+	//   service_down, service_up,
+	//   cert_renewal_started, cert_renewed, cert_renewal_failed,
+	//   drift_fixed, reconcile_failed,
+	//   runtime_progress, runtime_degraded, runtime_recovered,
+	//   dns_zone_expiring, dns_zone_ok,
+	//   backup_progress, restore_progress, backup_forget_progress,
+	//   agent_update_started, agent_update_succeeded, agent_update_failed,
+	//   state_key_unavailable,
+	//   tenant_usage, mailbox_usage (usage samples),
+	//   mail_queue_metrics, mail_queue_message, rspamd_metrics (telemetry),
+	//   webmail.* (webmail index changes)
 	// New types may be added; the panel should treat unknown types as
 	// informational rather than failing validation.
 	EventType string `protobuf:"bytes,2,opt,name=event_type,json=eventType,proto3" json:"event_type,omitempty"`
 	// Human-facing severity:
-	//
-	//	info  — normal operation observation
-	//	warn  — degraded but not actionable
-	//	error — operator attention required
+	//   info  — normal operation observation
+	//   warn  — degraded but not actionable
+	//   error — operator attention required
 	Severity string `protobuf:"bytes,3,opt,name=severity,proto3" json:"severity,omitempty"`
 	// Optional resource this event is about. Empty for agent-wide events.
 	ResourceType string `protobuf:"bytes,4,opt,name=resource_type,json=resourceType,proto3" json:"resource_type,omitempty"`
@@ -796,7 +890,7 @@ type Event struct {
 
 func (x *Event) Reset() {
 	*x = Event{}
-	mi := &file_panel_v1_control_proto_msgTypes[8]
+	mi := &file_panel_v1_control_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -808,7 +902,7 @@ func (x *Event) String() string {
 func (*Event) ProtoMessage() {}
 
 func (x *Event) ProtoReflect() protoreflect.Message {
-	mi := &file_panel_v1_control_proto_msgTypes[8]
+	mi := &file_panel_v1_control_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -821,7 +915,7 @@ func (x *Event) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Event.ProtoReflect.Descriptor instead.
 func (*Event) Descriptor() ([]byte, []int) {
-	return file_panel_v1_control_proto_rawDescGZIP(), []int{8}
+	return file_panel_v1_control_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *Event) GetEventId() string {
@@ -910,14 +1004,25 @@ const file_panel_v1_control_proto_rawDesc = "" +
 	"\x12applied_generation\x18\n" +
 	" \x01(\x04R\x11appliedGeneration\x120\n" +
 	"\x14tls_listen_addresses\x18\v \x03(\tR\x12tlsListenAddresses\x12!\n" +
-	"\fcsm_warnings\x18\f \x03(\tR\vcsmWarnings\"\xc6\x01\n" +
+	"\fcsm_warnings\x18\f \x03(\tR\vcsmWarnings\"\xf9\x01\n" +
 	"\bHostLoad\x12\x17\n" +
 	"\acpu_pct\x18\x01 \x01(\x01R\x06cpuPct\x12\x17\n" +
 	"\amem_pct\x18\x02 \x01(\x01R\x06memPct\x12\x19\n" +
 	"\bdisk_pct\x18\x03 \x01(\x01R\adiskPct\x12\x1b\n" +
 	"\tcpu_count\x18\x04 \x01(\x05R\bcpuCount\x12&\n" +
 	"\x0fmem_total_bytes\x18\x05 \x01(\x04R\rmemTotalBytes\x12(\n" +
-	"\x10disk_total_bytes\x18\x06 \x01(\x04R\x0ediskTotalBytes\"P\n" +
+	"\x10disk_total_bytes\x18\x06 \x01(\x04R\x0ediskTotalBytes\x121\n" +
+	"\astorage\x18\a \x03(\v2\x17.panel.v1.StorageVolumeR\astorage\"\xd1\x01\n" +
+	"\rStorageVolume\x12\x14\n" +
+	"\x05roles\x18\x01 \x03(\tR\x05roles\x12\x1d\n" +
+	"\n" +
+	"used_bytes\x18\x02 \x01(\x04R\tusedBytes\x12'\n" +
+	"\x0favailable_bytes\x18\x03 \x01(\x04R\x0eavailableBytes\x12\x1f\n" +
+	"\vused_inodes\x18\x04 \x01(\x04R\n" +
+	"usedInodes\x12\x1f\n" +
+	"\vfree_inodes\x18\x05 \x01(\x04R\n" +
+	"freeInodes\x12 \n" +
+	"\vunavailable\x18\x06 \x01(\bR\vunavailable\"P\n" +
 	"\x11HeartbeatResponse\x12;\n" +
 	"\vserver_time\x18\x01 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
 	"serverTime\"W\n" +
@@ -973,42 +1078,44 @@ func file_panel_v1_control_proto_rawDescGZIP() []byte {
 }
 
 var file_panel_v1_control_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_panel_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_panel_v1_control_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_panel_v1_control_proto_goTypes = []any{
 	(DNSClusterNodeState)(0),      // 0: panel.v1.DNSClusterNodeState
 	(*HeartbeatRequest)(nil),      // 1: panel.v1.HeartbeatRequest
 	(*DNSClusterIdentity)(nil),    // 2: panel.v1.DNSClusterIdentity
 	(*HostLoad)(nil),              // 3: panel.v1.HostLoad
-	(*HeartbeatResponse)(nil),     // 4: panel.v1.HeartbeatResponse
-	(*ReportEventsRequest)(nil),   // 5: panel.v1.ReportEventsRequest
-	(*ReportEventsResponse)(nil),  // 6: panel.v1.ReportEventsResponse
-	(*CertRenewalRequest)(nil),    // 7: panel.v1.CertRenewalRequest
-	(*CertRenewalResponse)(nil),   // 8: panel.v1.CertRenewalResponse
-	(*Event)(nil),                 // 9: panel.v1.Event
-	nil,                           // 10: panel.v1.Event.MetadataEntry
-	(*timestamppb.Timestamp)(nil), // 11: google.protobuf.Timestamp
+	(*StorageVolume)(nil),         // 4: panel.v1.StorageVolume
+	(*HeartbeatResponse)(nil),     // 5: panel.v1.HeartbeatResponse
+	(*ReportEventsRequest)(nil),   // 6: panel.v1.ReportEventsRequest
+	(*ReportEventsResponse)(nil),  // 7: panel.v1.ReportEventsResponse
+	(*CertRenewalRequest)(nil),    // 8: panel.v1.CertRenewalRequest
+	(*CertRenewalResponse)(nil),   // 9: panel.v1.CertRenewalResponse
+	(*Event)(nil),                 // 10: panel.v1.Event
+	nil,                           // 11: panel.v1.Event.MetadataEntry
+	(*timestamppb.Timestamp)(nil), // 12: google.protobuf.Timestamp
 }
 var file_panel_v1_control_proto_depIdxs = []int32{
-	11, // 0: panel.v1.HeartbeatRequest.sent_at:type_name -> google.protobuf.Timestamp
+	12, // 0: panel.v1.HeartbeatRequest.sent_at:type_name -> google.protobuf.Timestamp
 	3,  // 1: panel.v1.HeartbeatRequest.load:type_name -> panel.v1.HostLoad
 	2,  // 2: panel.v1.HeartbeatRequest.dns_cluster:type_name -> panel.v1.DNSClusterIdentity
 	0,  // 3: panel.v1.DNSClusterIdentity.state:type_name -> panel.v1.DNSClusterNodeState
-	11, // 4: panel.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
-	9,  // 5: panel.v1.ReportEventsRequest.events:type_name -> panel.v1.Event
-	11, // 6: panel.v1.CertRenewalResponse.not_after:type_name -> google.protobuf.Timestamp
-	10, // 7: panel.v1.Event.metadata:type_name -> panel.v1.Event.MetadataEntry
-	11, // 8: panel.v1.Event.occurred_at:type_name -> google.protobuf.Timestamp
-	1,  // 9: panel.v1.ControlService.Heartbeat:input_type -> panel.v1.HeartbeatRequest
-	5,  // 10: panel.v1.ControlService.ReportEvents:input_type -> panel.v1.ReportEventsRequest
-	7,  // 11: panel.v1.ControlService.RenewCert:input_type -> panel.v1.CertRenewalRequest
-	4,  // 12: panel.v1.ControlService.Heartbeat:output_type -> panel.v1.HeartbeatResponse
-	6,  // 13: panel.v1.ControlService.ReportEvents:output_type -> panel.v1.ReportEventsResponse
-	8,  // 14: panel.v1.ControlService.RenewCert:output_type -> panel.v1.CertRenewalResponse
-	12, // [12:15] is the sub-list for method output_type
-	9,  // [9:12] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	4,  // 4: panel.v1.HostLoad.storage:type_name -> panel.v1.StorageVolume
+	12, // 5: panel.v1.HeartbeatResponse.server_time:type_name -> google.protobuf.Timestamp
+	10, // 6: panel.v1.ReportEventsRequest.events:type_name -> panel.v1.Event
+	12, // 7: panel.v1.CertRenewalResponse.not_after:type_name -> google.protobuf.Timestamp
+	11, // 8: panel.v1.Event.metadata:type_name -> panel.v1.Event.MetadataEntry
+	12, // 9: panel.v1.Event.occurred_at:type_name -> google.protobuf.Timestamp
+	1,  // 10: panel.v1.ControlService.Heartbeat:input_type -> panel.v1.HeartbeatRequest
+	6,  // 11: panel.v1.ControlService.ReportEvents:input_type -> panel.v1.ReportEventsRequest
+	8,  // 12: panel.v1.ControlService.RenewCert:input_type -> panel.v1.CertRenewalRequest
+	5,  // 13: panel.v1.ControlService.Heartbeat:output_type -> panel.v1.HeartbeatResponse
+	7,  // 14: panel.v1.ControlService.ReportEvents:output_type -> panel.v1.ReportEventsResponse
+	9,  // 15: panel.v1.ControlService.RenewCert:output_type -> panel.v1.CertRenewalResponse
+	13, // [13:16] is the sub-list for method output_type
+	10, // [10:13] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_panel_v1_control_proto_init() }
@@ -1022,7 +1129,7 @@ func file_panel_v1_control_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_panel_v1_control_proto_rawDesc), len(file_panel_v1_control_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   10,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -94,6 +95,8 @@ type Deps struct {
 	Web         WebServer
 	// StagingRoot is the agent-owned directory of the upload slots.
 	StagingRoot string
+	// ReleaseRoot is the optional parent of independently limited tenant storage.
+	ReleaseRoot string
 	// Reapply asks for a provisioning pass of an account. It must not block.
 	Reapply func(tenantID string)
 	Logger  *slog.Logger
@@ -103,14 +106,16 @@ type Deps struct {
 type Service struct {
 	agentv1.UnimplementedSiteServiceServer
 
-	diskLimitMB func(context.Context, string) (uint64, error)
-	store       *state.Store
-	tenants     Tenants
-	worker      Worker
-	web         WebServer
-	staging     *staging.Staging
-	reapply     func(tenantID string)
-	log         *slog.Logger
+	diskLimitMB  func(context.Context, string) (uint64, error)
+	store        *state.Store
+	tenants      Tenants
+	worker       Worker
+	web          WebServer
+	staging      *staging.Staging
+	releaseRoot  string
+	volumeWrites state.TenantLocks
+	reapply      func(tenantID string)
+	log          *slog.Logger
 
 	// sites holds one lock per site, by the site's name: around a deploy,
 	// an activation, a prune, a removal and the linking done for a pass.
@@ -142,6 +147,7 @@ func NewService(d Deps) *Service {
 		tenants:     d.Tenants,
 		worker:      d.Worker,
 		web:         d.Web,
+		releaseRoot: d.ReleaseRoot,
 		staging:     staging.New(d.StagingRoot, archiveName),
 		reapply:     d.Reapply,
 		log:         d.Logger,
@@ -262,6 +268,19 @@ func targetOf(t *agentv1.Tenant, d *agentv1.Domain) *target {
 // lockSite waits for the domain's site and returns the domain as it stands
 // once the lock is held: the wait can outlast the account.
 func (s *Service) lockSite(ctx context.Context, tenantID, domain string) (*target, func(), error) {
+	var account func()
+	if s.releaseRoot != "" {
+		var err error
+		account, err = s.store.TenantLocks().Lock(ctx, tenantID)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer func() {
+			if account != nil {
+				account()
+			}
+		}()
+	}
 	t, err := s.lookup(tenantID, domain)
 	if err != nil {
 		return nil, nil, err
@@ -273,6 +292,11 @@ func (s *Service) lockSite(ctx context.Context, tenantID, domain string) (*targe
 	if t, err = s.lookup(tenantID, t.domain); err != nil {
 		unlock()
 		return nil, nil, err
+	}
+	if account != nil {
+		release := account
+		account = nil
+		return t, func() { unlock(); release() }, nil
 	}
 	return t, unlock, nil
 }
@@ -308,6 +332,27 @@ func (s *Service) home(t *target) (*files.TenantInfo, error) {
 // run gives the worker one operation. A customer mistake comes back as a
 // *sitefs.Error, anything else is a failure worth a retry.
 func (s *Service) run(ctx context.Context, home *files.TenantInfo, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
+	if s.releaseRoot != "" {
+		if !filepath.IsLocal(home.TenantID) || home.TenantID == "." || filepath.Base(home.TenantID) != home.TenantID {
+			return nil, errors.New("invalid managed account identity")
+		}
+		req.ManagedRoot = filepath.Join(s.releaseRoot, home.TenantID)
+		req.LiveLimit = home.DiskQuotaBytes
+		if req.Op == sitefs.OpPrepare || req.Op == sitefs.OpExtract {
+			// Serialize volume admission with the actual write so concurrent
+			// accounts cannot both spend the node reserve.
+			done, e := s.volumeWrites.Lock(ctx, s.releaseRoot)
+			if e != nil {
+				return nil, e
+			}
+			defer done()
+			spare, e := s.spare(s.releaseRoot)
+			if e != nil {
+				return nil, e
+			}
+			req.Spare = &spare
+		}
+	}
 	resp, err := s.worker.Site(ctx, home, req, archive)
 	switch {
 	case err != nil:
@@ -366,9 +411,29 @@ func (s *Service) GetSite(ctx context.Context, req *agentv1.GetSiteRequest) (*ag
 
 // ListReleases implements SiteService.
 func (s *Service) ListReleases(ctx context.Context, req *agentv1.ListSiteReleasesRequest) (*agentv1.ListSiteReleasesResponse, error) {
-	_, home, site, err := s.readable(req.GetTenantId(), req.GetDomain())
+	t, home, site, err := s.readable(req.GetTenantId(), req.GetDomain())
 	if err != nil {
 		return nil, s.failure(ctx, "list the versions", err)
+	}
+	if req.GetInventoryOnly() {
+		if err := t.publishable(); err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(ctx, s.extractLimit)
+		defer cancel()
+		release, err := s.extractionTurn(ctx, t.tenantID)
+		if err != nil {
+			return nil, s.failure(ctx, "read inventory", err)
+		}
+		defer release()
+		resp, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpInventory, Domain: site}, nil)
+		if err != nil {
+			return nil, s.failure(ctx, "read inventory", err)
+		}
+		if resp.Inventory == nil {
+			return nil, status.Error(codes.Internal, "no static inventory")
+		}
+		return &agentv1.ListSiteReleasesResponse{InventoryFormat: "phd1", InventoryBase: resp.Inventory.Base, InventoryHashes: resp.Inventory.Hashes, InventoryComplete: resp.Inventory.Complete}, nil
 	}
 	got, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpList, Domain: site}, nil)
 	if err != nil {
@@ -538,6 +603,15 @@ func (s *Service) pruneAll(ctx context.Context) {
 // read per site would load the state of the whole node each time. That is
 // recent enough: a prune removes nothing a site keeps, whoever has it now.
 func (s *Service) pruneIdle(ctx context.Context, account *agentv1.Tenant, domain *agentv1.Domain) {
+	if s.releaseRoot != "" {
+		wait, cancel := context.WithTimeout(ctx, idleSiteWait)
+		defer cancel()
+		done, err := s.store.TenantLocks().Lock(wait, account.GetId())
+		if err != nil {
+			return
+		}
+		defer done()
+	}
 	t := targetOf(account, domain)
 	unlock, err := s.lockBriefly(ctx, t.site, idleSiteWait)
 	if err != nil {

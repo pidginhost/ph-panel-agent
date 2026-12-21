@@ -238,9 +238,8 @@ func TestDeployAgain(t *testing.T) {
 		n.restart()
 		again, err := n.client.Deploy(ctxOf(t), req)
 		require.NoError(t, err)
-		require.Nil(t, again.GetError())
-		assert.Equal(t, releaseOne, again.GetRelease().GetId())
-		assert.False(t, again.GetRelease().GetLive())
+		assert.Equal(t, "upload_lost", again.GetError().GetCode())
+		assert.False(t, n.kept(releaseOne))
 		assert.Equal(t, "three", n.live())
 		assertLinks(t, n, releaseThree, releaseTwo)
 	})
@@ -523,8 +522,8 @@ func TestDeployOfAPausedAccountUnpacksOnce(t *testing.T) {
 	t.Run("and the version goes like any other when nobody calls again", func(t *testing.T) {
 		n, _ := setup(t)
 		n.web.on(nil, nil)
+		require.True(t, n.kept(releaseOne))
 		for i := range sitefs.KeepOthers + 1 {
-			assert.True(t, n.kept(releaseOne), "after %d more deploys", i)
 			n.deploy(fmt.Sprintf("%08x-0000-4000-8000-000000000000", i+1), page(t, "later"))
 			assert.LessOrEqual(t, versions(t, n), sitefs.KeepOthers+1, "it counts among the kept versions")
 		}
@@ -808,19 +807,22 @@ func TestDeploySucceedsWhenThePruneFails(t *testing.T) {
 	assert.Len(t, n.worker.requests(sitefs.OpPrune), 1)
 }
 
-func TestDeployKeepsFiveOthers(t *testing.T) {
+func TestDeployKeepsOneRollback(t *testing.T) {
 	n := newNode(t)
-	var ids []string
-	for i := range 8 {
-		id := fmt.Sprintf("3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b%02d", i)
-		ids = append(ids, id)
-		n.deploy(id, page(t, id))
-	}
-	resp, err := n.client.ListReleases(ctxOf(t), &agentv1.ListSiteReleasesRequest{TenantId: alice, Domain: "example.com"})
+	n.deploy(releaseOne, page(t, "one"))
+	n.deploy(releaseTwo, page(t, "two"))
+	n.deploy(releaseThree, page(t, "three"))
+	assertList(t, n, map[string]string{releaseThree: "live", releaseTwo: "previous"})
+	assert.False(t, n.kept(releaseOne))
+	back, err := n.client.Activate(ctxOf(t), &agentv1.ActivateSiteRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseTwo})
 	require.NoError(t, err)
-	assert.Len(t, resp.GetReleases(), 6)
-	assert.False(t, n.kept(ids[0]))
-	assert.True(t, n.kept(ids[2]))
+	require.Nil(t, back.GetError())
+	assertList(t, n, map[string]string{releaseTwo: "live", releaseThree: "previous"})
+	id := "3f0c6a7e-7c4b-4b8e-9a41-2f1d5c0e8b04"
+	n.deploy(id, page(t, "four"))
+	assertList(t, n, map[string]string{id: "live", releaseTwo: "previous"})
+	assertLinks(t, n, id, releaseTwo)
+	assert.False(t, n.kept(releaseThree))
 }
 
 // A full account is told so, and gets its links and its space back.
@@ -1570,4 +1572,42 @@ func TestRunStopsWithItsContext(t *testing.T) {
 		t.Fatal("Run did not return")
 	}
 	assert.True(t, slices.Equal(n.asked(), nil))
+}
+
+func TestLiveInventoryIsSiteScoped(t *testing.T) {
+	n := newNode(t)
+	req := &agentv1.ListSiteReleasesRequest{TenantId: alice, Domain: "example.com", InventoryOnly: true}
+	resp, err := n.client.ListReleases(ctxOf(t), req)
+	require.NoError(t, err)
+	require.Equal(t, "phd1", resp.GetInventoryFormat())
+	require.Empty(t, resp.GetInventoryBase())
+	n.deploy(releaseOne, page(t, "one"))
+	resp, err = n.client.ListReleases(ctxOf(t), req)
+	require.NoError(t, err)
+	require.Equal(t, releaseOne, resp.GetInventoryBase())
+	require.Len(t, resp.GetInventoryHashes(), 2*32)
+	require.True(t, resp.GetInventoryComplete())
+	require.Empty(t, resp.GetReleases())
+	req.TenantId = "someone-else"
+	_, err = n.client.ListReleases(ctxOf(t), req)
+	require.Error(t, err)
+}
+
+func TestArchiveCeiling(t *testing.T) {
+	for asked, want := range map[uint64]uint64{0: 512 << 20, 100: 100, 1 << 30: 1 << 30, 1100 << 20: 1100 << 20, (1100 << 20) + 1: 512 << 20} {
+		require.Equal(t, want, archiveCeiling(asked))
+	}
+}
+
+func TestRollbackRetiresOlderUnlinkedVersions(t *testing.T) {
+	n := newNode(t)
+	n.deploy(releaseOne, page(t, "one"))
+	n.deploy(releaseTwo, page(t, "two"))
+	// Simulate an interrupted prune leaving a third folder beside the pair.
+	n.extracted(releaseThree, page(t, "three"))
+	back, err := n.client.Activate(ctxOf(t), &agentv1.ActivateSiteRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseOne})
+	require.NoError(t, err)
+	require.Nil(t, back.GetError())
+	assertList(t, n, map[string]string{releaseOne: "live", releaseTwo: "previous"})
+	assert.False(t, n.kept(releaseThree))
 }

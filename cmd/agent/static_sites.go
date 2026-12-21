@@ -23,6 +23,7 @@ func startStaticSites(workers *agentWorkers, cfg *config.Config, store *state.St
 		Worker:      worker,
 		Web:         web,
 		StagingRoot: cfg.Tenants.StaticStagingRoot,
+		ReleaseRoot: cfg.Tenants.StaticReleaseRoot,
 		// The reconciler drains this queue and re-applies the account.
 		Reapply: queue.Add,
 		Logger:  slog.Default(),

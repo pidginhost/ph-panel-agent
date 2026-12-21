@@ -47,7 +47,7 @@ const (
 	maxSettingsBytes = 64 << 10
 	// zipListBudget bounds what the zip reader loads for its list of files.
 	// It keeps every name and allocates a record per entry, so a list of
-	// tiny entries made up to 512 MiB would take gigabytes before the entry
+	// tiny entries filling the archive could take gigabytes before the entry
 	// limit could be checked. 16 MiB leaves room for 50,000 entries whose
 	// paths average about 280 bytes.
 	zipListBudget = 16 << 20
@@ -236,7 +236,7 @@ func (b *budgetReaderAt) ReadAt(p []byte, off int64) (int, error) {
 
 type zipSource struct{ zr *zip.Reader }
 
-func scanZip(archive *os.File, size int64, lim Limits) (source, []member, error) {
+func scanZip(archive io.ReaderAt, size int64, lim Limits) (*zipSource, []member, error) {
 	budget := &budgetReaderAt{r: archive, left: zipListBudget + zipEndSearch, on: true}
 	zr, err := zip.NewReader(budget, size)
 	budget.on = false

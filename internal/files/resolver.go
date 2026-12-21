@@ -13,6 +13,7 @@ import (
 )
 
 type TenantInfo struct {
+	TenantID string
 	HomeDir  string
 	Username string
 	UID      int
@@ -56,6 +57,7 @@ func (r *TenantResolver) Info(t *agentv1.Tenant) (*TenantInfo, error) {
 		return nil, fmt.Errorf("resolve tenant account: %w", err)
 	}
 	info := &TenantInfo{
+		TenantID:       t.GetId(),
 		HomeDir:        filepath.Join(r.homeBase, t.GetUsername()),
 		Username:       t.GetUsername(),
 		DiskQuotaBytes: t.GetLimits().GetDiskQuotaBytes(),

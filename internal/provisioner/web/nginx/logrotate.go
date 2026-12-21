@@ -15,14 +15,9 @@ import (
 // installed. Overridable via WithLogrotateDir (used by tests).
 const defaultLogrotateDir = "/etc/logrotate.d"
 
-// tenantLogrotateTemplate rotates the logs nginx writes for the tenant
-// (<domain>-access.log, <domain>-error.log, bandwidth.log in the tenant's
-// domlogs dir) and the php-fpm log the tenant's own runtime writes under
-// <home>/logs. copytruncate is load-bearing: nginx keeps one fd per log
-// across rotation (the agent has no per-tenant reopen signal; USR1 is
-// global), and the bandwidth and error reporters' offset tracking handles
-// in-place truncation (internal/usage). delaycompress is deliberately
-// absent: with copytruncate the writer never holds the rotated copy open.
+// Only metering needs lossless rotation. Rename its log, ask nginx
+// to reopen, and leave the old file uncompressed for a full cycle
+// so workers can finish writing. Numbered archives match the reader.
 //
 // Each stanza's su directive matches its directory's ownership. The
 // domlogs dir is root-owned with the tenant group, so rotation there runs
@@ -41,6 +36,23 @@ const tenantLogrotateTemplate = `# Managed by phpanel-agent. Do not edit; change
     notifempty
     compress
     copytruncate
+}
+"%[4]s" {
+    su root %[3]s
+    daily
+    rotate 14
+    maxsize 256M
+    missingok
+    notifempty
+    nodateext
+    compress
+    delaycompress
+    create 0640 root %[3]s
+    postrotate
+        if /usr/bin/systemctl is-active --quiet nginx.service; then
+            /usr/bin/systemctl kill --kill-whom=main --signal=USR1 nginx.service
+        fi
+    endscript
 }
 "%[2]s" {
     su %[3]s %[3]s
@@ -107,7 +119,7 @@ func (p *Provisioner) writeTenantLogrotateConfig(tenant *provisioner.TenantInfo)
 		return err
 	}
 	conf := fmt.Sprintf(tenantLogrotateTemplate,
-		filepath.Join(logDir, "*.log"), provisioner.PHPFPMLogPath(tenant.HomeDir), tenant.Username)
+		filepath.Join(logDir, "*-*.log"), provisioner.PHPFPMLogPath(tenant.HomeDir), tenant.Username, filepath.Join(logDir, domlogs.BandwidthLogName))
 	path := tenantLogrotatePath(p.logrotateDir, tenant.Username)
 	if err := writeLogrotateFileAtomically(path, []byte(conf)); err != nil {
 		return fmt.Errorf("write logrotate config %s: %w", path, err)

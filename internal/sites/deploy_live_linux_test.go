@@ -480,7 +480,7 @@ func TestDeployUnderLoadWithLiveNginx(t *testing.T) {
 	n.checkOwnedByAccounts("alice")
 	versions, err := filepath.Glob(filepath.Join(n.siteDir(), "releases", "*-*-*-*-????????????"))
 	require.NoError(t, err)
-	assert.Len(t, versions, 6, "the live version and the five before it")
+	assert.Len(t, versions, 2, "the live version and one rollback")
 	left, err := os.ReadDir(filepath.Join(n.root, "staging"))
 	require.NoError(t, err)
 	assert.Empty(t, left, "uploads that stayed")
@@ -638,4 +638,125 @@ func TestNeighbourUndisturbedByRuleChanges(t *testing.T) {
 	assert.Equal(t, made+1, n.reloads.Load()-reloads)
 	n.checkLogs()
 	n.checkOwnedByAccounts("alice", "bob")
+}
+
+// TestConcurrentCustomerDeploys uses the same release IDs on two accounts
+// so a cache or lock keyed only by release cannot hide a cross-account mixup.
+func TestConcurrentCustomerDeploys(t *testing.T) {
+	n := newLiveNode(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
+	defer cancel()
+	customers := []struct{ id, user, host string }{{alice, "alice", "example.com"}, {bob, "bob", "bob.example"}}
+	if os.Getenv("PHCTL_TEST_MANAGED") == "1" {
+		n.managedRoot = "/test-store"
+		for _, c := range customers {
+			dir := filepath.Join(n.managedRoot, c.id)
+			require.NoError(t, os.Mkdir(dir, 0750))
+			require.NoError(t, os.Chown(dir, liveIDs[c.user], liveIDs[c.user]))
+			n.change(c.id, func(a *agentv1.Tenant) { a.Limits = &agentv1.ResourceLimits{DiskQuotaBytes: 1 << 20} })
+		}
+		n.restart()
+		n.p.WithStaticReleases(n.svc.Releases())
+	}
+	n.change(alice, func(a *agentv1.Tenant) { a.Domains = a.Domains[:1] })
+	for _, c := range customers {
+		require.NoError(t, n.publish(c.id, c.host, releaseID(1), page(t, c.user+"-1"))(ctx))
+		n.serve(c.id, c.user, c.host)
+	}
+	require.Eventually(t, n.settled, 10*time.Second, 30*time.Millisecond)
+	var reads, failures atomic.Int64
+	var wg sync.WaitGroup
+	visit, stop := context.WithCancel(ctx)
+	defer func() { stop(); wg.Wait() }()
+	for i, c := range customers {
+		wg.Go(func() {
+			v := newVisitor(i+20, false)
+			for visit.Err() == nil {
+				code, body, _, err := v.get(c.host, "/")
+				if err != nil || code != http.StatusOK || !strings.HasPrefix(body, c.user+"-") {
+					failures.Add(1)
+					t.Errorf("wrong response for %s: %d %q %v", c.host, code, body, err)
+					return
+				}
+				reads.Add(1)
+				time.Sleep(45 * time.Millisecond)
+			}
+		})
+	}
+	const rounds = 25
+	for v := 2; v <= rounds+1; v++ {
+		start := make(chan struct{})
+		result := make(chan error, len(customers))
+		for _, c := range customers {
+			publish := n.publish(c.id, c.host, releaseID(v), page(t, fmt.Sprintf("%s-%d", c.user, v)))
+			go func() { <-start; result <- publish(ctx) }()
+		}
+		close(start)
+		for range customers {
+			require.NoError(t, <-result)
+		}
+		for _, c := range customers {
+			for link, want := range map[string]int{"current": v, "previous": v - 1} {
+				file := filepath.Join(n.home(c.user), "sites", c.host, link, "index.html")
+				data, err := os.ReadFile(file)
+				require.NoError(t, err)
+				require.Equal(t, fmt.Sprintf("%s-%d", c.user, want), string(data))
+				info, err := os.Stat(file)
+				require.NoError(t, err)
+				require.Equal(t, liveIDs[c.user], ownerOf(info)[0])
+			}
+		}
+	}
+	stop()
+	wg.Wait()
+	require.Positive(t, reads.Load())
+	require.Zero(t, failures.Load())
+	slots, err := os.ReadDir(filepath.Join(n.root, "staging"))
+	require.NoError(t, err)
+	require.Empty(t, slots)
+	t.Logf("%d simultaneous pairs, %d successful HTTP probes, %d failures, no staged uploads", rounds, reads.Load(), failures.Load())
+}
+
+func TestTrafficPauseWithLiveNginx(t *testing.T) {
+	n := newLiveNode(t)
+	n.p.WithSuspendedDir(filepath.Join(n.root, "paused"))
+	info := &provisioner.TenantInfo{ID: alice, Username: "alice", UID: liveIDs["alice"], GID: liveIDs["alice"], HomeDir: n.home("alice"), Runtime: provisioner.RuntimeInfo{Runtime: "static"}, Branding: &provisioner.TenantBranding{BrandName: "Acme Hosting", ContactURL: "https://acme.example"}}
+	hosts := []string{"example.com", "second.example"}
+	for _, host := range hosts {
+		require.NoError(t, n.publish(alice, host, releaseID(1), page(t, "live-"+host))(t.Context()))
+		info.Domains = append(info.Domains, provisioner.DomainInfo{Name: host, DocumentRoot: provisioner.StaticDocumentRoot(host), StaticSite: &provisioner.StaticSiteInfo{Site: host, SPAMode: "auto", ReleaseID: releaseID(1)}})
+	}
+	n.serve(alice, "alice", hosts...)
+	info.Status, info.TrafficPaused = "suspended", true
+	_, err := n.p.Suspend(t.Context(), info)
+	require.NoError(t, err)
+	require.Eventually(t, n.settled, 10*time.Second, 30*time.Millisecond)
+	for _, host := range hosts {
+		for lang, title := range map[string]string{"en": "This website is taking a break", "ro": "Acest site ia o pauză"} {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/anything", nil)
+			require.NoError(t, err)
+			req.Host = host
+			req.Header.Set("Accept-Language", lang)
+			resp, err := newVisitor(10, false).Do(req)
+			require.NoError(t, err)
+			data, err := io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
+			require.NoError(t, err)
+			require.Equal(t, 503, resp.StatusCode)
+			require.Contains(t, resp.Header.Get("Cache-Control"), "no-store")
+			require.Contains(t, string(data), host)
+			require.Contains(t, string(data), title)
+			require.Contains(t, string(data), "Acme Hosting")
+		}
+	}
+	info.Status, info.TrafficPaused = "active", false
+	_, err = n.p.Resume(t.Context(), info)
+	require.NoError(t, err)
+	require.Eventually(t, n.settled, 10*time.Second, 30*time.Millisecond)
+	for _, host := range hosts {
+		code, body, _, err := newVisitor(11, false).get(host, "/")
+		require.NoError(t, err)
+		require.Equal(t, 200, code)
+		require.Equal(t, "live-"+host, body)
+	}
 }

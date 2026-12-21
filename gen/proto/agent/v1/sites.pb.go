@@ -764,9 +764,11 @@ func (x *GetSiteResponse) GetWarning() string {
 }
 
 type ListSiteReleasesRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	Domain        string                 `protobuf:"bytes,2,opt,name=domain,proto3" json:"domain,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Ask only for a bounded inventory of the current deployment.
+	InventoryOnly bool   `protobuf:"varint,3,opt,name=inventory_only,json=inventoryOnly,proto3" json:"inventory_only,omitempty"`
+	TenantId      string `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	Domain        string `protobuf:"bytes,2,opt,name=domain,proto3" json:"domain,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -801,6 +803,13 @@ func (*ListSiteReleasesRequest) Descriptor() ([]byte, []int) {
 	return file_agent_v1_sites_proto_rawDescGZIP(), []int{11}
 }
 
+func (x *ListSiteReleasesRequest) GetInventoryOnly() bool {
+	if x != nil {
+		return x.InventoryOnly
+	}
+	return false
+}
+
 func (x *ListSiteReleasesRequest) GetTenantId() string {
 	if x != nil {
 		return x.TenantId
@@ -816,10 +825,17 @@ func (x *ListSiteReleasesRequest) GetDomain() string {
 }
 
 type ListSiteReleasesResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Releases      []*SiteRelease         `protobuf:"bytes,1,rep,name=releases,proto3" json:"releases,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state    protoimpl.MessageState `protogen:"open.v1"`
+	Releases []*SiteRelease         `protobuf:"bytes,1,rep,name=releases,proto3" json:"releases,omitempty"`
+	// Empty format means this agent does not implement incremental deployment.
+	InventoryFormat string `protobuf:"bytes,2,opt,name=inventory_format,json=inventoryFormat,proto3" json:"inventory_format,omitempty"`
+	InventoryBase   string `protobuf:"bytes,3,opt,name=inventory_base,json=inventoryBase,proto3" json:"inventory_base,omitempty"`
+	InventoryHashes []byte `protobuf:"bytes,4,opt,name=inventory_hashes,json=inventoryHashes,proto3" json:"inventory_hashes,omitempty"`
+	// All files including pidgin.toml, when present, are represented.
+	// An incomplete inventory permits reuse but cannot prove a no-op.
+	InventoryComplete bool `protobuf:"varint,5,opt,name=inventory_complete,json=inventoryComplete,proto3" json:"inventory_complete,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *ListSiteReleasesResponse) Reset() {
@@ -857,6 +873,34 @@ func (x *ListSiteReleasesResponse) GetReleases() []*SiteRelease {
 		return x.Releases
 	}
 	return nil
+}
+
+func (x *ListSiteReleasesResponse) GetInventoryFormat() string {
+	if x != nil {
+		return x.InventoryFormat
+	}
+	return ""
+}
+
+func (x *ListSiteReleasesResponse) GetInventoryBase() string {
+	if x != nil {
+		return x.InventoryBase
+	}
+	return ""
+}
+
+func (x *ListSiteReleasesResponse) GetInventoryHashes() []byte {
+	if x != nil {
+		return x.InventoryHashes
+	}
+	return nil
+}
+
+func (x *ListSiteReleasesResponse) GetInventoryComplete() bool {
+	if x != nil {
+		return x.InventoryComplete
+	}
+	return false
 }
 
 type ActivateSiteRequest struct {
@@ -1357,12 +1401,17 @@ const file_agent_v1_sites_proto_rawDesc = "" +
 	"\x04live\x18\x01 \x01(\v2\x15.agent.v1.SiteReleaseR\x04live\x12!\n" +
 	"\fvhost_loaded\x18\x02 \x01(\bR\vvhostLoaded\x122\n" +
 	"\bsettings\x18\x03 \x01(\v2\x16.agent.v1.SiteSettingsR\bsettings\x12\x18\n" +
-	"\awarning\x18\x04 \x01(\tR\awarning\"N\n" +
-	"\x17ListSiteReleasesRequest\x12\x1b\n" +
+	"\awarning\x18\x04 \x01(\tR\awarning\"u\n" +
+	"\x17ListSiteReleasesRequest\x12%\n" +
+	"\x0einventory_only\x18\x03 \x01(\bR\rinventoryOnly\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x16\n" +
-	"\x06domain\x18\x02 \x01(\tR\x06domain\"M\n" +
+	"\x06domain\x18\x02 \x01(\tR\x06domain\"\xf9\x01\n" +
 	"\x18ListSiteReleasesResponse\x121\n" +
-	"\breleases\x18\x01 \x03(\v2\x15.agent.v1.SiteReleaseR\breleases\"i\n" +
+	"\breleases\x18\x01 \x03(\v2\x15.agent.v1.SiteReleaseR\breleases\x12)\n" +
+	"\x10inventory_format\x18\x02 \x01(\tR\x0finventoryFormat\x12%\n" +
+	"\x0einventory_base\x18\x03 \x01(\tR\rinventoryBase\x12)\n" +
+	"\x10inventory_hashes\x18\x04 \x01(\fR\x0finventoryHashes\x12-\n" +
+	"\x12inventory_complete\x18\x05 \x01(\bR\x11inventoryComplete\"i\n" +
 	"\x13ActivateSiteRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x16\n" +
 	"\x06domain\x18\x02 \x01(\tR\x06domain\x12\x1d\n" +

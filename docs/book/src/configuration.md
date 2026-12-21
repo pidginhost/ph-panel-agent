@@ -528,7 +528,25 @@ must be different directories: each area's periodic sweep removes every slot
 directory it did not open itself, so the agent refuses to start with one
 directory for both.
 
-An upload below `static_staging_root` is at most 512 MiB and is removed when its
+For a dedicated static node, `tenants.static_release_root` opts into
+[managed releases](provisioners.md#managed-release-storage). Leave it unset
+unless a separate volume is ready for all tenants. The path must be
+absolute and disjoint from the home base and both staging areas.
+
+On static nodes the heartbeat reports filesystem usage for the system,
+homes, optional managed releases and upload staging. A shared filesystem
+gets one reading. The agent checks the nearest existing parent until the
+first upload creates its staging directory. A missing managed directory
+or a managed path on the system or home device reports unavailable.
+Use a dedicated managed filesystem. Verify the expected mounts after
+a reboot since usage alone cannot identify a replacement device.
+
+PH Panel alerts the Owner at 70%, 85% and 95% of usable space or inodes.
+These readings describe the whole filesystem. A tenant can still reach
+a personal quota first. The agent never provisions storage in response.
+
+An upload below `static_staging_root` defaults to 512 MiB. The panel can
+authorize up to 1,100 MiB per archive. The upload is removed when its
 deploy finishes or two hours after its last use. An upload that does not fit on
 the disk, with the node's reserve kept free, is refused. Uploads are not kept
 across an agent restart. Expired uploads are swept every 15 minutes below
