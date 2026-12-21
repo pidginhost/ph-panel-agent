@@ -886,9 +886,8 @@ func TestNginxDeprovisionKeepsLogDirWhenReloadFails(t *testing.T) {
 
 // TestNginxProvisionWritesLogrotateConfig proves Provision installs a
 // per-tenant logrotate policy. Without it tenant access/error/bandwidth
-// logs grow unbounded. copytruncate is load-bearing: the bandwidth
-// reporter tracks offsets and handles truncation, and nginx keeps its fd
-// across rotation without a global reopen signal. Each stanza's su
+// logs grow unbounded. The traffic log must keep its
+// old descriptor readable until the workers reopen the new file. Each stanza's su
 // directive matches its directory: the root-owned domlogs dir rotates as
 // root with the tenant group, while the tenant-owned home log dir rotates
 // as the tenant so logrotate never acts as root inside it.
@@ -915,16 +914,25 @@ func TestNginxProvisionWritesLogrotateConfig(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(logrotateDir, "phpanel-alice"))
 	require.NoError(t, err, "logrotate config must be written for the tenant")
 	stanzas := logrotateStanzas(t, string(data))
-	require.Len(t, stanzas, 2)
+	require.Len(t, stanzas, 3)
 
-	nginxLogs := stanzas[filepath.Join(domlogsDir, "alice", "*.log")]
+	nginxLogs := stanzas[filepath.Join(domlogsDir, "alice", "*-*.log")]
 	require.NotEmpty(t, nginxLogs, "nginx-written logs must be rotated from the domlogs dir")
 	assert.Contains(t, nginxLogs, "su root alice\n")
 	fpmLog := stanzas[filepath.Join(homeDir, "logs", "php-fpm.log")]
 	require.NotEmpty(t, fpmLog, "the tenant-written php-fpm log keeps its rotation")
 	assert.Contains(t, fpmLog, "su alice alice\n")
-	for _, body := range stanzas {
+	meter := stanzas[filepath.Join(domlogsDir, "alice", "bandwidth.log")]
+	require.NotEmpty(t, meter)
+	assert.NotContains(t, meter, "copytruncate")
+	assert.Contains(t, meter, "delaycompress")
+	assert.Contains(t, meter, "nodateext")
+	assert.Contains(t, meter, "USR1")
+	assert.Contains(t, meter, "su root alice")
+	for _, body := range []string{nginxLogs, fpmLog} {
 		assert.Contains(t, body, "copytruncate")
+	}
+	for _, body := range stanzas {
 		assert.Contains(t, body, "missingok")
 		assert.Contains(t, body, "notifempty")
 	}
@@ -1021,7 +1029,7 @@ func TestNginxSuspendRepairsLogrotateConfig(t *testing.T) {
 
 	conf, err := os.ReadFile(filepath.Join(logrotateDir, "phpanel-alice"))
 	require.NoError(t, err, "suspended reconciliation must restore deleted logrotate state")
-	assert.Contains(t, string(conf), filepath.Join(domlogsDir, "alice", "*.log"))
+	assert.Contains(t, string(conf), filepath.Join(domlogsDir, "alice", "*-*.log"))
 	assert.Contains(t, string(conf), filepath.Join(homeDir, "logs", "php-fpm.log"))
 }
 

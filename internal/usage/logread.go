@@ -62,6 +62,10 @@ func readAppendedLines(f *os.File, size int64, prev fileState, maxBytes int64, f
 
 	// #nosec G115 -- offset and window are bounded by the fstat size, which fits in int64
 	section := io.NewSectionReader(f, int64(offset), int64(window))
+	return readLogWindow(section, offset, discard, currentFP, fn)
+}
+
+func readLogWindow(section io.Reader, offset uint64, discard bool, currentFP []byte, fn func([]byte)) (fileState, error) {
 	br := bufio.NewReaderSize(section, 64*1024)
 	next := offset
 	var (

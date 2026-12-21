@@ -122,7 +122,23 @@ every write inside it.
 
 ## Static sites
 
-The releases of a static site, their settings and the links `current` and
+On nodes using [managed release storage](provisioners.md#managed-release-storage),
+the home snapshot contains the editable live tree. The separate rollback
+volume needs its own backup for historical recovery. Quiesce publishes,
+take both snapshots together and restore them at the same paths with the
+correct tenant ownership. An older snapshot of just the home may refer to
+a rollback version the node has already retired. Do not rely on that
+reference for disaster recovery. After a restore, check the live ID and
+available history before publishing. A direct restore into the live tree
+is captured on the next switch.
+
+If the managed previous link and a restored home release share an ID,
+recovery stops before pruning. Preserve both copies and reconcile them
+against the paired snapshots before retrying. While the current link
+points to managed storage, home-only quota checks cannot verify live
+usage. Complete recovery before publishing again.
+
+With the default backend, the releases of a static site, their settings and the links `current` and
 `previous` are part of the home (see
 [Static sites](provisioners.md#static-sites)). The links are relative, and a
 restore keeps them and the times that order the releases. The rules in

@@ -76,98 +76,60 @@ under the system provisioner).
 
 ## Bandwidth
 
-`internal/usage.BandwidthReporter` ticks every 5 minutes and runs
-the same shape as the disk reporter — emit `tenant_usage` events
-into the existing outbox, panel rolls them into
-`accounts.bandwidth_used_mb`.
+The bandwidth reporter runs at startup and every five minutes. It measures
+nginx response bytes, including response headers, on vhosts with a metering
+log. Requests served entirely from a CDN cache never reach this log. Uploads
+and unmetered redirect servers are outside this figure.
 
-### nginx log feed
+### Source and rotation
 
-Host bootstrap writes
-`/etc/nginx/conf.d/phpanel-bandwidth-format.conf`:
+Host bootstrap writes the following directive in
+`/etc/nginx/conf.d/phpanel-bandwidth-format.conf`.
 
-```
-log_format phpanel_usage '$msec|$bytes_sent';
-```
-
-Every per-tenant vhost rendered by the nginx provisioner adds a
-second `access_log` directive on top of the standard one:
-
-```
-access_log /var/log/phpanel/domlogs/<user>/<vhost>-access.log;
-access_log /var/log/phpanel/domlogs/<user>/bandwidth.log phpanel_usage;
+```nginx
+log_format phpanel_usage '$msec|$server_name|$bytes_sent';
 ```
 
-`bandwidth.log` is shared across every vhost the tenant owns —
-nginx's atomic-append semantics keep the lines interleaved
-correctly without coordination. The directory is root-owned and
-outside the tenant home (see
-[Tenant web logs](security.md#tenant-web-logs)), so the tenant
-cannot replace the file the collector reads.
+The configured server name identifies a vhost. The reader also accepts old
+two-column records and adds them to the account total without guessing the
+site. All metered vhosts of an account append to the same root-managed
+`/var/log/phpanel/domlogs/<user>/bandwidth.log` outside the tenant home.
+See [Tenant web logs](security.md#tenant-web-logs).
 
-### Stateful tail
+The dedicated logrotate rule renames the file, creates its replacement,
+signals the nginx master with USR1 and delays compression for a cycle.
+The agent checks the live log and numbered generations 1 through 14, including
+gzip archives. It revisits the first archive for writes from draining workers.
+A fingerprint of up to 64 uncompressed prefix bytes follows each log through
+renaming and compression. The reader only opens confined regular files.
+An unreadable log prevents the tenant snapshot from advancing for that tick.
 
-The collector persists per-file state in bbolt under
-`bandwidth_state`:
+Each pass processes up to 64 MiB of new data per tenant. Resuming a gzip
+stream also requires decompressing the prefix up to its saved offset.
+The reader waits for a complete line and skips lines longer than 1 MiB.
+One bbolt record in `bandwidth_state` under `tenant:<id>` commits the offsets,
+fingerprints and totals together. On upgrade the reader imports the legacy
+`file:<path>` offset once. Preserve that database during upgrades. Bytes lost
+before collection or no longer present in retained logs cannot be recovered.
 
-```
-file:<path>     {offset, fingerprint}
-tenant:<id>     {month, total_bytes}
-```
+### UTC calendar months
 
-The fingerprint is the first 64 bytes of the file at the time the
-offset was recorded. On every tick the collector compares the
-stored fingerprint against the current head:
+The request completion timestamp selects the month. Late entries from the
+previous month update history without consuming the new month's allowance.
+The `tenant_usage` event carries `bandwidth_month`, `bandwidth_used_bytes`,
+`bandwidth_previous_bytes` and `bandwidth_sites`. The latter contains at most
+64 configured names for the current month. The account total includes bytes
+beyond that bound. Older panels can read `bandwidth_used_mb` in whole MiB.
+The panel enforces a single allowance across the account. Moving a tenant
+between nodes requires preserving its meter state to maintain continuity.
 
-- **prefix match** — the file grew append-only, read from
-  `offset` to current size and continue.
-- **prefix mismatch** — the file was rewritten in place. Reset
-  offset to zero and read the new content from the start.
-- **size < offset** — copytruncate-style rotation. Reset offset.
+### Upgrade checks
 
-The fingerprint catches the synthetic edge case where a file is
-truncated and overwritten with content of identical length —
-the offset alone would skip the new bytes; the fingerprint flags
-the rewrite.
-
-The stored offset always sits just past the last complete line.
-An unterminated final line is an append still in flight and is
-read on a later tick once its newline lands, so it is never
-parsed half-written or counted twice. A single tick reads at most
-64 MiB of the file and stops on a line boundary; the next tick
-continues from there. Lines larger than 1 MiB are discarded through their
-newline, even across ticks and collector restarts; their suffix is never
-counted as a separate record.
-
-The file is opened without following a symlink and without
-blocking on a FIFO, and anything but a regular file is refused.
-A refused or unreadable log skips that tenant for the tick while
-every other tenant is still collected.
-
-After the move from `<home>/<user>/logs/` to the domlogs tree the
-collector reads a new path with no stored offset, so it starts at
-the beginning of the new file; the per-tenant month accumulator
-is keyed by tenant and carries over.
-
-### Monthly reset
-
-Each tick computes the current UTC month string (`2006-01`).
-When the stored `tenant.month` differs, the accumulator resets
-to zero before adding the tick's new bytes. The panel stamps in
-whatever the agent emits, so the `accounts.bandwidth_used_mb`
-column always reflects the current month's running total.
-
-### What it doesn't do
-
-- No per-vhost cap enforcement. The collector reports a tenant total;
-  the panel enforces the account or plan bandwidth cap at tenant scope.
-- No per-vhost breakdown in the `tenant_usage` event. The total
-  is per-tenant; the per-vhost split lives in the source
-  `bandwidth.log` if an operator needs to investigate.
-- No aggregation across nodes. A tenant on multiple nodes (rare
-  but possible after a migration) gets separate emissions per
-  node; the panel currently writes the last-seen value, not a
-  sum. Matches today's "tenant lives on one node" assumption.
+Install the panel migration and new reader before upgrading the agent.
+Reconcile existing tenant logrotate policies, check `nginx -t`, and reload
+nginx to pick up the format. Verify a response on each of two sites, check
+the three fields in the log and compare the next account snapshot with the
+logged bytes. Test rotation and restarts on a disposable node first.
 
 ## Error counts
 

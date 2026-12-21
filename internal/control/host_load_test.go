@@ -25,6 +25,7 @@ func TestHostLoadReader_ReadsRealHostLoad(t *testing.T) {
 	load, err := r.Read(ctx)
 	require.NoError(t, err)
 	assert.True(t, load.Populated, "Read must succeed on the test host")
+	assert.Empty(t, load.Storage, "ordinary nodes send only the existing root reading")
 
 	assert.GreaterOrEqual(t, load.CPUPct, 0.0)
 	assert.LessOrEqual(t, load.CPUPct, 100.0)
@@ -84,4 +85,40 @@ func TestWithCPUSampleWindow_IgnoresNonPositive(t *testing.T) {
 func TestWithDiskMountpoint_IgnoresEmptyString(t *testing.T) {
 	r := NewHostLoadReader(WithDiskMountpoint(""))
 	assert.Equal(t, "/", r.diskMountpoint, "empty path must leave default")
+}
+
+func TestStaticStorageHeartbeat(t *testing.T) {
+	root := t.TempDir()
+	reader := NewHostLoadReader(WithDiskMountpoint(root), WithStaticStorage(root, root, root+"/pending/uploads"))
+	load, err := reader.Read(t.Context())
+	require.NoError(t, err)
+	sender := &fakeSender{}
+	loop, err := NewLoop(sender, &fakeSampler{snap: Snapshot{Load: load}}, LoopConfig{Interval: time.Minute, Timeout: time.Second}, testIdentity(), quietLogger())
+	require.NoError(t, err)
+	loop.sendOnce(t.Context())
+	got := sender.snapshot()[0].Load.Storage
+	require.Len(t, got, 2)
+	assert.Equal(t, []string{"system", "homes", "uploads"}, got[0].Roles)
+	assert.Positive(t, got[0].UsedBytes+got[0].AvailableBytes)
+	assert.Equal(t, []string{"releases"}, got[1].Roles)
+	assert.True(t, got[1].Unavailable, "managed storage sharing the home disk is unsafe")
+}
+
+func TestStaticStorageDevices(t *testing.T) {
+	read := func(_ context.Context, path string) (string, storageUsage, error) {
+		if path == "missing" {
+			return "", storageUsage{}, context.Canceled
+		}
+		return path, storageUsage{UsedBytes: 85, AvailableBytes: 15, UsedInodes: 7, FreeInodes: 3}, nil
+	}
+	got := sampleStorage(t.Context(), []string{"root", "live", "history", "root"}, read)
+	require.Len(t, got, 3)
+	assert.Equal(t, []string{"system", "uploads"}, got[0].Roles)
+	assert.Equal(t, []string{"homes"}, got[1].Roles)
+	assert.Equal(t, []string{"releases"}, got[2].Roles)
+	assert.Equal(t, uint64(7), got[2].UsedInodes)
+	assert.Equal(t, uint64(15), got[2].AvailableBytes)
+	got = sampleStorage(t.Context(), []string{"root", "missing", "", "root"}, read)
+	require.Len(t, got, 2)
+	assert.True(t, got[1].Unavailable)
 }

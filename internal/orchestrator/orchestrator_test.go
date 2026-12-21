@@ -37,6 +37,7 @@ func (r *recordingProvisioner) Deprovision(_ context.Context, tenant *provisione
 
 func (r *recordingProvisioner) Suspend(_ context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	r.actions = append(r.actions, "suspend:"+tenant.Username)
+	r.tenants = append(r.tenants, tenant)
 	return &provisioner.Result{Changed: 1}, nil
 }
 
@@ -323,6 +324,19 @@ func TestOrchestratorMapsTenantBranding(t *testing.T) {
 	assert.Equal(t, "#ff8800", b.PrimaryColor)
 	assert.Equal(t, "help@acme.example", b.ContactEmail)
 	assert.Equal(t, "https://acme.example", b.ContactURL)
+}
+
+func TestTrafficPauseMapsOnlyOnSuspension(t *testing.T) {
+	sysProv := &recordingProvisioner{name: "system"}
+	reg := provisioner.NewRegistry()
+	reg.Register(sysProv)
+	orch := orchestrator.New(reg, "/home", true, false, false)
+	for _, status := range []string{"suspended", "active"} {
+		_, err := orch.Reconcile(t.Context(), &agentv1.DesiredState{Tenants: []*agentv1.Tenant{{Id: "t1", Username: "alice", Status: status, TrafficPaused: true}}})
+		require.NoError(t, err)
+		require.NotEmpty(t, sysProv.tenants)
+		require.Equal(t, status == "suspended", sysProv.tenants[len(sysProv.tenants)-1].TrafficPaused)
+	}
 }
 
 func TestOrchestratorNilBrandingMapsNil(t *testing.T) {

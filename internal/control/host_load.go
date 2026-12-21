@@ -34,6 +34,7 @@ type HostLoadReader struct {
 	// filesystem it runs out of. For operators who mount tenant
 	// data on a separate disk, this can be overridden to that path.
 	diskMountpoint string
+	staticPaths    []string
 }
 
 // HostLoadReaderOption configures a HostLoadReader. Use the With*
@@ -119,6 +120,9 @@ func (r *HostLoadReader) Read(ctx context.Context) (HostLoad, error) {
 		firstErr = fmt.Errorf("disk.Usage(%q): %w", r.diskMountpoint, err)
 	}
 
+	if r.staticPaths != nil {
+		load.Storage = sampleStorage(ctx, append([]string{r.diskMountpoint}, r.staticPaths...), readStorage)
+	}
 	if okCount == 0 && firstErr != nil {
 		return load, firstErr
 	}

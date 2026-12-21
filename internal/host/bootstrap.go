@@ -1116,10 +1116,9 @@ func ensureNsjailProfiles(profilesDir string) error {
 // ensureNginxBandwidthFormat writes the `phpanel_usage` log_format
 // snippet under /etc/nginx/conf.d/ so per-vhost `access_log
 // .../bandwidth.log phpanel_usage` directives resolve. Format is
-// "<unix-epoch-seconds>|<bytes_sent>" — minimal so the agent's
-// collector can parse with a single byte split + ParseInt; epoch
-// seconds (rather than $time_local) avoid timezone parsing on the
-// hot read path and are stable across log rotation.
+// "<unix-epoch-seconds>|<configured server name>|<bytes_sent>".
+// Use the configured name rather than a client-supplied Host header.
+// Bytes stay last for agents reading files during a rolling upgrade.
 //
 // Idempotent: writes the file unconditionally on every boot so
 // agent upgrades that change the format pick up the new contents
@@ -1129,7 +1128,7 @@ func ensureNginxBandwidthFormat() error {
 		path = "/etc/nginx/conf.d/phpanel-bandwidth-format.conf"
 		body = "# Managed by phpanel-agent.\n" +
 			"# Per-tenant bandwidth accounting feeds internal/usage/bandwidth.go.\n" +
-			"log_format phpanel_usage '$msec|$bytes_sent';\n"
+			"log_format phpanel_usage '$msec|$server_name|$bytes_sent';\n"
 	)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil { // #nosec G301 -- /etc/nginx/conf.d is the OS-standard nginx include dir
 		return fmt.Errorf("mkdir conf.d: %w", err)

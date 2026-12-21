@@ -172,7 +172,7 @@ Generates and manages nginx virtual host configurations:
   next reconcile, and the first web pass after an agent restart reloads the
   converged on-disk config so an earlier failure cannot leave nginx stale.
 - **Tenant logs**: every vhost writes `<domain>-access.log`, `<domain>-error.log`, and the shared `bandwidth.log` to `/var/log/phpanel/domlogs/<username>/`, never to the tenant home. nginx's root master opens these paths on every reload, so they must not sit where a tenant can plant a symlink. The directory is agent-owned with the tenant's group and mode `0750`, and is created without following symlinks; the tenant group comes from the system stage or, on a web-only pass, from the host account. See [Tenant web logs](security.md#tenant-web-logs).
-- **Log rotation**: installs `/etc/logrotate.d/phpanel-<username>` with two stanzas: `/var/log/phpanel/domlogs/<username>/*.log` rotated as `su root <tenant>`, and the tenant-written `<home>/logs/php-fpm.log` rotated as `su <tenant> <tenant>`. Each `su` matches its directory's ownership, so logrotate never acts as root inside the tenant home. Both rotate daily, 14 rotations, 256M max size, compressed, `copytruncate`. `copytruncate` is required because nginx keeps its log fds open (no per-tenant reopen signal) and the usage reporters' offset tracking handles in-place truncation. Host bootstrap installs `logrotate` whenever nginx is enabled.
+- **Log rotation** installs three rules in `/etc/logrotate.d/phpanel-<username>`. Access and error logs use `*-*.log` and copytruncate. The separate `bandwidth.log` rule uses rename, nginx USR1 and delayed compression for [monthly accounting](usage-reporting.md#bandwidth). Both run as root with the tenant group in the root-owned domlogs tree. The PHP-FPM log in the home directory uses copytruncate as the tenant. All three rotate daily or at 256M and retain 14 rotations.
 - **Fail-closed provision**: a failure to create the tenant log dir, to resolve the tenant group for it, or to add the web-server user to the tenant group fails the provision before any vhost is written; these failure modes previously produced a "successfully" provisioned tenant that served only 502/404.
 - **Upgrading from home-dir logs**: the first reconcile after the upgrade rewrites every vhost, reloads nginx, and replaces the logrotate policy, so nothing points nginx at `<home>/logs` afterwards. Files nginx wrote there before are left in place: the tenant owns that directory and nginx no longer opens anything in it. Visitor statistics, log tails, and error counts start from the new files; the month's bandwidth total carries over.
 
@@ -339,12 +339,18 @@ domain's `site_rules`, including denied paths. Domain redirects still apply.
   `/page.html`, `/page/` or `/page/index.html`. `for = "/page/*"` covers `/page`
   and everything below it. Header names may hold only letters, digits and `-`, so
   a name such as `X_Foo` is refused.
-- **Versions kept**: the live release and up to five others, the most recent ones
-  and always the previous one. Older ones are removed after a deploy and once an
-  hour. When the account's quota is full during a deploy, the agent removes the
-  oldest kept versions one by one until the new one fits, but never the live or
-  the previous one. They are gone even if the deploy fails afterwards. A full disk
-  of the node removes none.
+- **Versions kept**: one live version and one rollback per site. The rollback is
+  the version that was live just before the switch, regardless of build date.
+  After a successful publish or rollback, the agent prunes surplus versions
+  and their settings. The hourly pass retries incomplete cleanup. If the
+  previous link is missing, the newest other version can occupy that slot.
+  During a full upload, a quota failure may also prune surplus versions.
+  Incremental extraction preserves history on quota failure. The live and
+  previous versions remain protected in both cases.
+- **Before upgrading**: review and back up any history you need. The first
+  cleanup on an upgraded node can retire older versions of existing sites.
+  Budget for two retained trees plus the incoming tree during a switch.
+  Cloning depends on the filesystem and may still incur quota charges.
 - **Upgrade**: static sites share `conf.d/phpanel-static-sites.conf`. The first
   web pass after the upgrade installs it on every nginx node, also without static
   sites, and reloads nginx once.
@@ -365,6 +371,9 @@ On **suspend**, nginx serves an agent-managed HTTP 503 page for the domain
 and its aliases. It shows the primary domain and optional provider branding.
 Only the provider name in the footer links to a configured contact URL.
 The page omits support buttons, email addresses and the reason for the hold.
+A traffic-only pause shows a pause icon and a neutral invitation for the
+owner to review usage privately. Other holds keep the general unavailable
+page. No public page promises a restoration date or exposes account usage.
 Browser language selection follows the built-in
 static pages, with English as the fallback. The response carries
 `Cache-Control: no-store`, `Content-Language` and `Vary: Accept-Language`.
@@ -893,3 +902,58 @@ Suspension leaves mail running, so a
 suspend pass applies mail changes, this removal included, like a provision
 pass for an account the system stage verified. Without a verified account it
 changes nothing and reports a pending removal as an error.
+
+
+## Managed release storage
+
+This optional backend is for dedicated static nodes. With the setting
+absent, the agent keeps releases in the home as before. With the backend
+enabled, the writable live tree stays in the home, so normal File Manager
+edits, backups and the account's hard disk and inode limits still apply.
+The old release and the extracted candidate use a separate filesystem.
+The agent checks the proposed total of live files and saved settings across
+the account before a switch. It counts each site once, including changes
+made since publication. Other home files and filesystem allocation overhead
+still use space. A build may pass the logical check and hit a hard limit.
+
+### Prepare a node
+
+1. Take a consistent backup and stop concurrent writes for migration.
+   Use a separate persistent filesystem mounted outside the homes and both
+   staging roots. Set `tenants.static_release_root` to that mount, for
+   example `/srv/static-releases`. The parent must be root-owned and only
+   root may write it. Allow nginx and the tenant to traverse it.
+2. Before enrolling each account, provision `<root>/<tenant-id>` with
+   mode `0750` and the home owner's numeric UID and GID. Use the panel
+   tenant ID. The worker refuses a wrong owner, unsafe parent, missing
+   directory or a volume sharing the home device. Provision an independent
+   quota and inode budget on the managed volume. The agent does not
+   create mounts or change those quotas. Keep unused directories inaccessible
+   before reusing a UID. Back up or retire them with the account.
+3. Allow room for the previous release, incoming build and a temporary copy
+   of the live files during an update. Budget separately for upload slots
+   and node headroom. The agent serializes managed volume admission during
+   extraction and preparation. Monitor both volumes. A small network
+   delta can still require copying two full trees between filesystems.
+4. Test an update, rollback, restore and direct edit on a disposable account.
+   Existing history in a home stays charged until it is rotated out.
+   Review the first cleanup before enabling this policy on existing nodes.
+   Do not disable the mount or downgrade with managed links still in use.
+
+### Switch and recover
+
+The unprivileged worker copies the old tree before changing any live link.
+It keeps nginx on the old content through a temporary link while it makes
+room for the new tree in the home. Only the final link changes run under
+the nginx configuration lock. During recovery the worker reads the pending
+ID and original rollback link, then restores the editable copy or completes
+a committed move. A reconciliation pass or retry runs recovery. If a
+volume fails, restore access and free space on it before retrying. Keep
+the managed volume available while serving, including for previous assets.
+
+File Manager mutations and panel restores share the account lock with
+publishing. Independent shell and SFTP writers do not take this lock.
+Quiesce them during publishes and restores. The managed backend requires
+regular files and directories. Resolve symlinks inside a build before
+using it. Treat `managed`, `current`, `previous` and `.ph-*` in each
+site directory as agent metadata. Keep a separate source backup.

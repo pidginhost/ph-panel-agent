@@ -170,10 +170,8 @@ message HostLoad {
   // Physical memory utilisation. (total - available) / total * 100.
   double mem_pct = 2;
 
-  // Root-filesystem utilisation. (total - free) / total * 100 on the
-  // mountpoint the agent runs out of. Multi-disk hosts surface their
-  // non-root mounts through the Prometheus /metrics surface; a
-  // single scalar here keeps the heartbeat small.
+  // Root-filesystem utilisation, including on agents that also
+  // report separate storage volumes.
   double disk_pct = 3;
 
   // Number of logical CPUs on the host. Reported once (value is
@@ -186,6 +184,24 @@ message HostLoad {
 
   // Total bytes on the filesystem measured by disk_pct.
   uint64 disk_total_bytes = 6;
+
+  // Static nodes only. One snapshot per filesystem, at most four.
+  // Empty on older agents. No tenant names, paths or device IDs.
+  repeated StorageVolume storage = 7;
+}
+
+message StorageVolume {
+  // Each role occurs once across the snapshot, in priority order
+  // system, homes, releases (optional), uploads. The first is the key.
+  repeated string roles = 1;
+  uint64 used_bytes = 2;
+  // Bytes available to ordinary writers, excluding reserved blocks.
+  uint64 available_bytes = 3;
+  // Both zero if no inode accounting is available.
+  uint64 used_inodes = 4;
+  uint64 free_inodes = 5;
+  // A failed check is distinct from a healthy, empty volume.
+  bool unavailable = 6;
 }
 
 // HeartbeatResponse is intentionally small. It echoes the panel's wall

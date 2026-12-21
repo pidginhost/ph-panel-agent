@@ -110,12 +110,21 @@ message GetSiteResponse {
 }
 
 message ListSiteReleasesRequest {
+  // Ask only for a bounded inventory of the current deployment.
+  bool inventory_only = 3;
   string tenant_id = 1;
   string domain = 2;
 }
 
 message ListSiteReleasesResponse {
   repeated SiteRelease releases = 1;
+  // Empty format means this agent does not implement incremental deployment.
+  string inventory_format = 2;
+  string inventory_base = 3;
+  bytes inventory_hashes = 4;
+  // All files including pidgin.toml, when present, are represented.
+  // An incomplete inventory permits reuse but cannot prove a no-op.
+  bool inventory_complete = 5;
 }
 
 message ActivateSiteRequest {

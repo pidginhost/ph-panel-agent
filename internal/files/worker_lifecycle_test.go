@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // workerHangBound separates a call that returned from one stuck on a pipe
@@ -601,4 +602,16 @@ func TestStderrBufferKeepsHeadAndTail(t *testing.T) {
 		assert.LessOrEqual(t, len(got), maxWorkerStderrBytes+64)
 		assert.Equal(t, int64(written-maxWorkerStderrBytes), b.dropped)
 	})
+}
+
+func TestManagedFileMutationWaitsForPublish(t *testing.T) {
+	var locks state.TenantLocks
+	svc := new(Service).WithMutationLocks(&locks)
+	unlock, err := locks.Lock(t.Context(), "tenant")
+	require.NoError(t, err)
+	defer unlock()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = svc.Delete(ctx, &agentv1.DeleteRequest{TenantId: "tenant", Path: "x"})
+	require.ErrorIs(t, err, context.Canceled)
 }

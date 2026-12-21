@@ -389,7 +389,10 @@ type Tenant struct {
 	Branding *TenantBranding `protobuf:"bytes,14,opt,name=branding,proto3" json:"branding,omitempty"`
 	// Dedicated addresses of the account. Absent in an UPDATE means keep the
 	// stored ones; present with no ips releases them.
-	Addresses     *TenantAddresses `protobuf:"bytes,15,opt,name=addresses,proto3" json:"addresses,omitempty"`
+	Addresses *TenantAddresses `protobuf:"bytes,15,opt,name=addresses,proto3" json:"addresses,omitempty"`
+	// Select a neutral pause page for a traffic-only suspension. This flag
+	// travels with status and never authorizes or releases a suspension.
+	TrafficPaused bool `protobuf:"varint,16,opt,name=traffic_paused,json=trafficPaused,proto3" json:"traffic_paused,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -527,6 +530,13 @@ func (x *Tenant) GetAddresses() *TenantAddresses {
 		return x.Addresses
 	}
 	return nil
+}
+
+func (x *Tenant) GetTrafficPaused() bool {
+	if x != nil {
+		return x.TrafficPaused
+	}
+	return false
 }
 
 // TenantAddresses are the account's dedicated IPs. Every vhost of the
@@ -4098,13 +4108,12 @@ type ResourceRef struct {
 	// "unrecognised" rather than discarded.
 	ResourceType string `protobuf:"bytes,2,opt,name=resource_type,json=resourceType,proto3" json:"resource_type,omitempty"`
 	// Stable identifier within the type's namespace:
-	//
-	//	tenant          → tenant id (equal to tenant_id)
-	//	domain          → domain name (FQDN)
-	//	database        → database name
-	//	email           → email address
-	//	subdomain       → fully-qualified subdomain name (FQDN)
-	//	email_forwarder → source address
+	//   tenant          → tenant id (equal to tenant_id)
+	//   domain          → domain name (FQDN)
+	//   database        → database name
+	//   email           → email address
+	//   subdomain       → fully-qualified subdomain name (FQDN)
+	//   email_forwarder → source address
 	ResourceId    string `protobuf:"bytes,3,opt,name=resource_id,json=resourceId,proto3" json:"resource_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -5678,7 +5687,7 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"\fDesiredState\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x1a\n" +
 	"\bhostname\x18\x02 \x01(\tR\bhostname\x12*\n" +
-	"\atenants\x18\x03 \x03(\v2\x10.agent.v1.TenantR\atenantsJ\x04\b\x04\x10\x05\"\xc7\x05\n" +
+	"\atenants\x18\x03 \x03(\v2\x10.agent.v1.TenantR\atenantsJ\x04\b\x04\x10\x05\"\xee\x05\n" +
 	"\x06Tenant\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x1a\n" +
 	"\busername\x18\x02 \x01(\tR\busername\x12\x16\n" +
@@ -5700,7 +5709,8 @@ const file_agent_v1_provisioning_proto_rawDesc = "" +
 	"spamPolicy\x12=\n" +
 	"\x0edatabase_users\x18\r \x03(\v2\x16.agent.v1.DatabaseUserR\rdatabaseUsers\x124\n" +
 	"\bbranding\x18\x0e \x01(\v2\x18.agent.v1.TenantBrandingR\bbranding\x127\n" +
-	"\taddresses\x18\x0f \x01(\v2\x19.agent.v1.TenantAddressesR\taddresses\"g\n" +
+	"\taddresses\x18\x0f \x01(\v2\x19.agent.v1.TenantAddressesR\taddresses\x12%\n" +
+	"\x0etraffic_paused\x18\x10 \x01(\bR\rtrafficPaused\"g\n" +
 	"\x0fTenantAddresses\x12\x10\n" +
 	"\x03ips\x18\x01 \x03(\tR\x03ips\x12\x1b\n" +
 	"\thelo_name\x18\x02 \x01(\tR\bheloName\x12%\n" +

@@ -67,9 +67,9 @@ func TestBandwidthReporter_BasicAggregation(t *testing.T) {
 	// rounding) keep the assertion stable; bytes/MB truncates,
 	// so a non-aligned total would assert on a stale ratio.
 	writeBandwidthLog(t, domlogsBase, "alice",
-		"1714000000.000|"+strconv.Itoa(2*1024*1024),
-		"1714000001.500|"+strconv.Itoa(2*1024*1024),
-		"1714000002.250|"+strconv.Itoa(2*1024*1024),
+		"1777594000.000|"+strconv.Itoa(2*1024*1024),
+		"1777594001.500|"+strconv.Itoa(2*1024*1024),
+		"1777594002.250|"+strconv.Itoa(2*1024*1024),
 	)
 
 	emitter := &captureEmitter{}
@@ -95,7 +95,7 @@ func TestBandwidthReporter_IncrementalAcrossTicks(t *testing.T) {
 	}))
 
 	path := writeBandwidthLog(t, domlogsBase, "alice",
-		"1714000000.000|"+strconv.Itoa(1024*1024), // 1 MB
+		"1777594000.000|"+strconv.Itoa(1024*1024), // 1 MB
 	)
 
 	emitter := &captureEmitter{}
@@ -108,7 +108,7 @@ func TestBandwidthReporter_IncrementalAcrossTicks(t *testing.T) {
 	assert.Equal(t, "1", emitter.snapshot()[0].Metadata["bandwidth_used_mb"])
 
 	// Next tick: append 2 MB. Total this-month should be 3 MB.
-	appendBandwidthLog(t, path, "1714000001.000|"+strconv.Itoa(2*1024*1024))
+	appendBandwidthLog(t, path, "1777594001.000|"+strconv.Itoa(2*1024*1024))
 	require.NoError(t, r.CollectAndEmit(context.Background()))
 	events := emitter.snapshot()
 	require.Len(t, events, 2)
@@ -124,7 +124,7 @@ func TestBandwidthReporter_MonthRolloverResets(t *testing.T) {
 	}))
 
 	path := writeBandwidthLog(t, domlogsBase, "alice",
-		"1714000000.000|"+strconv.Itoa(2*1024*1024), // 2 MB in May
+		"1777594000.000|"+strconv.Itoa(2*1024*1024), // 2 MB in May
 	)
 
 	emitter := &captureEmitter{}
@@ -135,7 +135,7 @@ func TestBandwidthReporter_MonthRolloverResets(t *testing.T) {
 	assert.Equal(t, "2", emitter.snapshot()[0].Metadata["bandwidth_used_mb"])
 
 	// Append 1 MB and tick into June: total resets, new month is 1 MB.
-	appendBandwidthLog(t, path, "1714000001.000|"+strconv.Itoa(1024*1024))
+	appendBandwidthLog(t, path, "1780272001.000|"+strconv.Itoa(1024*1024))
 	r.now = func() time.Time { return time.Date(2026, 6, 1, 0, 1, 0, 0, time.UTC) }
 	require.NoError(t, r.CollectAndEmit(context.Background()))
 	events := emitter.snapshot()
@@ -152,7 +152,7 @@ func TestBandwidthReporter_LogTruncationResetsOffset(t *testing.T) {
 	}))
 
 	path := writeBandwidthLog(t, domlogsBase, "alice",
-		"1714000000.000|"+strconv.Itoa(2*1024*1024),
+		"1777594000.000|"+strconv.Itoa(2*1024*1024),
 	)
 
 	emitter := &captureEmitter{}
@@ -171,9 +171,9 @@ func TestBandwidthReporter_LogTruncationResetsOffset(t *testing.T) {
 	// more data per cycle than this synthetic edge case.)
 	require.NoError(t, os.WriteFile(path, []byte(""), 0644))
 	appendBandwidthLog(t, path,
-		"1714000100.000|"+strconv.Itoa(1024*1024),
-		"1714000101.000|"+strconv.Itoa(1024*1024),
-		"1714000102.000|"+strconv.Itoa(1024*1024),
+		"1777594100.000|"+strconv.Itoa(1024*1024),
+		"1777594101.000|"+strconv.Itoa(1024*1024),
+		"1777594102.000|"+strconv.Itoa(1024*1024),
 	)
 	require.NoError(t, r.CollectAndEmit(context.Background()))
 	events := emitter.snapshot()
@@ -211,10 +211,10 @@ func TestBandwidthReporter_MalformedLinesIgnored(t *testing.T) {
 
 	writeBandwidthLog(t, domlogsBase, "alice",
 		"garbage line",
-		"1714000000.000|"+strconv.Itoa(1024*1024),
-		"1714000001.000|notanumber",
+		"1777594000.000|"+strconv.Itoa(1024*1024),
+		"1777594001.000|notanumber",
 		"|1024",                 // missing msec — still valid (LastIndex picks the |)
-		"1714000002.000|empty|", // empty trailing — skipped
+		"1777594002.000|empty|", // empty trailing — skipped
 	)
 
 	emitter := &captureEmitter{}
@@ -235,7 +235,7 @@ func TestBandwidthReporter_RestartPersistsOffset(t *testing.T) {
 	}))
 
 	path := writeBandwidthLog(t, domlogsBase, "alice",
-		"1714000000.000|"+strconv.Itoa(1024*1024),
+		"1777594000.000|"+strconv.Itoa(1024*1024),
 	)
 
 	emitter1 := &captureEmitter{}
@@ -259,7 +259,7 @@ func TestBandwidthReporter_RestartPersistsOffset(t *testing.T) {
 	// Now append 2 MB and tick again. Should be 3 MB total this
 	// month; the offset persisted across the restart, so the prior
 	// 1 MB isn't double-counted.
-	appendBandwidthLog(t, path, "1714000050.000|"+strconv.Itoa(2*1024*1024))
+	appendBandwidthLog(t, path, "1777594050.000|"+strconv.Itoa(2*1024*1024))
 	require.NoError(t, r2.CollectAndEmit(context.Background()))
 	events := emitter2.snapshot()
 	require.Len(t, events, 2)
@@ -278,7 +278,7 @@ func TestBandwidthReporter_IgnoresTenantHomeLog(t *testing.T) {
 	homeLogs := filepath.Join(tmp, "home", "alice", "logs")
 	require.NoError(t, os.MkdirAll(homeLogs, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(homeLogs, "bandwidth.log"),
-		[]byte("1714000000.000|"+strconv.Itoa(5*1024*1024)+"\n"), 0o644))
+		[]byte("1777594000.000|"+strconv.Itoa(5*1024*1024)+"\n"), 0o644))
 
 	emitter := &captureEmitter{}
 	r, err := NewBandwidthReporter(store, domlogsBase, emitter)
@@ -304,7 +304,7 @@ func TestBandwidthReporter_FIFOIsSkippedWithoutBlocking(t *testing.T) {
 	}))
 	require.NoError(t, os.MkdirAll(filepath.Join(domlogsBase, "alice"), 0o750))
 	require.NoError(t, syscall.Mkfifo(filepath.Join(domlogsBase, "alice", "bandwidth.log"), 0o600))
-	writeBandwidthLog(t, domlogsBase, "bob", "1714000000.000|"+strconv.Itoa(2*1024*1024))
+	writeBandwidthLog(t, domlogsBase, "bob", "1777594000.000|"+strconv.Itoa(2*1024*1024))
 
 	emitter := &captureEmitter{}
 	r, err := NewBandwidthReporter(store, domlogsBase, emitter)
@@ -333,7 +333,7 @@ func TestBandwidthReporter_SymlinkedLogIsNotFollowed(t *testing.T) {
 		Tenants: []*agentv1.Tenant{{Id: "t-alice", Username: "alice"}},
 	}))
 	target := filepath.Join(tmp, "elsewhere.log")
-	require.NoError(t, os.WriteFile(target, []byte("1714000000.000|"+strconv.Itoa(5*1024*1024)+"\n"), 0o644))
+	require.NoError(t, os.WriteFile(target, []byte("1777594000.000|"+strconv.Itoa(5*1024*1024)+"\n"), 0o644))
 	require.NoError(t, os.MkdirAll(filepath.Join(domlogsBase, "alice"), 0o750))
 	require.NoError(t, os.Symlink(target, filepath.Join(domlogsBase, "alice", "bandwidth.log")))
 
@@ -355,7 +355,7 @@ func TestBandwidthReporter_BoundsReadPerPass(t *testing.T) {
 	require.NoError(t, orchestrator.SaveDesiredState(store, &agentv1.DesiredState{
 		Tenants: []*agentv1.Tenant{{Id: "t-alice", Username: "alice"}},
 	}))
-	line := "1714000000.000|" + strconv.Itoa(1024*1024) // 22 bytes + newline
+	line := "1777594000.000|" + strconv.Itoa(1024*1024) // 22 bytes + newline
 	writeBandwidthLog(t, domlogsBase, "alice", line, line, line, line, line)
 
 	emitter := &captureEmitter{}
@@ -382,10 +382,10 @@ func TestBandwidthReporter_WaitsForPartialTrailingLine(t *testing.T) {
 	require.NoError(t, orchestrator.SaveDesiredState(store, &agentv1.DesiredState{
 		Tenants: []*agentv1.Tenant{{Id: "t-alice", Username: "alice"}},
 	}))
-	path := writeBandwidthLog(t, domlogsBase, "alice", "1714000000.000|"+strconv.Itoa(1024*1024))
+	path := writeBandwidthLog(t, domlogsBase, "alice", "1777594000.000|"+strconv.Itoa(1024*1024))
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o644)
 	require.NoError(t, err)
-	_, err = f.WriteString("1714000001.000|2097")
+	_, err = f.WriteString("1777594001.000|2097")
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
 

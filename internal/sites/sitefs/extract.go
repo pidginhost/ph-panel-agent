@@ -28,6 +28,8 @@ const (
 const (
 	// OpExtract extracts the archive into a new version.
 	OpExtract = "extract"
+	// OpInventory reads the current release for incremental deployments.
+	OpInventory = "inventory"
 	// OpInspect describes a version, the live one without a release id.
 	OpInspect = "inspect"
 	// OpActivate makes a version live and answers the links before.
@@ -49,11 +51,13 @@ const (
 // request as JSON on stdin and, when the operation needs one, the archive
 // as descriptor 3, and answers with a Response as JSON on stdout.
 type Request struct {
-	Op        string `json:"op"`
-	Domain    string `json:"domain"`
-	ReleaseID string `json:"release_id,omitempty"`
-	Limits    Limits `json:"limits"`
-	Links     *Links `json:"links,omitempty"`
+	ManagedRoot string `json:"managed_root,omitempty"`
+	LiveLimit   uint64 `json:"live_limit,omitempty"`
+	Op          string `json:"op"`
+	Domain      string `json:"domain"`
+	ReleaseID   string `json:"release_id,omitempty"`
+	Limits      Limits `json:"limits"`
+	Links       *Links `json:"links,omitempty"`
 	// Spare is how many bytes an extraction may add to the disk of the
 	// homes before the node counts as full, nil for no bound. The agent
 	// sets it: what the disk reports below a home may be the account's
@@ -66,7 +70,8 @@ type Request struct {
 // so an empty result, such as no live version or no versions, is told
 // apart from an answer that lost its result.
 type Response struct {
-	Error *Error `json:"error,omitempty"`
+	Inventory *Inventory `json:"inventory,omitempty"`
+	Error     *Error     `json:"error,omitempty"`
 	// NodeFull stands alone: the disk of the node is full, not the account.
 	// The operation may be repeated.
 	NodeFull  bool       `json:"node_full,omitempty"`
@@ -155,6 +160,10 @@ func Extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 // extract is Extract that writes nothing when the version needs more than
 // spare bytes, and fails as on a full disk.
 func extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
+	return extractFrom(home, home, archive, domain, releaseID, lim, spare, now)
+}
+
+func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
 	if home == nil || archive == nil {
 		return nil, errors.New("extract needs a home and an archive")
 	}
@@ -170,9 +179,20 @@ func extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 	if exists {
 		return countVersion(home, path.Join(releasesDir, releaseID))
 	}
-	src, members, err := open(archive, lim)
-	if err != nil {
-		return nil, err
+	var src source
+	var members []member
+	if isIncremental(archive) {
+		delta, openErr := openIncremental(base, domain, archive, lim)
+		if openErr != nil {
+			return nil, openErr
+		}
+		defer delta.root.Close() //nolint:errcheck // read-only
+		src, members = delta, delta.members
+	} else {
+		src, members, err = open(archive, lim)
+		if err != nil {
+			return nil, err
+		}
 	}
 	p, err := newPlan(src, members, lim)
 	if err != nil {
@@ -188,9 +208,21 @@ func extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 // in Response.Error and a full disk of the node in Response.NodeFull, with a
 // nil error; an error is a failure worth a retry. archive is used by OpExtract only.
 func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response, error) {
+	// A managed home may be in the middle of recovery. The legacy worker
+	// cannot infer its rollback state from just one of the two volumes.
+	if ValidDomain(req.Domain) && home != nil {
+		for _, link := range []string{linkCurrent, linkPrevious} {
+			target, err := home.Readlink("sites/" + req.Domain + "/" + link)
+			if err == nil && strings.HasPrefix(target, "managed/") {
+				return nil, errors.New("managed release storage is required for this site")
+			}
+		}
+	}
 	resp := &Response{}
 	var err error
 	switch req.Op {
+	case OpInventory:
+		resp.Inventory, err = inventory(home, req.Domain)
 	case OpExtract:
 		resp.Extracted, err = extractMakingRoom(home, archive, req, now)
 	case OpInspect:
@@ -222,6 +254,10 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 	default:
 		return nil, fmt.Errorf("unknown site operation %q", req.Op)
 	}
+	return finishOperation(resp, err)
+}
+
+func finishOperation(resp *Response, err error) (*Response, error) {
 	var mistake *Error
 	if errors.As(err, &mistake) {
 		return &Response{Error: mistake}, nil
@@ -253,6 +289,11 @@ func extractMakingRoom(home *os.Root, archive *os.File, req Request, now time.Ti
 		var mistake *Error
 		if !errors.As(err, &mistake) || mistake.Code != CodeQuotaExceeded {
 			return x, err
+		}
+		// Do not discard rollback history to retry a delta whose references
+		// may still fail verification. Leave the live site and history intact.
+		if isIncremental(archive) {
+			return nil, err
 		}
 		if !listed {
 			listed = true
@@ -810,12 +851,22 @@ func (s *sourceReader) Read(b []byte) (int, error) {
 // wrote. The bytes are counted as written, whatever the header claims.
 func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, now time.Time) (uint64, error) {
 	rel := p.rel[i]
-	f, err := v.OpenFile(rel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	flags := os.O_WRONLY
+	ref, reuse := body.(*referenceReader)
+	if reuse {
+		flags = os.O_RDWR
+	}
+	f, err := v.OpenFile(rel, flags|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return 0, fmt.Errorf("create %s: %w", rel, err)
 	}
 	src := &sourceReader{r: io.LimitReader(body, int64(left)+1)} // #nosec G115 -- left is at most MaxExtractedBytes
-	n, err := copyBody(f, src)
+	var n int64
+	if reuse && ref.size <= int64(left) && ref.clone(f) { // #nosec G115 -- left is bounded by MaxExtractedBytes
+		n, err = io.Copy(io.Discard, src)
+	} else {
+		n, err = copyBody(f, src)
+	}
 	written := uint64(n) // #nosec G115 -- a byte count is never negative
 	if err == nil {
 		// nginx reads the site through the tenant's group, whatever the

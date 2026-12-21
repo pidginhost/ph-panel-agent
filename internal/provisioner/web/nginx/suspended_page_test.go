@@ -22,7 +22,7 @@ func TestRenderSuspendedPage_BrandedFields(t *testing.T) {
 		ContactURL:   "https://acme.example",
 	}
 
-	out, err := renderSuspendedPage(b, "example.org", false)
+	out, err := renderUnavailablePage(b, "example.org", false, false)
 	require.NoError(t, err)
 	page := string(out)
 
@@ -43,7 +43,7 @@ func TestRenderSuspendedPage_InvalidPrimaryColorFallsBack(t *testing.T) {
 		PrimaryColor: "red; } body { display:none }",
 	}
 
-	out, err := renderSuspendedPage(b, "example.org", false)
+	out, err := renderUnavailablePage(b, "example.org", false, false)
 	require.NoError(t, err)
 	page := string(out)
 
@@ -53,7 +53,7 @@ func TestRenderSuspendedPage_InvalidPrimaryColorFallsBack(t *testing.T) {
 
 func TestRenderSuspendedPage_ValidRGBAccepted(t *testing.T) {
 	b := &provisioner.TenantBranding{PrimaryColor: "rgb(12, 34, 56)"}
-	out, err := renderSuspendedPage(b, "example.org", false)
+	out, err := renderUnavailablePage(b, "example.org", false, false)
 	require.NoError(t, err)
 	assert.Contains(t, string(out), "rgb(12, 34, 56)")
 }
@@ -61,7 +61,7 @@ func TestRenderSuspendedPage_ValidRGBAccepted(t *testing.T) {
 func TestRenderSuspendedPage_EmptyContactsHideButtons(t *testing.T) {
 	b := &provisioner.TenantBranding{BrandName: "Acme", PrimaryColor: "#123abc"}
 
-	out, err := renderSuspendedPage(b, "example.org", false)
+	out, err := renderUnavailablePage(b, "example.org", false, false)
 	require.NoError(t, err)
 	page := string(out)
 
@@ -74,7 +74,7 @@ func TestRenderSuspendedPage_EmptyContactsHideButtons(t *testing.T) {
 }
 
 func TestRenderSuspendedPage_NilBrandingGeneric(t *testing.T) {
-	out, err := renderSuspendedPage(nil, "example.org", false)
+	out, err := renderUnavailablePage(nil, "example.org", false, false)
 	require.NoError(t, err)
 	page := string(out)
 
@@ -87,7 +87,7 @@ func TestRenderSuspendedPage_NilBrandingGeneric(t *testing.T) {
 
 func TestRenderSuspendedPage_EmptyLogoOmitsImg(t *testing.T) {
 	b := &provisioner.TenantBranding{BrandName: "Acme", PrimaryColor: "#123abc"}
-	out, err := renderSuspendedPage(b, "example.org", false)
+	out, err := renderUnavailablePage(b, "example.org", false, false)
 	require.NoError(t, err)
 	assert.NotContains(t, string(out), "<img", "empty logo must omit the img tag (no empty src)")
 }
@@ -242,9 +242,42 @@ func TestUnavailableFooterOnlyLinksNamedProviders(t *testing.T) {
 		{"Brand", "https://user:pass@example.org"},
 	} {
 		b := &provisioner.TenantBranding{BrandName: tc.name, ContactURL: tc.link, ContactEmail: "hidden@example.org"}
-		page, err := renderSuspendedPage(b, "example.org", false)
+		page, err := renderUnavailablePage(b, "example.org", false, false)
 		require.NoError(t, err)
 		assert.NotContains(t, string(page), "<a ")
 		assert.NotContains(t, string(page), "hidden@example.org")
 	}
+}
+
+func TestTrafficPauseWhiteLabel(t *testing.T) {
+	dir := t.TempDir()
+	tenant := &provisioner.TenantInfo{Username: "dave", HomeDir: t.TempDir(), Status: "suspended", TrafficPaused: true,
+		Branding: &provisioner.TenantBranding{BrandName: "Acme Hosting", PrimaryColor: "#123456", ContactURL: "https://acme.example", ContactEmail: "secret@acme.example"},
+		Domains:  []provisioner.DomainInfo{{Name: "first.example", StaticSite: &provisioner.StaticSiteInfo{}}, {Name: "second.example", StaticSite: &provisioner.StaticSiteInfo{}}}}
+	p := NewProvisioner(t.TempDir(), "/run/phpanel", t.TempDir(), nil).WithSuspendedDir(dir).WithLogrotateDir(t.TempDir()).WithDomlogsDir(t.TempDir())
+	_, err := p.Suspend(t.Context(), tenant)
+	require.NoError(t, err)
+	for _, domain := range tenant.Domains {
+		for filename, title := range map[string]string{"index.html": "This website is taking a break", "ro-index.html": "Acest site ia o pauză"} {
+			b, err := os.ReadFile(filepath.Join(dir, domain.Name, filename))
+			require.NoError(t, err)
+			page := string(b)
+			require.Contains(t, page, title)
+			require.Contains(t, page, domain.Name)
+			require.Contains(t, page, "#123456")
+			require.Contains(t, page, `<a href="https://acme.example">Acme Hosting</a>`)
+			require.Equal(t, 1, strings.Count(page, "<a "))
+			require.Less(t, len(b), 4096)
+			for _, private := range []string{"suspended", "suspendat", "bandwidth", "quota", "billing", "secret@", "<script"} {
+				require.NotContains(t, strings.ToLower(page), private)
+			}
+		}
+	}
+	tenant.TrafficPaused = false
+	_, err = p.Suspend(t.Context(), tenant)
+	require.NoError(t, err)
+	b, err := os.ReadFile(filepath.Join(dir, "first.example", "index.html"))
+	require.NoError(t, err)
+	require.Contains(t, string(b), "currently unavailable")
+	require.NotContains(t, string(b), "taking a break")
 }

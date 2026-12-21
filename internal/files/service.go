@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 const (
@@ -29,6 +30,7 @@ type tenantResolver interface {
 type Service struct {
 	agentv1.UnimplementedFileServiceServer
 	staticProfile bool
+	mutationLocks *state.TenantLocks
 	resolver      tenantResolver
 	worker        *WorkerClient
 }
@@ -41,6 +43,20 @@ func NewService(resolver *TenantResolver, worker *WorkerClient) *Service {
 func (s *Service) WithStaticProfile(enabled bool) *Service {
 	s.staticProfile = enabled
 	return s
+}
+
+// WithMutationLocks serializes File Manager edits with release replacement
+// and restores in accounts using a managed volume.
+func (s *Service) WithMutationLocks(locks *state.TenantLocks) *Service {
+	s.mutationLocks = locks
+	return s
+}
+
+func (s *Service) beginEdit(ctx context.Context, id string) (func(), error) {
+	if s.mutationLocks == nil {
+		return func() {}, nil
+	}
+	return s.mutationLocks.Lock(ctx, id)
 }
 
 func (s *Service) resolve(tenantID string) (*TenantInfo, error) {
@@ -109,6 +125,11 @@ func (s *Service) Write(stream agentv1.FileService_WriteServer) error {
 	if err != nil {
 		return err
 	}
+	unlock, err := s.beginEdit(stream.Context(), first.TenantId)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	info, err := s.resolve(first.TenantId)
 	if err != nil {
 		return err
@@ -184,6 +205,11 @@ func receiveUpload(ctx context.Context, stream agentv1.FileService_WriteServer) 
 }
 
 func (s *Service) Delete(ctx context.Context, req *agentv1.DeleteRequest) (*agentv1.DeleteResponse, error) {
+	unlock, err := s.beginEdit(ctx, req.TenantId)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := s.resolve(req.TenantId)
 	if err != nil {
 		return nil, err
@@ -195,6 +221,11 @@ func (s *Service) Delete(ctx context.Context, req *agentv1.DeleteRequest) (*agen
 }
 
 func (s *Service) Move(ctx context.Context, req *agentv1.MoveRequest) (*agentv1.MoveResponse, error) {
+	unlock, err := s.beginEdit(ctx, req.TenantId)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := s.resolve(req.TenantId)
 	if err != nil {
 		return nil, err
@@ -206,6 +237,11 @@ func (s *Service) Move(ctx context.Context, req *agentv1.MoveRequest) (*agentv1.
 }
 
 func (s *Service) Copy(ctx context.Context, req *agentv1.CopyRequest) (*agentv1.CopyResponse, error) {
+	unlock, err := s.beginEdit(ctx, req.TenantId)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := s.resolve(req.TenantId)
 	if err != nil {
 		return nil, err
@@ -217,6 +253,11 @@ func (s *Service) Copy(ctx context.Context, req *agentv1.CopyRequest) (*agentv1.
 }
 
 func (s *Service) Chmod(ctx context.Context, req *agentv1.ChmodRequest) (*agentv1.ChmodResponse, error) {
+	unlock, err := s.beginEdit(ctx, req.TenantId)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := s.resolve(req.TenantId)
 	if err != nil {
 		return nil, err
@@ -240,6 +281,11 @@ func (s *Service) Stat(ctx context.Context, req *agentv1.StatRequest) (*agentv1.
 }
 
 func (s *Service) Mkdir(ctx context.Context, req *agentv1.MkdirRequest) (*agentv1.MkdirResponse, error) {
+	unlock, err := s.beginEdit(ctx, req.TenantId)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := s.resolve(req.TenantId)
 	if err != nil {
 		return nil, err
@@ -305,6 +351,11 @@ func (s *Service) Search(ctx context.Context, req *agentv1.SearchRequest) (*agen
 }
 
 func (s *Service) CreateArchive(ctx context.Context, req *agentv1.CreateArchiveRequest) (*agentv1.CreateArchiveResponse, error) {
+	unlock, err := s.beginEdit(ctx, req.TenantId)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := s.resolve(req.TenantId)
 	if err != nil {
 		return nil, err
@@ -316,6 +367,11 @@ func (s *Service) CreateArchive(ctx context.Context, req *agentv1.CreateArchiveR
 }
 
 func (s *Service) ExtractArchive(ctx context.Context, req *agentv1.ExtractArchiveRequest) (*agentv1.ExtractArchiveResponse, error) {
+	unlock, err := s.beginEdit(ctx, req.TenantId)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	info, err := s.resolve(req.TenantId)
 	if err != nil {
 		return nil, err

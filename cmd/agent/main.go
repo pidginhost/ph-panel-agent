@@ -893,6 +893,9 @@ func run(configPath string) (err error) {
 		return fmt.Errorf("create file worker client: %w", err)
 	}
 	fileSvc := files.NewService(files.NewTenantResolver(store, cfg.Tenants.HomeBase), fileWorker).WithStaticProfile(cfg.IsStatic())
+	if cfg.Tenants.StaticReleaseRoot != "" {
+		fileSvc.WithMutationLocks(store.TenantLocks())
+	}
 
 	// Log service
 	logResolver := &logTenantResolver{fileResolver: files.NewTenantResolver(store, cfg.Tenants.HomeBase)}
@@ -1786,7 +1789,11 @@ func startControlChannel(
 		return int32(len(ds.Tenants)), nil
 	})
 
-	sampler, err := control.NewStandardSampler(startedAt, tenants, control.NewHostLoadReader())
+	var loadOptions []control.HostLoadReaderOption
+	if cfg.IsStatic() {
+		loadOptions = append(loadOptions, control.WithStaticStorage(cfg.Tenants.HomeBase, cfg.Tenants.StaticReleaseRoot, cfg.Tenants.StaticStagingRoot))
+	}
+	sampler, err := control.NewStandardSampler(startedAt, tenants, control.NewHostLoadReader(loadOptions...))
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("build heartbeat sampler: %w", err)

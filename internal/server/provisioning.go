@@ -1652,6 +1652,7 @@ func mergeTenantFromCreate(dst, src *agentv1.Tenant) {
 	}
 	if src.Status != "" {
 		dst.Status = src.Status
+		dst.TrafficPaused = src.Status == "suspended" && src.GetTrafficPaused()
 	}
 	if src.Runtime != nil {
 		dst.Runtime = src.Runtime
@@ -1882,6 +1883,7 @@ func applyTenantChange(tenant *agentv1.Tenant, ct agentv1.ChangeType, update *ag
 				return err
 			}
 			tenant.Status = update.Status
+			tenant.TrafficPaused = update.Status == "suspended" && update.GetTrafficPaused()
 		}
 		// Merge Domains by name — the panel re-emits the full
 		// list on every Account UPDATE (see service.AgentPushHooks

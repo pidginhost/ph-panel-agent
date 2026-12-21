@@ -188,7 +188,11 @@ func (s *Service) unpack(ctx context.Context, home *files.TenantInfo, t *target,
 	}
 	// Of the folder of the homes: below a home the disk may report the
 	// account's share.
-	spare, err := s.spare(filepath.Dir(home.HomeDir))
+	volume := filepath.Dir(home.HomeDir)
+	if s.releaseRoot != "" {
+		volume = s.releaseRoot
+	}
+	spare, err := s.spare(volume)
 	if err != nil {
 		return nil, fmt.Errorf("look for room on the disk: %w", err)
 	}
@@ -294,9 +298,15 @@ func (s *Service) goBack(ctx context.Context, req *agentv1.ActivateSiteRequest) 
 	if err != nil {
 		return nil, err
 	}
+	wasLive := version.Live
 	notices, err := s.activate(ctx, home, t, version)
 	if err != nil {
 		return nil, err
+	}
+	// A manual switch also leaves only the release we switched away from.
+	// Retrying an already completed switch does not initiate another prune.
+	if !wasLive && ctx.Err() == nil {
+		s.prune(ctx, home, t)
 	}
 	return &agentv1.ActivateSiteResponse{Release: release(version), Notices: notices}, nil
 }
@@ -328,13 +338,35 @@ func (s *Service) activate(ctx context.Context, home *files.TenantInfo, t *targe
 		return nil, err
 	}
 	mode := t.mode()
-
+	move, undo := sitefs.OpActivate, sitefs.OpSetLinks
+	if s.releaseRoot != "" {
+		move, undo = sitefs.OpCommit, sitefs.OpUndo
+		defer func() {
+			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.extractLimit)
+			defer cancel()
+			if _, e := s.run(clean, home, sitefs.Request{Op: sitefs.OpRecover, Domain: t.site}, nil); e != nil {
+				s.reapply(t.tenantID)
+				err = fmt.Errorf("%w: managed switch recovery: %w", errLinksUnsure, e)
+			}
+		}()
+		if _, err = s.run(ctx, home, sitefs.Request{Op: sitefs.OpRecover, Domain: t.site}, nil); err != nil {
+			return nil, err
+		}
+		prepared, e := s.run(ctx, home, sitefs.Request{Op: sitefs.OpPrepare, Domain: t.site, ReleaseID: version.ID}, nil)
+		if e != nil {
+			return nil, e
+		}
+		if prepared.Links == nil {
+			return nil, errors.New("missing managed links")
+		}
+		before = *prepared.Links
+	}
 	unsure := false
 	// putBack returns the undo of a switch. It runs under the node's config
 	// lock and so waits for nothing but the worker.
 	putBack := func(l sitefs.Links) func(context.Context) error {
 		return func(ctx context.Context) error {
-			_, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpSetLinks, Domain: t.site, Links: &l}, nil)
+			_, err := s.run(ctx, home, sitefs.Request{Op: undo, Domain: t.site, Links: &l}, nil)
 			if err != nil {
 				unsure = true
 			}
@@ -344,7 +376,7 @@ func (s *Service) activate(ctx context.Context, home *files.TenantInfo, t *targe
 	err = s.web.ActivateStatic(ctx, nginx.StaticActivation{
 		Tenant: t.username, Site: t.site, Live: live, Mode: mode,
 		Move: func(ctx context.Context) (func(context.Context) error, error) {
-			resp, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpActivate, Domain: t.site, ReleaseID: version.ID}, nil)
+			resp, err := s.run(ctx, home, sitefs.Request{Op: move, Domain: t.site, ReleaseID: version.ID}, nil)
 			var mistake *sitefs.Error
 			switch {
 			case errors.As(err, &mistake) && mistake.Code != sitefs.CodeQuotaExceeded:

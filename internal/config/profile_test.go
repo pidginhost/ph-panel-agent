@@ -214,3 +214,21 @@ func TestStaticProfileIgnoresOtherServices(t *testing.T) {
 		assert.Error(t, cfg.Validate(), name)
 	}
 }
+
+func TestStaticManagedRoot(t *testing.T) {
+	for _, tc := range []struct {
+		profile, root string
+		ok            bool
+	}{
+		{"", "/srv/releases", false}, {"static", "relative", false}, {"static", "/home/sites", false}, {"static", "/srv/uploads/other", false}, {"static", "/srv/releases", true},
+	} {
+		c := validProfileConfig(t)
+		c.Profile = tc.profile
+		c.Tenants.HomeBase = "/home"
+		c.Tenants.StaticStagingRoot = "/srv/uploads"
+		c.Tenants.StaticReleaseRoot = tc.root
+		if got := c.Validate(); (got == nil) != tc.ok {
+			t.Errorf("%+v: %v", tc, got)
+		}
+	}
+}

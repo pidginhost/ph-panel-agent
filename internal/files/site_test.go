@@ -587,7 +587,9 @@ func TestWorkerClientSitePruneReportsWhatItRemoved(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, resp.Error)
 	assert.True(t, resp.Done)
-	assert.Equal(t, []string{ids[1]}, resp.Removed)
+	assert.Equal(t, ids[1:6], resp.Removed)
+	assert.DirExists(t, filepath.Join(siteReleases(tenant), ids[6]))
+	assert.DirExists(t, filepath.Join(siteReleases(tenant), ids[7]))
 	assert.Contains(t, resp.Unfinished, "is not a file")
 	assert.DirExists(t, filepath.Join(siteReleases(tenant), ids[0]))
 	assert.NoDirExists(t, filepath.Join(siteReleases(tenant), ids[1]))
@@ -640,4 +642,65 @@ func TestWorkerClientSiteBoundsAnOrphanAfterCancel(t *testing.T) {
 		t.Fatal("the worker never started")
 	}
 	require.FileExists(t, orphanFile, "the worker left no child behind")
+}
+
+func TestSiteInventoryResponse(t *testing.T) {
+	r := sitefs.Request{Op: sitefs.OpInventory, Domain: siteTestDomain}
+	for _, inv := range []*sitefs.Inventory{nil, {Base: "bad"}, {Hashes: make([]byte, 32)}, {Base: siteTestRelease, Hashes: make([]byte, 1)}, {Base: siteTestRelease, Hashes: make([]byte, 32*(sitefs.MaxEntries+1))}} {
+		require.Error(t, checkSiteResponse(r, &sitefs.Response{Done: true, Inventory: inv}))
+	}
+	resp := &sitefs.Response{Done: true, Inventory: &sitefs.Inventory{Base: siteTestRelease, Hashes: make([]byte, 32)}}
+	require.NoError(t, checkSiteResponse(r, resp))
+	require.Error(t, checkSiteResponse(extractRequest(), resp))
+	resp.Release = &sitefs.Release{}
+	require.Error(t, checkSiteResponse(r, resp))
+}
+
+func TestManagedVolumeFailsClosed(t *testing.T) {
+	home, err := os.OpenRoot(t.TempDir())
+	require.NoError(t, err)
+	defer home.Close() //nolint:errcheck // read-only
+	_, err = openManagedVolume(home, home.Name())
+	require.Error(t, err)
+	_, err = openManagedVolume(home, "../alice")
+	require.Error(t, err)
+}
+
+func TestManagedRestoreAndEdit(t *testing.T) {
+	dir, external := t.TempDir(), t.TempDir()
+	home, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer home.Close() //nolint:errcheck // directory handle
+	provider, err := os.OpenRoot(external)
+	require.NoError(t, err)
+	defer provider.Close() //nolint:errcheck // directory handle
+	apply := func(op, id string, archive *os.File) *sitefs.Response {
+		r, e := sitefs.RunManaged(home, provider, sitefs.Request{Op: op, Domain: siteTestDomain, ReleaseID: id}, archive, time.Now())
+		require.NoError(t, e)
+		require.True(t, r.Done, "%+v", r.Error)
+		return r
+	}
+	const next = "11111111-2222-4333-8444-555555555555"
+	for _, id := range []string{siteTestRelease, next} {
+		apply(sitefs.OpExtract, id, siteZip(t, siteFile{name: "index.html", body: id}))
+		apply(sitefs.OpActivate, id, nil)
+		apply(sitefs.OpPrune, "", nil)
+	}
+	rel := "sites/" + siteTestDomain + "/releases/" + next + "/index.html"
+	require.NoError(t, WriteFile(dir, rel, strings.NewReader("direct edit")))
+	var backup bytes.Buffer
+	require.NoError(t, WriteTreeArchive(&backup, dir))
+	require.NoError(t, WriteFile(dir, rel, strings.NewReader("changed after backup")))
+	require.NoError(t, RestoreHome(dir, &backup))
+	require.Equal(t, next, apply(sitefs.OpInspect, "", nil).Release.ID)
+	data, err := os.ReadFile(filepath.Join(dir, rel))
+	require.NoError(t, err)
+	require.Equal(t, "direct edit", string(data))
+	invalid := homeArchive(t, homeEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: "../outside"}, body: "wrong"})
+	require.Error(t, RestorePaths(dir, ".", bytes.NewReader(invalid)))
+	require.NoError(t, RestorePaths(dir, ".", bytes.NewReader(homeArchive(t, homeEntry{hdr: tar.Header{Typeflag: tar.TypeReg, Name: rel, Mode: 0644}, body: "restored"}))))
+	apply(sitefs.OpActivate, siteTestRelease, nil)
+	data, err = os.ReadFile(filepath.Join(dir, "sites", siteTestDomain, "previous", "index.html"))
+	require.NoError(t, err)
+	require.Equal(t, "restored", string(data))
 }
