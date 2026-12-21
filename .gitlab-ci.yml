@@ -180,7 +180,7 @@ vuln:
   <<: *go_cache
   before_script:
     - apk add --no-cache git
-    - go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+    - go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
   script:
     - $(go env GOPATH)/bin/govulncheck ./...
   rules:
