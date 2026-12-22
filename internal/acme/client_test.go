@@ -126,3 +126,9 @@ func TestDiscardAccountRemovesTheSealedAccount(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, acc)
 }
+
+func TestRejectOversizedOrderBeforeRegistration(t *testing.T) {
+	client := acme.NewCustomClient(nil, "", "https://invalid.test/dir", nil)
+	_, _, err := client.Issue(context.Background(), make([]string, 101), "http-01", nil)
+	require.ErrorContains(t, err, "100 identifiers")
+}

@@ -3,11 +3,14 @@ package ssl_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	legoacme "github.com/go-acme/lego/v5/acme"
 
 	"github.com/go-acme/lego/v5/challenge"
 	"github.com/stretchr/testify/assert"
@@ -401,6 +404,29 @@ func TestACMEHelperReaddedDomainResolvesIndividualAlert(t *testing.T) {
 				resolved = append(resolved, event.Metadata["bundle_id"])
 			}
 			assert.Contains(t, resolved, failed[0].Metadata["bundle_id"])
+		})
+	}
+}
+
+func TestNoFallbackOnRateLimit(t *testing.T) {
+	for _, at := range []int{1, 2} {
+		t.Run(fmt.Sprint(at), func(t *testing.T) {
+			f := newBackoffFixture(t)
+			calls := 0
+			f.cfg.Issuer = issuerFunc(func(_ context.Context, _ []string, _ string) ([]byte, []byte, error) {
+				calls++
+				if calls < at {
+					return nil, nil, assert.AnError
+				}
+				return nil, nil, fmt.Errorf("order refused: %w", &legoacme.ProblemDetails{HTTPStatus: 429, Type: legoacme.RateLimitedErrorType})
+			})
+			tenant := f.tenant(t, "one.example.com", "two.example.com", "three.example.com")
+			_, err := ssl.NewACMEHelper(f.cfg).Provision(t.Context(), tenant)
+			require.Error(t, err)
+			assert.Equal(t, at, calls)
+			failure, err := f.bundles.GetIssueFailure(tenant.ID, tenant.Domains[0].Name)
+			require.NoError(t, err)
+			assert.Nil(t, failure)
 		})
 	}
 }

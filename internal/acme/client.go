@@ -258,6 +258,16 @@ func LoadCARoots(path string) (*x509.CertPool, error) {
 
 // legoConfig builds the lego configuration for this client's CA.
 func (c *Client) legoConfig(user registration.User) *lego.Config {
+	cfg := c.baseConfig(user)
+	base := cfg.HTTPClient.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	cfg.HTTPClient.Transport = throttleTransport{base: base, client: c, email: user.GetEmail()}
+	return cfg
+}
+
+func (c *Client) baseConfig(user registration.User) *lego.Config {
 	if !c.customDirectory {
 		cfg := lego.NewConfig(user)
 		cfg.CADirURL = c.caDir
@@ -623,6 +633,9 @@ func (c *Client) Issue(ctx context.Context, domains []string, challengeType stri
 		}
 	}
 
+	if err := c.checkThrottle(email); err != nil {
+		return nil, nil, err
+	}
 	user, err := c.getOrCreateUser(ctx, email)
 	if err != nil {
 		return nil, nil, fmt.Errorf("ACME account: %w", err)
@@ -663,7 +676,13 @@ func (c *Client) Issue(ctx context.Context, domains []string, challengeType stri
 	return certs.Certificate, certs.PrivateKey, nil
 }
 
+// MaxOrderNames bounds SAN orders for the default Let's Encrypt profile.
+const MaxOrderNames = 100
+
 func validateIssueDomains(domains []string) error {
+	if len(domains) > MaxOrderNames {
+		return fmt.Errorf("certificate order exceeds %d identifiers", MaxOrderNames)
+	}
 	if len(domains) == 0 {
 		return fmt.Errorf("at least one certificate domain is required")
 	}

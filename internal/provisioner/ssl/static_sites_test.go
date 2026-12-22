@@ -508,7 +508,7 @@ func TestStaticTLSUsesSharedRequestZone(t *testing.T) {
 		s.pass(t)
 		conf, err := os.ReadFile(s.confPath)
 		require.NoError(t, err)
-		assert.Contains(t, string(conf), "limit_req zone=phpanel_static burst=20 nodelay;")
+		assert.Contains(t, string(conf), "limit_req zone=phpanel_static burst=100 nodelay;")
 		assert.Equal(t, 2, strings.Count(string(conf), "set $ph_account alice;"))
 	})
 }

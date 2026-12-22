@@ -74,6 +74,7 @@ type WebServer interface {
 	LoadedAccount(id string) map[string]bool
 	ActivateStatic(ctx context.Context, a nginx.StaticActivation) error
 	StaticStatus(domain string) nginx.StaticStatus
+	StaticRouting(id, user string, names []string) []nginx.Routing
 	// StaticSiteInUse reports whether nginx may serve a site. An error
 	// means that nobody knows.
 	StaticSiteInUse(site string) (bool, error)

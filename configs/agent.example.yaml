@@ -152,9 +152,12 @@ tenants:
   home_base: "/home"
   socket_dir: "/run/phpanel"            # root-owned; tenant sockets live in <socket_dir>/<username>/
   migration_staging_root: "/var/lib/phpanel-agent/migrations"    # staged account migration archives
-  # Optional for profile: static. Pre-provision a separate quota volume
-  # and a 0750 directory for each tenant ID before enabling.
+  # Static only. Mount separate storage first. With automation disabled,
+  # prepare each tenant directory and its quota manually.
   # static_release_root: "/srv/static-releases"
+  # Opt in only on a dedicated ext4 mount with enforced user quotas.
+  # This manages tenant directories and limits, never the disk itself.
+  static_release_quotas: false
   static_staging_root: "/var/lib/phpanel-agent/static-uploads"   # static site deploy uploads; must differ from the migration root
   default_limits:
     cpu_cores: 1

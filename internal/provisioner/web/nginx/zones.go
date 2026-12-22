@@ -25,7 +25,7 @@ limit_conn_zone $binary_remote_addr zone=addr:10m;
 const staticZone = `geo $ph_account {
     default "";
 }
-limit_req_zone "$ph_account$binary_remote_addr" zone=phpanel_static:64m rate=30r/s;
+limit_req_zone "$ph_account$binary_remote_addr" zone=phpanel_static:64m rate=60r/s;
 `
 
 // WithSharedRequestZone selects one request zone for all static accounts.

@@ -12,7 +12,7 @@ When a tenant's domain needs a TLS certificate:
 
 1. The SSL provisioner checks if a valid certificate already exists.
 2. If not, it delegates to `ACMEHelper` which coordinates with the ACME client.
-3. Domains are grouped by challenge type — HTTP-01 domains in one SAN bundle, DNS-01 domains in another. Tenant domains use HTTP-01 unless `ssl.acme.challenge` is `dns-01` (Knot, for zones this node hosts) or a Cloudflare token is configured. A zone in the node's own Knot is not proof that public DNS is delegated to it.
+3. Domains are grouped by challenge type — HTTP-01 and DNS-01 use separate SAN bundles. Tenant domains use HTTP-01 unless `ssl.acme.challenge` is `dns-01` (Knot, for zones this node hosts) or a Cloudflare token is configured. A zone in the node's own Knot is not proof that public DNS is delegated to it.
 4. The ACME client validates IDNA names before account or challenge work.
    Punycode ACE labels that decode to ASCII-only labels (for example
    `xn--example-`) are rejected.
@@ -331,11 +331,17 @@ can restore the previous pair.
 
 Domains are grouped into Subject Alternative Name (SAN) bundles by challenge class:
 
-- All HTTP-01 eligible domains for a tenant → one certificate.
-- All DNS-01 domains (including wildcards) → separate certificate.
+- HTTP-01 domains share bundles within a tenant.
+- DNS-01 domains (including wildcards) use separate bundles per provider.
 
 This minimizes the number of certificates while respecting challenge constraints.
-If SAN issuance fails, the agent falls back to per-domain certificates. Those
+Each order allows up to 100 names, counting aliases. The agent fills bundles in input order and keeps each site with its aliases. For example, 1,000 sites with one alias each need 20 successful orders. A single site with more than 100 names fails locally before registration. Changes in site order or membership can require new certificates.
+
+When renewal fails for a named subset of sites with a DNS, connection or authorization error, the renewer isolates each affected site with all its aliases. It retains the old certificate files for those sites and retries the remaining names together in the same pass. The renewal records change in one transaction. Reconciliation keeps each isolated site separate after recovery. The affected site can still expire if validation is never restored. An unnamed failure, a provider quota or a failure of every site leaves the original bundle together.
+
+An HTTP 429 pauses issuance and renewal for this node's ACME directory and account email, including other tenants that share them. The agent stores the Retry-After deadline in local state across restarts. It accepts seconds and HTTP dates, with a 15-minute fallback for missing, invalid or expired values. Issuance resumes on a subsequent pass after the deadline. The agent does not split a rate-limited order or charge the refusal to each site. A renewal pass reports the first refusal and still activates earlier successful renewals.
+
+If SAN validation fails, the agent falls back to per-domain certificates. Those
 individual bundle records remain desired and are reused until renewal is due,
 preventing repeated CA requests on otherwise converged reconciles.
 

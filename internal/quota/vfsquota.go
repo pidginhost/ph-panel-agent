@@ -114,15 +114,18 @@ func (q *VFSQuota) SetQuota(ctx context.Context, t TenantRef, hardBytes, inodesS
 	if current, ok := q.currentLimits(ctx, fs, t.Username); ok && current == desired {
 		return false, nil
 	}
-	if err := q.run(ctx, "setquota",
-		"-u", strconv.Itoa(t.UID),
-		"0", strconv.FormatUint(hardKB, 10),
-		strconv.FormatUint(inodesSoft, 10), strconv.FormatUint(inodesHard, 10),
-		fs,
-	); err != nil {
-		return false, fmt.Errorf("setquota for %s: %w", t.Username, err)
+	if err := q.writeLimits(ctx, fs, t, desired); err != nil {
+		return false, err
 	}
 	return true, nil
+}
+
+func (q *VFSQuota) writeLimits(ctx context.Context, fs string, t TenantRef, limits quotaLimits) error {
+	if err := q.run(ctx, "setquota", "-u", strconv.Itoa(t.UID), "0", strconv.FormatUint(limits.blockHardKB, 10),
+		strconv.FormatUint(limits.inodeSoft, 10), strconv.FormatUint(limits.inodeHard, 10), fs); err != nil {
+		return fmt.Errorf("setquota for %s: %w", t.Username, err)
+	}
+	return nil
 }
 
 // quotaLimits is the complete set of limits that SetQuota writes. The

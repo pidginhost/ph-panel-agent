@@ -244,6 +244,9 @@ func (c *Config) validateMail() error {
 // contradict the static one. Load calls it too: some commands never call
 // Validate, and a misspelt profile must not pass for a hosting node.
 func (c *Config) validateProfile() error {
+	if c.Tenants.StaticReleaseQuotas && c.Tenants.StaticReleaseRoot == "" {
+		return errors.New("static_release_quotas requires tenants.static_release_root")
+	}
 	if root := c.Tenants.StaticReleaseRoot; root != "" {
 		if !c.IsStatic() || !filepath.IsAbs(root) || filepath.Clean(root) != root || root == "/" {
 			return errors.New("tenants.static_release_root needs a dedicated static node and a clean, absolute mount path")
@@ -740,7 +743,8 @@ type TenantsConfig struct {
 	// open.
 	StaticStagingRoot string `koanf:"static_staging_root"`
 	// StaticReleaseRoot holds dedicated, independently limited tenant volumes.
-	StaticReleaseRoot string `koanf:"static_release_root"`
+	StaticReleaseRoot   string `koanf:"static_release_root"`
+	StaticReleaseQuotas bool   `koanf:"static_release_quotas"`
 }
 
 type DefaultLimits struct {

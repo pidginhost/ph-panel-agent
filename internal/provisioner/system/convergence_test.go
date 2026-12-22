@@ -69,3 +69,24 @@ func TestProvisionReportsARealQuotaChange(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, third.Changed, "a new cap is real drift")
 }
+
+func TestMissingReleaseMountBlocksActivationButNotSuspension(t *testing.T) {
+	plat := &mockPlatform{absentBeforeCreate: true, lookupUID: 1001, lookupGID: 1001, homeMatches: true}
+	p := system.New(plat, t.TempDir(), &fakeQuota{}).WithIdentityStore(&fakeIdentityStore{}).WithStaticProfile(true).WithReleaseQuotas(t.TempDir())
+	tenant := newTenant()
+	tenant.ID = "bffe0000-1111-2222-3333-0123456789ab"
+	tenant.HomeDir = t.TempDir()
+	tenant.Runtime.Runtime = "static"
+	tenant.Limits.DiskQuotaBytes = 512 << 20
+	_, err := p.Provision(t.Context(), tenant)
+	require.ErrorContains(t, err, "release")
+	plat.exists = true
+	_, err = p.Suspend(t.Context(), tenant)
+	require.NoError(t, err)
+	_, err = p.Resume(t.Context(), tenant)
+	require.ErrorContains(t, err, "release")
+	assert.NotContains(t, plat.actions, "unlock-user:alice")
+	_, err = p.Deprovision(t.Context(), tenant)
+	require.ErrorContains(t, err, "release")
+	assert.NotContains(t, plat.actions, "delete-user:alice")
+}

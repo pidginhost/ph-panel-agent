@@ -17,6 +17,8 @@ const bundleBucket = "acme_bundles"
 
 // BundleRecord is the metadata for one ACME-managed SAN certificate bundle.
 type BundleRecord struct {
+	// Isolated keeps a site that failed SAN validation on its own certificate.
+	Isolated       bool     `json:"isolated,omitempty"`
 	BundleID       string   `json:"bundle_id"`
 	TenantID       string   `json:"tenant_id"`
 	TenantUsername string   `json:"tenant_username"`

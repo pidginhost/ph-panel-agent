@@ -283,13 +283,17 @@ func (csmStub) ListCSMBlocks(context.Context, *agentv1.ListCSMBlocksRequest) (*a
 	return &agentv1.ListCSMBlocksResponse{FirewallEnabled: true}, nil
 }
 
-// siteStub answers one unary and the streaming call of SiteService.
+// siteStub answers unary and streaming calls of SiteService.
 type siteStub struct {
 	agentv1.UnimplementedSiteServiceServer
 }
 
 func (siteStub) GetSite(context.Context, *agentv1.GetSiteRequest) (*agentv1.GetSiteResponse, error) {
 	return &agentv1.GetSiteResponse{VhostLoaded: true}, nil
+}
+
+func (siteStub) ListSiteRouting(context.Context, *agentv1.ListSiteRoutingRequest) (*agentv1.ListSiteRoutingResponse, error) {
+	return &agentv1.ListSiteRoutingResponse{}, nil
 }
 
 func (siteStub) UploadArchive(stream agentv1.SiteService_UploadArchiveServer) error {
@@ -396,6 +400,8 @@ func TestRegisteredServer_OnlyPanelLeafReachesServices(t *testing.T) {
 			site, err := sites.GetSite(ctx, &agentv1.GetSiteRequest{})
 			assert.Equal(t, tc.wantCode, status.Code(err), "site: %v", err)
 			assert.Equal(t, tc.wantCode == codes.OK, site.GetVhostLoaded())
+			_, err = sites.ListSiteRouting(ctx, &agentv1.ListSiteRoutingRequest{TenantId: "tenant", Domains: []string{"site.example"}})
+			assert.Equal(t, tc.wantCode, status.Code(err), "site routing: %v", err)
 			upload, err := sites.UploadArchive(ctx)
 			require.NoError(t, err)
 			_, err = upload.CloseAndRecv()

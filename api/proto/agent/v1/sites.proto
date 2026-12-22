@@ -20,6 +20,8 @@ service SiteService {
   rpc Deploy(DeploySiteRequest) returns (DeploySiteResponse);
   // GetSite reports the live release and the settings in force.
   rpc GetSite(GetSiteRequest) returns (GetSiteResponse);
+  // ListSiteRouting reads the routing sources cached for up to 1000 primary sites.
+  rpc ListSiteRouting(ListSiteRoutingRequest) returns (ListSiteRoutingResponse);
   // ListReleases returns the releases kept for a domain.
   rpc ListReleases(ListSiteReleasesRequest) returns (ListSiteReleasesResponse);
   // Activate makes an existing release live.
@@ -91,6 +93,22 @@ message DeploySiteResponse {
 message GetSiteRequest {
   string tenant_id = 1;
   string domain = 2;
+}
+
+message ListSiteRoutingRequest {
+  string tenant_id = 1;
+  repeated string domains = 2;
+}
+
+message SiteRouting {
+  string domain = 1;
+  string release_id = 2;
+  string spa_source = 3;
+}
+
+message ListSiteRoutingResponse {
+  // Omitted sites have no confirmed routing source on this node.
+  repeated SiteRouting sites = 1;
 }
 
 message SiteSettings {

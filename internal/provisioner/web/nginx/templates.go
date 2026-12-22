@@ -184,7 +184,13 @@ server {
     access_log {{ .AccessLogPath }};
     access_log {{ .BandwidthLogPath }} phpanel_usage;
     error_log  {{ .ErrorLogPath }};
+{{- if .SharedRequestZone }}
+    limit_req zone={{ .LimitReqZone }} burst=100 nodelay;
+    limit_req_status 429;
+    limit_conn_status 429;
+{{- else }}
     limit_req zone={{ .LimitReqZone }} burst=20 nodelay;
+{{- end }}
     limit_conn addr 100;
 {{ template "staticChallenge" . }}
 {{- template "staticLanguageHeaders" }}
@@ -254,7 +260,13 @@ server {
     error_log  {{ .ErrorLogPath }};
 
     # Rate limiting
+{{- if .SharedRequestZone }}
+    limit_req zone={{ .LimitReqZone }} burst=100 nodelay;
+    limit_req_status 429;
+    limit_conn_status 429;
+{{- else }}
     limit_req zone={{ .LimitReqZone }} burst=20 nodelay;
+{{- end }}
     limit_conn addr 100;
     client_max_body_size {{ .MaxBodySize }};
 {{- if .Hotlink }}

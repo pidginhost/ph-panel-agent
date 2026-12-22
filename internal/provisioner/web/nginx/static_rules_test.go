@@ -1348,7 +1348,7 @@ func TestStaticNodeSharesRequestZone(t *testing.T) {
 	conf := filepath.Join(n.root, "nginx", "conf.d")
 	limits, err := os.ReadFile(filepath.Join(conf, "phpanel-limit-conn.conf"))
 	require.NoError(t, err)
-	assert.Contains(t, string(limits), `limit_req_zone "$ph_account$binary_remote_addr" zone=phpanel_static:64m rate=30r/s;`)
+	assert.Contains(t, string(limits), `limit_req_zone "$ph_account$binary_remote_addr" zone=phpanel_static:64m rate=60r/s;`)
 	assert.NoFileExists(t, filepath.Join(conf, "phpanel-zone-alice.conf"))
 	check := func() {
 		vhost := n.vhost("x.ro")
@@ -1356,7 +1356,9 @@ func TestStaticNodeSharesRequestZone(t *testing.T) {
 		assert.Equal(t, strings.Count(vhost, "server {"), strings.Count(vhost, "set $ph_account alice;"))
 	}
 	check()
-	assert.Contains(t, n.vhost("x.ro"), "limit_req zone=phpanel_static burst=20 nodelay;")
+	assert.Contains(t, n.vhost("x.ro"), "limit_req_status 429;")
+	assert.Contains(t, n.vhost("x.ro"), "limit_conn_status 429;")
+	assert.Contains(t, n.vhost("x.ro"), "limit_req zone=phpanel_static burst=100 nodelay;")
 	d.StaticSite.Placeholder = true
 	d.StaticSite.ReleaseID = ""
 	n.provision(tenant)
@@ -1388,4 +1390,15 @@ func TestLoadedAccount(t *testing.T) {
 	_, err = n.p.Deprovision(t.Context(), tenant)
 	require.NoError(t, err)
 	assert.Empty(t, n.p.LoadedAccount("t1"))
+}
+
+func TestStaticRoutingSnapshot(t *testing.T) {
+	n := newStaticNode(t)
+	n.releases.set("site.example", &nginx.LiveRelease{ID: releaseOne, HTMLFiles: 1}, nil)
+	n.provision(n.tenant(staticSite("site.example", "site.example", releaseOne, "auto")))
+	names := []string{"site.example", "unknown.example"}
+	require.Equal(t, []nginx.Routing{{Domain: "site.example", Release: releaseOne, Source: "auto"}}, n.p.StaticRouting("t1", "alice", names))
+	require.Empty(t, n.p.StaticRouting("t2", "alice", names))
+	require.Empty(t, n.p.StaticRouting("t1", "bob", names))
+	require.Equal(t, 1, n.releases.count("site.example"))
 }

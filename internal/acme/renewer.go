@@ -158,6 +158,11 @@ func (r *Renewer) CheckAndRenew(ctx context.Context) (renewed int, retErr error)
 	var renewErrs []error
 	for _, candidate := range bundles {
 		didRenew, err := r.checkAndRenewBundle(ctx, candidate.BundleID, tenantByID)
+		if IsRateLimited(err) {
+			// The first refusal already raised an alert. Further orders
+			// share the same cooldown. Activate earlier successes on return.
+			break
+		}
 		if didRenew {
 			renewed++
 		}
@@ -287,28 +292,31 @@ func (r *Renewer) checkAndRenewBundle(ctx context.Context, bundleID string, tena
 		return false, nil
 	}
 	if issueErr != nil {
-		slog.Warn("renewal failed", "bundle_id", bundle.BundleID, "domains", bundle.Domains, "error", issueErr)
-		bundle.ConsecutiveFailures++
-		bundle.LastRenewalAttempt = time.Now()
-
-		severity := "warning"
-		if time.Until(bundle.ExpiresAt) < 7*24*time.Hour {
-			severity = "critical"
+		healthy, failed := splitValidationFailure(bundle, tenant, issueErr)
+		if healthy != nil {
+			if err := r.cfg.BundleStore.splitBundle(bundle, append(failed, healthy)); err != nil {
+				return false, err
+			}
+			var errs []error
+			for _, child := range failed {
+				if err := r.recordRenewalFailure(child, issueErr); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			if certLocked {
+				r.cfg.CertMu.Unlock()
+				certLocked = false
+			}
+			// Each retry strictly reduces the set of names. Do not retry
+			// rejected identifiers in this pass.
+			renewed, err := r.checkAndRenewBundle(ctx, healthy.BundleID, tenantByID)
+			return renewed, errors.Join(append(errs, err)...)
 		}
-		msg := fmt.Sprintf("cert renewal failed for %v: %v", bundle.Domains, issueErr)
-		r.addAlert(Alert{Severity: severity, Source: "acme-renewer", Message: msg})
-		r.emitEvent(control.Event{
-			Type:     "cert_renewal_failed",
-			Severity: mapSeverityToEventSeverity(severity),
-			Message:  msg,
-			Metadata: map[string]string{
-				"bundle_id":            bundle.BundleID,
-				"domains":              fmt.Sprintf("%v", bundle.Domains),
-				"consecutive_failures": fmt.Sprintf("%d", bundle.ConsecutiveFailures),
-			},
-		})
-		if err := r.cfg.BundleStore.Put(bundle); err != nil {
-			return false, fmt.Errorf("store renewal failure for bundle %s: %w", bundle.BundleID, err)
+		if err := r.recordRenewalFailure(bundle, issueErr); err != nil {
+			return false, err
+		}
+		if IsRateLimited(issueErr) {
+			return false, issueErr
 		}
 		return false, nil
 	}
@@ -320,6 +328,33 @@ func (r *Renewer) checkAndRenewBundle(ctx context.Context, bundleID string, tena
 		certLocked = false
 	}
 	return r.publishRenewal(ctx, bundle, certPEM, keyPEM)
+}
+
+func (r *Renewer) recordRenewalFailure(bundle *BundleRecord, issueErr error) error {
+	slog.Warn("renewal failed", "bundle_id", bundle.BundleID, "domains", bundle.Domains, "error", issueErr)
+	bundle.ConsecutiveFailures++
+	bundle.LastRenewalAttempt = time.Now()
+
+	severity := "warning"
+	if time.Until(bundle.ExpiresAt) < 7*24*time.Hour {
+		severity = "critical"
+	}
+	msg := fmt.Sprintf("cert renewal failed for %v: %v", bundle.Domains, issueErr)
+	r.addAlert(Alert{Severity: severity, Source: "acme-renewer", Message: msg})
+	r.emitEvent(control.Event{
+		Type:     "cert_renewal_failed",
+		Severity: mapSeverityToEventSeverity(severity),
+		Message:  msg,
+		Metadata: map[string]string{
+			"bundle_id":            bundle.BundleID,
+			"domains":              fmt.Sprintf("%v", bundle.Domains),
+			"consecutive_failures": fmt.Sprintf("%d", bundle.ConsecutiveFailures),
+		},
+	})
+	if err := r.cfg.BundleStore.Put(bundle); err != nil {
+		return fmt.Errorf("store renewal failure for bundle %s: %w", bundle.BundleID, err)
+	}
+	return nil
 }
 
 func (r *Renewer) publishRenewal(ctx context.Context, bundle *BundleRecord, certPEM, keyPEM []byte) (bool, error) {
