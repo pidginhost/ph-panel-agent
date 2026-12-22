@@ -442,9 +442,10 @@ func TestTrafficPausedStaticACMEWithLiveNginx(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tc.status, res.StatusCode)
 				assert.Equal(t, "no-store", res.Header.Get("Cache-Control"))
-				if tc.status == 200 {
+				switch tc.status {
+				case 200:
 					assert.Equal(t, tc.body, string(body))
-				} else if tc.status == 503 {
+				case 503:
 					assert.Contains(t, string(body), tc.body)
 				}
 			}
