@@ -904,6 +904,12 @@ pass for an account the system stage verified. Without a verified account it
 changes nothing and reports a pending removal as an error.
 
 
+## Static request limits and Cloudflare
+
+Dedicated Static nodes share a request zone keyed by hosting account and client IP. The rate is 60 requests per second with a burst allowance of 100 without delay. Rate and connection refusals on these vhosts return HTTP 429. The connection cap remains 100 per IP. Other profiles retain their existing limits.
+
+When Cloudflare connects directly to this dedicated origin, review the IPv4 and IPv6 ranges in `configs/static-cloudflare.conf.example` against the published lists linked in that file. Install the reviewed file in nginx conf.d as `static-cloudflare.conf` only on the intended node. This requires the nginx realip module. Validate with `nginx -t`, reload and compare a proxied request with a direct request carrying an untrusted header. Review the ranges when Cloudflare changes them. Never trust arbitrary remote peers to set the client IP. If another proxy sits between Cloudflare and nginx, verify its handling of forwarded addresses separately.
+
 ## Managed release storage
 
 This optional backend is for dedicated static nodes. With the setting
@@ -916,6 +922,25 @@ the account before a switch. It counts each site once, including changes
 made since publication. Other home files and filesystem allocation overhead
 still use space. A build may pass the logical check and hit a hard limit.
 
+**Sizing the nginx file limit.** Each domain can open separate access and
+error logs. At 1,000 sites the common soft limit of 1,024 descriptors is
+too low even for configuration validation. Check the actual limits in
+`/proc/<pid>/limits` for the agent, nginx master and workers. A tested
+starting point for 1,000 sites is 65,536. On systemd hosts, use a service
+drop-in with `LimitNOFILE=65536:524288` when the existing hard limit is
+524,288. Keep a higher existing limit. Validate with `nginx -t`, reload
+systemd and restart nginx in a maintenance window. A configuration reload
+alone leaves the existing master process in place. Check the new limits
+and both origin and public HTTP responses after the restart.
+
+For the opt-in Linux test use a disposable host, a private network
+namespace with loopback, and a shell with `ulimit -Sn 65536`. Set
+`PH_TEST_ROUTING_1000=1` and `PHPANEL_TEST_NGINX=/usr/sbin/nginx` for
+`go test -count=1 -timeout 15m -run '^TestRoutingWithLiveNginx$' ./internal/sites`.
+It runs as root, creates and removes two temporary system accounts and
+serves 1,000 test sites plus one neighbour on port 80. Never run this on a
+customer node.
+
 ### Prepare a node
 
 1. Take a consistent backup and stop concurrent writes for migration.
@@ -923,7 +948,8 @@ still use space. A build may pass the logical check and hit a hard limit.
    staging roots. Set `tenants.static_release_root` to that mount, for
    example `/srv/static-releases`. The parent must be root-owned and only
    root may write it. Allow nginx and the tenant to traverse it.
-2. Before enrolling each account, provision `<root>/<tenant-id>` with
+2. Choose either automatic quotas (below) or manual preparation.
+   For manual preparation, before enrolling each account, provision `<root>/<tenant-id>` with
    mode `0750` and the home owner's numeric UID and GID. Use the panel
    tenant ID. The worker refuses a wrong owner, unsafe parent, missing
    directory or a volume sharing the home device. Provision an independent
@@ -939,6 +965,57 @@ still use space. A build may pass the logical check and hit a hard limit.
    Existing history in a home stays charged until it is rotated out.
    Review the first cleanup before enabling this policy on existing nodes.
    Do not disable the mount or downgrade with managed links still in use.
+
+### Automatic release quotas
+
+On a dedicated Static node, mount ext4 with user quotas already enforced.
+Install quotaon, setquota and repquota. Confirm `quotaon -pu /srv/static-releases`
+reports enforcement on. Keep the root and every parent directory owned by
+root and unwritable by group and others. Use a persistent UUID and require
+both mounts in the agent systemd unit. Avoid nested mounts.
+After backing up both trees and recording the current limits, enable
+
+```yaml
+tenants:
+  static_release_root: /srv/static-releases
+  static_release_quotas: true
+```
+
+The account must have a canonical lowercase UUID and a finite disk limit.
+The agent uses its verified Unix IDs, creates the UUID directory with mode
+0750 and checks the applied quota with repquota. A 512 MiB plan gets a
+2 GiB release cap. In general the cap is four times the plan disk limit
+and four times the larger of 50,000 and the plan hard inode limit.
+The hard cap does not reserve blocks. For account creation and disk
+increases the agent checks for free space on the release volume using
+`1 GiB + 2 × account disk + min(account disk, 2 GiB + 256 MiB)`.
+
+The first GiB protects the node. Two account-sized allowances cover saved
+versions and a snapshot of editable live files. The tenant lock allows
+one incoming site at a time. Its 2 GiB extraction ceiling includes files
+reused by incremental deploys. The extra 256 MiB covers block rounding
+and metadata for up to 50,000 entries on the usual 4 KiB filesystem.
+A 15 GiB account needs 33.25 GiB available. The 512 MiB and 2 GiB plans
+keep their existing requirements.
+
+The worker still checks actual space before extraction and snapshotting.
+Old versions on different domains can add up to more than the live files.
+Size separately for concurrent customers, retained files and interrupted
+operations. The agent never orders capacity.
+
+The agent refuses missing mounts, wrong owners and failed quota checks.
+A failed resume leaves the account locked. Suspension proceeds even when
+the volume is unavailable. Reconciliation retries and corrects changed limits.
+Reducing a cap does not erase existing data. If usage exceeds the new cap,
+writes can fail until usage drops or the cap is raised. On confirmed account
+teardown the agent removes that account's managed directory and clears
+its release quota before freeing the UID. Review retention before enabling.
+
+For a disposable Linux integration run, isolate mounts and users, create
+`phqlab` with UID and GID 42017 and a home at `/srv/labhome`, and mount an
+empty 6 GiB ext4 loop device with user quotas at `/srv/quota-lab`.
+Run `PHPANEL_RELEASE_QUOTA_LAB=private-loopback go test -race -count=1 -run TestReleaseLoopback ./internal/quota`
+as root only inside that environment.
 
 ### Switch and recover
 

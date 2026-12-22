@@ -232,3 +232,12 @@ func TestStaticManagedRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestStaticAutoReleaseQuotasRequireRoot(t *testing.T) {
+	c := validProfileConfig(t)
+	c.Profile = "static"
+	c.Tenants.StaticReleaseQuotas = true
+	require.ErrorContains(t, c.Validate(), "static_release_root")
+	c.Tenants.StaticReleaseRoot = "/srv/releases"
+	require.NoError(t, c.Validate())
+}

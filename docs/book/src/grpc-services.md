@@ -318,6 +318,7 @@ the sites are served, see [Static sites](provisioners.md#static-sites).
 | `Deploy` | Unary | Unpacks an uploaded archive (checked against its SHA-256) into a release and makes it live |
 | `GetAccountState` | Unary | Returns the applied quota, presence, loaded domains and whether they are serving or suspended. An unknown ID returns `present=false`. |
 | `GetSite` | Unary | Returns the live release, whether the vhost is loaded, and the settings in force |
+| `ListSiteRouting` | Unary | Reads the release and SPA source for up to 1,000 primary sites on one account |
 | `ListReleases` | Unary | Lists the releases kept for a domain |
 | `Activate` | Unary | Makes an existing release live |
 | `DeleteRelease` | Unary | Removes a release that is not live |
@@ -391,6 +392,8 @@ Some limits differ between the formats:
   on the extracted size, because the stream has to be read through them. In a
   `.zip` they do not count.
 
+**Listing published sites.** `ListSiteRouting` takes one tenant ID and 1 to 1,000 distinct lowercase domain names. The agent checks the desired domains and the account that owns each loaded nginx host. It returns only confirmed routing sources from memory. Parked names, placeholders, pending reloads and unknown or foreign domains are omitted. Match each answer by domain and release ID. A missing result leaves the source unknown. Use `GetSite` for a fresh read of a single site.
+
 **Reading a site.** `GetSite` returns the live release and the settings in
 force, with `spa_source` naming who chose client-side routing: `file`, `panel`
 or `auto`. `vhost_loaded` is true once nginx was reloaded with the domain's
@@ -406,7 +409,7 @@ without static sites. The call asks for its own account to be applied, so repeat
 it a little later. If the answer stays, the agent's log says why accounts cannot
 be applied.
 
-Responses without an `error` field (`GetSite`, `ListReleases`, `RemoveSite`)
+Responses without an `error` field (`GetSite`, `ListSiteRouting`, `ListReleases`, `RemoveSite`)
 report a customer mistake as `FAILED_PRECONDITION` with the same message.
 
 A `SiteError` is the customer's to solve; repeating the same call does not help.

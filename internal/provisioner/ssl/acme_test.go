@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -688,4 +689,52 @@ func TestStaticCustomCertificateMustCoverAliases(t *testing.T) {
 	s.tenant.Domains[0].Aliases = []string{"www.site.example"}
 	_, err := s.tls.Provision(t.Context(), s.tenant)
 	require.ErrorContains(t, err, "does not cover www.site.example")
+}
+
+func TestPartitionByChallengeClassNameLimit(t *testing.T) {
+	var sites []provisioner.DomainInfo
+	for i := range 1000 {
+		name := fmt.Sprintf("site%d.test", i)
+		sites = append(sites, provisioner.DomainInfo{Name: name, Aliases: []string{"www." + name}, SSLEnabled: true})
+	}
+	classify := func(provisioner.DomainInfo) (string, string) { return "http-01", "" }
+	groups := ssl.PartitionByChallengeClass(sites, classify)
+	require.Len(t, groups, 20)
+	for i, b := range groups {
+		assert.Equal(t, sites[i*50:i*50+50], b.Domains)
+	}
+	sites[0].Aliases = nil
+	sites[50].Aliases = append(sites[50].Aliases, "extra.test")
+	groups = ssl.PartitionByChallengeClass(sites[:51], classify)
+	require.Len(t, groups, 2)
+	assert.Equal(t, sites[:50], groups[0].Domains)
+	assert.Equal(t, sites[50:51], groups[1].Domains)
+}
+
+func TestACMEHelperReusesFullBundlesWhenAddingSite(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "test.db"))
+	require.NoError(t, err)
+	defer store.Close()
+	bs := acme.NewBundleStore(store)
+	var orders []int
+	helper := newFailableHelper(t, t.TempDir(), bs, func(_ context.Context, names []string, _ string) ([]byte, []byte, error) {
+		orders = append(orders, len(names))
+		cert, key := testCertPEM(t, names...)
+		return cert, key, nil
+	})
+	tenant := &provisioner.TenantInfo{ID: "t-1", Username: "alice", HomeDir: t.TempDir()}
+	for i := range 52 {
+		name := fmt.Sprintf("site%d.test", i)
+		tenant.Domains = append(tenant.Domains, provisioner.DomainInfo{Name: name, Aliases: []string{"www." + name}, SSLEnabled: true, DocumentRoot: "public_html"})
+		if i >= 50 {
+			for range 2 {
+				_, err = helper.Provision(t.Context(), tenant)
+				require.NoError(t, err)
+				bundles, err := bs.ListByTenant(tenant.ID)
+				require.NoError(t, err)
+				require.Len(t, bundles, 2)
+			}
+		}
+	}
+	assert.Equal(t, []int{100, 2, 4}, orders)
 }

@@ -44,6 +44,7 @@ type Provisioner struct {
 	platform      platform.Platform
 	homeBase      string
 	quota         quota.Backend
+	releases      *quota.ReleaseStore
 	identity      IdentityStore
 	// checkIDs is the tenant id floor, platform.CheckTenantIDs outside
 	// tests. Tests that must chown to the test process's own ids replace
@@ -207,7 +208,31 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	}
 
 	p.applyQuota(ctx, tenant, result)
+	if err := p.ensureReleases(ctx, tenant, result); err != nil {
+		return nil, err
+	}
 	return result, nil
+}
+
+// WithReleaseQuotas opts a dedicated static node into automatic caps.
+func (p *Provisioner) WithReleaseQuotas(root string) *Provisioner {
+	p.releases = quota.NewReleaseStore(root)
+	return p
+}
+
+func (p *Provisioner) ensureReleases(ctx context.Context, t *provisioner.TenantInfo, r *provisioner.Result) error {
+	if p.releases == nil {
+		return nil
+	}
+	changed, err := p.releases.Ensure(ctx, t.ID, p.ref(t), t.Limits.DiskQuotaBytes, t.Limits.InodesHard)
+	if err != nil {
+		return fmt.Errorf("ensure static release storage: %w", err)
+	}
+	if changed {
+		r.Changed++
+		r.Messages = append(r.Messages, "static release quota applied")
+	}
+	return nil
 }
 
 // A quota error is retried by reconciliation. Never stop a suspension
@@ -334,6 +359,11 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 	}
 
 	if uid > 0 {
+		if p.releases != nil {
+			if err := p.releases.Remove(ctx, tenant.ID, p.ref(tenant), exists); err != nil {
+				return nil, fmt.Errorf("remove static release storage: %w", err)
+			}
+		}
 		// Remove the per-UID nftables rule before deleting the user. Deleting
 		// the user frees the UID for reuse, so a stale skuid rule left behind
 		// here would be inherited by whoever next gets that UID. If removal
@@ -514,6 +544,9 @@ func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInf
 	result := &provisioner.Result{Changed: 1, Messages: []string{"user locked: " + tenant.Username}}
 	if tenant.Runtime.Runtime == "static" {
 		p.applyQuota(ctx, tenant, result)
+		if err := p.ensureReleases(ctx, tenant, result); err != nil {
+			slog.Warn("release quota update deferred during suspension", "tenant", tenant.Username, "error", err)
+		}
 	}
 	return result, nil
 }
@@ -530,11 +563,20 @@ func (p *Provisioner) Resume(ctx context.Context, tenant *provisioner.TenantInfo
 	if err := p.ensureCgroup(tenant); err != nil {
 		return nil, fmt.Errorf("resume: %w", err)
 	}
+	result := &provisioner.Result{Changed: 1, Messages: []string{"user unlocked: " + tenant.Username}}
+	if p.releases != nil {
+		resolved := *tenant
+		resolved.UID, resolved.GID = uid, gid
+		if err := p.ensureReleases(ctx, &resolved, result); err != nil {
+			return nil, err
+		}
+		p.applyQuota(ctx, &resolved, result)
+	}
 	if err := p.platform.UnlockUser(ctx, tenant.Username); err != nil {
 		return nil, err
 	}
 	tenant.UID, tenant.GID = uid, gid
-	return &provisioner.Result{Changed: 1, Messages: []string{"user unlocked: " + tenant.Username}}, nil
+	return result, nil
 }
 
 func (p *Provisioner) Validate(_ context.Context) error {

@@ -611,6 +611,163 @@ func (x *GetSiteRequest) GetDomain() string {
 	return ""
 }
 
+type ListSiteRoutingRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	Domains       []string               `protobuf:"bytes,2,rep,name=domains,proto3" json:"domains,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSiteRoutingRequest) Reset() {
+	*x = ListSiteRoutingRequest{}
+	mi := &file_agent_v1_sites_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSiteRoutingRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSiteRoutingRequest) ProtoMessage() {}
+
+func (x *ListSiteRoutingRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_sites_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSiteRoutingRequest.ProtoReflect.Descriptor instead.
+func (*ListSiteRoutingRequest) Descriptor() ([]byte, []int) {
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ListSiteRoutingRequest) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
+func (x *ListSiteRoutingRequest) GetDomains() []string {
+	if x != nil {
+		return x.Domains
+	}
+	return nil
+}
+
+type SiteRouting struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Domain        string                 `protobuf:"bytes,1,opt,name=domain,proto3" json:"domain,omitempty"`
+	ReleaseId     string                 `protobuf:"bytes,2,opt,name=release_id,json=releaseId,proto3" json:"release_id,omitempty"`
+	SpaSource     string                 `protobuf:"bytes,3,opt,name=spa_source,json=spaSource,proto3" json:"spa_source,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SiteRouting) Reset() {
+	*x = SiteRouting{}
+	mi := &file_agent_v1_sites_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SiteRouting) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SiteRouting) ProtoMessage() {}
+
+func (x *SiteRouting) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_sites_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SiteRouting.ProtoReflect.Descriptor instead.
+func (*SiteRouting) Descriptor() ([]byte, []int) {
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *SiteRouting) GetDomain() string {
+	if x != nil {
+		return x.Domain
+	}
+	return ""
+}
+
+func (x *SiteRouting) GetReleaseId() string {
+	if x != nil {
+		return x.ReleaseId
+	}
+	return ""
+}
+
+func (x *SiteRouting) GetSpaSource() string {
+	if x != nil {
+		return x.SpaSource
+	}
+	return ""
+}
+
+type ListSiteRoutingResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Omitted sites have no confirmed routing source on this node.
+	Sites         []*SiteRouting `protobuf:"bytes,1,rep,name=sites,proto3" json:"sites,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListSiteRoutingResponse) Reset() {
+	*x = ListSiteRoutingResponse{}
+	mi := &file_agent_v1_sites_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListSiteRoutingResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListSiteRoutingResponse) ProtoMessage() {}
+
+func (x *ListSiteRoutingResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_sites_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListSiteRoutingResponse.ProtoReflect.Descriptor instead.
+func (*ListSiteRoutingResponse) Descriptor() ([]byte, []int) {
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ListSiteRoutingResponse) GetSites() []*SiteRouting {
+	if x != nil {
+		return x.Sites
+	}
+	return nil
+}
+
 type SiteSettings struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Spa           bool                   `protobuf:"varint,1,opt,name=spa,proto3" json:"spa,omitempty"`
@@ -625,7 +782,7 @@ type SiteSettings struct {
 
 func (x *SiteSettings) Reset() {
 	*x = SiteSettings{}
-	mi := &file_agent_v1_sites_proto_msgTypes[9]
+	mi := &file_agent_v1_sites_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -637,7 +794,7 @@ func (x *SiteSettings) String() string {
 func (*SiteSettings) ProtoMessage() {}
 
 func (x *SiteSettings) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[9]
+	mi := &file_agent_v1_sites_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -650,7 +807,7 @@ func (x *SiteSettings) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SiteSettings.ProtoReflect.Descriptor instead.
 func (*SiteSettings) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{9}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *SiteSettings) GetSpa() bool {
@@ -707,7 +864,7 @@ type GetSiteResponse struct {
 
 func (x *GetSiteResponse) Reset() {
 	*x = GetSiteResponse{}
-	mi := &file_agent_v1_sites_proto_msgTypes[10]
+	mi := &file_agent_v1_sites_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -719,7 +876,7 @@ func (x *GetSiteResponse) String() string {
 func (*GetSiteResponse) ProtoMessage() {}
 
 func (x *GetSiteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[10]
+	mi := &file_agent_v1_sites_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -732,7 +889,7 @@ func (x *GetSiteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetSiteResponse.ProtoReflect.Descriptor instead.
 func (*GetSiteResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{10}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *GetSiteResponse) GetLive() *SiteRelease {
@@ -775,7 +932,7 @@ type ListSiteReleasesRequest struct {
 
 func (x *ListSiteReleasesRequest) Reset() {
 	*x = ListSiteReleasesRequest{}
-	mi := &file_agent_v1_sites_proto_msgTypes[11]
+	mi := &file_agent_v1_sites_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -787,7 +944,7 @@ func (x *ListSiteReleasesRequest) String() string {
 func (*ListSiteReleasesRequest) ProtoMessage() {}
 
 func (x *ListSiteReleasesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[11]
+	mi := &file_agent_v1_sites_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -800,7 +957,7 @@ func (x *ListSiteReleasesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSiteReleasesRequest.ProtoReflect.Descriptor instead.
 func (*ListSiteReleasesRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{11}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *ListSiteReleasesRequest) GetInventoryOnly() bool {
@@ -840,7 +997,7 @@ type ListSiteReleasesResponse struct {
 
 func (x *ListSiteReleasesResponse) Reset() {
 	*x = ListSiteReleasesResponse{}
-	mi := &file_agent_v1_sites_proto_msgTypes[12]
+	mi := &file_agent_v1_sites_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -852,7 +1009,7 @@ func (x *ListSiteReleasesResponse) String() string {
 func (*ListSiteReleasesResponse) ProtoMessage() {}
 
 func (x *ListSiteReleasesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[12]
+	mi := &file_agent_v1_sites_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -865,7 +1022,7 @@ func (x *ListSiteReleasesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSiteReleasesResponse.ProtoReflect.Descriptor instead.
 func (*ListSiteReleasesResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{12}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ListSiteReleasesResponse) GetReleases() []*SiteRelease {
@@ -914,7 +1071,7 @@ type ActivateSiteRequest struct {
 
 func (x *ActivateSiteRequest) Reset() {
 	*x = ActivateSiteRequest{}
-	mi := &file_agent_v1_sites_proto_msgTypes[13]
+	mi := &file_agent_v1_sites_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -926,7 +1083,7 @@ func (x *ActivateSiteRequest) String() string {
 func (*ActivateSiteRequest) ProtoMessage() {}
 
 func (x *ActivateSiteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[13]
+	mi := &file_agent_v1_sites_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -939,7 +1096,7 @@ func (x *ActivateSiteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActivateSiteRequest.ProtoReflect.Descriptor instead.
 func (*ActivateSiteRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{13}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ActivateSiteRequest) GetTenantId() string {
@@ -974,7 +1131,7 @@ type ActivateSiteResponse struct {
 
 func (x *ActivateSiteResponse) Reset() {
 	*x = ActivateSiteResponse{}
-	mi := &file_agent_v1_sites_proto_msgTypes[14]
+	mi := &file_agent_v1_sites_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -986,7 +1143,7 @@ func (x *ActivateSiteResponse) String() string {
 func (*ActivateSiteResponse) ProtoMessage() {}
 
 func (x *ActivateSiteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[14]
+	mi := &file_agent_v1_sites_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -999,7 +1156,7 @@ func (x *ActivateSiteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ActivateSiteResponse.ProtoReflect.Descriptor instead.
 func (*ActivateSiteResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{14}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ActivateSiteResponse) GetError() *SiteError {
@@ -1034,7 +1191,7 @@ type DeleteSiteReleaseRequest struct {
 
 func (x *DeleteSiteReleaseRequest) Reset() {
 	*x = DeleteSiteReleaseRequest{}
-	mi := &file_agent_v1_sites_proto_msgTypes[15]
+	mi := &file_agent_v1_sites_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1046,7 +1203,7 @@ func (x *DeleteSiteReleaseRequest) String() string {
 func (*DeleteSiteReleaseRequest) ProtoMessage() {}
 
 func (x *DeleteSiteReleaseRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[15]
+	mi := &file_agent_v1_sites_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1059,7 +1216,7 @@ func (x *DeleteSiteReleaseRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSiteReleaseRequest.ProtoReflect.Descriptor instead.
 func (*DeleteSiteReleaseRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{15}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *DeleteSiteReleaseRequest) GetTenantId() string {
@@ -1092,7 +1249,7 @@ type DeleteSiteReleaseResponse struct {
 
 func (x *DeleteSiteReleaseResponse) Reset() {
 	*x = DeleteSiteReleaseResponse{}
-	mi := &file_agent_v1_sites_proto_msgTypes[16]
+	mi := &file_agent_v1_sites_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1104,7 +1261,7 @@ func (x *DeleteSiteReleaseResponse) String() string {
 func (*DeleteSiteReleaseResponse) ProtoMessage() {}
 
 func (x *DeleteSiteReleaseResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[16]
+	mi := &file_agent_v1_sites_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1117,7 +1274,7 @@ func (x *DeleteSiteReleaseResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteSiteReleaseResponse.ProtoReflect.Descriptor instead.
 func (*DeleteSiteReleaseResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{16}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *DeleteSiteReleaseResponse) GetError() *SiteError {
@@ -1137,7 +1294,7 @@ type RemoveSiteRequest struct {
 
 func (x *RemoveSiteRequest) Reset() {
 	*x = RemoveSiteRequest{}
-	mi := &file_agent_v1_sites_proto_msgTypes[17]
+	mi := &file_agent_v1_sites_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1149,7 +1306,7 @@ func (x *RemoveSiteRequest) String() string {
 func (*RemoveSiteRequest) ProtoMessage() {}
 
 func (x *RemoveSiteRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[17]
+	mi := &file_agent_v1_sites_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1162,7 +1319,7 @@ func (x *RemoveSiteRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveSiteRequest.ProtoReflect.Descriptor instead.
 func (*RemoveSiteRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{17}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *RemoveSiteRequest) GetTenantId() string {
@@ -1187,7 +1344,7 @@ type RemoveSiteResponse struct {
 
 func (x *RemoveSiteResponse) Reset() {
 	*x = RemoveSiteResponse{}
-	mi := &file_agent_v1_sites_proto_msgTypes[18]
+	mi := &file_agent_v1_sites_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1199,7 +1356,7 @@ func (x *RemoveSiteResponse) String() string {
 func (*RemoveSiteResponse) ProtoMessage() {}
 
 func (x *RemoveSiteResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[18]
+	mi := &file_agent_v1_sites_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1212,7 +1369,7 @@ func (x *RemoveSiteResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RemoveSiteResponse.ProtoReflect.Descriptor instead.
 func (*RemoveSiteResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{18}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{21}
 }
 
 type GetAccountStateRequest struct {
@@ -1224,7 +1381,7 @@ type GetAccountStateRequest struct {
 
 func (x *GetAccountStateRequest) Reset() {
 	*x = GetAccountStateRequest{}
-	mi := &file_agent_v1_sites_proto_msgTypes[19]
+	mi := &file_agent_v1_sites_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1236,7 +1393,7 @@ func (x *GetAccountStateRequest) String() string {
 func (*GetAccountStateRequest) ProtoMessage() {}
 
 func (x *GetAccountStateRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[19]
+	mi := &file_agent_v1_sites_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1249,7 +1406,7 @@ func (x *GetAccountStateRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAccountStateRequest.ProtoReflect.Descriptor instead.
 func (*GetAccountStateRequest) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{19}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *GetAccountStateRequest) GetTenantId() string {
@@ -1272,7 +1429,7 @@ type GetAccountStateResponse struct {
 
 func (x *GetAccountStateResponse) Reset() {
 	*x = GetAccountStateResponse{}
-	mi := &file_agent_v1_sites_proto_msgTypes[20]
+	mi := &file_agent_v1_sites_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1284,7 +1441,7 @@ func (x *GetAccountStateResponse) String() string {
 func (*GetAccountStateResponse) ProtoMessage() {}
 
 func (x *GetAccountStateResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_agent_v1_sites_proto_msgTypes[20]
+	mi := &file_agent_v1_sites_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1297,7 +1454,7 @@ func (x *GetAccountStateResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetAccountStateResponse.ProtoReflect.Descriptor instead.
 func (*GetAccountStateResponse) Descriptor() ([]byte, []int) {
-	return file_agent_v1_sites_proto_rawDescGZIP(), []int{20}
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *GetAccountStateResponse) GetPresent() bool {
@@ -1388,7 +1545,18 @@ const file_agent_v1_sites_proto_rawDesc = "" +
 	"\anotices\x18\x04 \x03(\tR\anotices\"E\n" +
 	"\x0eGetSiteRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x16\n" +
-	"\x06domain\x18\x02 \x01(\tR\x06domain\"\xb8\x01\n" +
+	"\x06domain\x18\x02 \x01(\tR\x06domain\"O\n" +
+	"\x16ListSiteRoutingRequest\x12\x1b\n" +
+	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x18\n" +
+	"\adomains\x18\x02 \x03(\tR\adomains\"c\n" +
+	"\vSiteRouting\x12\x16\n" +
+	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x1d\n" +
+	"\n" +
+	"release_id\x18\x02 \x01(\tR\treleaseId\x12\x1d\n" +
+	"\n" +
+	"spa_source\x18\x03 \x01(\tR\tspaSource\"F\n" +
+	"\x17ListSiteRoutingResponse\x12+\n" +
+	"\x05sites\x18\x01 \x03(\v2\x15.agent.v1.SiteRoutingR\x05sites\"\xb8\x01\n" +
 	"\fSiteSettings\x12\x10\n" +
 	"\x03spa\x18\x01 \x01(\bR\x03spa\x12\x1d\n" +
 	"\n" +
@@ -1439,12 +1607,13 @@ const file_agent_v1_sites_proto_rawDesc = "" +
 	"\aserving\x18\x02 \x01(\bR\aserving\x12\x1c\n" +
 	"\tsuspended\x18\x03 \x01(\bR\tsuspended\x12\"\n" +
 	"\rdisk_limit_mb\x18\x04 \x01(\x04R\vdiskLimitMb\x12\x14\n" +
-	"\x05sites\x18\x05 \x03(\tR\x05sites2\xeb\x05\n" +
+	"\x05sites\x18\x05 \x03(\tR\x05sites2\xc3\x06\n" +
 	"\vSiteService\x12Z\n" +
 	"\rUploadArchive\x12\".agent.v1.UploadSiteArchiveRequest\x1a#.agent.v1.UploadSiteArchiveResponse(\x01\x12^\n" +
 	"\x0fGetUploadStatus\x12$.agent.v1.GetSiteUploadStatusRequest\x1a%.agent.v1.GetSiteUploadStatusResponse\x12C\n" +
 	"\x06Deploy\x12\x1b.agent.v1.DeploySiteRequest\x1a\x1c.agent.v1.DeploySiteResponse\x12>\n" +
-	"\aGetSite\x12\x18.agent.v1.GetSiteRequest\x1a\x19.agent.v1.GetSiteResponse\x12U\n" +
+	"\aGetSite\x12\x18.agent.v1.GetSiteRequest\x1a\x19.agent.v1.GetSiteResponse\x12V\n" +
+	"\x0fListSiteRouting\x12 .agent.v1.ListSiteRoutingRequest\x1a!.agent.v1.ListSiteRoutingResponse\x12U\n" +
 	"\fListReleases\x12!.agent.v1.ListSiteReleasesRequest\x1a\".agent.v1.ListSiteReleasesResponse\x12I\n" +
 	"\bActivate\x12\x1d.agent.v1.ActivateSiteRequest\x1a\x1e.agent.v1.ActivateSiteResponse\x12X\n" +
 	"\rDeleteRelease\x12\".agent.v1.DeleteSiteReleaseRequest\x1a#.agent.v1.DeleteSiteReleaseResponse\x12G\n" +
@@ -1464,7 +1633,7 @@ func file_agent_v1_sites_proto_rawDescGZIP() []byte {
 	return file_agent_v1_sites_proto_rawDescData
 }
 
-var file_agent_v1_sites_proto_msgTypes = make([]protoimpl.MessageInfo, 21)
+var file_agent_v1_sites_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
 var file_agent_v1_sites_proto_goTypes = []any{
 	(*SiteError)(nil),                   // 0: agent.v1.SiteError
 	(*SiteRelease)(nil),                 // 1: agent.v1.SiteRelease
@@ -1475,53 +1644,59 @@ var file_agent_v1_sites_proto_goTypes = []any{
 	(*DeploySiteRequest)(nil),           // 6: agent.v1.DeploySiteRequest
 	(*DeploySiteResponse)(nil),          // 7: agent.v1.DeploySiteResponse
 	(*GetSiteRequest)(nil),              // 8: agent.v1.GetSiteRequest
-	(*SiteSettings)(nil),                // 9: agent.v1.SiteSettings
-	(*GetSiteResponse)(nil),             // 10: agent.v1.GetSiteResponse
-	(*ListSiteReleasesRequest)(nil),     // 11: agent.v1.ListSiteReleasesRequest
-	(*ListSiteReleasesResponse)(nil),    // 12: agent.v1.ListSiteReleasesResponse
-	(*ActivateSiteRequest)(nil),         // 13: agent.v1.ActivateSiteRequest
-	(*ActivateSiteResponse)(nil),        // 14: agent.v1.ActivateSiteResponse
-	(*DeleteSiteReleaseRequest)(nil),    // 15: agent.v1.DeleteSiteReleaseRequest
-	(*DeleteSiteReleaseResponse)(nil),   // 16: agent.v1.DeleteSiteReleaseResponse
-	(*RemoveSiteRequest)(nil),           // 17: agent.v1.RemoveSiteRequest
-	(*RemoveSiteResponse)(nil),          // 18: agent.v1.RemoveSiteResponse
-	(*GetAccountStateRequest)(nil),      // 19: agent.v1.GetAccountStateRequest
-	(*GetAccountStateResponse)(nil),     // 20: agent.v1.GetAccountStateResponse
-	(*timestamppb.Timestamp)(nil),       // 21: google.protobuf.Timestamp
+	(*ListSiteRoutingRequest)(nil),      // 9: agent.v1.ListSiteRoutingRequest
+	(*SiteRouting)(nil),                 // 10: agent.v1.SiteRouting
+	(*ListSiteRoutingResponse)(nil),     // 11: agent.v1.ListSiteRoutingResponse
+	(*SiteSettings)(nil),                // 12: agent.v1.SiteSettings
+	(*GetSiteResponse)(nil),             // 13: agent.v1.GetSiteResponse
+	(*ListSiteReleasesRequest)(nil),     // 14: agent.v1.ListSiteReleasesRequest
+	(*ListSiteReleasesResponse)(nil),    // 15: agent.v1.ListSiteReleasesResponse
+	(*ActivateSiteRequest)(nil),         // 16: agent.v1.ActivateSiteRequest
+	(*ActivateSiteResponse)(nil),        // 17: agent.v1.ActivateSiteResponse
+	(*DeleteSiteReleaseRequest)(nil),    // 18: agent.v1.DeleteSiteReleaseRequest
+	(*DeleteSiteReleaseResponse)(nil),   // 19: agent.v1.DeleteSiteReleaseResponse
+	(*RemoveSiteRequest)(nil),           // 20: agent.v1.RemoveSiteRequest
+	(*RemoveSiteResponse)(nil),          // 21: agent.v1.RemoveSiteResponse
+	(*GetAccountStateRequest)(nil),      // 22: agent.v1.GetAccountStateRequest
+	(*GetAccountStateResponse)(nil),     // 23: agent.v1.GetAccountStateResponse
+	(*timestamppb.Timestamp)(nil),       // 24: google.protobuf.Timestamp
 }
 var file_agent_v1_sites_proto_depIdxs = []int32{
-	21, // 0: agent.v1.SiteRelease.created_at:type_name -> google.protobuf.Timestamp
+	24, // 0: agent.v1.SiteRelease.created_at:type_name -> google.protobuf.Timestamp
 	0,  // 1: agent.v1.DeploySiteResponse.error:type_name -> agent.v1.SiteError
 	1,  // 2: agent.v1.DeploySiteResponse.release:type_name -> agent.v1.SiteRelease
-	1,  // 3: agent.v1.GetSiteResponse.live:type_name -> agent.v1.SiteRelease
-	9,  // 4: agent.v1.GetSiteResponse.settings:type_name -> agent.v1.SiteSettings
-	1,  // 5: agent.v1.ListSiteReleasesResponse.releases:type_name -> agent.v1.SiteRelease
-	0,  // 6: agent.v1.ActivateSiteResponse.error:type_name -> agent.v1.SiteError
-	1,  // 7: agent.v1.ActivateSiteResponse.release:type_name -> agent.v1.SiteRelease
-	0,  // 8: agent.v1.DeleteSiteReleaseResponse.error:type_name -> agent.v1.SiteError
-	2,  // 9: agent.v1.SiteService.UploadArchive:input_type -> agent.v1.UploadSiteArchiveRequest
-	4,  // 10: agent.v1.SiteService.GetUploadStatus:input_type -> agent.v1.GetSiteUploadStatusRequest
-	6,  // 11: agent.v1.SiteService.Deploy:input_type -> agent.v1.DeploySiteRequest
-	8,  // 12: agent.v1.SiteService.GetSite:input_type -> agent.v1.GetSiteRequest
-	11, // 13: agent.v1.SiteService.ListReleases:input_type -> agent.v1.ListSiteReleasesRequest
-	13, // 14: agent.v1.SiteService.Activate:input_type -> agent.v1.ActivateSiteRequest
-	15, // 15: agent.v1.SiteService.DeleteRelease:input_type -> agent.v1.DeleteSiteReleaseRequest
-	17, // 16: agent.v1.SiteService.RemoveSite:input_type -> agent.v1.RemoveSiteRequest
-	19, // 17: agent.v1.SiteService.GetAccountState:input_type -> agent.v1.GetAccountStateRequest
-	3,  // 18: agent.v1.SiteService.UploadArchive:output_type -> agent.v1.UploadSiteArchiveResponse
-	5,  // 19: agent.v1.SiteService.GetUploadStatus:output_type -> agent.v1.GetSiteUploadStatusResponse
-	7,  // 20: agent.v1.SiteService.Deploy:output_type -> agent.v1.DeploySiteResponse
-	10, // 21: agent.v1.SiteService.GetSite:output_type -> agent.v1.GetSiteResponse
-	12, // 22: agent.v1.SiteService.ListReleases:output_type -> agent.v1.ListSiteReleasesResponse
-	14, // 23: agent.v1.SiteService.Activate:output_type -> agent.v1.ActivateSiteResponse
-	16, // 24: agent.v1.SiteService.DeleteRelease:output_type -> agent.v1.DeleteSiteReleaseResponse
-	18, // 25: agent.v1.SiteService.RemoveSite:output_type -> agent.v1.RemoveSiteResponse
-	20, // 26: agent.v1.SiteService.GetAccountState:output_type -> agent.v1.GetAccountStateResponse
-	18, // [18:27] is the sub-list for method output_type
-	9,  // [9:18] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	10, // 3: agent.v1.ListSiteRoutingResponse.sites:type_name -> agent.v1.SiteRouting
+	1,  // 4: agent.v1.GetSiteResponse.live:type_name -> agent.v1.SiteRelease
+	12, // 5: agent.v1.GetSiteResponse.settings:type_name -> agent.v1.SiteSettings
+	1,  // 6: agent.v1.ListSiteReleasesResponse.releases:type_name -> agent.v1.SiteRelease
+	0,  // 7: agent.v1.ActivateSiteResponse.error:type_name -> agent.v1.SiteError
+	1,  // 8: agent.v1.ActivateSiteResponse.release:type_name -> agent.v1.SiteRelease
+	0,  // 9: agent.v1.DeleteSiteReleaseResponse.error:type_name -> agent.v1.SiteError
+	2,  // 10: agent.v1.SiteService.UploadArchive:input_type -> agent.v1.UploadSiteArchiveRequest
+	4,  // 11: agent.v1.SiteService.GetUploadStatus:input_type -> agent.v1.GetSiteUploadStatusRequest
+	6,  // 12: agent.v1.SiteService.Deploy:input_type -> agent.v1.DeploySiteRequest
+	8,  // 13: agent.v1.SiteService.GetSite:input_type -> agent.v1.GetSiteRequest
+	9,  // 14: agent.v1.SiteService.ListSiteRouting:input_type -> agent.v1.ListSiteRoutingRequest
+	14, // 15: agent.v1.SiteService.ListReleases:input_type -> agent.v1.ListSiteReleasesRequest
+	16, // 16: agent.v1.SiteService.Activate:input_type -> agent.v1.ActivateSiteRequest
+	18, // 17: agent.v1.SiteService.DeleteRelease:input_type -> agent.v1.DeleteSiteReleaseRequest
+	20, // 18: agent.v1.SiteService.RemoveSite:input_type -> agent.v1.RemoveSiteRequest
+	22, // 19: agent.v1.SiteService.GetAccountState:input_type -> agent.v1.GetAccountStateRequest
+	3,  // 20: agent.v1.SiteService.UploadArchive:output_type -> agent.v1.UploadSiteArchiveResponse
+	5,  // 21: agent.v1.SiteService.GetUploadStatus:output_type -> agent.v1.GetSiteUploadStatusResponse
+	7,  // 22: agent.v1.SiteService.Deploy:output_type -> agent.v1.DeploySiteResponse
+	13, // 23: agent.v1.SiteService.GetSite:output_type -> agent.v1.GetSiteResponse
+	11, // 24: agent.v1.SiteService.ListSiteRouting:output_type -> agent.v1.ListSiteRoutingResponse
+	15, // 25: agent.v1.SiteService.ListReleases:output_type -> agent.v1.ListSiteReleasesResponse
+	17, // 26: agent.v1.SiteService.Activate:output_type -> agent.v1.ActivateSiteResponse
+	19, // 27: agent.v1.SiteService.DeleteRelease:output_type -> agent.v1.DeleteSiteReleaseResponse
+	21, // 28: agent.v1.SiteService.RemoveSite:output_type -> agent.v1.RemoveSiteResponse
+	23, // 29: agent.v1.SiteService.GetAccountState:output_type -> agent.v1.GetAccountStateResponse
+	20, // [20:30] is the sub-list for method output_type
+	10, // [10:20] is the sub-list for method input_type
+	10, // [10:10] is the sub-list for extension type_name
+	10, // [10:10] is the sub-list for extension extendee
+	0,  // [0:10] is the sub-list for field type_name
 }
 
 func init() { file_agent_v1_sites_proto_init() }
@@ -1535,7 +1710,7 @@ func file_agent_v1_sites_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_v1_sites_proto_rawDesc), len(file_agent_v1_sites_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   21,
+			NumMessages:   24,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

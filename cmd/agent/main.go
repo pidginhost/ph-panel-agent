@@ -2166,6 +2166,9 @@ func registerAccountProvisioners(reg *provisioner.Registry, cfg *config.Config, 
 	sysProv := system.New(plat, cfg.Tenants.HomeBase, quotaBackend).
 		WithIdentityStore(store).
 		WithCgroupBase(tenantCgroupBase).WithStaticProfile(cfg.IsStatic())
+	if cfg.IsStatic() && cfg.Tenants.StaticReleaseQuotas {
+		sysProv.WithReleaseQuotas(cfg.Tenants.StaticReleaseRoot)
+	}
 	reg.Register(sysProv)
 	if cfg.IsStatic() {
 		return

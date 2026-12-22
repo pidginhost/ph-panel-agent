@@ -300,47 +300,62 @@ func TestStaticRequestZoneWithLiveNginx(t *testing.T) {
 	}
 	// Start with both vhosts. During a graceful reload an old worker
 	// serving only Alice would also take requests for Bob's hostname.
+	// Only the second loopback address stands in for a trusted proxy.
+	require.NoError(t, os.WriteFile(filepath.Join(n.root, "nginx", "conf.d", "proxy.conf"), []byte("set_real_ip_from 127.0.0.2/32; real_ip_header CF-Connecting-IP; real_ip_recursive off;"), 0644))
 	n.startLiveNginx()
-	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
-	get := func(user string) int {
+	client := func(last byte) *http.Client {
+		dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, last)}}
+		c := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DialContext: dialer.DialContext}}
+		t.Cleanup(c.CloseIdleConnections)
+		return c
+	}
+	direct, proxy := client(1), client(2)
+	get := func(c *http.Client, user, ip string) int {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/page.txt", nil)
-		if err != nil {
-			return 0
-		}
+		require.NoError(t, err)
 		req.Host = user + ".example"
-		resp, err := client.Do(req)
-		if err != nil {
-			return 0
-		}
-		defer resp.Body.Close()
+		req.Header.Set("CF-Connecting-IP", ip)
+		resp, err := c.Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, resp.Body.Close())
+		require.NoError(t, err)
 		if resp.StatusCode == 200 {
-			body, err := io.ReadAll(resp.Body)
-			if err != nil || string(body) != user {
-				return 0
-			}
+			require.Equal(t, user, string(body))
 		}
 		return resp.StatusCode
 	}
-	require.Eventually(t, func() bool { return get("bob") == 200 }, 5*time.Second, 30*time.Millisecond)
-	status := make(chan int, 60)
-	for range 60 {
-		go func() { status <- get("alice") }()
+	require.Eventually(t, func() bool { return get(direct, "bob", "192.0.2.1") == 200 }, 5*time.Second, 30*time.Millisecond)
+	for i := range 60 {
+		require.Equal(t, 200, get(direct, "alice", fmt.Sprintf("192.0.2.%d", i+1)))
 	}
-	limited := 0
-	for range 60 {
-		switch code := <-status; code {
-		case 503:
-			if limited == 0 {
-				assert.Equal(t, 200, get("bob"), "the same address still has its budget on the other account")
-			}
-			limited++
-		case 200:
-		default:
-			t.Errorf("unexpected response %d", code)
+	limited := false
+	for i := range 190 {
+		code := get(direct, "alice", fmt.Sprintf("198.51.100.%d", i+1))
+		if code == http.StatusTooManyRequests {
+			limited = true
+			break
 		}
+		require.Equal(t, 200, code)
 	}
-	assert.Positive(t, limited)
-	assert.Less(t, limited, 60)
+	require.True(t, limited, "direct clients cannot change their budget with a header")
+	require.Equal(t, 200, get(direct, "bob", "198.51.100.1"))
+	for i := range 150 {
+		require.Equal(t, 200, get(proxy, "alice", fmt.Sprintf("203.0.113.%d", i+1)))
+	}
+	limited = false
+	for range 240 {
+		code := get(proxy, "alice", "2001:db8::2")
+		if code == http.StatusTooManyRequests {
+			limited = true
+			break
+		}
+		require.Equal(t, 200, code)
+	}
+	require.True(t, limited, "one proxied visitor still has a limit")
+	require.Equal(t, 200, get(proxy, "alice", "2001:db8::3"))
+	require.Equal(t, 200, get(proxy, "bob", "2001:db8::2"))
+
 }
 
 func TestSuspendedStaticSiteWithLiveNginx(t *testing.T) {
@@ -387,6 +402,51 @@ func TestSuspendedStaticSiteWithLiveNginx(t *testing.T) {
 				assert.NotContains(t, string(body), "Powered by")
 			} else if tc.status == 200 {
 				assert.Equal(t, "token", string(body))
+			}
+		})
+	}
+}
+
+func TestTrafficPausedStaticACMEWithLiveNginx(t *testing.T) {
+	n := newLiveStaticNode(t)
+	n.p.WithSuspendedDir(filepath.Join(n.root, "suspended"))
+	d := staticSite("site.example", "site.example", releaseOne, "auto")
+	d.Aliases = []string{"www.site.example"}
+	tenant := n.tenant(d)
+	tenant.TrafficPaused = true
+	dir := filepath.Join(n.acmeDir, d.Name, ".well-known", "acme-challenge")
+	require.NoError(t, os.MkdirAll(dir, 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "check"), []byte("token"), 0644))
+	_, err := n.p.Suspend(t.Context(), tenant)
+	require.NoError(t, err)
+	n.startLiveNginx()
+	client := &http.Client{Timeout: 2 * time.Second}
+	for _, host := range []string{d.Name, d.Aliases[0]} {
+		t.Run(host, func(t *testing.T) {
+			for _, tc := range []struct {
+				path, body string
+				status     int
+			}{
+				{"/", "Acest site ia o pauză", 503},
+				{"/.well-known/acme-challenge/check", "token", 200},
+				{"/.well-known/acme-challenge/missing", "", 404},
+			} {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1"+tc.path, nil)
+				require.NoError(t, err)
+				req.Host = host
+				req.Header.Set("Accept-Language", "ro")
+				res, err := client.Do(req)
+				require.NoError(t, err)
+				body, err := io.ReadAll(res.Body)
+				require.NoError(t, res.Body.Close())
+				require.NoError(t, err)
+				assert.Equal(t, tc.status, res.StatusCode)
+				assert.Equal(t, "no-store", res.Header.Get("Cache-Control"))
+				if tc.status == 200 {
+					assert.Equal(t, tc.body, string(body))
+				} else if tc.status == 503 {
+					assert.Contains(t, string(body), tc.body)
+				}
 			}
 		})
 	}

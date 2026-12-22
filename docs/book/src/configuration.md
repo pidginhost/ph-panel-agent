@@ -530,7 +530,14 @@ directory for both.
 
 For a dedicated static node, `tenants.static_release_root` opts into
 [managed releases](provisioners.md#managed-release-storage). Leave it unset
-unless a separate volume is ready for all tenants. The path must be
+unless a separate volume is ready for all tenants.
+
+Set `tenants.static_release_quotas: true` to let the agent create the release
+directory and enforce a per-UID quota for each account on that volume.
+It defaults to false. Enabling this on an existing node replaces manual
+release limits on the next reconcile. Review [the migration and sizing
+rules](provisioners.md#managed-release-storage) first. Disabling automation
+leaves existing limits and directories in place. The path must be
 absolute and disjoint from the home base and both staging areas.
 
 On static nodes the heartbeat reports filesystem usage for the system,
@@ -541,7 +548,9 @@ or a managed path on the system or home device reports unavailable.
 Use a dedicated managed filesystem. Verify the expected mounts after
 a reboot since usage alone cannot identify a replacement device.
 
-PH Panel alerts the Owner at 70%, 85% and 95% of usable space or inodes.
+Current PH Panel builds alert the Owner at 70%, 80%, 90% and 95% of usable
+space or inodes. Expand manually at 80%. At 95% new Static orders pause
+on the affected node until usage falls below the threshold.
 These readings describe the whole filesystem. A tenant can still reach
 a personal quota first. The agent never provisions storage in response.
 

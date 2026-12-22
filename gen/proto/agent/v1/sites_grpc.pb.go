@@ -23,6 +23,7 @@ const (
 	SiteService_GetUploadStatus_FullMethodName = "/agent.v1.SiteService/GetUploadStatus"
 	SiteService_Deploy_FullMethodName          = "/agent.v1.SiteService/Deploy"
 	SiteService_GetSite_FullMethodName         = "/agent.v1.SiteService/GetSite"
+	SiteService_ListSiteRouting_FullMethodName = "/agent.v1.SiteService/ListSiteRouting"
 	SiteService_ListReleases_FullMethodName    = "/agent.v1.SiteService/ListReleases"
 	SiteService_Activate_FullMethodName        = "/agent.v1.SiteService/Activate"
 	SiteService_DeleteRelease_FullMethodName   = "/agent.v1.SiteService/DeleteRelease"
@@ -48,6 +49,8 @@ type SiteServiceClient interface {
 	Deploy(ctx context.Context, in *DeploySiteRequest, opts ...grpc.CallOption) (*DeploySiteResponse, error)
 	// GetSite reports the live release and the settings in force.
 	GetSite(ctx context.Context, in *GetSiteRequest, opts ...grpc.CallOption) (*GetSiteResponse, error)
+	// ListSiteRouting reads the routing sources cached for up to 1000 primary sites.
+	ListSiteRouting(ctx context.Context, in *ListSiteRoutingRequest, opts ...grpc.CallOption) (*ListSiteRoutingResponse, error)
 	// ListReleases returns the releases kept for a domain.
 	ListReleases(ctx context.Context, in *ListSiteReleasesRequest, opts ...grpc.CallOption) (*ListSiteReleasesResponse, error)
 	// Activate makes an existing release live.
@@ -105,6 +108,16 @@ func (c *siteServiceClient) GetSite(ctx context.Context, in *GetSiteRequest, opt
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetSiteResponse)
 	err := c.cc.Invoke(ctx, SiteService_GetSite_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *siteServiceClient) ListSiteRouting(ctx context.Context, in *ListSiteRoutingRequest, opts ...grpc.CallOption) (*ListSiteRoutingResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListSiteRoutingResponse)
+	err := c.cc.Invoke(ctx, SiteService_ListSiteRouting_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -179,6 +192,8 @@ type SiteServiceServer interface {
 	Deploy(context.Context, *DeploySiteRequest) (*DeploySiteResponse, error)
 	// GetSite reports the live release and the settings in force.
 	GetSite(context.Context, *GetSiteRequest) (*GetSiteResponse, error)
+	// ListSiteRouting reads the routing sources cached for up to 1000 primary sites.
+	ListSiteRouting(context.Context, *ListSiteRoutingRequest) (*ListSiteRoutingResponse, error)
 	// ListReleases returns the releases kept for a domain.
 	ListReleases(context.Context, *ListSiteReleasesRequest) (*ListSiteReleasesResponse, error)
 	// Activate makes an existing release live.
@@ -210,6 +225,9 @@ func (UnimplementedSiteServiceServer) Deploy(context.Context, *DeploySiteRequest
 }
 func (UnimplementedSiteServiceServer) GetSite(context.Context, *GetSiteRequest) (*GetSiteResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetSite not implemented")
+}
+func (UnimplementedSiteServiceServer) ListSiteRouting(context.Context, *ListSiteRoutingRequest) (*ListSiteRoutingResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListSiteRouting not implemented")
 }
 func (UnimplementedSiteServiceServer) ListReleases(context.Context, *ListSiteReleasesRequest) (*ListSiteReleasesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListReleases not implemented")
@@ -304,6 +322,24 @@ func _SiteService_GetSite_Handler(srv interface{}, ctx context.Context, dec func
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SiteServiceServer).GetSite(ctx, req.(*GetSiteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SiteService_ListSiteRouting_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListSiteRoutingRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SiteServiceServer).ListSiteRouting(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SiteService_ListSiteRouting_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SiteServiceServer).ListSiteRouting(ctx, req.(*ListSiteRoutingRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -416,6 +452,10 @@ var SiteService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetSite",
 			Handler:    _SiteService_GetSite_Handler,
+		},
+		{
+			MethodName: "ListSiteRouting",
+			Handler:    _SiteService_ListSiteRouting_Handler,
 		},
 		{
 			MethodName: "ListReleases",

@@ -58,11 +58,19 @@ func PartitionByChallengeClass(domains []provisioner.DomainInfo, classify Domain
 
 	bundles := make([]ChallengeBundle, 0, len(groups))
 	for _, key := range order {
-		bundles = append(bundles, ChallengeBundle{
-			ChallengeType: key.ct,
-			DNSProvider:   key.dp,
-			Domains:       groups[key],
-		})
+		// Keep aliases with their site. A site too large even on its own
+		// is isolated so the client rejects only that order before registration.
+		count := 0
+		for _, d := range groups[key] {
+			size := 1 + len(d.Aliases)
+			if count == 0 || count+size > acme.MaxOrderNames {
+				bundles = append(bundles, ChallengeBundle{ChallengeType: key.ct, DNSProvider: key.dp})
+				count = 0
+			}
+			current := &bundles[len(bundles)-1]
+			current.Domains = append(current.Domains, d)
+			count += size
+		}
 	}
 	return bundles
 }
@@ -185,7 +193,6 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 	}
 
 	result := &ACMEProvisionResult{Result: &provisioner.Result{}}
-	bundles := PartitionByChallengeClass(tenant.Domains, h.cfg.ClassifyDomain)
 
 	// Reconciliation failures collected across issuance, installation,
 	// metadata, vhost, and cleanup work. A non-empty list fails the provision:
@@ -204,11 +211,37 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 		existingByID[eb.BundleID] = eb
 	}
 
+	// Keep failed sites out of future shared orders, including after a
+	// restart. Split inside each original group to preserve later boundaries.
+	isolated := make(map[string]bool)
+	for _, rec := range existingBundles {
+		if rec.Isolated && len(rec.Domains) == 1 {
+			isolated[rec.Domains[0]] = true
+		}
+	}
+	var bundles []ChallengeBundle
+	for _, group := range PartitionByChallengeClass(tenant.Domains, h.cfg.ClassifyDomain) {
+		shared := ChallengeBundle{ChallengeType: group.ChallengeType, DNSProvider: group.DNSProvider}
+		for _, d := range group.Domains {
+			if isolated[d.Name] {
+				bundles = append(bundles, ChallengeBundle{ChallengeType: group.ChallengeType, DNSProvider: group.DNSProvider, Domains: []provisioner.DomainInfo{d}})
+			} else {
+				shared.Domains = append(shared.Domains, d)
+			}
+		}
+		if len(shared.Domains) > 0 {
+			bundles = append(bundles, shared)
+		}
+	}
+
 	// Only valid or successfully installed and persisted bundles can replace
 	// old renewal records. An attempted ID may already have stale metadata.
 	desiredBundleIDs := make(map[string]struct{})
 
 	for _, bundle := range bundles {
+		if len(reconcileErrs) > 0 && acme.IsRateLimited(reconcileErrs[len(reconcileErrs)-1]) {
+			break
+		}
 		domainNames := make([]string, len(bundle.Domains))
 		var aliases []string
 		for i, d := range bundle.Domains {
@@ -282,6 +315,10 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 			markPending(result, domainNames)
 			continue
 		}
+		if acme.IsRateLimited(err) {
+			reconcileErrs = append(reconcileErrs, fmt.Errorf("issue cert bundle %v: %w", domainNames, err))
+			break
+		}
 		if err != nil && len(bundle.Domains) == 1 {
 			// That request was the domain's own: asking again one domain at
 			// a time would spend a second failed authorization of the five
@@ -328,6 +365,7 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 				TenantID:       tenant.ID,
 				TenantUsername: tenant.Username,
 				Domains:        domainNames,
+				Isolated:       len(domainNames) == 1 && isolated[domainNames[0]],
 				StaticAliases:  aliases,
 				ChallengeType:  bundle.ChallengeType,
 				DNSProvider:    bundle.DNSProvider,
@@ -538,6 +576,10 @@ func (h *ACMEHelper) fallbackIndividual(
 			markPending(result, []string{d.Name})
 			continue
 		}
+		if acme.IsRateLimited(err) {
+			failed = append(failed, fmt.Errorf("issue cert %s: %w", d.Name, err))
+			break
+		}
 		if err != nil {
 			slog.Warn("individual cert issuance failed", "domain", d.Name, "error", err)
 			result.Messages = append(result.Messages, fmt.Sprintf("ACME failed: %s: %v", d.Name, err))
@@ -563,6 +605,7 @@ func (h *ACMEHelper) fallbackIndividual(
 				TenantID:       tenant.ID,
 				TenantUsername: tenant.Username,
 				Domains:        []string{d.Name},
+				Isolated:       existingByID[bundleID] != nil && existingByID[bundleID].Isolated,
 				StaticAliases:  names[1:],
 				ChallengeType:  ct,
 				DNSProvider:    dp,

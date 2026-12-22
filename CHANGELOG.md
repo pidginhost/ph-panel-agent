@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opt in to automatic per-account release directories and user quotas on existing dedicated Static ext4 volumes.
+
+### Changed
+
+- Size temporary space for one incoming Static site when checking managed release capacity for large accounts. Keep the existing rollback and node reserve.
+
+- Allow short asset bursts on dedicated Static nodes, return HTTP 429 on throttling and document optional Cloudflare real IP handling.
+
+- Isolate sites with failed ACME validation during SAN renewal and renew the remaining sites immediately.
+- Respect HTTP 429 Retry-After across restarts and stop individual fallback on ACME rate limits.
+- Split large ACME orders at 100 names, keeping aliases with their site.
+
+- The panel can read routing settings for up to 1,000 static sites at once without starting a file worker for each site.
+
 ## [1.8.0] - 2026-12-21
 
 Paired with PH Panel 1.8.0. Back up any older releases you need before upgrading. Each static site now keeps one previous release for rollback.
