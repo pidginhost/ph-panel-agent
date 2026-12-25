@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Node and Python app output now goes to a log in the account's own logs folder instead of the server's system log.
 - Node and Python apps no longer run twice after the agent restarts, and starting an app never stops another service on the server.
 - A domain moved to another account on the same server keeps its new certificate.
 - Website changes on a server no longer wait while another account's certificate renewal waits for the certificate authority.

@@ -145,6 +145,9 @@ creates a fresh log as the tenant. This migration uses directory descriptors
 and does not follow symlinks, open special files, or change an existing file's
 ownership. Tenant-owned logs and jailed launches are unchanged.
 
+What a node or python app prints goes to `<home>/logs/runtime.log`, which the
+tenant owns and logrotate rotates daily. All apps of the account share it.
+
 ## PHP Settings
 
 A PHP tenant's runtime settings (the panel's php.ini overrides) are written into

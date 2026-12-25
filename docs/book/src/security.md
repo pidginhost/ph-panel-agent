@@ -979,9 +979,14 @@ the tenant's vhosts, and never follows a symlink while doing so. On RHEL the
 web provisioner labels the directory `httpd_log_t` on every pass.
 
 Logs the tenant's own processes write stay under `<home>/logs`: php-fpm runs
-as the tenant inside nsjail and opens `php-fpm.log` itself. The logrotate
+as the tenant inside nsjail and opens `php-fpm.log` itself. A node or python
+app gets `runtime.log` as its stdout and stderr, so nothing a tenant prints
+reaches the agent's journal and the output counts against the tenant's quota.
+The agent opens that file through directory descriptors and follows no link; if
+the tenant made it unusable, the output is dropped and the app still starts.
+nsjail's own messages stay in the journal. The logrotate
 policy has one stanza per directory. The domlogs stanza rotates as
-`su root <tenant>`; the home stanza names `php-fpm.log` only and rotates as
+`su root <tenant>`; the home stanza names those two files only and rotates as
 `su <tenant> <tenant>`, so logrotate never creates, renames, or compresses
 files as root inside a directory the tenant controls.
 

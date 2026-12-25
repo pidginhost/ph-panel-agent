@@ -650,6 +650,9 @@ func (p *Provisioner) startPool(
 		launchReq.Env = spec.Env
 		launchReq.Tenant = &account
 	}
+	if tenant.Runtime.Runtime != provisioner.PHPRuntimeName {
+		launchReq.Output = &RuntimeOutput{HomeDir: tenant.HomeDir, Owner: account}
+	}
 	// Linux clone3 places the process in the tenant cgroup atomically, before
 	// either nsjail or a direct runtime can fork. Nsjail's own cgroup manager
 	// stays disabled, so all descendants inherit the same accounting leaf.
