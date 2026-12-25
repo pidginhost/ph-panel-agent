@@ -22,10 +22,25 @@ func newTestLimiter() (*AuthRateLimiter, *time.Time) {
 	return l, &now
 }
 
+func allowed(l *AuthRateLimiter, ip, mailbox string) bool {
+	settle, ok := l.reserve(context.Background(), ip, mailbox)
+	if ok {
+		settle(loginFailed)
+	}
+	return ok
+}
+
+// attemptLogin reports one finished check, unless the limiter refused it.
+func attemptLogin(l *AuthRateLimiter, ip, mailbox string, result loginResult) {
+	if settle, ok := l.reserve(context.Background(), ip, mailbox); ok {
+		settle(result)
+	}
+}
+
 func TestAuthRateLimiterLimitsMailboxesPerAddress(t *testing.T) {
-	refuse := func(l *AuthRateLimiter, ip string, n int, rejected bool) {
+	refuse := func(l *AuthRateLimiter, ip string, n int, result loginResult) {
 		for i := range n {
-			l.RecordFailure(ip, fmt.Sprintf("m%d@example.com", i), rejected)
+			attemptLogin(l, ip, fmt.Sprintf("m%d@example.com", i), result)
 		}
 	}
 	for _, tc := range []struct {
@@ -34,48 +49,48 @@ func TestAuthRateLimiterLimitsMailboxesPerAddress(t *testing.T) {
 		ip, mailbox string
 		want        bool
 	}{
-		{"below the limit", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "192.0.2.1", 19, true) }, "192.0.2.1", "new@example.com", true},
-		{"at the limit", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "192.0.2.1", 20, true) }, "192.0.2.1", "new@example.com", false},
-		{"other address", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "192.0.2.1", 20, true) }, "192.0.2.2", "new@example.com", true},
-		{"same IPv6 network", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "2001:db8::1", 20, true) }, "2001:db8::2:1", "new@example.com", false},
-		{"other IPv6 network", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "2001:db8::1", 20, true) }, "2001:db8:0:1::1", "new@example.com", true},
-		{"mapped IPv4", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "::ffff:192.0.2.1", 20, true) }, "192.0.2.1", "new@example.com", false},
+		{"below the limit", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "192.0.2.1", 19, loginRejected) }, "192.0.2.1", "new@example.com", true},
+		{"at the limit", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "192.0.2.1", 20, loginRejected) }, "192.0.2.1", "new@example.com", false},
+		{"other address", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "192.0.2.1", 20, loginRejected) }, "192.0.2.2", "new@example.com", true},
+		{"same IPv6 network", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "2001:db8::1", 20, loginRejected) }, "2001:db8::2:1", "new@example.com", false},
+		{"other IPv6 network", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "2001:db8::1", 20, loginRejected) }, "2001:db8:0:1::1", "new@example.com", true},
+		{"mapped IPv4", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "::ffff:192.0.2.1", 20, loginRejected) }, "192.0.2.1", "new@example.com", false},
 		{"one mailbox counts once", func(l *AuthRateLimiter, _ *time.Time) {
 			for range 50 {
-				l.RecordFailure("192.0.2.1", "a@example.com", true)
+				attemptLogin(l, "192.0.2.1", "a@example.com", loginRejected)
 			}
 		}, "192.0.2.1", "new@example.com", true},
-		{"auth service outage", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "192.0.2.1", 50, false) }, "192.0.2.1", "new@example.com", true},
+		{"auth service outage", func(l *AuthRateLimiter, _ *time.Time) { refuse(l, "192.0.2.1", 50, loginFailed) }, "192.0.2.1", "new@example.com", true},
 		{"lock ends", func(l *AuthRateLimiter, now *time.Time) {
-			refuse(l, "192.0.2.1", 20, true)
+			refuse(l, "192.0.2.1", 20, loginRejected)
 			*now = now.Add(2 * time.Minute)
 		}, "192.0.2.1", "new@example.com", true},
 		{"webmail address keeps its users", func(l *AuthRateLimiter, _ *time.Time) {
-			l.RecordSuccess("192.0.2.1", "user@example.com")
-			refuse(l, "192.0.2.1", 20, true)
+			attemptLogin(l, "192.0.2.1", "user@example.com", loginAccepted)
+			refuse(l, "192.0.2.1", 20, loginRejected)
 		}, "192.0.2.1", "user@example.com", true},
 		{"changed passwords of webmail users", func(l *AuthRateLimiter, _ *time.Time) {
 			for i := range 50 {
-				l.RecordSuccess("192.0.2.1", fmt.Sprintf("m%d@example.com", i))
+				attemptLogin(l, "192.0.2.1", fmt.Sprintf("m%d@example.com", i), loginAccepted)
 			}
-			refuse(l, "192.0.2.1", 50, true)
+			refuse(l, "192.0.2.1", 50, loginRejected)
 		}, "192.0.2.1", "new@example.com", true},
 		{"known mailbox still has its own limit", func(l *AuthRateLimiter, _ *time.Time) {
-			l.RecordSuccess("192.0.2.1", "user@example.com")
+			attemptLogin(l, "192.0.2.1", "user@example.com", loginAccepted)
 			for range 3 {
-				l.RecordFailure("192.0.2.1", "user@example.com", true)
+				attemptLogin(l, "192.0.2.1", "user@example.com", loginRejected)
 			}
 		}, "192.0.2.1", "user@example.com", false},
 		{"trust in a mailbox expires", func(l *AuthRateLimiter, now *time.Time) {
-			l.RecordSuccess("192.0.2.1", "user@example.com")
+			attemptLogin(l, "192.0.2.1", "user@example.com", loginAccepted)
 			*now = now.Add(31 * 24 * time.Hour)
-			refuse(l, "192.0.2.1", 20, true)
+			refuse(l, "192.0.2.1", 20, loginRejected)
 		}, "192.0.2.1", "user@example.com", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			l, now := newTestLimiter()
 			tc.run(l, now)
-			assert.Equal(t, tc.want, l.Allow(tc.ip, tc.mailbox))
+			assert.Equal(t, tc.want, allowed(l, tc.ip, tc.mailbox))
 		})
 	}
 }
@@ -83,11 +98,11 @@ func TestAuthRateLimiterLimitsMailboxesPerAddress(t *testing.T) {
 func TestAuthRateLimiterBoundsMemory(t *testing.T) {
 	l, now := newTestLimiter()
 	for i := range maxAuthAttempts + 1000 {
-		l.RecordFailure(fmt.Sprintf("192.0.%d.%d", i>>8&255, i&255), fmt.Sprintf("m%d@example.com", i), true)
+		attemptLogin(l, fmt.Sprintf("192.0.%d.%d", i>>8&255, i&255), fmt.Sprintf("m%d@example.com", i), loginRejected)
 	}
 	assert.LessOrEqual(t, len(l.attempts), maxAuthAttempts)
 	*now = now.Add(3 * time.Minute)
-	l.RecordFailure("192.0.2.1", "a@example.com", true)
+	attemptLogin(l, "192.0.2.1", "a@example.com", loginRejected)
 	assert.LessOrEqual(t, len(l.attempts), 2, "expired attempts must go")
 }
 

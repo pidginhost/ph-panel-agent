@@ -910,8 +910,11 @@ mailboxes within a minute is also locked for a minute, with an IPv6 /64 counted
 as one address. The webmail panel sends the logins of all its users from one
 address, so a mailbox that logged in from an address in the last 30 days
 neither counts against it nor is refused by that lock, and Dovecot outages do
-not count. The limiter keeps at most 65536 entries, in memory only. Unknown
-mailboxes still traverse the Dovecot verifier path so missing-account and
+not count. A password check goes on when its client disconnects, for at most 30
+seconds, so its verdict always counts. Running checks count towards both limits
+until they end; a login that only running checks stand in the way of waits for
+them instead of being refused. The limiter keeps at most 65536 entries, in
+memory only. Unknown mailboxes still traverse the Dovecot verifier path so missing-account and
 bad-password failures return the same 401 challenge shape.
 
 Conditional DAV writes honor strong ETags through `If-Match` and
