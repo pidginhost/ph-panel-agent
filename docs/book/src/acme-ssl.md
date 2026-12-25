@@ -48,7 +48,8 @@ reconcile. While a replacement is pending, cooling down or failing, the previous
 certificate's renewal record stays until replacements are installed and
 recorded for every remaining ACME-managed domain. A failed replacement still
 reports a provisioning error. Removed domains still have their certificate
-files cleaned up.
+files cleaned up, unless a vhost for that name exists: the domain then belongs
+to another account on the node, and the files are that account's.
 
 An expired record from an earlier replacement attempt does not retire the
 serving certificate's renewal record. The replacement must pass the current

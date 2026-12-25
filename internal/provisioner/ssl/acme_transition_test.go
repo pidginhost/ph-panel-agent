@@ -75,6 +75,10 @@ func TestACMEHelperDoesNotRetireRenewalForStaleReplacement(t *testing.T) {
 					f.reopen(t)
 					f.challengeType, f.dnsProvider, f.working = "http-01", "", false
 					tenant := f.tenant(t, "bad.example.com")
+					if removed {
+						// The web stage withdraws a dropped domain's vhost first.
+						require.NoError(t, os.Remove(filepath.Join(f.cfg.ConfigDir, "removed.example.com.conf")))
+					}
 					ctx := context.Background()
 					if tc.deferred {
 						ctx = provisioner.DeferCertificateIssuance(ctx)
@@ -247,6 +251,8 @@ func TestACMEHelperCleansRemovedDomainDuringChallengeFailure(t *testing.T) {
 	oldID := acme.BundleID(tenant.ID, "dns-01", "knot", []string{"good.example.com", "bad.example.com"})
 	f.challengeType, f.dnsProvider, f.working = "http-01", "", false
 	tenant.Domains = tenant.Domains[1:]
+	// The web stage withdraws a dropped domain's vhost first.
+	require.NoError(t, os.Remove(filepath.Join(f.cfg.ConfigDir, "good.example.com.conf")))
 	_, err = f.helper.Provision(context.Background(), tenant)
 	require.Error(t, err)
 	assert.NoDirExists(t, filepath.Join(f.cfg.CertDir, "good.example.com"))
@@ -255,6 +261,7 @@ func TestACMEHelperCleansRemovedDomainDuringChallengeFailure(t *testing.T) {
 	require.NotNil(t, old, "the remaining domain still needs a replacement")
 
 	tenant.Domains = nil
+	require.NoError(t, os.Remove(filepath.Join(f.cfg.ConfigDir, "bad.example.com.conf")))
 	_, err = f.helper.Provision(context.Background(), tenant)
 	require.NoError(t, err)
 	old, err = f.bundles.Get(oldID)

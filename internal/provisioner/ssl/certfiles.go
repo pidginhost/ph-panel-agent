@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"unicode"
@@ -32,6 +33,29 @@ func certDomainDir(certDir, domain string) (string, error) {
 		return "", fmt.Errorf("invalid certificate domain %q", domain)
 	}
 	return dir, nil
+}
+
+// removeUnusedCert deletes the certificate directory of a name the account no
+// longer has and reports whether it did. The web stage withdrew the account's
+// own vhost earlier in the pass, so a vhost with that name belongs to the
+// account that took the domain over: without its certificate nginx -t fails
+// for the whole node. The caller holds the nginx config lock.
+func removeUnusedCert(certDir, configDir, domain string) (bool, error) {
+	dir, err := certDomainDir(certDir, domain)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Lstat(filepath.Join(configDir, domain+".conf")); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("inspect vhost: %w", err)
+	}
+	if _, err := os.Lstat(dir); errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("inspect certs: %w", err)
+	}
+	return true, os.RemoveAll(dir)
 }
 
 // Go ignores PEM headers and skips malformed blocks that OpenSSL can reject.

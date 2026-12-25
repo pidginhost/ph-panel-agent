@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A domain moved to another account on the same server keeps its new certificate.
 - The Knot lab runs tests with the selected Go version even when you keep an older container running.
 
 ## [1.8.0] - 2026-12-21
