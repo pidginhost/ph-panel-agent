@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/apps"
@@ -140,6 +142,9 @@ func NewWithCertStore(
 	srv := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(cs.TLSConfig())),
 		grpc.StatsHandler(bootstrapStatsHandler{}),
+		// The panel pings every 30 seconds. By default gRPC allows one ping per
+		// five minutes and would cut a silent call, such as a backup, after two.
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 15 * time.Second, PermitWithoutStream: true}),
 		grpc.ChainUnaryInterceptor(unaryInterceptors...),
 		grpc.ChainStreamInterceptor(append([]grpc.StreamServerInterceptor{recoveryStreamInterceptor, modeStreamInt}, o.streamInterceptors...)...),
 	)

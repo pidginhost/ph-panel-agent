@@ -12,6 +12,10 @@ authenticated with mTLS once bootstrap has completed.
 
 These services run on the agent. PH Panel Core (or authorized clients) calls them.
 
+The agent accepts client keepalive pings down to 15 seconds apart, with or
+without a call in progress, so a call that stays silent until it ends, such as
+a backup or a restore, keeps its connection.
+
 Every RPC, unary and streaming, runs behind panic recovery. A panic on the
 handler goroutine ends only its own call, with `Internal` and the message
 `internal error`, and the agent keeps serving. The agent logs the RPC method
