@@ -1238,6 +1238,9 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "reserve dedicated addresses: %v", err)
 	}
+	if err := s.orch.RestoreSharedSites(syncCtx, s.store, oldState, plan); err != nil {
+		return nil, status.Error(codes.Unavailable, err.Error())
+	}
 	if deleting {
 		if err := orchestrator.MarkRemovals(s.store, oldState, current); err != nil {
 			return nil, status.Errorf(codes.Internal, "record account removal: %v", err)

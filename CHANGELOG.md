@@ -53,6 +53,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Removing a site from one account, or deleting that account, no longer takes the site offline when it now belongs to another account.
 
+- Sites listed under two accounts stay available after an interrupted sync and go offline when both accounts give them up.
+
 - Accounts created while suspended stay offline throughout setup and retries.
 
 - Queued events that fit the panel's receive limit now reach it after an upgrade.

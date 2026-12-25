@@ -323,6 +323,7 @@ func (o *Orchestrator) reconcile(ctx context.Context, desired *agentv1.DesiredSt
 	var results []*agentv1.ProvisionerResult
 	var syncErrors []string
 
+	ctx = provisioner.WithKeptSites(ctx, keptSites(tenantsByID(desired), nil, nil))
 	holdings := DatabaseHoldings(desired)
 	for _, t := range desired.Tenants {
 		if !apply(t) || t.GetStatus() == Removing {
@@ -518,7 +519,11 @@ func (o *Orchestrator) runProvisioners(ctx context.Context, tenant *provisioner.
 		}
 		p, _ := o.registry.Get(name)
 
-		result, err := fn(p, ctx, tenant)
+		target := tenant
+		if name == "dns" {
+			target = dnsTenant(ctx, tenant, kind)
+		}
+		result, err := fn(p, ctx, target)
 		pr := &agentv1.ProvisionerResult{
 			Name:    name,
 			Success: err == nil,

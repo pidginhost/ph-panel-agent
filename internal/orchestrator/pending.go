@@ -3,7 +3,6 @@ package orchestrator
 import (
 	"context"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -36,12 +35,12 @@ type resourceKey struct{ kind, name string }
 func pickResources(t *agentv1.Tenant, want func(resourceKey) bool) *agentv1.Tenant {
 	out := &agentv1.Tenant{Id: t.GetId()}
 	for _, d := range t.GetDomains() {
-		if want(resourceKey{"site", siteName(d.GetName())}) {
+		if want(resourceKey{"site", d.GetName()}) {
 			out.Domains = append(out.Domains, &agentv1.Domain{Name: d.GetName(), SslEnabled: d.GetSslEnabled()})
 		}
 	}
 	for _, s := range t.GetSubdomains() {
-		if want(resourceKey{"site", siteName(s.GetName())}) {
+		if want(resourceKey{"site", s.GetName()}) {
 			out.Subdomains = append(out.Subdomains, &agentv1.Subdomain{Name: s.GetName(), SslEnabled: s.GetSslEnabled()})
 		}
 	}
@@ -127,10 +126,10 @@ func removable(entry, live *agentv1.Tenant, states ...*agentv1.DesiredState) *ag
 	taken := resourceKeys(live)
 	for _, ds := range states {
 		for _, t := range ds.GetTenants() {
-			if t.GetId() == entry.GetId() {
+			if t.GetId() == entry.GetId() || t.GetStatus() == Removing {
 				continue
 			}
-			for name := range siteNames(t) {
+			for name := range vhostNames(t) {
 				taken[resourceKey{"site", name}] = true
 			}
 		}
@@ -150,17 +149,7 @@ func WithPending(store *state.Store, current, desired *agentv1.DesiredState, ids
 	}
 	out := proto.Clone(current).(*agentv1.DesiredState)
 	before, after := tenantsByID(out), tenantsByID(desired)
-	// What each account serves now and still has after this change. An
-	// account the change does not cover keeps everything.
-	kept, changed := map[string]map[string]bool{}, idSet(ids)
-	for _, t := range current.GetTenants() {
-		sites := siteNames(t)
-		if _, ok := changed[t.GetId()]; ok {
-			staying := siteNames(after[t.GetId()])
-			maps.DeleteFunc(sites, func(name string, _ bool) bool { return !staying[name] })
-		}
-		kept[t.GetId()] = sites
-	}
+	kept := keptSites(before, after, idSet(ids))
 	for _, id := range ids {
 		entry, err := loadPending(store, id)
 		if err != nil {
@@ -242,13 +231,11 @@ func LockChanges(ctx context.Context, store *state.Store, ids []string, incoming
 		if err != nil {
 			return nil, nil, err
 		}
-		if len(asked) == 0 {
-			return unlock, nil, nil
-		}
 		var holders, participants []string
+		var shared map[string]bool
 		addHolder := func(t *agentv1.Tenant, pending bool) {
 			for name := range siteNames(t) {
-				if asked[name] {
+				if asked[name] || (!pending && shared[name]) {
 					participants = append(participants, t.Id)
 					if pending {
 						holders = append(holders, t.Id)
@@ -264,8 +251,15 @@ func LockChanges(ctx context.Context, store *state.Store, ids []string, incoming
 			if err != nil {
 				return err
 			}
+			// DELETE carries no incoming sites. Lock co-owners of the
+			// outgoing sites too, or two withdrawals can each rely on
+			// the other account keeping the same vhost.
+			shared = siteNames(ownedTenants(current, idSet(ids)).Tenants...)
 			for _, t := range current.GetTenants() {
 				addHolder(t, false)
+			}
+			if len(asked) == 0 {
+				return nil
 			}
 			return tx.ForEach(pendingChanges, func(key, value []byte) error {
 				// An unreadable record is inert. Its own reconcile reports
@@ -298,34 +292,95 @@ func siteName(name string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
 }
 
+// Admission and locking compare DNS names. Cleanup must match the exact
+// filenames nginx uses, including case and a possible final dot.
 func siteNames(tenants ...*agentv1.Tenant) map[string]bool {
+	names := map[string]bool{}
+	for name := range vhostNames(tenants...) {
+		names[siteName(name)] = true
+	}
+	return names
+}
+
+func vhostNames(tenants ...*agentv1.Tenant) map[string]bool {
 	names := map[string]bool{}
 	for _, t := range tenants {
 		for _, d := range t.GetDomains() {
-			names[siteName(d.GetName())] = true
+			names[d.GetName()] = true
 		}
 		for _, sub := range t.GetSubdomains() {
-			names[siteName(sub.GetName())] = true
+			names[sub.GetName()] = true
 		}
 	}
 	return names
 }
 
-// keepSharedSites leaves out of old each site that next gives up while another
-// account keeps it. The server knows a site by name only, so removing it here
-// would take the other account's site offline.
-func keepSharedSites(old, next *agentv1.Tenant, kept map[string]map[string]bool) {
-	shared := map[string]bool{}
-	for id, sites := range kept {
-		if id != old.GetId() {
-			maps.Copy(shared, sites)
+// Keep only sites already held by a continuing account. New claims must
+// wait for withdrawal. Accounts outside the change keep their sites, except
+// for removal markers left by an interrupted teardown.
+func keptSites(before, after map[string]*agentv1.Tenant, owned map[string]struct{}) provisioner.KeptSites {
+	kept := provisioner.KeptSites{Zones: map[string]bool{}, VHosts: map[string]string{}}
+	for id, t := range before {
+		if t.GetStatus() == Removing {
+			continue
+		}
+		// Compare ownership by DNS name, then protect the filename the
+		// keeper will publish, even if it is adopting a different spelling.
+		var held map[string]bool
+		if _, ok := owned[id]; ok {
+			held = siteNames(t)
+			t = after[id]
+		}
+		for name := range vhostNames(t) {
+			zone := siteName(name)
+			if held != nil && !held[zone] {
+				continue
+			}
+			kept.Zones[zone] = true
+			if _, held := kept.VHosts[name]; held {
+				kept.VHosts[name] = ""
+			} else {
+				kept.VHosts[name] = id
+			}
 		}
 	}
-	for name := range siteNames(next) {
-		delete(shared, name)
+	return kept
+}
+
+// Distinct nginx files can share a DNS zone. Filter only the DNS stage
+// so web and SSL can still remove the obsolete files.
+func dnsTenant(ctx context.Context, tenant *provisioner.TenantInfo, kind chainKind) *provisioner.TenantInfo {
+	kept := provisioner.KeptSitesFrom(ctx).Zones
+	if len(kept) == 0 {
+		return tenant
 	}
-	old.Domains = slices.DeleteFunc(old.Domains, func(d *agentv1.Domain) bool { return shared[siteName(d.GetName())] })
-	old.Subdomains = slices.DeleteFunc(old.Subdomains, func(s *agentv1.Subdomain) bool { return shared[siteName(s.GetName())] })
+	keep := func(d provisioner.DomainInfo) bool { return kept[siteName(d.Name)] }
+	out := *tenant
+	out.RemovedDomains = slices.DeleteFunc(slices.Clone(tenant.RemovedDomains), keep)
+	if kind == deleteChain {
+		out.Domains = slices.DeleteFunc(slices.Clone(tenant.Domains), keep)
+	}
+	return &out
+}
+
+// A vhost still in use must not reach removal, even when the remaining
+// account changes it from a domain to a subdomain or vice versa.
+func keepSharedSites(old, next *agentv1.Tenant, kept provisioner.KeptSites) {
+	domains, subs := map[string]bool{}, map[string]bool{}
+	for _, d := range next.GetDomains() {
+		domains[d.GetName()] = true
+	}
+	for _, sub := range next.GetSubdomains() {
+		subs[sub.GetName()] = true
+	}
+	old.Domains = slices.DeleteFunc(old.Domains, func(d *agentv1.Domain) bool {
+		_, stays := kept.VHosts[d.GetName()]
+		return stays && !domains[d.GetName()]
+	})
+	old.Subdomains = slices.DeleteFunc(old.Subdomains, func(s *agentv1.Subdomain) bool {
+		_, stays := kept.VHosts[s.GetName()]
+		return stays && !subs[s.GetName()]
+	})
 }
 
 // RetireSiteRemovals cancels stale removals before publication. Waiting for
@@ -335,7 +390,7 @@ func RetireSiteRemovals(store *state.Store, holders []string, desired *agentv1.D
 	if len(holders) == 0 {
 		return nil
 	}
-	live := siteNames(ownedTenants(desired, idSet(ids)).Tenants...)
+	live := vhostNames(ownedTenants(desired, idSet(ids)).Tenants...)
 	return store.Transact(func(tx *state.Tx) error {
 		for _, id := range holders {
 			entry, err := loadPending(tx, id)
@@ -345,8 +400,8 @@ func RetireSiteRemovals(store *state.Store, holders []string, desired *agentv1.D
 			if entry == nil {
 				continue
 			}
-			entry.Domains = slices.DeleteFunc(entry.Domains, func(d *agentv1.Domain) bool { return live[siteName(d.GetName())] })
-			entry.Subdomains = slices.DeleteFunc(entry.Subdomains, func(s *agentv1.Subdomain) bool { return live[siteName(s.GetName())] })
+			entry.Domains = slices.DeleteFunc(entry.Domains, func(d *agentv1.Domain) bool { return live[d.GetName()] })
+			entry.Subdomains = slices.DeleteFunc(entry.Subdomains, func(s *agentv1.Subdomain) bool { return live[s.GetName()] })
 			if err := saveRecord(tx, pendingChanges, entry); err != nil {
 				return err
 			}
@@ -732,6 +787,7 @@ func (o *Orchestrator) ReconcilePending(ctx context.Context, store *state.Store,
 		if err := o.checkDatabases(tenant, DatabaseHoldings(desired)); err != nil {
 			return nil, err
 		}
+		ctx = provisioner.WithKeptSites(ctx, keptSites(tenantsByID(desired), nil, nil))
 		result, err = o.syncChecked(provisioner.DeferCertificateIssuance(ctx), current, oneTenant(tenant), nil)
 		if err != nil {
 			return nil, err

@@ -39,6 +39,12 @@ removals before publishing the site, even if another account later fails to sync
 Unreadable retry records stay on disk and fail reconciliation for the affected
 account. Mailbox removals are tracked separately, see [Mail](#mail).
 
+Older agents could list one site under two accounts. Both accounts can still
+change, but a new account cannot claim the site while either keeps it. The
+agent serializes withdrawals and reapplies the remaining account even if its
+settings are unchanged. This restores the site after an interrupted sync.
+An account marked for deletion does not count as a remaining owner.
+
 Databases and logins awaiting removal remain reserved. Imports cannot use
 a pending removal as evidence of ownership. A login that still owns another
 database remains available. When a database returns with a different owner,
