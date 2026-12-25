@@ -161,20 +161,24 @@ func (p *Provisioner) ReconcileSharedGrants(ctx context.Context, tenantID string
 	return true, nil
 }
 
-// DropDatabase drops the database and its associated user.
+// DropDatabase drops the database, every login's grants on it and its
+// associated user. MariaDB keeps the grants of a dropped database, and they
+// would apply to whoever creates the name next.
 func (e *MariaDBEngine) DropDatabase(ctx context.Context, info provisioner.DatabaseInfo) error {
 	if err := ValidateIdentifier(FamilyMariaDB, info.Name); err != nil {
 		return fmt.Errorf("mariadb DropDatabase: %w", err)
 	}
 
 	dbIdent := QuoteIdentMySQL(info.Name)
-	sql := fmt.Sprintf("DROP DATABASE IF EXISTS %s;", dbIdent)
+	sql := fmt.Sprintf("DROP DATABASE IF EXISTS %s; DELETE FROM mysql.db WHERE Host = 'localhost' AND Db IN (%s, %s);",
+		dbIdent, QuoteValueMySQL(grantPatternEscaper.Replace(info.Name)), QuoteValueMySQL(info.Name))
 	if info.Username != "" {
 		if err := ValidateUserIdentifier(FamilyMariaDB, info.Username); err != nil {
 			return fmt.Errorf("mariadb DropDatabase: %w", err)
 		}
-		sql += fmt.Sprintf("DROP USER IF EXISTS %s@'localhost'; FLUSH PRIVILEGES;", QuoteValueMySQL(info.Username))
+		sql += fmt.Sprintf(" DROP USER IF EXISTS %s@'localhost';", QuoteValueMySQL(info.Username))
 	}
+	sql += " FLUSH PRIVILEGES;"
 
 	if err := e.run(ctx, sql); err != nil {
 		return fmt.Errorf("mariadb DropDatabase %q: %w", info.Name, err)

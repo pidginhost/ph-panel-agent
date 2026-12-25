@@ -559,6 +559,12 @@ Multi-engine database provisioning with safe SQL escaping:
   thirty-second statement limit). Pending or prepared transactions referencing
   the role fail preflight. A conflict returns an error; reconciliation
   can safely retry after the conflicting transaction finishes.
+- **Removals** - every pass attempts each removal and reports the failures
+  together, so one that fails does not stop the others or the sync of live
+  databases and users. A login that still owns another database of the account
+  is kept until the last one goes. On MariaDB the grants on a dropped database
+  are deleted with it. On PostgreSQL (13 or later) open connections are closed
+  and a template mark or a connection ban set by the owner is lifted first.
 - **SQL escaping** — driver-specific escaping (backticks for MariaDB, double quotes for PostgreSQL) to prevent injection.
   MariaDB database-level grants also escape `_`, `%` and `\` in the database
   name, which a grant otherwise reads as wildcards. Each pass revokes a grant

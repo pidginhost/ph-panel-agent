@@ -37,6 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A MariaDB login created without a usable password can no longer be used by other accounts on the server.
 
+- Removing a database now succeeds when connections are open, its owner has other databases, or its owner blocked access to it.
+
+- One database that cannot be removed no longer stops the account's other databases and users from being updated.
+
 ## [1.8.0] - 2026-12-21
 
 Paired with PH Panel 1.8.0. Back up any older releases you need before upgrading. Each static site now keeps one previous release for rollback.
