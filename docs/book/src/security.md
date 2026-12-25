@@ -569,6 +569,12 @@ agent asks the client first: `--sandbox` arrived in MariaDB 10.5.25, 10.6.18,
 10.11.8 and 11.4.2, and an older client, such as the 10.11.7 in Ubuntu 24.04's
 release pocket, rejects it and runs without it.
 
+SQL a tenant sends through db-manager reaches both clients on standard input,
+never the command line, which every local user can read. psql gets it as one
+string that it passes on with `\gexec`, so the server still runs all statements
+in one transaction and psql expands no variables in it. The exception is a
+psql command such as `\dt`, which holds no table data and stays an argument.
+
 Tenant backups follow the same rule. Each dump and reload runs as the tenant
 with the database's own login; only dropping and recreating the database runs
 privileged, with SQL the agent builds from validated names. A MariaDB reload

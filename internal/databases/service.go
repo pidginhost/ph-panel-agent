@@ -20,13 +20,11 @@
 package databases
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
-	"encoding/csv"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -195,6 +193,9 @@ func (s *Service) ExecuteSQL(ctx context.Context, req *agentv1.ExecuteSQLRequest
 }
 
 func executeSQLForDatabase(ctx context.Context, cred *tenantcmd.Credential, dbInfo *agentv1.Database, sql string) (*agentv1.ExecuteSQLResponse, error) {
+	if strings.ContainsRune(sql, 0) {
+		return nil, fmt.Errorf("sql contains a NUL byte")
+	}
 	switch strings.ToLower(dbInfo.Engine) {
 	case "mariadb", "mysql":
 		return executeMySQL(ctx, cred, dbInfo, sql)
@@ -857,24 +858,30 @@ func credentialForTenant(tenant *agentv1.Tenant) (*tenantcmd.Credential, error) 
 	return cred, nil
 }
 
-// executeMySQL invokes `mariadb --batch -e <sql> <db>` with the tenant's
+// executeMySQL runs sql through `mariadb --batch <db>` with the tenant's
 // credentials and parses the tab-separated batch output. -B disables
 // the table-drawing pretty-print and emits header + rows separated
-// by tabs, with backslash-escaped tabs / newlines / NULLs ("NULL"
-// stringified). \N marks NULL.
+// by tabs, with backslash-escaped tabs and newlines and NULL as "NULL".
+// The SQL goes to standard input: every local user can read a command line.
 func executeMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.Database, sql string) (*agentv1.ExecuteSQLResponse, error) {
-	args := mariadbClientArgs(ctx,
+	options := []string{
 		"--batch", // -B: tab-separated, no formatting; column names emitted by default
 		"--protocol=socket",
 		"-u", db.Username,
 		db.Name,
-		"-e", sql,
-	)
+	}
+	if strings.Contains(sql, "\r\n") {
+		// The client otherwise rewrites these line ends inside values. The
+		// mode also refuses client commands such as \G, so it is not general.
+		options = append(options, "--binary-mode")
+	}
+	args := mariadbClientArgs(ctx, options...)
 	stdout, stderr, err := tenantcmd.Run(ctx, tenantcmd.Spec{
 		Timeout:     sqlCommandTimeout,
 		Env:         databaseCommandEnv("MYSQL_PWD=" + db.Password),
 		StdoutLimit: sqlCommandOutputLimitBytes,
 		StderrLimit: sqlCommandErrorLimitBytes,
+		Stdin:       strings.NewReader(sql),
 		Credential:  cred,
 	}, "mariadb", args...)
 	if err != nil {
@@ -903,23 +910,17 @@ func queryMariaDBAsAgent(ctx context.Context, sql string) (*agentv1.ExecuteSQLRe
 
 // parseMySQLOutput reads the tab-separated batch output produced by
 // `mariadb --batch`. First line is the column header; subsequent lines are
-// rows. NULL is encoded as \N. Tabs / newlines inside fields are
-// backslash-escaped (mariadb's default — we don't need to undo since
-// the panel re-quotes when displaying).
+// rows, an empty line being a row whose only value is empty. NULL is printed
+// as NULL. Tabs / newlines / backslashes inside fields are backslash-escaped
+// and stay so: the panel undoes that.
 func parseMySQLOutput(out string) (*agentv1.ExecuteSQLResponse, error) {
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	resp := &agentv1.ExecuteSQLResponse{}
-	first := true
-	for scanner.Scan() {
-		line := scanner.Text()
-		if line == "" {
-			continue
-		}
+	for first := true; out != ""; first = false {
+		var line string
+		line, out, _ = strings.Cut(out, "\n")
 		fields := strings.Split(line, "\t")
 		if first {
 			resp.Columns = fields
-			first = false
 			continue
 		}
 		row := &agentv1.SQLRow{Values: make([]*agentv1.SQLValue, len(fields))}
@@ -930,44 +931,56 @@ func parseMySQLOutput(out string) (*agentv1.ExecuteSQLResponse, error) {
 				row.Values[i] = &agentv1.SQLValue{Value: v}
 			}
 		}
-		if sqlMaxRows > 0 && len(resp.Rows) >= sqlMaxRows {
-			return nil, fmt.Errorf("result row limit exceeded: %d", sqlMaxRows)
+		if err := appendSQLRow(resp, row); err != nil {
+			return nil, err
 		}
-		resp.Rows = append(resp.Rows, row)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan output: %w", err)
 	}
 	return resp, nil
 }
 
-// executePostgres mirrors executeMySQL but via psql. -A removes
-// alignment, -F\t sets the column separator, -t skips the column
-// header line so we re-emit it from \echo. Actually psql can do this
-// in one shot with -P "format=unaligned fieldsep=\t" — keep it
-// simple here.
+func appendSQLRow(resp *agentv1.ExecuteSQLResponse, row *agentv1.SQLRow) error {
+	if sqlMaxRows > 0 && len(resp.Rows) >= sqlMaxRows {
+		return fmt.Errorf("result row limit exceeded: %d", sqlMaxRows)
+	}
+	resp.Rows = append(resp.Rows, row)
+	return nil
+}
+
+// psqlNull is what psql prints for NULL here. Unlike the empty default it
+// differs from every value a table normally holds.
+const psqlNull = "\x01N"
+
+var psqlLiteralEscaper = strings.NewReplacer(`\`, `\\`, `'`, `''`)
+
+// executePostgres mirrors executeMySQL via psql. Fed to psql as it is, the
+// SQL would be split into statements with a commit after each, and psql would
+// replace :variables in it. So psql selects it as a string, and \gexec sends
+// that to the server unchanged in one query, as --command does.
 func executePostgres(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.Database, sql string) (*agentv1.ExecuteSQLResponse, error) {
-	args := []string{
-		"--no-psqlrc",
-		"--no-align",
-		"--field-separator=\t",
-		"--pset=footer=off",
+	args := []string{"--no-psqlrc", "--pset=footer=off"}
+	stdin := ""
+	if strings.HasPrefix(sql, `\`) {
+		// A psql command such as \dt, whose title and footer CSV leaves out.
+		args = append(args, "--no-align", "--field-separator=\t", "--command="+sql)
+	} else {
+		args = append(args, "--csv", "--pset=csv_fieldsep=\t", "--pset=null="+psqlNull, "--set=ON_ERROR_STOP=1")
+		stdin = "SELECT E'" + psqlLiteralEscaper.Replace(sql) + "' \\gexec\n"
 	}
 	args = append(args, postgresConnectionArgs(db)...)
-	args = append(args, "--command="+sql)
-	stdout, stderr, err := runPostgresCommand(ctx, cred, db.Password, args)
+	stdout, stderr, err := runPostgresCommand(ctx, cred, db.Password, stdin, args)
 	if err != nil {
 		return nil, fmt.Errorf("psql: %s: %w", strings.TrimSpace(stderr), err)
 	}
 	return parsePsqlOutput(stdout)
 }
 
-func runPostgresCommand(ctx context.Context, cred *tenantcmd.Credential, password string, args []string) (stdout, stderr string, err error) {
+func runPostgresCommand(ctx context.Context, cred *tenantcmd.Credential, password, stdin string, args []string) (stdout, stderr string, err error) {
 	stdout, stderr, err = tenantcmd.Run(ctx, tenantcmd.Spec{
 		Timeout:     sqlCommandTimeout,
 		Env:         databaseCommandEnv("PGPASSWORD=" + password),
 		StdoutLimit: sqlCommandOutputLimitBytes,
 		StderrLimit: sqlCommandErrorLimitBytes,
+		Stdin:       strings.NewReader(stdin),
 		Credential:  cred,
 	}, "psql", args...)
 	if errors.Is(err, tenantcmd.ErrOutputLimit) {
@@ -1426,38 +1439,66 @@ func databaseCommandEnv(overrides ...string) []string {
 	return tenantcmd.DatabaseEnv(overrides...)
 }
 
+// parsePsqlOutput reads what psql --csv prints with a tab as the separator:
+// the column header, then the rows. A statement without a result prints its
+// tag, such as UPDATE 3, in place of the header. encoding/csv does not fit: it
+// skips a row whose only value is empty and rewrites line ends in values.
 func parsePsqlOutput(out string) (*agentv1.ExecuteSQLResponse, error) {
-	r := csv.NewReader(strings.NewReader(out))
-	r.Comma = '\t'
-	r.FieldsPerRecord = -1
 	resp := &agentv1.ExecuteSQLResponse{}
-	first := true
-	for {
-		fields, err := r.Read()
-		if err == io.EOF {
-			break
+	for out != "" {
+		row := &agentv1.SQLRow{}
+		for more := true; more; {
+			var value string
+			var err error
+			if strings.HasPrefix(out, psqlNull+"\t") || strings.HasPrefix(out, psqlNull+"\n") {
+				row.Values = append(row.Values, &agentv1.SQLValue{IsNull: true})
+				out = out[len(psqlNull):]
+			} else {
+				if value, out, err = cutPsqlValue(out); err != nil {
+					return nil, err
+				}
+				row.Values = append(row.Values, &agentv1.SQLValue{Value: value})
+			}
+			more = strings.HasPrefix(out, "\t")
+			if out != "" {
+				out = out[1:]
+			}
 		}
-		if err != nil {
-			return nil, err
-		}
-		if len(fields) == 0 {
+		if resp.Columns != nil {
+			if err := appendSQLRow(resp, row); err != nil {
+				return nil, err
+			}
 			continue
 		}
-		if first {
-			resp.Columns = fields
-			first = false
-			continue
+		if len(row.Values) == 1 && row.Values[0].Value == "" {
+			continue // a result without columns prints empty lines
 		}
-		row := &agentv1.SQLRow{Values: make([]*agentv1.SQLValue, len(fields))}
-		for i, v := range fields {
-			row.Values[i] = &agentv1.SQLValue{Value: v}
+		for i := range row.Values {
+			resp.Columns = append(resp.Columns, sqlCell(row, i))
 		}
-		if sqlMaxRows > 0 && len(resp.Rows) >= sqlMaxRows {
-			return nil, fmt.Errorf("result row limit exceeded: %d", sqlMaxRows)
-		}
-		resp.Rows = append(resp.Rows, row)
 	}
 	return resp, nil
+}
+
+// cutPsqlValue returns the first value of out, unquoted, and the rest from
+// its separator or line end on.
+func cutPsqlValue(out string) (value, rest string, err error) {
+	var quoted strings.Builder
+	for strings.HasPrefix(out, `"`) {
+		part, after, ok := strings.Cut(out[1:], `"`)
+		if !ok {
+			return "", "", errors.New("psql output ends inside a quoted value")
+		}
+		quoted.WriteString(part)
+		if out = after; strings.HasPrefix(out, `"`) {
+			quoted.WriteByte('"')
+		}
+	}
+	end := strings.IndexAny(out, "\t\n")
+	if end < 0 {
+		end = len(out)
+	}
+	return quoted.String() + out[:end], out[end:], nil
 }
 
 var dbSafeIdentRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

@@ -157,7 +157,7 @@ requesting tenant.
 | `ListColumns` | Unary | Return typed column metadata for one table |
 | `GetTableData` | Unary | Return paginated table rows with filters/sort and primary-key metadata |
 | `ListSlowQueries` | Unary | Return bounded slow-query rows for a tenant database engine; MariaDB statistics are read with the agent's access, filtered to that database |
-| `ExecuteSQL` | Unary | Run bounded SQL through the tenant database credentials |
+| `ExecuteSQL` | Unary | Run bounded SQL through the tenant database credentials. NULL comes back as `is_null`; MariaDB values keep the client's backslash escapes, PostgreSQL values come back as stored |
 | `ExportDatabase` | Unary | Stream a native SQL dump for one tenant-owned database |
 | `ImportDatabase` | Unary | Import a bounded SQL dump into one tenant-owned database |
 | `ExportDatabaseStream` | Server stream | Stream a dump in bounded frames for cluster migration of dumps larger than the unary message cap |

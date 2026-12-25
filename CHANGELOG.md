@@ -34,6 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Asking for more calendar or contact data than the server can load at once now returns a clear error.
 - Calendar searches by date now include repeating events with unusual rules, open-ended searches and birthdays saved without a year.
 - MariaDB table filters now match values that contain a backslash exactly as typed.
+- PostgreSQL query results now tell NULL from empty text and keep quotes, tabs and line breaks in values.
+- MariaDB and PostgreSQL query results no longer leave out rows whose only value is empty.
+- Statements run in the database manager are no longer visible to other users on the server, and long ones now work.
 
 ## [1.8.0] - 2026-12-21
 
