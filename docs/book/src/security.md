@@ -317,7 +317,8 @@ but never unpacks it. The file worker does that after dropping to the tenant's
 UID and GID, so the kernel applies the tenant's quota and permissions. It gets
 the upload as an open file and never learns its path. Names that are absolute,
 climb out of the archive or hold control characters are refused, and so are links
-that lead out of it.
+that lead out of it. A link to a file or folder of the same release is kept, also
+when a release moves to the managed release volume, where it is checked again.
 The sizes an archive claims are not trusted; what is written is counted.
 
 The tenant can change its releases and their links over SFTP at any time. nginx
