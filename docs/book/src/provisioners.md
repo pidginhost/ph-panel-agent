@@ -19,7 +19,37 @@ The orchestrator runs provisioners in dependency order: **system → cron → ru
 
 A failing provisioner does not stop the chain, with one exception. When the system stage fails for a tenant during provision or resume, the tenant has no verified Linux account, so the stages that act as that account (cron, runtime, web, ssl, mail) are skipped for that tenant and reported as failed rows naming the system error. dns and db still converge, and other tenants are unaffected. An identity refusal from a later stage also skips subsequent account stages: a web-only host validates both IDs before changing logs, group access, or logrotate, and a failed lookup or floor check prevents SSL and mail from applying. Suspend still withdraws service without an account, but only verified accounts receive nginx group access and logrotate policy. Delete keeps reverse order and checks account ownership before mail can remove home files; independent cleanup of agent-owned cron, runtime, web, and SSL state still runs if that check fails.
 
+For a new suspended tenant the agent prepares the system account, DNS and
+databases. It applies the suspended site and mail settings directly. It never
+starts a runtime or schedules jobs. If setup fails, retries include creation.
+
 Suspended tenants and status changes apply the same resource removals as provisioning. Domain and subdomain vhosts are withdrawn in the validated nginx change. Domain zones and domain certificate directories are removed, and database objects are dropped. SSL cleanup runs only after the web stage succeeds. A rejected nginx change restores removed vhosts and keeps their certificates. Invalid certificate removal names leave certificate files and issuance retry state unchanged. A change releases database admissions only when every required provisioner succeeds. On partial ApplyChange failure, desired state is saved and existing admissions remain held.
+
+A failed ApplyChange also records, per tenant, that the change is incomplete and which domains, subdomains, databases, database users and cron jobs it still had to remove. Retry records survive a restart and contain no credentials.
+The agent uses them as follows.
+
+- Sending the same change again runs the provisioners again instead of reporting success for an empty difference. An unfinished resume runs as a resume.
+- A repeated delete of a recorded resource removes it and reports the real result.
+- After a successful reconciliation the agent retries the recorded removals in a separate pass. A removal that keeps failing is reported as a failed reconcile for that tenant and does not block its other changes.
+- Deleting the account removes the recorded resources with it.
+
+A site transfer waits for the previous account. Full sync withdraws the
+old site before publishing it for the new account. The agent cancels stale
+removals before publishing the site, even if another account later fails to sync.
+Unreadable retry records stay on disk and fail reconciliation for the affected
+account. Mailbox removals are tracked separately, see [Mail](#mail).
+
+Older agents could list one site under two accounts. Both accounts can still
+change, but a new account cannot claim the site while either keeps it. The
+agent serializes withdrawals and reapplies the remaining account even if its
+settings are unchanged. This restores the site after an interrupted sync.
+An account marked for deletion does not count as a remaining owner.
+
+Databases and logins awaiting removal remain reserved. Imports cannot use
+a pending removal as evidence of ownership. A login that still owns another
+database remains available. When a database returns with a different owner,
+the agent retains the previous grant information through failures and
+suspension so it can revoke the former owner's access.
 
 ## System
 
@@ -561,6 +591,12 @@ Multi-engine database provisioning with safe SQL escaping:
   thirty-second statement limit). Pending or prepared transactions referencing
   the role fail preflight. A conflict returns an error; reconciliation
   can safely retry after the conflicting transaction finishes.
+- **Removals** - every pass attempts each removal and reports the failures
+  together, so one that fails does not stop the others or the sync of live
+  databases and users. A login that still owns another database of the account
+  is kept until the last one goes. On MariaDB the grants on a dropped database
+  are deleted with it. On PostgreSQL (13 or later) open connections are closed
+  and a template mark or a connection ban set by the owner is lifted first.
 - **SQL escaping** — driver-specific escaping (backticks for MariaDB, double quotes for PostgreSQL) to prevent injection.
   MariaDB database-level grants also escape `_`, `%` and `\` in the database
   name, which a grant otherwise reads as wildcards. Each pass revokes a grant
@@ -609,8 +645,8 @@ Multi-engine database provisioning with safe SQL escaping:
   failure or restart can retry those names safely even if desired state was not
   saved. Migration-created and shared-app objects are recognized by later desired
   state pushes. Existing encrypted shared-app records remain ownership evidence.
-  A successful removal releases its admissions; incomplete creations retain
-  theirs until resolved. A PostgreSQL replica skips desired-state existence
+  A successful removal releases its admissions; failed removals and incomplete
+  creations retain theirs until resolved. A PostgreSQL replica skips desired-state existence
   checks and DDL; migration creation on a replica returns `created=false` without
   recording admission. Ownership records are local to the agent and must be
   included in its state backups. An agent that lost both desired state and

@@ -1216,3 +1216,12 @@ func TestRefsFile_AtomicTempRename(t *testing.T) {
 		assert.NotContains(t, e.Name(), ".tmp-", "no temp file may remain after a successful write")
 	}
 }
+
+// Previews travel in panel events, and PostgreSQL refuses a NUL in one.
+func TestDraftPreviewsCarryNoControlCharacters(t *testing.T) {
+	const draftID = "6f1c1f0e-0000-4000-8000-000000000001"
+	body := []byte("From: a@b.example\r\nSubject: a\x00b\x1b\r\nTo: c\x00d@b.example\r\nCc: \x01\xffe\x7f\r\n" + HeaderDraftID + ": " + draftID + "\r\n\r\nx")
+	h, err := parseDraftHeaders(body, draftID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, draftHeaders{subject: "ab", toPreview: "cd@b.example", ccPreview: "\uFFFDe"}, h)
+}

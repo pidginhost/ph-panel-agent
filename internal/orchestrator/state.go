@@ -21,7 +21,7 @@ const (
 // SaveDesiredState replaces the stored desired state wholesale. It is a
 // blind overwrite: use it only where nothing else can be writing, such as
 // seeding a store in tests. Runtime writers persist through
-// SaveTenantDesiredState, CommitTenantDesiredState or SaveSyncedDesiredState
+// FinishChange, SaveTenantDesiredState or SaveSyncedDesiredState
 // so a save never writes back a stale copy of a tenant the caller does not
 // hold.
 func SaveDesiredState(store *state.Store, desired *agentv1.DesiredState) error {
@@ -79,9 +79,9 @@ func SaveTenantDesiredState(store *state.Store, desired *agentv1.DesiredState, t
 // CommitTenantDesiredState is SaveTenantDesiredState for a fully successful
 // change. In the same transaction it releases the database admissions the
 // named tenants held before this save and no longer hold, so a crash cannot
-// leave a removed name claimed. A partially failed change saves with
-// SaveTenantDesiredState instead and keeps its admissions, because a failed
-// drop may have left the object on the server.
+// leave a removed name claimed. FinishChange saves a partially failed change
+// and keeps its admissions, because a failed drop may have left the object on
+// the server.
 func CommitTenantDesiredState(store *state.Store, desired *agentv1.DesiredState, tenantIDs ...string) error {
 	owned := idSet(tenantIDs)
 	return store.Transact(func(tx *state.Tx) error {
@@ -89,16 +89,30 @@ func CommitTenantDesiredState(store *state.Store, desired *agentv1.DesiredState,
 		if err != nil {
 			return err
 		}
-		before := ownedTenants(stored, owned)
-		replaceTenants(stored, desired, owned)
-		if err := putDesiredState(tx, stored); err != nil {
-			return err
-		}
-		if err := clearAddressClaims(tx, owned); err != nil {
-			return err
-		}
-		return releaseDatabaseClaims(tx, before, ownedTenants(desired, owned))
+		return commitTenants(tx, stored, nil, desired, owned)
 	})
+}
+
+// commitTenants saves a full success for the owned tenants. applied is the
+// state the pass started from when it also covered unfinished removals of an
+// earlier change, else nil.
+func commitTenants(tx *state.Tx, stored, applied, desired *agentv1.DesiredState, owned map[string]struct{}) error {
+	before := ownedTenants(stored, owned)
+	replaceTenants(stored, desired, owned)
+	if err := putDesiredState(tx, stored); err != nil {
+		return err
+	}
+	if err := clearAddressClaims(tx, owned); err != nil {
+		return err
+	}
+	held, left, err := settlePending(tx, applied, desired, owned, true)
+	if err != nil {
+		return err
+	}
+	after := ownedTenants(desired, owned)
+	before.Tenants = append(before.Tenants, held...)
+	after.Tenants = append(after.Tenants, left...)
+	return releaseDatabaseClaims(tx, before, after)
 }
 
 // SaveSyncedDesiredState persists the outcome of a full, successful SyncState
@@ -109,27 +123,25 @@ func CommitTenantDesiredState(store *state.Store, desired *agentv1.DesiredState,
 // decoded is an error: SyncState refuses such a state before it provisions
 // anything.
 func SaveSyncedDesiredState(store *state.Store, desired *agentv1.DesiredState, tenantIDs []string) error {
+	return FinishSync(store, nil, desired, tenantIDs)
+}
+
+// FinishSync includes the snapshot actually applied, so a successful
+// withdrawal also clears the corresponding pending work and claims.
+func FinishSync(store *state.Store, applied, desired *agentv1.DesiredState, tenantIDs []string) error {
 	owned := idSet(tenantIDs)
 	return store.Transact(func(tx *state.Tx) error {
 		stored, err := storedStateForUpdate(tx)
 		if err != nil {
 			return err
 		}
-		before := ownedTenants(stored, owned)
 		stored.NodeId = desired.GetNodeId()
 		stored.Hostname = desired.GetHostname()
 		// A newer panel can send node fields this agent does not know yet.
 		// Full sync replaces those fields too; retaining the old bytes would
 		// lose updates and resurrect removed settings after an upgrade.
 		stored.ProtoReflect().SetUnknown(desired.ProtoReflect().GetUnknown())
-		replaceTenants(stored, desired, owned)
-		if err := putDesiredState(tx, stored); err != nil {
-			return err
-		}
-		if err := clearAddressClaims(tx, owned); err != nil {
-			return err
-		}
-		return releaseDatabaseClaims(tx, before, ownedTenants(desired, owned))
+		return commitTenants(tx, stored, applied, desired, owned)
 	})
 }
 

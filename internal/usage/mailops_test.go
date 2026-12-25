@@ -117,6 +117,30 @@ func TestMailOpsReporterCapsQueueMessageEvents(t *testing.T) {
 	assert.Equal(t, 2, count)
 }
 
+// One queued message can have thousands of recipients; its sample must stay
+// small, and its row must not hide the rest of the queue.
+func TestMailOpsReporterBoundsRecipientsPerMessage(t *testing.T) {
+	row := `{"queue_name":"deferred","queue_id":"BIG","sender":"alice@example.com","recipients":[` +
+		strings.Repeat(`{"address":"`+strings.Repeat("a", 200)+`@example.net"},`, 5999) +
+		`{"address":"last@example.net"}]}`
+	exec := &commandStubExec{results: map[string]platform.CmdResult{
+		"postqueue -j":       {Stdout: row + "\n" + samplePostqueueJSON, ExitCode: 0},
+		"rspamc stat --json": {Stdout: sampleRspamdStatJSON, ExitCode: 0},
+	}}
+	emitter := &captureEmitter{}
+	r, err := NewMailOpsReporter(exec, emitter)
+	require.NoError(t, err)
+	require.NoError(t, r.CollectAndEmit(context.Background()))
+
+	events := emitter.snapshot()
+	require.Len(t, events, 6)
+	assert.Equal(t, "4", events[0].Metadata["queue_total"])
+	big := events[1].Metadata["recipients"]
+	assert.Equal(t, "BIG", events[1].ResourceID)
+	assert.Less(t, len(big), 8<<10)
+	assert.True(t, strings.HasSuffix(big, ",+5980 more"), "the rest is counted: %q", big[len(big)-40:])
+}
+
 func TestMailOpsReporterEmitsSuccessfulCollectorWhenOtherFails(t *testing.T) {
 	exec := &commandStubExec{
 		results: map[string]platform.CmdResult{

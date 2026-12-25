@@ -4,10 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
+
+// ConflictKey is the comparable form used by ObjectsConflict. Exact
+// ownership still requires the original spelling of a database name.
+func (obj Object) ConflictKey() Object {
+	k := keyFor(obj.Engine, obj.Kind, obj.Name)
+	return Object{Engine: k.family, Kind: k.kind, Name: k.name}
+}
 
 // Provisioner dispatches database provisioning requests to engine-specific
 // backends (MariaDB, PostgreSQL) keyed by the DatabaseInfo.Engine field.
@@ -59,27 +67,39 @@ func NewProvisioner(executors map[string]platform.Executor, opts ...Option) *Pro
 
 func (p *Provisioner) Name() string { return "db" }
 
-// Provision creates databases listed in tenant.Databases and drops those in
-// tenant.RemovedDatabases.
+// Provision drops the tenant's removed users and databases and syncs the
+// ones it has. A removal is retried on every pass until it works, so one that
+// keeps failing must not stop the sync.
 func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	result := &provisioner.Result{}
+	dropErr := p.drop(ctx, tenant.RemovedDatabaseUsers, tenant.RemovedDatabases, tenant, result)
+	if err := errors.Join(dropErr, p.sync(ctx, tenant, result)); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func (p *Provisioner) sync(ctx context.Context, tenant *provisioner.TenantInfo, result *provisioner.Result) error {
 	previousByName := make(map[string]provisioner.DatabaseInfo, len(tenant.PreviousDatabases))
 	for _, dbInfo := range tenant.PreviousDatabases {
 		previousByName[dbInfo.Name] = dbInfo
 	}
 	previousUsersByKey := make(map[string]provisioner.DatabaseUserInfo, len(tenant.PreviousDatabaseUsers))
 	for _, user := range tenant.PreviousDatabaseUsers {
+		// Grants on a dropped database went with it: there is nothing left to
+		// connect to and revoke them in.
+		user.Grants = slices.DeleteFunc(slices.Clone(user.Grants), func(g provisioner.DatabaseGrantInfo) bool {
+			return slices.ContainsFunc(tenant.RemovedDatabases, func(d provisioner.DatabaseInfo) bool {
+				return d.Name == g.DatabaseName && Family(d.Engine) == Family(user.Engine)
+			})
+		})
 		previousUsersByKey[databaseUserKey(user)] = user
-	}
-
-	if err := p.dropRemoved(ctx, tenant, result); err != nil {
-		return nil, err
 	}
 
 	for _, dbInfo := range tenant.Databases {
 		engine, err := p.engineFor(dbInfo.Engine)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var previous *provisioner.DatabaseInfo
 		if prev, ok := previousByName[dbInfo.Name]; ok {
@@ -91,7 +111,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 				result.Messages = append(result.Messages, "database sync skipped on replica: "+dbInfo.Name)
 				continue
 			}
-			return nil, fmt.Errorf("sync database %q: %w", dbInfo.Name, err)
+			return fmt.Errorf("sync database %q: %w", dbInfo.Name, err)
 		}
 		// The DDL is idempotent, so only a database, role, owner or
 		// password that actually differed is drift. Counting the re-apply
@@ -105,7 +125,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	for _, user := range tenant.DatabaseUsers {
 		engine, err := p.engineFor(user.Engine)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var previous *provisioner.DatabaseUserInfo
 		if prev, ok := previousUsersByKey[databaseUserKey(user)]; ok {
@@ -117,7 +137,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 				result.Messages = append(result.Messages, "database user sync skipped on replica: "+user.Username)
 				continue
 			}
-			return nil, fmt.Errorf("sync database user %q: %w", user.Username, err)
+			return fmt.Errorf("sync database user %q: %w", user.Username, err)
 		}
 		if changed {
 			result.Changed++
@@ -125,82 +145,72 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 		}
 	}
 
-	return result, nil
-}
-
-// dropRemoved drops tenant.RemovedDatabaseUsers, then tenant.RemovedDatabases,
-// so a user is gone before a database it was granted on.
-func (p *Provisioner) dropRemoved(ctx context.Context, tenant *provisioner.TenantInfo, result *provisioner.Result) error {
-	for _, removed := range tenant.RemovedDatabaseUsers {
-		engine, err := p.engineFor(removed.Engine)
-		if err != nil {
-			return err
-		}
-		if err := engine.DropDatabaseUser(ctx, removed); err != nil {
-			if errors.Is(err, ErrReplicaSkip) {
-				result.Messages = append(result.Messages, "database user drop skipped on replica: "+removed.Username)
-				continue
-			}
-			return fmt.Errorf("drop removed database user %q: %w", removed.Username, err)
-		}
-		result.Changed++
-		result.Messages = append(result.Messages, "database user dropped: "+removed.Username)
-	}
-
-	for _, removed := range tenant.RemovedDatabases {
-		engine, err := p.engineFor(removed.Engine)
-		if err != nil {
-			return err
-		}
-		if err := engine.DropDatabase(ctx, removed); err != nil {
-			if errors.Is(err, ErrReplicaSkip) {
-				result.Messages = append(result.Messages, "database drop skipped on replica: "+removed.Name)
-				continue
-			}
-			return fmt.Errorf("drop removed database %q: %w", removed.Name, err)
-		}
-		result.Changed++
-		result.Messages = append(result.Messages, "database dropped: "+removed.Name)
-	}
 	return nil
 }
 
-// Deprovision drops all databases listed in tenant.Databases.
+// drop drops users, then databases, so a user is gone before a database it
+// was granted on. It attempts every drop and returns the failures together.
+// A login that kept still needs, or that a later database in the list owns,
+// is left alone: one login can own several databases of a tenant.
+func (p *Provisioner) drop(ctx context.Context, users []provisioner.DatabaseUserInfo, databases []provisioner.DatabaseInfo, kept *provisioner.TenantInfo, result *provisioner.Result) error {
+	needed := map[holdingKey]int{}
+	for _, d := range slices.Concat(kept.Databases, databases) {
+		needed[keyFor(d.Engine, KindUser, d.Username)]++
+	}
+	for _, u := range kept.DatabaseUsers {
+		needed[keyFor(u.Engine, KindUser, u.Username)]++
+	}
+
+	var errs []error
+	for _, user := range users {
+		if needed[keyFor(user.Engine, KindUser, user.Username)] > 0 {
+			continue
+		}
+		engine, err := p.engineFor(user.Engine)
+		if err == nil {
+			err = engine.DropDatabaseUser(ctx, user)
+		}
+		switch {
+		case errors.Is(err, ErrReplicaSkip):
+			result.Messages = append(result.Messages, "database user drop skipped on replica: "+user.Username)
+		case err != nil:
+			errs = append(errs, fmt.Errorf("drop database user %q: %w", user.Username, err))
+		default:
+			result.Changed++
+			result.Messages = append(result.Messages, "database user dropped: "+user.Username)
+		}
+	}
+	for _, d := range databases {
+		owner := keyFor(d.Engine, KindUser, d.Username)
+		if needed[owner]--; needed[owner] > 0 {
+			d.Username = ""
+		}
+		engine, err := p.engineFor(d.Engine)
+		if err == nil {
+			err = engine.DropDatabase(ctx, d)
+		}
+		switch {
+		case errors.Is(err, ErrReplicaSkip):
+			result.Messages = append(result.Messages, "database drop skipped on replica: "+d.Name)
+		case err != nil:
+			// A later drop must not remove the owner of a database that
+			// may still be serving connections.
+			needed[owner]++
+			errs = append(errs, fmt.Errorf("drop database %q: %w", d.Name, err))
+		default:
+			result.Changed++
+			result.Messages = append(result.Messages, "database dropped: "+d.Name)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Deprovision drops all of the tenant's users and databases.
 func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	result := &provisioner.Result{}
-
-	for _, user := range tenant.DatabaseUsers {
-		engine, err := p.engineFor(user.Engine)
-		if err != nil {
-			return nil, err
-		}
-		if err := engine.DropDatabaseUser(ctx, user); err != nil {
-			if errors.Is(err, ErrReplicaSkip) {
-				result.Messages = append(result.Messages, "database user drop skipped on replica: "+user.Username)
-				continue
-			}
-			return nil, fmt.Errorf("drop database user %q: %w", user.Username, err)
-		}
-		result.Changed++
-		result.Messages = append(result.Messages, "database user dropped: "+user.Username)
+	if err := p.drop(ctx, tenant.DatabaseUsers, tenant.Databases, &provisioner.TenantInfo{}, result); err != nil {
+		return nil, err
 	}
-
-	for _, dbInfo := range tenant.Databases {
-		engine, err := p.engineFor(dbInfo.Engine)
-		if err != nil {
-			return nil, err
-		}
-		if err := engine.DropDatabase(ctx, dbInfo); err != nil {
-			if errors.Is(err, ErrReplicaSkip) {
-				result.Messages = append(result.Messages, "database drop skipped on replica: "+dbInfo.Name)
-				continue
-			}
-			return nil, fmt.Errorf("drop database %q: %w", dbInfo.Name, err)
-		}
-		result.Changed++
-		result.Messages = append(result.Messages, "database dropped: "+dbInfo.Name)
-	}
-
 	return result, nil
 }
 
@@ -209,7 +219,7 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 // behind would keep its password and grants.
 func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	result := &provisioner.Result{}
-	if err := p.dropRemoved(ctx, tenant, result); err != nil {
+	if err := p.drop(ctx, tenant.RemovedDatabaseUsers, tenant.RemovedDatabases, tenant, result); err != nil {
 		return nil, err
 	}
 	return result, nil

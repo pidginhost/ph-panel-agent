@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	panelv1 "github.com/pidginhost/ph-panel-agent/gen/proto/panel/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
@@ -358,4 +360,67 @@ func TestEventLoop_BatchesMultipleEvents(t *testing.T) {
 
 	cancel()
 	<-done
+}
+
+// A batch over the panel's message limit fails whole on every retry, so the
+// loop splits by size and drops an event no batch can carry.
+func TestEventLoop_BoundsBatchBytes(t *testing.T) {
+	em, ob := newEmitterWithOutboxT(t, 100)
+	big := func(bytes int) Event {
+		return Event{Type: "test.big", Severity: "info", Message: strings.Repeat("x", bytes)}
+	}
+	for range 5 {
+		em.Emit(big(1 << 20))
+	}
+	em.Emit(big(5 << 20))
+	em.Emit(Event{Type: "service_down", Severity: "error", Message: "after"})
+
+	sender := newFakeEventSender()
+	loop, err := NewEventLoop(sender, em, defaultEventConfig(), Identity{NodeID: "n1"}, quietLogger())
+	require.NoError(t, err)
+	for range 5 {
+		require.NoError(t, loop.drainOnce(context.Background()))
+	}
+
+	var types []string
+	for _, batch := range sender.snapshotBatches() {
+		size := proto.Size(&panelv1.ReportEventsRequest{NodeId: "n1", Events: batch})
+		assert.Less(t, size, 4<<20, "over the panel's receive limit")
+		for _, evt := range batch {
+			types = append(types, evt.EventType)
+		}
+	}
+	assert.Equal(t, []string{"test.big", "test.big", "test.big", "test.big", "test.big", "service_down"}, types)
+	left, err := ob.Size()
+	require.NoError(t, err)
+	assert.Zero(t, left)
+}
+
+func TestEventLoopLegacyQueue(t *testing.T) {
+	em, ob := newEmitterWithOutboxT(t, 10)
+	for _, evt := range []*panelv1.Event{
+		{EventType: "legacy", Metadata: map[string]string{"subject": "a\x00b"}},
+		{EventType: "deliverable", Message: strings.Repeat("x", (3<<20)+1)},
+		{EventType: "after"},
+	} {
+		raw, err := proto.Marshal(evt)
+		require.NoError(t, err)
+		_, err = ob.Enqueue(raw)
+		require.NoError(t, err)
+	}
+	sender := newFakeEventSender()
+	loop, err := NewEventLoop(sender, em, defaultEventConfig(), testIdentity(), quietLogger())
+	require.NoError(t, err)
+	for range 3 {
+		require.NoError(t, loop.drainOnce(t.Context()))
+	}
+	var types []string
+	for _, batch := range sender.snapshotBatches() {
+		require.LessOrEqual(t, proto.Size(&panelv1.ReportEventsRequest{NodeId: testIdentity().NodeID, Events: batch}), 4<<20)
+		for _, evt := range batch {
+			assert.NotContains(t, evt.Metadata["subject"], "\x00")
+			types = append(types, evt.EventType)
+		}
+	}
+	assert.Equal(t, []string{"legacy", "deliverable", "after"}, types)
 }

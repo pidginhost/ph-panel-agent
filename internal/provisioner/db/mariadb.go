@@ -19,6 +19,10 @@ type MariaDBEngine struct {
 	exec platform.Executor
 }
 
+// createUserLocked creates the login %s with a hash no password matches. A bare
+// CREATE USER would leave a login every local account could use.
+const createUserLocked = "CREATE USER IF NOT EXISTS %s@'localhost' IDENTIFIED VIA mysql_native_password USING 'invalid';"
+
 // NewMariaDBEngine creates a MariaDBEngine backed by the given Executor.
 func NewMariaDBEngine(exec platform.Executor) *MariaDBEngine {
 	return &MariaDBEngine{exec: exec}
@@ -101,9 +105,7 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 			parts = append(parts, fmt.Sprintf("ALTER USER %s@'localhost' IDENTIFIED BY %s;", userVal, passVal))
 		}
 	} else {
-		parts = append(parts,
-			fmt.Sprintf("CREATE USER IF NOT EXISTS %s@'localhost';", userVal),
-		)
+		parts = append(parts, fmt.Sprintf(createUserLocked, userVal))
 	}
 	parts = append(parts, ownerGrantSQL(desired.Name, userVal, stale)...)
 	for _, pattern := range oldGrants {
@@ -159,20 +161,24 @@ func (p *Provisioner) ReconcileSharedGrants(ctx context.Context, tenantID string
 	return true, nil
 }
 
-// DropDatabase drops the database and its associated user.
+// DropDatabase drops the database, every login's grants on it and its
+// associated user. MariaDB keeps the grants of a dropped database, and they
+// would apply to whoever creates the name next.
 func (e *MariaDBEngine) DropDatabase(ctx context.Context, info provisioner.DatabaseInfo) error {
 	if err := ValidateIdentifier(FamilyMariaDB, info.Name); err != nil {
 		return fmt.Errorf("mariadb DropDatabase: %w", err)
 	}
 
 	dbIdent := QuoteIdentMySQL(info.Name)
-	sql := fmt.Sprintf("DROP DATABASE IF EXISTS %s;", dbIdent)
+	sql := fmt.Sprintf("DROP DATABASE IF EXISTS %s; DELETE FROM mysql.db WHERE Host = 'localhost' AND Db IN (%s, %s);",
+		dbIdent, QuoteValueMySQL(grantPatternEscaper.Replace(info.Name)), QuoteValueMySQL(info.Name))
 	if info.Username != "" {
 		if err := ValidateUserIdentifier(FamilyMariaDB, info.Username); err != nil {
 			return fmt.Errorf("mariadb DropDatabase: %w", err)
 		}
-		sql += fmt.Sprintf("DROP USER IF EXISTS %s@'localhost'; FLUSH PRIVILEGES;", QuoteValueMySQL(info.Username))
+		sql += fmt.Sprintf(" DROP USER IF EXISTS %s@'localhost';", QuoteValueMySQL(info.Username))
 	}
+	sql += " FLUSH PRIVILEGES;"
 
 	if err := e.run(ctx, sql); err != nil {
 		return fmt.Errorf("mariadb DropDatabase %q: %w", info.Name, err)
@@ -211,7 +217,7 @@ func (e *MariaDBEngine) SyncDatabaseUser(ctx context.Context, desired provisione
 			parts = append(parts, fmt.Sprintf("ALTER USER %s@'localhost' IDENTIFIED BY %s;", userVal, passVal))
 		}
 	} else {
-		parts = append(parts, fmt.Sprintf("CREATE USER IF NOT EXISTS %s@'localhost';", userVal))
+		parts = append(parts, fmt.Sprintf(createUserLocked, userVal))
 	}
 	parts = append(parts, fmt.Sprintf("REVOKE ALL PRIVILEGES, GRANT OPTION FROM %s@'localhost';", userVal))
 	for _, grant := range desired.Grants {

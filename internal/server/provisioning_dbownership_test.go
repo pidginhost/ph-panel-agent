@@ -305,3 +305,34 @@ func TestSyncStateRejectsDuplicateTenantIDsBeforeDDL(t *testing.T) {
 	assert.Empty(t, f.exec.History())
 	assert.Nil(t, f.state(t))
 }
+
+// The panel drops a database's grants with its row, so the request names only
+// the database. A grant left here made admission refuse the whole change.
+func TestDeletingAGrantedDatabaseRemovesItsGrants(t *testing.T) {
+	initial := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{{
+		Id: "t-bob", Username: "bob", Status: "active",
+		Databases: []*agentv1.Database{
+			{Name: "bob_db", Engine: "mariadb", Username: "bob_u"},
+			{Name: "bob_kept", Engine: "mariadb", Username: "bob_u"},
+		},
+		DatabaseUsers: []*agentv1.DatabaseUser{{
+			Username: "bob_ro", Engine: "mysql",
+			Grants: []*agentv1.DatabaseGrant{
+				{DatabaseName: "bob_db", Privileges: []string{"SELECT"}},
+				{DatabaseName: "bob_kept", Privileges: []string{"SELECT"}},
+			},
+		}},
+	}}}
+	f := newDBOwnershipFixture(t, initial, false)
+	res := f.apply(t, &agentv1.ChangeRequest{TenantId: "t-bob", Type: agentv1.ChangeType_DELETE,
+		Change: &agentv1.ChangeRequest_Database{Database: &agentv1.Database{Name: "bob_db"}}})
+	require.True(t, res.Success, res.Message)
+
+	sql := strings.Join(f.mutatingSQL(), "\n")
+	assert.Contains(t, sql, "DROP DATABASE IF EXISTS `bob_db`")
+	assert.NotContains(t, sql, "DROP USER")
+	tenant := f.state(t).Tenants[0]
+	require.Len(t, tenant.Databases, 1)
+	require.Len(t, tenant.DatabaseUsers[0].Grants, 1)
+	assert.Equal(t, "bob_kept", tenant.DatabaseUsers[0].Grants[0].DatabaseName)
+}

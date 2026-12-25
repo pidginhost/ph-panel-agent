@@ -145,17 +145,22 @@ func (e *PostgreSQLEngine) SyncDatabase(ctx context.Context, desired provisioner
 	// PUBLIC may connect to and create temporary tables in a new database;
 	// only the tenant's own logins may. Every pass reapplies it, so databases
 	// created before the agent did so lose those rights too.
+	// The owner can refuse all connections, which would stop the grants of
+	// SyncDatabaseUser too.
 	ownerSQL := fmt.Sprintf(
-		"ALTER DATABASE %s OWNER TO %s; GRANT ALL PRIVILEGES ON DATABASE %s TO %s; REVOKE ALL ON DATABASE %s FROM PUBLIC;",
+		"ALTER DATABASE %s OWNER TO %s; GRANT ALL PRIVILEGES ON DATABASE %s TO %s; REVOKE ALL ON DATABASE %s FROM PUBLIC; ALTER DATABASE %s WITH ALLOW_CONNECTIONS true;",
 		QuoteIdentPG(desired.Name),
 		roleIdent,
 		QuoteIdentPG(desired.Name),
 		roleIdent,
+		QuoteIdentPG(desired.Name),
 		QuoteIdentPG(desired.Name),
 	)
 	if previous != nil && previous.Username != "" && previous.Username != desired.Username {
 		ownerSQL += fmt.Sprintf(
-			" REVOKE ALL PRIVILEGES ON DATABASE %s FROM %s;",
+			" DO $_phpanel_$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s) THEN "+
+				"REVOKE ALL PRIVILEGES ON DATABASE %s FROM %s; END IF; END $_phpanel_$;",
+			QuoteValuePG(previous.Username),
 			QuoteIdentPG(desired.Name),
 			QuoteIdentPG(previous.Username),
 		)
@@ -220,8 +225,12 @@ func (e *PostgreSQLEngine) DropDatabase(ctx context.Context, info provisioner.Da
 		return ErrReplicaSkip
 	}
 
+	// The owner can mark the database as a template, which PostgreSQL refuses
+	// to drop, or hold connections to it open.
 	dbIdent := QuoteIdentPG(info.Name)
-	if err := e.runPSQL(ctx, "", fmt.Sprintf("DROP DATABASE IF EXISTS %s;", dbIdent)); err != nil {
+	unmark := fmt.Sprintf("DO $_phpanel_$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname = %s AND datistemplate) THEN "+
+		"ALTER DATABASE %s WITH IS_TEMPLATE false; END IF; END $_phpanel_$;", QuoteValuePG(info.Name), dbIdent)
+	if err := e.runPSQL(ctx, "", unmark, fmt.Sprintf("DROP DATABASE IF EXISTS %s WITH (FORCE);", dbIdent)); err != nil {
 		return fmt.Errorf("postgresql DropDatabase %q: %w", info.Name, err)
 	}
 
@@ -547,7 +556,7 @@ func (e *PostgreSQLEngine) rolePSQL(ctx context.Context, database, sql string) (
 	if database != "" {
 		args = append(args, "-d", database)
 	}
-	args = append(args, "-c", "SET search_path = pg_catalog, pg_temp; SET lock_timeout = '5s'; SET statement_timeout = '30s';", "-c", sql)
+	args = append(args, "-c", ownSessionSQL+" SET search_path = pg_catalog, pg_temp; SET lock_timeout = '5s'; SET statement_timeout = '30s';", "-c", sql)
 	res, err := e.exec.Run(ctx, "runuser", args...)
 	if err != nil {
 		return "", err
@@ -622,12 +631,22 @@ func tablePrivilegesSQL(defaults, tables string) string {
 		"END $_phpanel_$; " + tables + " COMMIT;"
 }
 
-func (e *PostgreSQLEngine) runPSQL(ctx context.Context, databaseName, sql string) error {
+// ownSessionSQL undoes settings the owner of a database can attach to it
+// (ALTER DATABASE ... SET) that would make the superuser's session there act
+// as the owner or refuse writes.
+const ownSessionSQL = "SET ROLE NONE; SET default_transaction_read_only = off; SET statement_timeout = 0;"
+
+// runPSQL sends each statement as its own request and stops at the first
+// failure.
+func (e *PostgreSQLEngine) runPSQL(ctx context.Context, databaseName string, statements ...string) error {
 	args := []string{"-u", "postgres", "--", "psql"}
 	if databaseName != "" {
-		args = append(args, "-d", databaseName)
+		args = append(args, "-d", databaseName, "-c", ownSessionSQL)
 	}
-	args = append(args, "-c", sql)
+	args = append(args, "-v", "ON_ERROR_STOP=1")
+	for _, sql := range statements {
+		args = append(args, "-c", sql)
+	}
 	result, err := e.exec.Run(ctx, "runuser", args...)
 	if err != nil {
 		return err

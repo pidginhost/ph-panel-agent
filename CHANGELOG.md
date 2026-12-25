@@ -56,6 +56,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A cancelled cPanel migration stops working on the node right away, so its files can be removed.
 - New app installs now use Redis on nodes that set only a dedicated Redis admin password.
 
+- Backups and restores that take longer than two minutes no longer fail because the panel lost its connection to the agent.
+
+- One queued email with thousands of recipients no longer stops a node's usage, alerts and mail queue from reaching the panel.
+
+- A webmail draft with control characters in its subject or recipients no longer delays the node's other events.
+
+- PostgreSQL passwords that end in a dollar sign are now accepted.
+
+- A MariaDB login created without a usable password can no longer be used by other accounts on the server.
+
+- Removing a database now succeeds when connections are open, its owner has other databases, or its owner blocked access to it.
+
+- One database that cannot be removed no longer stops the account's other databases and users from being updated.
+
+- An account created on a server while suspended no longer runs its sites and cron jobs.
+
+- Deleting a database that another database user has access to now removes it from the server.
+
+- A database, database user, domain, subdomain or cron job whose deletion fails is now removed later instead of staying on the server.
+
+- Repeating a change that failed now applies it again instead of reporting success.
+
+- Retrying a failed removal now protects sites, databases and logins that are back in use.
+
+- Removing a site from one account, or deleting that account, no longer takes the site offline when it now belongs to another account.
+
+- Sites listed under two accounts stay available after an interrupted sync and go offline when both accounts give them up.
+
+- Accounts created while suspended stay offline throughout setup and retries.
+
+- Queued events that fit the panel's receive limit now reach it after an upgrade.
+
 ## [1.8.0] - 2026-12-21
 
 Paired with PH Panel 1.8.0. Back up any older releases you need before upgrading. Each static site now keeps one previous release for rollback.
