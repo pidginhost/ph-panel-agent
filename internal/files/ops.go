@@ -11,9 +11,11 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
+	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
 	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
@@ -467,7 +469,9 @@ func (a *tarGzArchive) add(name string, info os.FileInfo, content io.Reader) err
 	if err := a.tw.WriteHeader(header); err != nil || content == nil {
 		return err
 	}
-	_, err = io.Copy(a.tw, content)
+	// A file can grow while it is read; its entry holds what the header says.
+	// tar reports one that shrank.
+	_, err = io.Copy(a.tw, io.LimitReader(content, header.Size))
 	return err
 }
 
@@ -590,12 +594,58 @@ func ExtractArchive(baseDir, archiveRel, destRel string) (err error) {
 	return extractTarGzArchive(baseDir, archive, destRel)
 }
 
+// zipListBudget bounds the list of files of a zip the file manager extracts.
+// It takes about five times its size in memory, outside the tenant's memory
+// limit. 64 MiB is room for 400,000 files with paths of 100 bytes.
+const zipListBudget = 64 << 20
+
+// archiveDirs creates the directories an archive names. One whose stored mode
+// keeps its owner from adding files gets that mode in finish, after the last
+// entry.
+type archiveDirs struct {
+	baseDir string
+	later   []archiveDirMode
+}
+
+type archiveDirMode struct {
+	rel  string
+	mode os.FileMode
+}
+
+func (d *archiveDirs) add(rel string, mode os.FileMode) error {
+	const ownerAll = 0o700
+	if mode&ownerAll != ownerAll {
+		_, err := StatPath(d.baseDir, rel)
+		if errors.Is(err, fs.ErrNotExist) {
+			d.later = append(d.later, archiveDirMode{rel, mode})
+		} else if err != nil {
+			return err
+		}
+	}
+	return MkdirPath(d.baseDir, rel, mode|ownerAll)
+}
+
+// finish sets the modes that add held back, inner directories first: an outer
+// one may not be searchable afterwards.
+func (d *archiveDirs) finish() error {
+	for _, dir := range slices.Backward(d.later) {
+		if err := ChmodPath(d.baseDir, dir.rel, dir.mode); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func extractZipArchive(baseDir string, archive io.ReaderAt, size int64, destRel string) error {
-	zr, err := zip.NewReader(archive, size)
+	zr, err := sitefs.NewZipReader(archive, size, zipListBudget)
+	if errors.Is(err, sitefs.ErrZipList) {
+		return errors.New("the zip archive holds too many files; split it into smaller archives")
+	}
 	if err != nil {
 		return err
 	}
 
+	dirs := archiveDirs{baseDir: baseDir}
 	for _, f := range zr.File {
 		if f.FileInfo().Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("unsupported archive entry type: %s", f.Name)
@@ -609,7 +659,7 @@ func extractZipArchive(baseDir string, archive io.ReaderAt, size int64, destRel 
 			if mode == 0 {
 				mode = 0755
 			}
-			if err := MkdirPath(baseDir, targetRel, mode); err != nil {
+			if err := dirs.add(targetRel, mode); err != nil {
 				return err
 			}
 			continue
@@ -633,7 +683,7 @@ func extractZipArchive(baseDir string, archive io.ReaderAt, size int64, destRel 
 			return err
 		}
 	}
-	return nil
+	return dirs.finish()
 }
 
 func extractTarGzArchive(baseDir string, archive io.Reader, destRel string) error {
@@ -644,13 +694,18 @@ func extractTarGzArchive(baseDir string, archive io.Reader, destRel string) erro
 	defer gr.Close() //nolint:errcheck
 
 	tr := tar.NewReader(gr)
+	dirs := archiveDirs{baseDir: baseDir}
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
-			return nil
+			break
 		}
 		if err != nil {
 			return err
+		}
+		if header.Typeflag == tar.TypeXGlobalHeader {
+			// git archive starts with one; it holds no file.
+			continue
 		}
 		targetRel, err := archiveTarget(destRel, header.Name)
 		if err != nil {
@@ -659,7 +714,7 @@ func extractTarGzArchive(baseDir string, archive io.Reader, destRel string) erro
 		switch header.Typeflag {
 		case tar.TypeDir:
 			mode := tarEntryPerm(header.Mode, 0o755)
-			if err := MkdirPath(baseDir, targetRel, mode); err != nil {
+			if err := dirs.add(targetRel, mode); err != nil {
 				return err
 			}
 		case tar.TypeReg:
@@ -674,6 +729,13 @@ func extractTarGzArchive(baseDir string, archive io.Reader, destRel string) erro
 			return fmt.Errorf("unsupported archive entry type: %s", header.Name)
 		}
 	}
+	// gzip checks its checksum at the end of the stream, which the tar reader
+	// does not reach. An invalid header there is padding after a checked
+	// stream.
+	if _, err := io.Copy(io.Discard, gr); err != nil && !errors.Is(err, gzip.ErrHeader) {
+		return fmt.Errorf("the archive is damaged: %w", err)
+	}
+	return dirs.finish()
 }
 
 func tarEntryPerm(mode int64, fallback os.FileMode) os.FileMode {
@@ -687,13 +749,15 @@ func tarEntryPerm(mode int64, fallback os.FileMode) os.FileMode {
 	return perm
 }
 
+// archiveTarget maps an entry name to its path. The top of the archive, "./",
+// is the destination itself.
 func archiveTarget(destRel, name string) (string, error) {
 	name = strings.ReplaceAll(name, "\\", "/")
 	if name == "" || path.IsAbs(name) {
 		return "", fmt.Errorf("invalid file path in archive: %s", name)
 	}
 	cleanName := path.Clean(name)
-	if cleanName == "." || cleanName == ".." || strings.HasPrefix(cleanName, "../") {
+	if cleanName == ".." || strings.HasPrefix(cleanName, "../") {
 		return "", fmt.Errorf("invalid file path in archive: %s", name)
 	}
 	return remoteJoin(destRel, cleanName), nil

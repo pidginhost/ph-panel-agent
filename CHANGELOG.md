@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A visitor can no longer finish a failed WordPress install and take over the site. You can run the install again without deleting files first.
 - File Manager lists files whose name starts with a dot, such as .htaccess and .env, unless you hide them.
 - Listing a folder too large to show at once now returns an error instead of using up the node's memory.
+- File Manager extracts archives made by git, archives of a whole folder and archives with read-only folders.
+- File Manager reports a damaged tar.gz archive instead of calling the extraction a success.
+- File Manager refuses a zip archive with an extreme number of files instead of using up the node's memory.
+- Archiving a folder no longer fails because a log file in it grows meanwhile.
 - New app installs now use Redis on nodes that set only a dedicated Redis admin password.
 
 ## [1.8.0] - 2026-12-21

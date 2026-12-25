@@ -136,7 +136,7 @@ Confined file operations within tenant home directories.
 | `DirectoryUsage` | Unary | One-level du-style breakdown (per-child recursive totals, largest-first; max 10,000 children; symlink query paths rejected) |
 | `Search` | Unary | Recursively find matching files/directories and return tenant-relative paths |
 | `CreateArchive` | Unary | Create a zip or tar.gz archive inside the tenant home from selected paths |
-| `ExtractArchive` | Unary | Extract a zip or tar.gz archive into a tenant-relative destination |
+| `ExtractArchive` | Unary | Extract a zip or tar.gz archive into a tenant-relative destination. A zip whose list of files takes more than 64 MiB is refused, which is room for about 400,000 files. A tar.gz with a wrong checksum fails, but files read before the damage was found stay. Stored folder modes are set after the last file |
 
 All operations are confined to the tenant home (Linux): reads and chmod use `openat2` with `RESOLVE_BENEATH`, and browse, stat, write, mkdir, delete, move, search and archive operations walk the path from a descriptor of the home, following only links that stay inside it. They run in a privilege-dropped subprocess. Archive extraction rejects absolute paths, parent traversal, symlinks, and unsupported entry types. See [Security](security.md) for details.
 

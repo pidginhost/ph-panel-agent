@@ -99,7 +99,8 @@ type source interface {
 }
 
 var (
-	errZipList    = errors.New("zip list of files over its budget")
+	// ErrZipList reports a zip whose list of files is over its budget.
+	ErrZipList    = errors.New("zip list of files over its budget")
 	errTarHeaders = errors.New("tar stream over its limit for headers")
 )
 
@@ -227,21 +228,29 @@ type budgetReaderAt struct {
 func (b *budgetReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if b.on {
 		if int64(len(p)) > b.left {
-			return 0, errZipList
+			return 0, ErrZipList
 		}
 		b.left -= int64(len(p))
 	}
 	return b.r.ReadAt(p, off)
 }
 
+// NewZipReader is zip.NewReader for a hostile archive: it fails with
+// ErrZipList when the list of files takes more than listBudget bytes, which
+// the reader would load whole, at several times that size.
+func NewZipReader(archive io.ReaderAt, size, listBudget int64) (*zip.Reader, error) {
+	budget := &budgetReaderAt{r: archive, left: listBudget + zipEndSearch, on: true}
+	zr, err := zip.NewReader(budget, size)
+	budget.on = false
+	return zr, err
+}
+
 type zipSource struct{ zr *zip.Reader }
 
 func scanZip(archive io.ReaderAt, size int64, lim Limits) (*zipSource, []member, error) {
-	budget := &budgetReaderAt{r: archive, left: zipListBudget + zipEndSearch, on: true}
-	zr, err := zip.NewReader(budget, size)
-	budget.on = false
+	zr, err := NewZipReader(archive, size, zipListBudget)
 	switch {
-	case errors.Is(err, errZipList):
+	case errors.Is(err, ErrZipList):
 		return nil, nil, refuse(CodeLimitExceeded, "The list of files in the .zip archive is larger than %s; archive fewer files or use shorter names.", formatBytes(zipListBudget))
 	case err != nil && !errors.Is(err, zip.ErrInsecurePath):
 		// Names are checked below, with a message that names them.

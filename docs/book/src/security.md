@@ -253,6 +253,11 @@ Directory traversal uses lookup-only handles, so it does not require permission 
 
 Returned entry paths and extraction destinations preserve parent components after directory links. Reading a listed path therefore reaches the listed file. Archive creation excludes only its own temporary output and destination; other entries with similar names remain included.
 
+Archives are the tenant's input. The list of files of a zip is read up to 64 MiB,
+because it takes several times that in memory. An archive that names a folder the
+tenant already has does not change the mode of that folder. What a worker answers
+is read up to 16 MiB; a longer answer stops the worker and fails the call.
+
 ### Subprocess isolation
 
 File operations run in a separate subprocess (the `--file-op` worker) that:
@@ -312,8 +317,8 @@ but never unpacks it. The file worker does that after dropping to the tenant's
 UID and GID, so the kernel applies the tenant's quota and permissions. It gets
 the upload as an open file and never learns its path. Names that are absolute,
 climb out of the archive or hold control characters are refused, and so are links
-that lead out of it. The sizes an archive claims are not trusted; what is written
-is counted.
+that lead out of it.
+The sizes an archive claims are not trusted; what is written is counted.
 
 The tenant can change its releases and their links over SFTP at any time. nginx
 therefore serves them under the same
