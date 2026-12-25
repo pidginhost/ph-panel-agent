@@ -241,7 +241,7 @@ func (s *Service) ExtractMetadata(req *agentv1.ExtractMetadataRequest, stream ag
 	pr, pw := io.Pipe()
 	defer pr.Close() //nolint:errcheck
 	go func() {
-		pw.CloseWithError(FilterMetadata(f, pw)) //nolint:errcheck
+		pw.CloseWithError(FilterMetadata(contextReader{stream.Context(), f}, pw)) //nolint:errcheck
 	}()
 
 	buf := make([]byte, metadataChunkBytes)

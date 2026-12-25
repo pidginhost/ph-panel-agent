@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Archiving a folder no longer fails because a log file in it grows meanwhile.
 - Static sites with links between their own files can go live on nodes that keep releases on a separate volume.
 - Logs, git repositories and failed commands with text in an older encoding now open instead of returning an error.
+- A cancelled cPanel migration stops working on the node right away, so its files can be removed.
 - New app installs now use Redis on nodes that set only a dedicated Redis admin password.
 
 ## [1.8.0] - 2026-12-21

@@ -591,7 +591,8 @@ Archive entry names are matched before cleaning, so traversal segments cannot
 cancel the prefix and disguise an escape as an unrelated entry. A repacked
 Maildir spools to an unlinked temporary file inside the staging slot, so one
 mailbox's mail is never held in the agent's memory and never readable by another
-process.
+process. When the caller cancels a call, the agent stops reading the archive and
+frees the slot.
 
 Both halves of the pipeline anchor archive paths the same way, at the archive
 root or one component below it, so an archive with no `cpmove-USER/` wrapper is

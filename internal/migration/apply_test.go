@@ -76,7 +76,7 @@ func TestOpenArchiveEntryStreamsNamedDump(t *testing.T) {
 		{"cpmove-bob/mysql/bob_shop.sql", "INSERT INTO orders VALUES (1);"},
 	}), 0o600))
 
-	rc, err := openArchiveEntry(archive, "mysql/bob_shop.sql")
+	rc, err := openArchiveEntry(t.Context(), archive, "mysql/bob_shop.sql")
 	require.NoError(t, err)
 	defer rc.Close()
 
@@ -89,7 +89,7 @@ func TestOpenArchiveEntryReportsMissingDump(t *testing.T) {
 	archive := filepath.Join(t.TempDir(), "archive.tar.gz")
 	require.NoError(t, os.WriteFile(archive, buildArchive(t, nil), 0o600))
 
-	_, err := openArchiveEntry(archive, "mysql/absent.sql")
+	_, err := openArchiveEntry(t.Context(), archive, "mysql/absent.sql")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "not found in archive")
 }
@@ -197,7 +197,7 @@ func TestRepackMaildirRebasesEntriesToTheMailboxRoot(t *testing.T) {
 		{"cpmove-bob/homedir/public_html/index.php", "<?php echo 1;"},
 	}), 0o600))
 
-	spool, err := repackMaildir(archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
+	spool, err := repackMaildir(t.Context(), archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
 	require.NoError(t, err)
 	defer spool.Close() //nolint:errcheck
 
@@ -215,7 +215,7 @@ func TestRepackMaildirRejectsTraversal(t *testing.T) {
 		{"cpmove-bob/homedir/mail/example.com/info/../../../../etc/passwd", "root:x:0:0"},
 	}), 0o600))
 
-	_, err := repackMaildir(archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
+	_, err := repackMaildir(t.Context(), archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "escapes")
 }
@@ -233,7 +233,7 @@ func TestRepackMaildirSkipsNonRegularEntries(t *testing.T) {
 	}, []string{"", "", "Subject: hi"})
 	require.NoError(t, os.WriteFile(archive, raw, 0o600))
 
-	spool, err := repackMaildir(archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
+	spool, err := repackMaildir(t.Context(), archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
 	require.NoError(t, err)
 	defer spool.Close() //nolint:errcheck
 
@@ -251,7 +251,7 @@ func TestRepackMaildirReportsAnAbsentMaildir(t *testing.T) {
 		{"cpmove-bob/homedir/public_html/index.php", "<?php echo 1;"},
 	}), 0o600))
 
-	_, err := repackMaildir(archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
+	_, err := repackMaildir(t.Context(), archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
 	require.ErrorIs(t, err, errMaildirAbsent)
 }
 
@@ -765,7 +765,7 @@ func TestOpenArchiveEntryFindsARootlessDump(t *testing.T) {
 		{"mysql/bob_wp.sql", "INSERT INTO wp_posts VALUES (1);"},
 	}), 0o600))
 
-	rc, err := openArchiveEntry(archive, "mysql/bob_wp.sql")
+	rc, err := openArchiveEntry(t.Context(), archive, "mysql/bob_wp.sql")
 	require.NoError(t, err)
 	defer rc.Close() //nolint:errcheck
 
@@ -780,7 +780,7 @@ func TestOpenArchiveEntryRejectsAnEmptyPath(t *testing.T) {
 		{"cpmove-bob/mysql/bob_wp.sql", "INSERT INTO wp_posts VALUES (1);"},
 	}), 0o600))
 
-	_, err := openArchiveEntry(archive, "")
+	_, err := openArchiveEntry(t.Context(), archive, "")
 	require.Error(t, err, "an empty entry path must not resolve to whatever the archive happens to hold")
 }
 
@@ -793,7 +793,7 @@ func TestRepackMaildirMatchesARootlessArchive(t *testing.T) {
 		{"homedir/mail/example.com/info/cur/1.eml", "Subject: hi"},
 	}), 0o600))
 
-	spool, err := repackMaildir(archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
+	spool, err := repackMaildir(t.Context(), archive, "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
 	require.NoError(t, err)
 	defer spool.Close() //nolint:errcheck
 
@@ -808,7 +808,7 @@ func TestRepackMaildirRejectsAnEmptyPrefix(t *testing.T) {
 		{"cpmove-bob/homedir/mail/example.com/info/cur/1.eml", "Subject: hi"},
 	}), 0o600))
 
-	_, err := repackMaildir(archive, "", mail.DefaultArchiveLimits)
+	_, err := repackMaildir(t.Context(), archive, "", mail.DefaultArchiveLimits)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, errMaildirAbsent,
 		"an empty prefix is a malformed plan, not an account that never used mail")
@@ -1295,13 +1295,13 @@ func TestRepackMaildirEnforcesTheMailboxBudget(t *testing.T) {
 	}), 0o600))
 	const prefix = "homedir/mail/example.com/info"
 
-	spool, err := repackMaildir(archive, prefix, mail.ArchiveLimits{MaxBytes: 20, MaxEntries: 2})
+	spool, err := repackMaildir(t.Context(), archive, prefix, mail.ArchiveLimits{MaxBytes: 20, MaxEntries: 2})
 	require.NoError(t, err, "other mailboxes do not count against this one")
 	require.NoError(t, spool.Close())
 
-	_, err = repackMaildir(archive, prefix, mail.ArchiveLimits{MaxBytes: 19, MaxEntries: 10})
+	_, err = repackMaildir(t.Context(), archive, prefix, mail.ArchiveLimits{MaxBytes: 19, MaxEntries: 10})
 	require.ErrorContains(t, err, "expands past 19 bytes")
-	_, err = repackMaildir(archive, prefix, mail.ArchiveLimits{MaxBytes: 1 << 20, MaxEntries: 1})
+	_, err = repackMaildir(t.Context(), archive, prefix, mail.ArchiveLimits{MaxBytes: 1 << 20, MaxEntries: 1})
 	require.ErrorContains(t, err, "more than 1 entries")
 
 	// A declared size far past the budget is refused from the header, before
@@ -1312,6 +1312,36 @@ func TestRepackMaildirEnforcesTheMailboxBudget(t *testing.T) {
 	require.NoError(t, tw.WriteHeader(&tar.Header{Name: "cpmove-bob/" + prefix + "/cur/huge.eml", Mode: 0o600, Size: 1 << 40, Typeflag: tar.TypeReg}))
 	require.NoError(t, gz.Close())
 	require.NoError(t, os.WriteFile(archive, buf.Bytes(), 0o600))
-	_, err = repackMaildir(archive, prefix, mail.ArchiveLimits{MaxBytes: 1 << 30, MaxEntries: 10})
+	_, err = repackMaildir(t.Context(), archive, prefix, mail.ArchiveLimits{MaxBytes: 1 << 30, MaxEntries: 10})
 	require.ErrorContains(t, err, "expands past")
 }
+
+// A caller that went away stops the decompression, which frees the slot.
+func TestCancelledCallStopsReadingTheArchive(t *testing.T) {
+	root := t.TempDir()
+	st := NewStaging(root)
+	slot, err := st.Create("tenant-1", "", time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(slot.ArchivePath(), buildArchive(t, []tarEntry{
+		{"cpmove-bob/mysql/bob_wp.sql", "SELECT 1;"},
+		{"cpmove-bob/homedir/mail/example.com/info/cur/1", "mail"},
+	}), 0o600))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err = openArchiveEntry(ctx, slot.ArchivePath(), "mysql/bob_wp.sql")
+	require.ErrorIs(t, err, context.Canceled)
+	_, err = repackMaildir(ctx, slot.ArchivePath(), "homedir/mail/example.com/info", mail.DefaultArchiveLimits)
+	require.ErrorIs(t, err, context.Canceled)
+
+	svc := NewService(Deps{StagingRoot: root, Staging: st})
+	err = svc.ExtractMetadata(&agentv1.ExtractMetadataRequest{StagingId: slot.ID}, &cancelledMetadataStream{ctx: ctx})
+	require.ErrorContains(t, err, context.Canceled.Error())
+}
+
+type cancelledMetadataStream struct {
+	fakeExtractMetadataStream
+	ctx context.Context
+}
+
+func (s *cancelledMetadataStream) Context() context.Context { return s.ctx }
