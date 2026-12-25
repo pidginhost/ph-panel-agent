@@ -52,9 +52,10 @@ func TestRenewalPublicationWaitsForNginxReaders(t *testing.T) {
 				BundleStore: bundles, StateStore: store, CertDir: certDir, HomeBase: t.TempDir(), CertMu: certMu,
 				SolverFor: func(string, string, map[string]solver.Webroot) challenge.Provider { return nil },
 				Issuer: publicationIssuer(func() ([]byte, []byte, error) {
-					if certMu.TryLock() {
+					if !certMu.TryLock() {
+						t.Error("renewal must not hold CertMu during CA work")
+					} else {
 						certMu.Unlock()
-						t.Error("renewal must hold CertMu during CA work")
 					}
 					close(issued)
 					return []byte("new-cert"), []byte("new-key"), nil

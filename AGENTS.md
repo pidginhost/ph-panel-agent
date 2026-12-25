@@ -193,8 +193,10 @@ A failed web pass can restore vhosts that still reference existing certificates.
 Custom certificate installation and its validation/revert hold the nginx config
 lock, then CertMu. Never acquire the nginx config lock while holding CertMu.
 ACME publication, metadata persistence and certificate cleanup use that order
-too. Renewal holds only CertMu during CA work, releases it before taking the
-config lock, then reacquires CertMu and checks that its bundle is unchanged.
+too. Renewal holds neither lock during CA work: an installer waits for CertMu
+with the config lock held, which would stop web changes on the whole node. It
+then takes the locks in that order and checks that its bundle and the
+account's names are unchanged before it publishes or records a failure.
 Pair directories and their ancestry are synced before live publication. Sync
 errors after publication retain pending activation work for reconciliation.
 The live link does not make two independent file opens atomic. Tenant vhosts,

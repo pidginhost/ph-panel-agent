@@ -204,70 +204,105 @@ func (r *Renewer) activateRenewals(ctx context.Context) error {
 	return nil
 }
 
-// Teardown can invalidate either the initial snapshot or an issued certificate
-// waiting for the nginx lock, so both phases recheck the stored bundle.
-func (r *Renewer) checkAndRenewBundle(ctx context.Context, bundleID string, tenantByID map[string]*agentv1.Tenant) (bool, error) {
-	certLocked := r.cfg.CertMu != nil
-	if certLocked {
-		r.cfg.CertMu.Lock()
+// lockCerts takes the certificate lock shared with the SSL provisioner. Never
+// hold it during CA work: an installer waits for it with the node's nginx
+// config lock held.
+func (r *Renewer) lockCerts() func() {
+	if r.cfg.CertMu == nil {
+		return func() {}
 	}
-	defer func() {
-		if certLocked {
-			r.cfg.CertMu.Unlock()
+	r.cfg.CertMu.Lock()
+	return r.cfg.CertMu.Unlock
+}
+
+// bundleMatchesTenant reports whether the account still has exactly the names
+// of the bundle, all managed by ACME. A dropped name or alias may already
+// belong to another account. The next sync issues a new bundle when the set
+// changes.
+func bundleMatchesTenant(bundle *BundleRecord, tenant *agentv1.Tenant) bool {
+	managed := make(map[string]bool, len(tenant.GetDomains()))
+	var aliases []string
+	for _, d := range tenant.GetDomains() {
+		if d.GetSslEnabled() && len(d.GetSsl().GetCustomCert()) == 0 {
+			managed[d.GetName()] = true
 		}
-	}()
+		if slices.Contains(bundle.Domains, d.GetName()) {
+			aliases = append(aliases, d.GetAliases()...)
+		}
+	}
+	for _, d := range bundle.Domains {
+		if !managed[d] {
+			return false
+		}
+	}
+	slices.Sort(aliases)
+	wantAliases := slices.Clone(bundle.StaticAliases)
+	slices.Sort(wantAliases)
+	return slices.Equal(aliases, wantAliases)
+}
+
+// stillCurrent reports whether the stored bundle and its account are as they
+// were before the CA wait. The caller holds the certificate lock.
+func (r *Renewer) stillCurrent(bundle *BundleRecord) (bool, error) {
+	current, err := r.cfg.BundleStore.Get(bundle.BundleID)
+	if err != nil {
+		return false, fmt.Errorf("recheck renewal bundle %s: %w", bundle.BundleID, err)
+	}
+	if !reflect.DeepEqual(current, bundle) {
+		return false, nil
+	}
+	desired, err := r.loadDesiredState()
+	if err != nil {
+		return false, fmt.Errorf("recheck renewal bundle %s: %w", bundle.BundleID, err)
+	}
+	for _, t := range desired.GetTenants() {
+		if t.GetId() == bundle.TenantID {
+			return bundleMatchesTenant(bundle, t), nil
+		}
+	}
+	return false, nil
+}
+
+// dueBundle returns the stored bundle if it needs renewal now, or nil.
+func (r *Renewer) dueBundle(bundleID string, tenantByID map[string]*agentv1.Tenant) (*BundleRecord, error) {
+	defer r.lockCerts()()
 
 	bundle, err := r.cfg.BundleStore.Get(bundleID)
 	if err != nil {
-		return false, fmt.Errorf("reload bundle %s: %w", bundleID, err)
+		return nil, fmt.Errorf("reload bundle %s: %w", bundleID, err)
 	}
 	if bundle == nil {
-		return false, nil
+		return nil, nil
 	}
 
 	tenant, ok := tenantByID[bundle.TenantID]
 	if !ok {
 		slog.Info("deleting stale bundle (tenant gone)", "bundle_id", bundle.BundleID, "tenant_id", bundle.TenantID)
 		if err := r.cfg.BundleStore.Delete(bundle.BundleID); err != nil {
-			return false, fmt.Errorf("delete stale bundle %s: %w", bundle.BundleID, err)
+			return nil, fmt.Errorf("delete stale bundle %s: %w", bundle.BundleID, err)
 		}
-		return false, nil
+		return nil, nil
 	}
-
-	currentSSLDomains := make([]string, 0, len(tenant.Domains))
-	for _, d := range tenant.Domains {
-		if d.SslEnabled && len(d.GetSsl().GetCustomCert()) == 0 {
-			currentSSLDomains = append(currentSSLDomains, d.Name)
-		}
-	}
-	domainSet := make(map[string]bool, len(currentSSLDomains))
-	for _, d := range currentSSLDomains {
-		domainSet[d] = true
-	}
-	for _, d := range bundle.Domains {
-		if !domainSet[d] {
-			slog.Info("bundle shape changed, skipping renewal (will reconcile on next sync)",
-				"bundle_id", bundle.BundleID, "domains", bundle.Domains)
-			return false, nil
-		}
-	}
-	// A removed alias may already belong to another account. Only renew the
-	// same set of names. The next sync issues a new bundle when it changes.
-	var aliases []string
-	for _, d := range tenant.Domains {
-		if slices.Contains(bundle.Domains, d.GetName()) {
-			aliases = append(aliases, d.GetAliases()...)
-		}
-	}
-	slices.Sort(aliases)
-	wantAliases := slices.Clone(bundle.StaticAliases)
-	slices.Sort(wantAliases)
-	if !slices.Equal(aliases, wantAliases) {
-		return false, nil
+	if !bundleMatchesTenant(bundle, tenant) {
+		slog.Info("bundle shape changed, skipping renewal (will reconcile on next sync)",
+			"bundle_id", bundle.BundleID, "domains", bundle.Domains)
+		return nil, nil
 	}
 	if time.Until(bundle.ExpiresAt) > r.cfg.Window {
-		return false, nil
+		return nil, nil
 	}
+	return bundle, nil
+}
+
+// checkAndRenewBundle renews one bundle. Teardown can invalidate the initial
+// snapshot, and any change can land during the CA wait, so the stored bundle
+// and account are checked again before the CA's answer is applied.
+func (r *Renewer) checkAndRenewBundle(ctx context.Context, bundleID string, tenantByID map[string]*agentv1.Tenant) (bool, error) {
+	bundle, err := r.dueBundle(bundleID, tenantByID)
+	if err != nil || bundle == nil {
+		return false, err
+	}
+	tenant := tenantByID[bundle.TenantID]
 
 	// The HTTP-01 solver writes challenge files as root, so an unsafe
 	// webroot fails the renewal before the CA is contacted, and each webroot
@@ -289,45 +324,46 @@ func (r *Renewer) checkAndRenewBundle(ctx context.Context, bundleID string, tena
 		// Shutdown cut the attempt short: that is not the CA's answer, so
 		// no failure is counted and no alert raised. The next start retries.
 		slog.Info("renewal stopped by shutdown", "bundle_id", bundle.BundleID, "error", issueErr)
-		return false, nil
+		return false, nil //nolint:nilerr // logged above; a shutdown is not a renewal failure
 	}
 	if issueErr != nil {
-		healthy, failed := splitValidationFailure(bundle, tenant, issueErr)
+		healthy, err := r.renewalRefused(bundle, tenant, issueErr)
 		if healthy != nil {
-			if err := r.cfg.BundleStore.splitBundle(bundle, append(failed, healthy)); err != nil {
-				return false, err
-			}
-			var errs []error
-			for _, child := range failed {
-				if err := r.recordRenewalFailure(child, issueErr); err != nil {
-					errs = append(errs, err)
-				}
-			}
-			if certLocked {
-				r.cfg.CertMu.Unlock()
-				certLocked = false
-			}
 			// Each retry strictly reduces the set of names. Do not retry
 			// rejected identifiers in this pass.
-			renewed, err := r.checkAndRenewBundle(ctx, healthy.BundleID, tenantByID)
-			return renewed, errors.Join(append(errs, err)...)
+			renewed, renewErr := r.checkAndRenewBundle(ctx, healthy.BundleID, tenantByID)
+			return renewed, errors.Join(err, renewErr)
 		}
-		if err := r.recordRenewalFailure(bundle, issueErr); err != nil {
-			return false, err
-		}
-		if IsRateLimited(issueErr) {
+		if err == nil && IsRateLimited(issueErr) {
 			return false, issueErr
 		}
-		return false, nil
-	}
-
-	// Nginx opens the certificate and key separately. Publication must wait
-	// for its readers without reversing the config-lock-before-CertMu order.
-	if certLocked {
-		r.cfg.CertMu.Unlock()
-		certLocked = false
+		return false, err
 	}
 	return r.publishRenewal(ctx, bundle, certPEM, keyPEM)
+}
+
+// renewalRefused records the CA's refusal. When it names some of the sites,
+// they get their own bundles and the bundle of the others is returned.
+func (r *Renewer) renewalRefused(bundle *BundleRecord, tenant *agentv1.Tenant, issueErr error) (*BundleRecord, error) {
+	defer r.lockCerts()()
+
+	if current, err := r.stillCurrent(bundle); err != nil || !current {
+		return nil, err
+	}
+	healthy, failed := splitValidationFailure(bundle, tenant, issueErr)
+	if healthy == nil {
+		return nil, r.recordRenewalFailure(bundle, issueErr)
+	}
+	if err := r.cfg.BundleStore.splitBundle(bundle, append(failed, healthy)); err != nil {
+		return nil, err
+	}
+	var errs []error
+	for _, child := range failed {
+		if err := r.recordRenewalFailure(child, issueErr); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return healthy, errors.Join(errs...)
 }
 
 func (r *Renewer) recordRenewalFailure(bundle *BundleRecord, issueErr error) error {
@@ -357,22 +393,18 @@ func (r *Renewer) recordRenewalFailure(bundle *BundleRecord, issueErr error) err
 	return nil
 }
 
+// publishRenewal installs the renewed pair. Nginx opens the certificate and
+// key separately, so publication waits for its readers on the config lock,
+// which always comes before the certificate lock.
 func (r *Renewer) publishRenewal(ctx context.Context, bundle *BundleRecord, certPEM, keyPEM []byte) (bool, error) {
 	unlock := nginx.LockConfigMutation()
 	defer unlock()
-	if r.cfg.CertMu != nil {
-		r.cfg.CertMu.Lock()
-		defer r.cfg.CertMu.Unlock()
-	}
+	defer r.lockCerts()()
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	current, err := r.cfg.BundleStore.Get(bundle.BundleID)
-	if err != nil {
-		return false, fmt.Errorf("recheck renewal bundle %s: %w", bundle.BundleID, err)
-	}
-	if !reflect.DeepEqual(current, bundle) {
-		return false, nil
+	if current, err := r.stillCurrent(bundle); err != nil || !current {
+		return false, err
 	}
 	if err := r.cfg.BundleStore.store.Set(renewalActivationBucket, "nginx", []byte{1}); err != nil {
 		return false, fmt.Errorf("persist renewal activation: %w", err)
