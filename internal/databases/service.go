@@ -1643,7 +1643,12 @@ func typedFiltersSQL(db *agentv1.Database, filters []*agentv1.DatabaseColumnFilt
 		op := strings.ToUpper(strings.TrimSpace(filter.Operator))
 		switch op {
 		case "=", "!=", ">", "<", ">=", "<=", "LIKE":
-			parts = append(parts, column+" "+op+" "+dbSQLLiteral(filter.Value))
+			value := filter.Value
+			if !strings.EqualFold(db.Engine, "postgresql") {
+				// MariaDB reads a backslash in a literal as an escape.
+				value = strings.ReplaceAll(value, `\`, `\\`)
+			}
+			parts = append(parts, column+" "+op+" "+dbSQLLiteral(value))
 		case "IS NULL", "IS NOT NULL":
 			parts = append(parts, column+" "+op)
 		default:

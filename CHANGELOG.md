@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - One calendar event or contact that is too large no longer hides the rest of the collection.
 - Asking for more calendar or contact data than the server can load at once now returns a clear error.
 - Calendar searches by date now include repeating events with unusual rules, open-ended searches and birthdays saved without a year.
+- MariaDB table filters now match values that contain a backslash exactly as typed.
 
 ## [1.8.0] - 2026-12-21
 
