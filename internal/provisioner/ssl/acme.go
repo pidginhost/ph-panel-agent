@@ -462,6 +462,13 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 		}
 	}
 
+	// A name the account still has, with TLS now off, keeps a vhost the web
+	// stage already wrote without the certificate.
+	ownDomains := make(map[string]struct{}, len(tenant.Domains))
+	for _, d := range tenant.Domains {
+		ownDomains[d.Name] = struct{}{}
+	}
+
 	// Clean up obsolete bundles + stale cert files on disk (Issue 2)
 	for _, eb := range existingBundles {
 		if _, desired := desiredBundleIDs[eb.BundleID]; !desired {
@@ -479,12 +486,8 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 					if _, hasCustom := customCertDomains[domain]; hasCustom {
 						continue
 					}
-					domainDir, err := certDomainDir(h.cfg.CertDir, domain)
-					if err != nil {
-						errs = append(errs, fmt.Errorf("remove obsolete certs: %w", err))
-						continue
-					}
-					if err := os.RemoveAll(domainDir); err != nil {
+					_, disabled := ownDomains[domain]
+					if _, err := removeUnusedCert(h.cfg.CertDir, h.cfg.ConfigDir, domain, disabled); err != nil {
 						errs = append(errs, fmt.Errorf("remove obsolete certs for %s: %w", domain, err))
 					}
 				}

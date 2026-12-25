@@ -2,6 +2,7 @@ package nginx
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -42,6 +43,7 @@ fastcgi_param REDIRECT_STATUS 200;
 // answer is recognisable by its repeated body.
 var pageCacheScripts = map[string]string{
 	"vary.php":              `<?php header("Vary: Accept-Language"); echo "variant ", bin2hex(random_bytes(8));`,
+	"blocked.php":           `<?php echo "blocked script ran";`,
 	"index.php":             `<?php echo "page ", bin2hex(random_bytes(8));`,
 	"setcookie.php":         `<?php setcookie("visited", "1"); echo "cookie ", bin2hex(random_bytes(8));`,
 	"session.php":           `<?php session_start(); echo "session ", bin2hex(random_bytes(8));`,
@@ -87,9 +89,12 @@ func TestPageCacheWithLiveNginx(t *testing.T) {
 	tenant := &provisioner.TenantInfo{
 		Username: "alice",
 		HomeDir:  home,
-		Runtime:  provisioner.RuntimeInfo{Runtime: "php", Version: "8.4"},
+		Runtime:  provisioner.RuntimeInfo{Runtime: "php", Version: "8.4", Settings: map[string]string{"post_max_size": "12M"}},
 		Limits:   provisioner.ResourceLimits{PageCacheMaxBytes: 16 << 20},
-		Domains:  []provisioner.DomainInfo{{Name: "cached.example", DocumentRoot: "public_html", PageCache: true}},
+		Domains: []provisioner.DomainInfo{{
+			Name: "cached.example", DocumentRoot: "public_html", PageCache: true,
+			SiteRules: provisioner.SiteRulesInfo{DenyPaths: []string{"/blocked.php"}},
+		}},
 	}
 	vhost, err := renderVHostFull(tenant, tenant.Domains[0], VHostDirs{SocketDir: socketDir, CertDir: t.TempDir(), ModsecDir: DefaultModsecDir, DomlogsDir: domlogsDir}, nil, nil, "")
 	require.NoError(t, err)
@@ -227,6 +232,32 @@ php_admin_value[session.save_path] = %s
 		status, two := request(http.MethodGet, target, nil)
 		assert.Equal(t, "MISS", status, target)
 		assert.NotEqual(t, one, two, target)
+	}
+
+	// A blocked script stays blocked with a path after its name, and a body
+	// passes up to the account's own post_max_size.
+	for _, tt := range []struct {
+		target string
+		bodyMB int
+		want   int
+	}{
+		{"/blocked.php", 0, http.StatusForbidden},
+		{"/blocked.php/", 0, http.StatusForbidden},
+		{"/blocked.php/x", 0, http.StatusForbidden},
+		{"/index.php/x", 0, http.StatusOK},
+		{"/index.php", 11, http.StatusOK},
+		{"/index.php", 13, http.StatusRequestEntityTooLarge},
+	} {
+		time.Sleep(60 * time.Millisecond)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1"+tt.target, bytes.NewReader(make([]byte, tt.bodyMB<<20)))
+		require.NoError(t, err)
+		req.Host = "cached.example"
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, errors.Join(err, resp.Body.Close()))
+		assert.Equal(t, tt.want, resp.StatusCode, "%s with %d MB", tt.target, tt.bodyMB)
+		assert.NotContains(t, string(body), "blocked script ran")
 	}
 
 	// POST goes to PHP every time.

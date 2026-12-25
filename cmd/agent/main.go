@@ -2183,7 +2183,11 @@ func registerAccountProvisioners(reg *provisioner.Registry, cfg *config.Config, 
 	if exe, err := os.Executable(); err == nil {
 		cgexecPath = filepath.Join(filepath.Dir(exe), "phpanel-cgexec")
 	}
-	reg.Register(cronprov.NewProvisioner("/etc/cron.d", tenantCgroupBase, cgexecPath))
+	cronProv := cronprov.NewProvisioner("/etc/cron.d", tenantCgroupBase, cgexecPath)
+	if plat.ID() == "rhel" {
+		cronProv.WithCronie()
+	}
+	reg.Register(cronProv)
 }
 
 // runtimeDefinitions loads the runtime definitions host bootstrap installs

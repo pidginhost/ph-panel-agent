@@ -24,7 +24,7 @@ const defaultLogrotateDir = "/etc/logrotate.d"
 // as root with that group. The home log dir is tenant-owned, so rotation
 // there drops to the tenant: logrotate never creates, renames, or
 // compresses files as root inside a directory the tenant controls. The
-// home stanza names php-fpm.log explicitly so logs nginx wrote there
+// home stanza names its two logs explicitly so logs nginx wrote there
 // before the domlogs move stay untouched.
 const tenantLogrotateTemplate = `# Managed by phpanel-agent. Do not edit; changes are overwritten.
 "%[1]s" {
@@ -54,7 +54,7 @@ const tenantLogrotateTemplate = `# Managed by phpanel-agent. Do not edit; change
         fi
     endscript
 }
-"%[2]s" {
+"%[5]s" "%[2]s" {
     su %[3]s %[3]s
     daily
     rotate 14
@@ -119,7 +119,8 @@ func (p *Provisioner) writeTenantLogrotateConfig(tenant *provisioner.TenantInfo)
 		return err
 	}
 	conf := fmt.Sprintf(tenantLogrotateTemplate,
-		filepath.Join(logDir, "*-*.log"), provisioner.PHPFPMLogPath(tenant.HomeDir), tenant.Username, filepath.Join(logDir, domlogs.BandwidthLogName))
+		filepath.Join(logDir, "*-*.log"), provisioner.PHPFPMLogPath(tenant.HomeDir), tenant.Username, filepath.Join(logDir, domlogs.BandwidthLogName),
+		provisioner.RuntimeLogPath(tenant.HomeDir))
 	path := tenantLogrotatePath(p.logrotateDir, tenant.Username)
 	if err := writeLogrotateFileAtomically(path, []byte(conf)); err != nil {
 		return fmt.Errorf("write logrotate config %s: %w", path, err)

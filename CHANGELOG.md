@@ -25,6 +25,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A delayed certificate renewal no longer replaces a newer certificate or restores one that was removed.
+- Restarting an app leaves scheduled jobs running even when they use the same command.
+- App output no longer goes to other files linked to the account's log.
+- Upload limits now respect the exact disk quota.
+- One scheduled job with an invalid time or an overlong command no longer stops the account's other scheduled jobs.
+- PHP sites now accept uploads as large as the account's PHP settings allow.
+- Blocking a PHP script now also blocks addresses that add a path after its name.
+- Password protection now works for domains with very long names.
+- Node and Python app output now goes to a log in the account's own logs folder instead of the server's system log.
+- Node and Python apps no longer run twice after the agent restarts, and starting an app never stops another service on the server.
+- A domain moved to another account on the same server keeps its new certificate.
+- Website changes on a server no longer wait while another account's certificate renewal waits for the certificate authority.
+- Every PHP domain of an account runs its own scripts, also when it shares a PHP version with another domain of the account.
 - The Knot lab runs tests with the selected Go version even when you keep an older container running.
 - Hosted apps can no longer read the Redis server settings. If your Redis uses requirepass, change that password after the upgrade, as the Redis guide describes.
 - Account removal can finish during a Redis outage, and a reused username starts with a fresh login and cache.

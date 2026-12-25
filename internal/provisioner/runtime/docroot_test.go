@@ -11,7 +11,7 @@ import (
 )
 
 // TestRenderPHPPoolRejectsUnsafeDocumentRoot proves the php-fpm pool never
-// chdirs into, or sets doc_root to, a path outside the tenant home, and that
+// chdirs into a path outside the tenant home, and that
 // a newline in the root cannot append pool directives.
 func TestRenderPHPPoolRejectsUnsafeDocumentRoot(t *testing.T) {
 	roots := map[string]string{
@@ -37,6 +37,13 @@ func TestRenderPHPPoolRejectsUnsafeDocumentRoot(t *testing.T) {
 	}
 }
 
+// With doc_root set, PHP ignores the script path nginx sends and opens the
+// script below doc_root, so every site of the pool would run the first one's.
+func assertNoPoolDocRoot(t *testing.T, pool string) {
+	t.Helper()
+	assert.NotContains(t, pool, "doc_root")
+}
+
 func TestRenderPHPPoolUsesResolvedDocumentRoot(t *testing.T) {
 	def, version := phpPoolDefVersion()
 	tenant := &provisioner.TenantInfo{
@@ -52,7 +59,7 @@ func TestRenderPHPPoolUsesResolvedDocumentRoot(t *testing.T) {
 	require.Len(t, spec.GeneratedFiles, 1)
 	pool := string(spec.GeneratedFiles[0].Content)
 	assert.Contains(t, pool, "chdir = /home/alice/public_html/site\n")
-	assert.Contains(t, pool, "php_admin_value[doc_root] = /home/alice/public_html/site\n")
+	assertNoPoolDocRoot(t, pool)
 }
 
 // TestPHPPoolSkipsStaticDomains: a static site's document root is a link
@@ -91,7 +98,7 @@ func TestPHPPoolSkipsStaticDomains(t *testing.T) {
 			require.Len(t, spec.GeneratedFiles, 1)
 			pool := string(spec.GeneratedFiles[0].Content)
 			assert.Contains(t, pool, "chdir = "+tc.want+"\n")
-			assert.Contains(t, pool, "php_admin_value[doc_root] = "+tc.want+"\n")
+			assertNoPoolDocRoot(t, pool)
 		})
 	}
 }

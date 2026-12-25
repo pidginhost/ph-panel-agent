@@ -338,6 +338,12 @@ func PHPFPMLogPath(homeDir string) string {
 	return filepath.Join(homeDir, "logs", "php-fpm.log")
 }
 
+// RuntimeLogPath is the log that takes what a tenant's node or python app
+// prints. The app writes to it itself, like php-fpm to its log.
+func RuntimeLogPath(homeDir string) string {
+	return filepath.Join(homeDir, "logs", "runtime.log")
+}
+
 const (
 	MailRoutingLocal  = "local"
 	MailRoutingRemote = "remote"

@@ -383,13 +383,10 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 		}
 	}
 
-	domainDirs := make([]string, len(names))
-	for i, name := range names {
-		domainDir, err := certDomainDir(p.certDir, name)
-		if err != nil {
+	for _, name := range names {
+		if _, err := certDomainDir(p.certDir, name); err != nil {
 			return nil, err
 		}
-		domainDirs[i] = domainDir
 	}
 
 	if p.certMu != nil {
@@ -398,17 +395,13 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 	}
 
 	var cleanupErrs []error
-	for i, name := range names {
-		domainDir := domainDirs[i]
-		if _, err := os.Lstat(domainDir); err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			cleanupErrs = append(cleanupErrs, fmt.Errorf("inspect certs for %s: %w", name, err))
+	for _, name := range names {
+		removed, err := removeUnusedCert(p.certDir, p.configDir, name, false)
+		if err != nil {
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("remove certs for %s: %w", name, err))
 			continue
 		}
-		if err := os.RemoveAll(domainDir); err != nil && !os.IsNotExist(err) {
-			cleanupErrs = append(cleanupErrs, fmt.Errorf("remove certs for %s: %w", name, err))
+		if !removed {
 			continue
 		}
 		result.Changed++
@@ -442,17 +435,14 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 // holds the nginx config lock, and the orchestrator runs ssl only after web
 // withdrew the vhosts that name these files.
 func (p *Provisioner) removeDroppedCerts(tenant *provisioner.TenantInfo) error {
-	dirs := make([]string, len(tenant.RemovedDomains))
-	for i, removed := range tenant.RemovedDomains {
-		dir, err := certDomainDir(p.certDir, removed.Name)
-		if err != nil {
+	for _, removed := range tenant.RemovedDomains {
+		if _, err := certDomainDir(p.certDir, removed.Name); err != nil {
 			return err
 		}
-		dirs[i] = dir
 	}
-	for i, dir := range dirs {
-		if err := os.RemoveAll(dir); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove stale certs for %s: %w", tenant.RemovedDomains[i].Name, err)
+	for _, removed := range tenant.RemovedDomains {
+		if _, err := removeUnusedCert(p.certDir, p.configDir, removed.Name, false); err != nil {
+			return fmt.Errorf("remove stale certs for %s: %w", removed.Name, err)
 		}
 	}
 	return nil

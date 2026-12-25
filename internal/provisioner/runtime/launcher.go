@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 
@@ -41,6 +43,9 @@ type LaunchRequest struct {
 	// pool's listening socket, opened by the agent, travels here; the
 	// caller keeps ownership and closes it when the pool is torn down.
 	ExtraFiles []*os.File
+	// Output sends the runtime's stdout and stderr to the tenant's runtime
+	// log. Nil leaves them with the agent: php-fpm opens its own log.
+	Output *RuntimeOutput
 }
 
 // Launcher starts processes.
@@ -114,6 +119,14 @@ func (l *DirectLauncher) Start(ctx context.Context, req LaunchRequest) (Process,
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.ExtraFiles = req.ExtraFiles
+	if req.Output != nil {
+		log, err := req.Output.open()
+		if err != nil {
+			return nil, fmt.Errorf("open runtime output: %w", err)
+		}
+		defer func() { _ = log.Close() }()
+		cmd.Stdout, cmd.Stderr = log, log
+	}
 	closeCgroup, err := configureProcessCgroup(cmd, req.CgroupDir)
 	if err != nil {
 		return nil, err
@@ -160,16 +173,28 @@ func (l *NsjailLauncher) Start(ctx context.Context, req LaunchRequest) (Process,
 	if len(req.Env) > 0 {
 		return nil, fmt.Errorf("nsjail launch env must be delivered through the jail config, not the nsjail process environment")
 	}
-	configPath := req.Command[0]
-	args := []string{"--config", configPath, "--"}
-	args = append(args, req.Command[1:]...)
+	args := []string{"--config", req.Command[0]}
+	extraFiles := req.ExtraFiles
+	stdout, stderr := os.Stdout, os.Stderr
+	if req.Output != nil {
+		log, err := req.Output.open()
+		if err != nil {
+			return nil, fmt.Errorf("open runtime output: %w", err)
+		}
+		defer func() { _ = log.Close() }()
+		stdout, stderr = log, log
+		// nsjail's own messages stay in the agent's journal. The jail passes
+		// only the listener on, so the runtime never holds this descriptor.
+		extraFiles = append(slices.Clone(extraFiles), os.Stderr)
+		args = append(args, "--log_fd", strconv.Itoa(2+len(extraFiles)))
+	}
+	args = append(append(args, "--"), req.Command[1:]...)
 
 	cmd := exec.CommandContext(ctx, l.nsjailBinary, args...) // #nosec G204 -- nsjail binary + assembled args, path through the runtime provisioner not user input
 	cmd.Env = os.Environ()
 	cmd.Dir = req.Dir
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.ExtraFiles = req.ExtraFiles
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.ExtraFiles = extraFiles
 	closeCgroup, err := configureProcessCgroup(cmd, req.CgroupDir)
 	if err != nil {
 		return nil, err

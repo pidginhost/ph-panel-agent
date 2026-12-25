@@ -184,7 +184,12 @@ func writeSiteDeny(b *strings.Builder, paths []string) error {
 		if p == "/*" {
 			return errors.New("denied path /*: to close the whole site, protect it with a password or limit it to some addresses")
 		}
-		pattern := `"^` + denyGuard + headerPattern(p)[1:] + `"`
+		deny := headerPattern(p)
+		if strings.HasSuffix(p, ".php") {
+			// PHP runs the script for a path below it too.
+			deny = headerPattern(p + "/*")
+		}
+		pattern := `"^` + denyGuard + deny[1:] + `"`
 		if len(pattern) > maxStaticToken {
 			return fmt.Errorf("denied path %s is too long for the web server once escaped", p)
 		}

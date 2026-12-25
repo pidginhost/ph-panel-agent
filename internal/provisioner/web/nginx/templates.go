@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"text/template"
 	"unicode"
@@ -683,6 +684,9 @@ other codes follow. The 404 pages still apply in @ph_previous. */}}
 // maxFileNameLen is NAME_MAX on every filesystem the agent supports.
 const maxFileNameLen = 255
 
+// phpSize is the PHP size syntax the runtime provisioner accepts.
+var phpSize = regexp.MustCompile(`^[0-9]+[KMGkmg]?$`)
+
 var phpRequestPath = regexp.MustCompile(`\.php(?:$|/)`)
 
 // staticAssetExtensions are the names a static site answers with the file or
@@ -994,6 +998,32 @@ func ownsStaticSite(tenant *provisioner.TenantInfo, site string) bool {
 	return false
 }
 
+// maxBodySize is the largest request body nginx passes on, in whole MiB: 10,
+// or the account's PHP post_max_size when that is more, up to the 512 the
+// panel allows. A smaller disk quota caps it at the exact byte count.
+// It is never 0, which nginx reads as no limit.
+func maxBodySize(tenant *provisioner.TenantInfo) string {
+	const mib, floor, ceiling = 1 << 20, 10, 512
+	limit := uint64(floor)
+	value := tenant.Runtime.Settings["post_max_size"]
+	if classifyRuntime(tenant.Runtime.Runtime) == kindFastCGI && phpSize.MatchString(value) {
+		digits := strings.TrimRight(value, "KMGkmg")
+		shift := map[string]uint{"": 0, "k": 10, "m": 20, "g": 30}[strings.ToLower(value[len(digits):])]
+		limit = ceiling
+		// PHP reads 0 as no limit. A number too large to parse is one too.
+		if n, err := strconv.ParseUint(digits, 10, 64); err == nil && n > 0 && n <= ceiling*mib>>shift {
+			limit = max(floor, (n<<shift+mib-1)/mib)
+		}
+	}
+	if quota := tenant.Limits.DiskQuotaBytes; quota > 0 && quota < limit*mib {
+		if quota%mib != 0 {
+			return strconv.FormatUint(quota, 10)
+		}
+		limit = quota / mib
+	}
+	return fmt.Sprintf("%dm", limit)
+}
+
 func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainInfo, dirs VHostDirs, protected []protectedDirectoryData, errorPages []errorPageData, errorPageDir string) (string, error) {
 	docRoot, err := vhostDocumentRoot(tenant, domain)
 	if err != nil {
@@ -1003,10 +1033,7 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 
 	kind := classifyRuntime(tenant.Runtime.Runtime)
 
-	maxBody := "10m"
-	if tenant.Limits.DiskQuotaBytes > 0 && tenant.Limits.DiskQuotaBytes < 10*1024*1024 {
-		maxBody = fmt.Sprintf("%dm", tenant.Limits.DiskQuotaBytes/(1024*1024))
-	}
+	maxBody := maxBodySize(tenant)
 
 	// Bandwidth cap: tenant.Limits.BandwidthKBps is sourced from
 	// the plan's bandwidth_mb (panel-side hook converts MB/month

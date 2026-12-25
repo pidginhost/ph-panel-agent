@@ -15,6 +15,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 type stubPlatform struct {
@@ -267,6 +268,8 @@ func TestRuntimeProvisionEmitsProgressEvents(t *testing.T) {
 	last := emitter.events[len(emitter.events)-1]
 	assert.Equal(t, "completed", last.Status)
 	assert.Empty(t, last.Error)
+	assert.Equal(t, &runtime.RuntimeOutput{HomeDir: tenant.HomeDir, Owner: tenantcmd.Credential{UID: 5001, GID: 5001}},
+		launcher.LastRequest().Output, "the app's output must stay out of the agent's journal")
 }
 
 func TestRuntimeProvisionStartsLauncher(t *testing.T) {

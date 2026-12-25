@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"os/exec"
-	"regexp"
 	"sync"
 	"time"
 )
@@ -66,10 +64,9 @@ type Supervisor struct {
 	doneOnce    sync.Once
 	doneCh      chan struct{}
 
-	// orphanPatterns overrides the default username-derived pkill
-	// patterns. Pool supervisors set pool-scoped patterns so reaping
-	// one pool's orphans can never kill a sibling pool's processes.
-	orphanPatterns []string
+	// orphanTitles are the process titles of this pool alone, for a runtime
+	// that rewrites its command line; see killOrphans.
+	orphanTitles []string
 }
 
 // NewSupervisor creates a Supervisor that watches a child process.
@@ -105,14 +102,13 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	// blocked on Started() (the Provision health check) is never stuck.
 	defer s.signalStarted()
 
-	// Reap any orphan tenant runtime that survived a previous agent
-	// process exit. Without this an agent restart leaves the old
-	// php-fpm master holding the unix socket, and every subsequent
-	// supervisor spawn fails with exit 78 ("FPM initialization
-	// failed: bind") until the supervisor's max-failures cap fires
-	// and gives up. The kill is best-effort — if there is no orphan
-	// (the common case) pkill exits non-zero and we ignore it.
-	s.killOrphans()
+	// Reap the runtime that survived a previous agent process exit.
+	// Without this an agent restart leaves the old copy running beside
+	// the new one, with its timers and queue workers. A failed inspection
+	// must be retried by reconciliation before starting a second copy.
+	if err := s.killOrphans(); err != nil {
+		return fmt.Errorf("stop previous runtime for %s: %w", s.username, err)
+	}
 
 	for {
 		s.mu.Lock()
@@ -223,44 +219,6 @@ func (s *Supervisor) Start(ctx context.Context) error {
 	}
 }
 
-// killOrphans terminates any process whose command line references
-// the tenant's runtime config or pool name. Targets the per-tenant
-// pool conf path (rendered under /etc/phpanel/runtime/<tenant>/) so
-// host-level php-fpm services running their own /etc/php/8.x/fpm/
-// pools are NOT swept up — only the agent-managed per-tenant pool is
-// killed. Used at supervisor startup to guarantee no stale process
-// is holding the unix socket the new launcher is about to bind.
-func (s *Supervisor) killOrphans() {
-	if s.username == "" {
-		return
-	}
-	patterns := s.orphanPatterns
-	if len(patterns) == 0 {
-		patterns = orphanKillPatterns(s.username)
-	}
-	for _, pattern := range patterns {
-		cmd := exec.Command("pkill", "-9", "-f", pattern) // #nosec G204 -- pattern is derived from the tenant username, agent-internal
-		if out, err := cmd.CombinedOutput(); err != nil {
-			// pkill exits 1 when no processes match — the common case.
-			// Anything else worth a debug log.
-			slog.Debug("supervisor: orphan reap returned non-zero",
-				"tenant", s.username, "pattern", pattern, "error", err,
-				"output", string(out))
-		}
-	}
-}
-
-func orphanKillPatterns(username string) []string {
-	quoted := regexp.QuoteMeta(username)
-	return []string{
-		// Master process: "php-fpm: master process (.../<tenant>.conf)".
-		fmt.Sprintf("/%s\\.conf", quoted),
-		// Workers can outlive the master during agent restarts; they no
-		// longer carry the config path but still hold the tenant socket.
-		fmt.Sprintf("php-fpm: pool %s($|[[:space:]])", quoted),
-	}
-}
-
 // Stop kills the current process and stops the supervision loop.
 func (s *Supervisor) Stop() error {
 	s.stopOnce.Do(func() {
@@ -347,12 +305,6 @@ func (s *Supervisor) WaitStopped() error {
 
 func (s *Supervisor) signalDone() {
 	s.doneOnce.Do(func() { close(s.doneCh) })
-}
-
-// SetOrphanPatterns replaces the default username-derived orphan-reap
-// patterns. Must be called before Start.
-func (s *Supervisor) SetOrphanPatterns(patterns []string) {
-	s.orphanPatterns = patterns
 }
 
 // Request returns the LaunchRequest this supervisor (re)launches. The

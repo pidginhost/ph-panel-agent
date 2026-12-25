@@ -922,6 +922,8 @@ func TestNginxProvisionWritesLogrotateConfig(t *testing.T) {
 	fpmLog := stanzas[filepath.Join(homeDir, "logs", "php-fpm.log")]
 	require.NotEmpty(t, fpmLog, "the tenant-written php-fpm log keeps its rotation")
 	assert.Contains(t, fpmLog, "su alice alice\n")
+	assert.Contains(t, string(data), `"`+filepath.Join(homeDir, "logs", "runtime.log")+`" "`+filepath.Join(homeDir, "logs", "php-fpm.log")+`" {`,
+		"node and python output rotates as the tenant too")
 	meter := stanzas[filepath.Join(domlogsDir, "alice", "bandwidth.log")]
 	require.NotEmpty(t, meter)
 	assert.NotContains(t, meter, "copytruncate")
