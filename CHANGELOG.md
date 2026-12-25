@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Password protection now works for domains with very long names.
 - Node and Python app output now goes to a log in the account's own logs folder instead of the server's system log.
 - Node and Python apps no longer run twice after the agent restarts, and starting an app never stops another service on the server.
 - A domain moved to another account on the same server keeps its new certificate.
