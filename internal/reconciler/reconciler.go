@@ -293,6 +293,23 @@ func (r *Reconciler) reconcileTenantLocked(ctx context.Context, tenantID string)
 	if tenant == nil {
 		return nil, nil // deleted since the pass started
 	}
+	results, err := r.reapplyTenant(ctx, current, tenant)
+	pending, perr := r.orch.ReconcilePending(ctx, r.store, current, tenantID, err == nil)
+	results = append(results, pending.GetResults()...)
+	switch {
+	case err != nil:
+		return results, err
+	case perr != nil:
+		return results, &tenantFailure{phase: "apply", err: perr}
+	case pending != nil && !pending.GetSuccess():
+		return results, &tenantFailure{phase: "apply", err: errors.New("an earlier change is still incomplete")}
+	}
+	return results, nil
+}
+
+// reapplyTenant converges tenant on its entry in current, the stored state.
+func (r *Reconciler) reapplyTenant(ctx context.Context, current *agentv1.DesiredState, tenant *agentv1.Tenant) ([]*agentv1.ProvisionerResult, error) {
+	tenantID := tenant.GetId()
 	// An interrupted full sync can leave a recipient serving an IP
 	// still recorded against the previous owner. Wait for its release.
 	if tenant.GetStatus() != orchestrator.Removing && len(tenant.GetAddresses().GetIps()) > 0 {

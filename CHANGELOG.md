@@ -45,6 +45,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Deleting a database that another database user has access to now removes it from the server.
 
+- A database, database user, domain, subdomain or cron job whose deletion fails is now removed later instead of staying on the server.
+
+- Repeating a change that failed now applies it again instead of reporting success.
+
 ## [1.8.0] - 2026-12-21
 
 Paired with PH Panel 1.8.0. Back up any older releases you need before upgrading. Each static site now keeps one previous release for rollback.

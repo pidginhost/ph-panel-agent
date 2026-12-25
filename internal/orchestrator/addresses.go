@@ -119,7 +119,11 @@ func AdmitAddresses(store *state.Store, current, desired *agentv1.DesiredState, 
 			}
 		}
 		for id := range owned {
-			if pending[id] {
+			unfinished, err := tx.Get(pendingChanges, id)
+			if err != nil {
+				return fmt.Errorf("load pending changes: %w", err)
+			}
+			if pending[id] || unfinished != nil {
 				plan.retry[id] = true
 			}
 			old, next := before[id].GetAddresses(), after[id].GetAddresses()

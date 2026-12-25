@@ -165,13 +165,15 @@ func AdmitDatabaseObjects(ctx context.Context, store *state.Store, tenantID stri
 	if err != nil {
 		return err
 	}
-	if len(fresh) == 0 {
-		return nil
-	}
-	if err := check(ctx, fresh); err != nil {
-		return err
+	if len(fresh) > 0 {
+		if err := check(ctx, fresh); err != nil {
+			return err
+		}
 	}
 	return store.Transact(func(tx *state.Tx) error {
+		if err := forgetPendingDatabases(tx, tenantID, objects); err != nil {
+			return err
+		}
 		claims, still, err := unrecordedObjects(tx, tenantID, fresh)
 		if err != nil {
 			return err
