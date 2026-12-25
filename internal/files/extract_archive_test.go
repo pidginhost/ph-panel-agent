@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -143,7 +144,7 @@ func zipListing(t *testing.T, n, nameLen int) []byte {
 	record := append(append([]byte("PK\x01\x02"), make([]byte, 42)...), name...)
 	binary.LittleEndian.PutUint16(record[28:], uint16(nameLen))
 	size := uint64(len(record) * n)
-	out := append(local, bytes.Repeat(record, n)...)
+	out := slices.Concat(local, bytes.Repeat(record, n))
 	end64 := uint64(len(out))
 	le := binary.LittleEndian
 	out = append(out, "PK\x06\x06"...)
