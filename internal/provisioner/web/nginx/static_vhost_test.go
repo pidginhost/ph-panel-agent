@@ -415,7 +415,9 @@ func TestStaticCanonicalWithoutCertificate(t *testing.T) {
 	d.CanonicalName = "www.x.ro"
 	conf, err := RenderVHostWithDirs(goldenTenant("static", "", d), d, staticDirs(t))
 	require.NoError(t, err)
-	assert.NotContains(t, conf, "443")
+	assert.NotContains(t, conf, "listen 443")
+	assert.NotContains(t, conf, "listen [::]:443")
+	assert.NotContains(t, conf, "ssl_certificate")
 	assert.Contains(t, conf, "return 301 http://www.x.ro$request_uri;")
 	assert.Equal(t, 2, strings.Count(conf, "listen 80;"))
 	assert.Equal(t, 2, strings.Count(conf, "root /var/lib/phpanel/static-acme/x.ro;"))

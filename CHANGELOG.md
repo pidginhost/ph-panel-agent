@@ -14,17 +14,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Size temporary space for one incoming Static site when checking managed release capacity for large accounts. Keep the existing rollback and node reserve.
-
 - Allow short asset bursts on dedicated Static nodes, return HTTP 429 on throttling and document optional Cloudflare real IP handling.
-
 - Isolate sites with failed ACME validation during SAN renewal and renew the remaining sites immediately.
 - Respect HTTP 429 Retry-After across restarts and stop individual fallback on ACME rate limits.
 - Split large ACME orders at 100 names, keeping aliases with their site.
-
 - The panel can read routing settings for up to 1,000 static sites at once without starting a file worker for each site.
 
 ### Fixed
 
+- Contacts saved by any phone or address book app now appear in the panel's contact search after a rebuild.
+- Opening a file through a linked folder no longer fails at random on a busy server.
 - A delayed certificate renewal no longer replaces a newer certificate or restores one that was removed.
 - Restarting an app leaves scheduled jobs running even when they use the same command.
 - App output no longer goes to other files linked to the account's log.
@@ -55,48 +54,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Logs, git repositories and failed commands with text in an older encoding now open instead of returning an error.
 - A cancelled cPanel migration stops working on the node right away, so its files can be removed.
 - New app installs now use Redis on nodes that set only a dedicated Redis admin password.
-
 - Backups and restores that take longer than two minutes no longer fail because the panel lost its connection to the agent.
-
 - One queued email with thousands of recipients no longer stops a node's usage, alerts and mail queue from reaching the panel.
-
 - A webmail draft with control characters in its subject or recipients no longer delays the node's other events.
-
 - PostgreSQL passwords that end in a dollar sign are now accepted.
-
 - A MariaDB login created without a usable password can no longer be used by other accounts on the server.
-
 - Removing a database now succeeds when connections are open, its owner has other databases, or its owner blocked access to it.
-
 - One database that cannot be removed no longer stops the account's other databases and users from being updated.
-
 - An account created on a server while suspended no longer runs its sites and cron jobs.
-
 - Deleting a database that another database user has access to now removes it from the server.
-
 - A database, database user, domain, subdomain or cron job whose deletion fails is now removed later instead of staying on the server.
-
 - Repeating a change that failed now applies it again instead of reporting success.
-
 - Retrying a failed removal now protects sites, databases and logins that are back in use.
-
 - Removing a site from one account, or deleting that account, no longer takes the site offline when it now belongs to another account.
-
 - Sites listed under two accounts stay available after an interrupted sync and go offline when both accounts give them up.
-
 - Accounts created while suspended stay offline throughout setup and retries.
-
 - Queued events that fit the panel's receive limit now reach it after an upgrade.
 - PostgreSQL exports keep literal quotes inside transactions, and queries after imports keep tabs inside a single value.
 - Calendar searches include properties at the start of the requested period and respect searches with only an end date.
 - Calendar and contact sync can report a busy account while listing large directories or checking a saved version before a change.
-
 - A sign-in refused after a mailbox change no longer counts as a successful webmail login.
 - Calendar searches include tasks, extra event dates and recurring events that started earlier and still overlap the requested dates.
 - Contact sync accepts long quoted labels with escaped line breaks.
 - Conditional updates and deletions now protect contacts, events and entire address books when clients send several versions.
 - The database manager keeps leading empty lines in PostgreSQL text output and accepts MariaDB client commands with Windows line endings.
-
 - Webmail remembers successful calendar and contact sign-ins even when a user first signed in from another device.
 - Calendar and contact sync now includes items saved without a file extension and events that start at the requested time.
 - Database queries preserve line endings in PostgreSQL text and report incomplete results as errors.
