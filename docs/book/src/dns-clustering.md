@@ -120,6 +120,9 @@ The pin is the base64 SHA-256 digest of the key's DER SubjectPublicKeyInfo,
 the same value `knotc status cert-key` prints once a TLS listener is
 configured. `scripts/knot-lab/run.sh 3.4` and `scripts/knot-lab/run.sh 3.5`
 check this against pinned Knot 3.4 and 3.5 packages in a Linux container.
+With `KNOT_LAB_KEEP=1`, the lab reuses a container only for the same Knot
+version and Go image. After an image update, the lab starts a new container
+and leaves the old one running until you remove it.
 
 ## How it works
 

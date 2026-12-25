@@ -5,15 +5,15 @@
 #
 # 3.4 is the Debian 13 package; 3.5 comes from the CZ.NIC Labs repository.
 # Uses Apple `container`, then podman when it is missing or cannot provision.
-# Override with KNOT_LAB_RUNTIME=container|podman. One container per Knot
-# version is reused while it exists and deleted at exit unless KNOT_LAB_KEEP=1.
+# Override with KNOT_LAB_RUNTIME=container|podman. Reuse a container for the
+# same Knot version and Go image. Delete it at exit unless KNOT_LAB_KEEP=1.
 set -euo pipefail
 
 usage() { echo "usage: $0 <3.4|3.5>" >&2; exit 2; }
 [ $# -eq 1 ] || usage
 
-# golang:1.27.4 (Debian 13 trixie) multi-arch index.
-IMAGE="docker.io/library/golang:1.27.4@sha256:08bcb99a38f85a265f9a93d1d3323e2440eec333380f3ea26ee0dec9264bb41c"
+# golang:1.27.5 (Debian 13 trixie) multi-arch index.
+IMAGE="docker.io/library/golang:1.27.5@sha256:69a66737734b5ce5a8fd0d5f4a6f2cfa052d4c5771d9617947b0603680551deb"
 CZNIC_KEY_FPR="9C71D59CD4CE8BD2966A7A3EAB6A303124019B64"
 
 case "$1" in
@@ -31,7 +31,9 @@ case "$1" in
 esac
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-NAME="phpanel-knot-lab-${1/./}"
+# A kept container from an earlier image must not bypass the current pin.
+digest="${IMAGE##*@sha256:}"
+NAME="phpanel-knot-lab-${1/./}-${digest:0:32}"
 MODCACHE="$(go env GOMODCACHE)"
 GOCACHE_DIR="${KNOT_LAB_GOCACHE:-$HOME/.cache/phpanel-agent-linux-gocache}"
 mkdir -p "$GOCACHE_DIR"

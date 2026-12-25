@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The panel can read routing settings for up to 1,000 static sites at once without starting a file worker for each site.
 
+### Fixed
+
+- The Knot lab runs tests with the selected Go version even when you keep an older container running.
+
 ## [1.8.0] - 2026-12-21
 
 Paired with PH Panel 1.8.0. Back up any older releases you need before upgrading. Each static site now keeps one previous release for rollback.
