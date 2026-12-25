@@ -429,6 +429,9 @@ pool-specific jail config actually changed, and pools no longer referenced
 are stopped and their conf, jail, and socket files removed. The default pool
 uses `nsjail.cfg`; override pools use `nsjail-php-<version>.cfg`, preventing a
 version-specific seccomp profile from being reused by a sibling pool.
+The domains of a pool share its settings, so the pool sets no `doc_root`: PHP
+would then open every script below that one root. It runs the script path nginx
+sends for the requested domain.
 If a default-version change transfers those paths between two desired pools,
 the agent stops every old owner and unlinks its socket before launching either
 replacement.

@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A domain moved to another account on the same server keeps its new certificate.
 - Website changes on a server no longer wait while another account's certificate renewal waits for the certificate authority.
+- Every PHP domain of an account runs its own scripts, also when it shares a PHP version with another domain of the account.
 - The Knot lab runs tests with the selected Go version even when you keep an older container running.
 
 ## [1.8.0] - 2026-12-21
