@@ -446,6 +446,9 @@ func (b *Backend) DeleteCalendarObject(ctx context.Context, urlPath string) erro
 		if err := requireResource(coll, resource, "calendar object"); err != nil {
 			return err
 		}
+		if err := checkDeletePrecondition(ctx, coll, resource); err != nil {
+			return err
+		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindCalendar)
 		if err != nil {
 			return err
@@ -559,6 +562,9 @@ func (b *Backend) DeleteAddressObject(ctx context.Context, urlPath string) error
 		}
 		defer func() { err = withClose(err, coll.Close()) }()
 		if err := requireResource(coll, resource, "address object"); err != nil {
+			return err
+		}
+		if err := checkDeletePrecondition(ctx, coll, resource); err != nil {
 			return err
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindAddressbook)
@@ -838,6 +844,17 @@ func addressIfNoneMatch(opts *wcarddav.PutAddressObjectOptions) webdav.Condition
 		return ""
 	}
 	return opts.IfNoneMatch
+}
+
+// checkDeletePrecondition evaluates If-Match, which go-webdav does not pass to
+// a delete. A wildcard needs no read: the resource is known to exist, and one
+// too large to read must stay deletable.
+func checkDeletePrecondition(ctx context.Context, coll *tenantfs.Dir, resource string) error {
+	r := requestFrom(ctx)
+	if r == nil || !r.ifMatch.IsSet() || r.ifMatch.IsWildcard() {
+		return nil
+	}
+	return checkPutPreconditions(coll, resource, r.ifMatch, "")
 }
 
 // checkPutPreconditions evaluates If-Match and If-None-Match against the

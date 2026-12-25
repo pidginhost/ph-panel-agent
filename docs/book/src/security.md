@@ -932,6 +932,7 @@ missing-account and bad-password failures return the same 401 challenge shape.
 Conditional DAV writes honor strong ETags through `If-Match` and
 `If-None-Match`, so clients cannot silently overwrite a resource they did not
 read or accidentally replace an existing object during create-only writes.
+DELETE of an event or contact honors `If-Match` in the same way.
 
 Draft attachment uploads share the same Basic-auth chain. The
 `/api/drafts/blob/{sha256}` handler requires a 64-character lowercase hex

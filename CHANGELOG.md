@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - PostgreSQL query results now tell NULL from empty text and keep quotes, tabs and line breaks in values.
 - MariaDB and PostgreSQL query results no longer leave out rows whose only value is empty.
 - Statements run in the database manager are no longer visible to other users on the server, and long ones now work.
+- Deleting a calendar event or contact is now refused when it changed after your app last read it.
 
 ## [1.8.0] - 2026-12-21
 

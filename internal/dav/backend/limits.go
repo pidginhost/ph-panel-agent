@@ -69,6 +69,8 @@ type request struct {
 	// metadataOnly is set when the response cannot contain object data, so
 	// listings skip decoding and any size of calendar can be synchronized.
 	metadataOnly bool
+	// ifMatch is the If-Match header, for deletes.
+	ifMatch webdav.ConditionalMatch
 }
 
 func requestFrom(ctx context.Context) *request {
@@ -167,7 +169,7 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 			http.Error(w, "could not read request body", http.StatusBadRequest)
 			return
 		}
-		req := &request{tenant: b.tenant(id)}
+		req := &request{tenant: b.tenant(id), ifMatch: webdav.ConditionalMatch(r.Header.Get("If-Match"))}
 		defer func() { req.tenant.readBytes.Add(-req.used) }()
 		if r.Method == http.MethodPut {
 			check := checkICalendar
