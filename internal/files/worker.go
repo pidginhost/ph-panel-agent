@@ -28,6 +28,11 @@ import (
 // for an error message.
 const maxWorkerStderrBytes = 32 << 10
 
+// maxWorkerReplyBytes caps how much of a worker's answer the agent reads. The
+// panel takes gRPC messages of up to 4 MiB, and the JSON of an answer that
+// fits one is far below this.
+const maxWorkerReplyBytes = 16 << 20
+
 // writeCancelGrace is how long a write worker gets to discard its upload
 // after the call is cancelled, before it is killed.
 const writeCancelGrace = 10 * time.Second
@@ -84,7 +89,8 @@ func (w *WorkerClient) BrowsePage(ctx context.Context, tenant *TenantInfo, path 
 		"--file-path", path,
 		"--file-offset", strconv.Itoa(opts.Offset),
 		"--file-limit", strconv.Itoa(opts.Limit),
-		"--file-hide-hidden", strconv.FormatBool(opts.HideHidden),
+		// A bool flag takes its value only after "=".
+		"--file-hide-hidden="+strconv.FormatBool(opts.HideHidden),
 	)
 	if err != nil {
 		return nil, 0, err
@@ -405,12 +411,37 @@ func (w *WorkerClient) run(ctx context.Context, tenant *TenantInfo, stdin io.Rea
 	// part of a successful JSON response.
 	stderr := &stderrBuffer{}
 	cmd.Stderr = stderr
-	output, err := cmd.Output()
+	stdout := &replyBuffer{max: maxWorkerReplyBytes}
+	cmd.Stdout = stdout
+	err = cmd.Run()
+	if stdout.overflow {
+		return nil, workerFailure(op, stderr, fmt.Errorf("its answer is more than %d MiB", maxWorkerReplyBytes>>20))
+	}
 	if err != nil {
 		return nil, workerFailure(op, stderr, err)
 	}
-	return output, nil
+	return stdout.Bytes(), nil
 }
+
+// replyBuffer keeps a worker's answer up to max bytes. A longer answer fails
+// the write, which closes the pipe so the worker cannot keep the agent
+// reading. The buffer is a field, not embedded: an embedded bytes.Buffer
+// would lend its ReadFrom to io.Copy, which would then read past the limit.
+type replyBuffer struct {
+	max      int
+	buf      bytes.Buffer
+	overflow bool
+}
+
+func (b *replyBuffer) Write(p []byte) (int, error) {
+	if b.buf.Len()+len(p) > b.max {
+		b.overflow = true
+		return 0, errors.New("worker answer too long")
+	}
+	return b.buf.Write(p)
+}
+
+func (b *replyBuffer) Bytes() []byte { return b.buf.Bytes() }
 
 // workerFailure describes a worker that exited with an error, with the
 // diagnostics it wrote to stderr.

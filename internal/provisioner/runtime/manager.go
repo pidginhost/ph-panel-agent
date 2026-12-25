@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -135,7 +134,7 @@ type poolPlan struct {
 	key         string
 	version     *VersionDef
 	spec        *LaunchSpec
-	patterns    []string // orphan-reap patterns; nil = username defaults
+	titles      []string // process titles of a PHP pool; see killOrphans
 	jailPath    string
 	jailContent []byte
 }
@@ -589,12 +588,11 @@ func (p *Provisioner) buildPoolPlans(tenant *provisioner.TenantInfo, def *Defini
 			if spec.Binary == "" {
 				continue
 			}
-			plans = append(plans, poolPlan{
-				key:      v,
-				version:  &resolved,
-				spec:     spec,
-				patterns: phpPoolOrphanPatterns(tenant.Username, tenant.Runtime.Version, v),
-			})
+			plan := poolPlan{key: v, version: &resolved, spec: spec}
+			if len(spec.GeneratedFiles) > 0 {
+				plan.titles = phpPoolTitles(phpPoolName(tenant, v), spec.GeneratedFiles[0].Path)
+			}
+			plans = append(plans, plan)
 		}
 		return plans, poolErrs, nil
 	}
@@ -651,6 +649,9 @@ func (p *Provisioner) startPool(
 	if !p.launcher.Sandboxed() {
 		launchReq.Env = spec.Env
 		launchReq.Tenant = &account
+	}
+	if tenant.Runtime.Runtime != provisioner.PHPRuntimeName {
+		launchReq.Output = &RuntimeOutput{HomeDir: tenant.HomeDir, Owner: account}
 	}
 	// Linux clone3 places the process in the tenant cgroup atomically, before
 	// either nsjail or a direct runtime can fork. Nsjail's own cgroup manager
@@ -728,9 +729,7 @@ func (p *Provisioner) startPool(
 		p.markDegraded(tenantID, username, runtimeName, version)
 	}
 	sv := NewSupervisor(p.launcher, onDegraded, tenantID, username, runtimeName, version, launchReq)
-	if len(plan.patterns) > 0 {
-		sv.SetOrphanPatterns(plan.patterns)
-	}
+	sv.orphanTitles = plan.titles
 	entry := &poolEntry{sv: sv, socketPath: spec.SocketPath, listener: listener, jailPath: plan.jailPath}
 	if len(spec.GeneratedFiles) > 0 {
 		entry.confPath = spec.GeneratedFiles[0].Path
@@ -1128,33 +1127,14 @@ func launchRequestEqual(a, b LaunchRequest) bool {
 		slices.Equal(a.Env, b.Env) &&
 		a.Dir == b.Dir &&
 		a.CgroupDir == b.CgroupDir &&
-		sameAccount(a.Tenant, b.Tenant)
+		sameValue(a.Tenant, b.Tenant) && sameValue(a.Output, b.Output)
 }
 
-// sameAccount reports whether two launch accounts name the same ids.
-func sameAccount(a, b *tenantcmd.Credential) bool {
+func sameValue[T comparable](a, b *T) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	return *a == *b
-}
-
-// phpPoolOrphanPatterns scopes orphan reaping to one pool. The
-// default pool keeps the historical username patterns; override pools
-// match their own conf path and pool title so reaping can never kill
-// a sibling pool's master or workers.
-func phpPoolOrphanPatterns(username, tenantVersion, effective string) []string {
-	if effective == tenantVersion {
-		return orphanKillPatterns(username)
-	}
-	quotedUser := regexp.QuoteMeta(username)
-	quotedVer := regexp.QuoteMeta(effective)
-	return []string{
-		// Master: "php-fpm: master process (.../<user>/php-<ver>.conf)".
-		fmt.Sprintf("/%s/php-%s\\.conf", quotedUser, quotedVer),
-		// Workers: "php-fpm: pool <user>.php-<ver>".
-		fmt.Sprintf("php-fpm: pool %s\\.php-%s($|[[:space:]])", quotedUser, quotedVer),
-	}
 }
 
 // Deprovision stops the runtime process and cleans up config/cgroup

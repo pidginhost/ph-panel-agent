@@ -824,8 +824,15 @@ func parseDraftHeaders(body []byte, draftID string, hashes []string) (draftHeade
 	}, nil
 }
 
+// trimPreview bounds a header value and makes it valid UTF-8 without control
+// characters: the panel cannot store an event that carries a NUL.
 func trimPreview(s string) string {
-	s = strings.TrimSpace(s)
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s))
 	if len(s) <= previewCap {
 		return s
 	}

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
@@ -48,6 +49,9 @@ type WordPressInstaller struct {
 }
 
 var (
+	// A second installer must wait until the first has either finished setup
+	// or removed its provisional config. All installer instances share this.
+	wordPressRoots          state.TenantLocks
 	wordpressExtractTimeout = 2 * time.Minute
 	wordpressWPCLITimeout   = 10 * time.Minute
 )
@@ -198,6 +202,11 @@ func (i *WordPressInstaller) Install(ctx context.Context, req InstallRequest) (r
 	if err != nil {
 		return nil, err
 	}
+	unlock, err := wordPressRoots.Lock(ctx, filepath.Clean(req.DocumentRoot))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	home, err := tenantfs.OpenRoot(req.HomeDir)
 	if err != nil {
 		return nil, fmt.Errorf("open tenant home: %w", err)
@@ -232,19 +241,54 @@ func (i *WordPressInstaller) Install(ctx context.Context, req InstallRequest) (r
 		return nil, fmt.Errorf("fetch wordpress tarball: %w", err)
 	}
 
+	// Extract replaces entries. Refuse an existing setup page before it can
+	// be overwritten, including a link, FIFO or directory at that name.
+	if err := checkSetupAbsent(docroot); err != nil {
+		return nil, fmt.Errorf("extract wordpress: %w", err)
+	}
+
 	// Strip the tarball's wordpress/ top level so the layout is
 	// <docroot>/index.php rather than <docroot>/wordpress/index.php.
 	extractCtx, cancel := context.WithTimeout(ctx, wordpressExtractTimeout)
 	extractErr := Extract(extractCtx, docroot, i.cachedTarball(), 1, req.TenantUID, req.TenantGID)
 	cancel()
-	if extractErr != nil {
-		return nil, fmt.Errorf("extract wordpress: %w", extractErr)
+	// Even a partial extraction may have published the setup page.
+	admin, err := docroot.OpenDir("wp-admin")
+	if err == nil {
+		defer func() { retErr = errors.Join(retErr, admin.Close()) }()
+		page, info, openErr := admin.OpenFile(setupPage)
+		if openErr == nil {
+			defer func() {
+				retErr = errors.Join(retErr, finishInstallFile(admin, setupPage, page, info, retErr))
+			}()
+		} else if !errors.Is(openErr, fs.ErrNotExist) {
+			err = openErr
+		}
+	} else if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	if err := errors.Join(extractErr, err); err != nil {
+		return nil, fmt.Errorf("extract wordpress: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("extract wordpress: %w", err)
 	}
 
-	if err := i.writeConfig(docroot, req); err != nil {
+	written, err := i.writeConfig(docroot, req)
+	if written != nil {
+		file, info, openErr := docroot.OpenFile("wp-config.php")
+		if openErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("inspect wp-config.php: %w", openErr))
+		}
+		current, statErr := file.Stat()
+		if statErr != nil || !os.SameFile(current, written) {
+			return nil, errors.Join(err, errors.New("wp-config.php changed during installation"), statErr, file.Close())
+		}
+		defer func() {
+			retErr = errors.Join(retErr, finishInstallFile(docroot, "wp-config.php", file, info, retErr))
+		}()
+	}
+	if err != nil {
 		return nil, fmt.Errorf("write wp-config.php: %w", err)
 	}
 
@@ -257,6 +301,46 @@ func (i *WordPressInstaller) Install(ctx context.Context, req InstallRequest) (r
 		LoginURL: loginURL,
 		Message:  fmt.Sprintf("WordPress installed at %s", req.DocumentRoot),
 	}, nil
+}
+
+// setupPage is the wp-admin page that asks a visitor for database settings
+// when there is no wp-config.php.
+const setupPage = "setup-config.php"
+
+// Keep the inode open through wp-cli so its number cannot be recycled.
+// On failure remove only the same entry in the same held directory.
+func finishInstallFile(dir *tenantfs.Dir, name string, file *os.File, written tenantfs.Info, failure error) error {
+	var err error
+	if failure != nil {
+		var current tenantfs.Info
+		current, err = dir.Lstat(name)
+		if err == nil && tenantfs.SameFile(current, written) {
+			err = dir.Remove(name)
+		}
+		if errors.Is(err, fs.ErrNotExist) {
+			err = nil
+		}
+	}
+	return errors.Join(err, file.Close())
+}
+
+func checkSetupAbsent(docroot *tenantfs.Dir) (err error) {
+	admin, err := docroot.OpenDir("wp-admin")
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open wp-admin: %w", err)
+	}
+	defer func() { err = errors.Join(err, admin.Close()) }()
+	_, err = admin.Lstat(setupPage)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		return errors.New("wp-admin/setup-config.php already exists")
+	}
+	return err
 }
 
 // wordPressConfigured reports whether the docroot holds a wp-config.php.
@@ -393,7 +477,7 @@ func listWordPressExtensions(ctx context.Context, tenant tenantcmd.Tenant, docum
 // without following a link, and every removal is relative to it, so a
 // link the tenant planted is removed as a link and never followed to its
 // target.
-func (i *WordPressInstaller) Uninstall(_ context.Context, req UninstallRequest) (result *UninstallResult, retErr error) {
+func (i *WordPressInstaller) Uninstall(ctx context.Context, req UninstallRequest) (result *UninstallResult, retErr error) {
 	if req.DocumentRoot == "" {
 		return nil, fmt.Errorf("document_root is required")
 	}
@@ -410,6 +494,11 @@ func (i *WordPressInstaller) Uninstall(_ context.Context, req UninstallRequest) 
 	if req.RemoveRoot && len(docrootNames) == 0 {
 		return nil, fmt.Errorf("remove_root would remove the tenant home itself")
 	}
+	unlock, err := wordPressRoots.Lock(ctx, filepath.Clean(req.DocumentRoot))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	home, err := tenantfs.OpenRoot(req.HomeDir)
 	if err != nil {
 		return nil, fmt.Errorf("open tenant home: %w", err)
@@ -661,10 +750,10 @@ func (i *WordPressInstaller) cachedTarball() string {
 	return filepath.Join(i.CacheDir, "wordpress-latest.tar.gz")
 }
 
-func (i *WordPressInstaller) writeConfig(docroot *tenantfs.Dir, req InstallRequest) error {
+func (i *WordPressInstaller) writeConfig(docroot *tenantfs.Dir, req InstallRequest) (os.FileInfo, error) {
 	salts, err := generateSalts()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	dbHost := req.DBHost
 	if dbHost == "" {
@@ -707,14 +796,26 @@ require_once ABSPATH . 'wp-settings.php';
 	// (root-owned, group=root, mode 0640) and `wp core install` dies
 	// with "Strange wp-config.php file" (caught 2026-04-30).
 	o := owner{uid: req.TenantUID, gid: req.TenantGID}
-	return docroot.ReplaceFile("wp-config.php", tenantfs.ReplaceOptions{
+	var written os.FileInfo
+	err = docroot.ReplaceFile("wp-config.php", tenantfs.ReplaceOptions{
+		Exclusive:  true,
 		TempPrefix: ".phpanel-install-",
 		Perm:       0o640,
-		Chown:      o.files(),
+		Chown: func(f *os.File) error {
+			if chown := o.files(); chown != nil {
+				if err := chown(f); err != nil {
+					return err
+				}
+			}
+			var statErr error
+			written, statErr = f.Stat()
+			return statErr
+		},
 	}, func(w io.Writer) error {
 		_, err := io.WriteString(w, cfg)
 		return err
 	})
+	return written, err
 }
 
 // generateSalts emits the 8 WordPress salt define()s. WP's own

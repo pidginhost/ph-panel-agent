@@ -113,6 +113,11 @@ func siteBytes(home *os.Root, domain, id string, limit int) (uint64, error) {
 			switch {
 			case info.IsDir():
 				dirs = append(dirs, p)
+			case info.Mode()&fs.ModeSymlink != 0:
+				// What it leads to is counted where it is.
+				if !linkStaysInside(root, p) {
+					return notAFile(p)
+				}
 			case !info.Mode().IsRegular():
 				return notAFile(p)
 			case !fitsBytes(info.Size(), MaxExtractedBytes-used):
@@ -127,6 +132,13 @@ func siteBytes(home *os.Root, domain, id string, limit int) (uint64, error) {
 		}
 	}
 	return used + uint64(len(raw)), nil
+}
+
+// linkStaysInside reports whether link p leads to a file or folder of the same
+// version, the links an extraction accepts. The root refuses to leave it.
+func linkStaysInside(root *os.Root, p string) bool {
+	info, err := root.Stat(p)
+	return err == nil && (info.IsDir() || info.Mode().IsRegular())
 }
 
 // Read one entry beyond the bound so an exactly full release still fits.

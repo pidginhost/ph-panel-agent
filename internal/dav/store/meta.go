@@ -14,8 +14,10 @@ import (
 	"os"
 	"strings"
 	"syscall"
+	"time"
 	"unicode"
 
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 	"github.com/pidginhost/ph-panel-agent/internal/tenantfs"
 )
 
@@ -54,6 +56,16 @@ type Seq struct {
 // can write the file, and it holds a few counters per mailbox.
 const maxSeqFileBytes = 4 << 20
 
+// seqLockWait bounds the wait for the sequence lock. The agent holds it only
+// for one small read or write; the tenant can hold it forever, and callers
+// keep the tenant's other writers waiting meanwhile.
+const seqLockWait = 5 * time.Second
+
+// Queue local writers by home before polling the sidecar. Otherwise a
+// writer can repeatedly reacquire the flock before a sleeping peer wakes
+// up and exhaust that peer's deadline. The flock still covers other processes.
+var seqWriters state.TenantLocks
+
 // NewSeq returns a Seq for the tenant layout paths, as resolved by PathsFor.
 func NewSeq(paths Paths) *Seq {
 	return &Seq{home: paths.TenantHome, metaDir: paths.MetaDir}
@@ -76,7 +88,9 @@ func (s *Seq) Read(ctx context.Context, mailboxAddress, kind string) (value uint
 	}
 	defer func() { err = errors.Join(err, meta.Close()) }()
 
-	lock, err := lockFile(ctx, meta, seqLockFileName, syscall.LOCK_SH, nil)
+	lockCtx, cancel := context.WithTimeout(ctx, seqLockWait)
+	defer cancel()
+	lock, err := lockFile(lockCtx, meta, seqLockFileName, syscall.LOCK_SH, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -105,7 +119,14 @@ func (s *Seq) Increment(ctx context.Context, mailboxAddress, kind string) (next 
 	}
 	defer func() { err = errors.Join(err, meta.Close()) }()
 
-	lock, err := lockFile(ctx, meta, seqLockFileName, syscall.LOCK_EX, nil)
+	lockCtx, cancel := context.WithTimeout(ctx, seqLockWait)
+	defer cancel()
+	release, err := seqWriters.Lock(lockCtx, s.home)
+	if err != nil {
+		return 0, fmt.Errorf("dav/store: wait for sequence writer: %w", err)
+	}
+	defer release()
+	lock, err := lockFile(lockCtx, meta, seqLockFileName, syscall.LOCK_EX, nil)
 	if err != nil {
 		return 0, err
 	}

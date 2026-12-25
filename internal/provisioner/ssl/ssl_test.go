@@ -1183,7 +1183,7 @@ func (i *blockingIssuer) Issue(_ context.Context, _ []string, _ string, _ challe
 	return i.cert, i.key, nil
 }
 
-func TestDeprovisionWaitsForInFlightRenewal(t *testing.T) {
+func TestDeprovisionWinsRaceWithInFlightRenewal(t *testing.T) {
 	store, err := state.Open(filepath.Join(t.TempDir(), "test.db"))
 	require.NoError(t, err)
 	defer store.Close()
@@ -1237,14 +1237,14 @@ func TestDeprovisionWaitsForInFlightRenewal(t *testing.T) {
 	case err := <-deprovisionDone:
 		require.NoError(t, err)
 		returnedBeforeRenewal = true
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 	}
 	close(issuer.release)
 	require.NoError(t, <-renewDone)
 	if !returnedBeforeRenewal {
 		require.NoError(t, <-deprovisionDone)
 	}
-	assert.False(t, returnedBeforeRenewal, "deprovision must serialize with renewal")
+	assert.True(t, returnedBeforeRenewal, "deprovision must not wait for the CA")
 
 	record, err := bs.Get("b-race")
 	require.NoError(t, err)
@@ -1318,14 +1318,14 @@ func TestCustomCertificateWinsRaceWithInFlightRenewal(t *testing.T) {
 	case err := <-provisionDone:
 		require.NoError(t, err)
 		returnedBeforeRenewal = true
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 	}
 	close(issuer.release)
 	require.NoError(t, <-renewDone)
 	if !returnedBeforeRenewal {
 		require.NoError(t, <-provisionDone)
 	}
-	assert.False(t, returnedBeforeRenewal, "custom certificate install must wait for the in-flight renewal")
+	assert.True(t, returnedBeforeRenewal, "custom certificate install must not wait for the CA")
 
 	cert, err := os.ReadFile(filepath.Join(certDir, domain, "cert.pem"))
 	require.NoError(t, err)

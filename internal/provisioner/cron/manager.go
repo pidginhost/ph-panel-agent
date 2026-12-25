@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 
@@ -37,6 +41,7 @@ type Provisioner struct {
 	cronDir    string
 	cgroupBase string
 	cgexecPath string
+	cronie     bool
 }
 
 // NewProvisioner creates a cron provisioner rooted at cronDir. Production
@@ -45,6 +50,13 @@ type Provisioner struct {
 // the absolute path to the phpanel-cgexec binary.
 func NewProvisioner(cronDir, cgroupBase, cgexecPath string) *Provisioner {
 	return &Provisioner{cronDir: cronDir, cgroupBase: cgroupBase, cgexecPath: cgexecPath}
+}
+
+// WithCronie marks the host's cron daemon as cronie, which takes commands far
+// longer than the panel stores. Debian cron does not.
+func (p *Provisioner) WithCronie() *Provisioner {
+	p.cronie = true
+	return p
 }
 
 func (p *Provisioner) Name() string { return "cron" }
@@ -57,15 +69,27 @@ func (p *Provisioner) Provision(_ context.Context, tenant *provisioner.TenantInf
 	if err != nil {
 		return nil, err
 	}
+	// cron ignores the whole file over one line it cannot parse, so a job it
+	// would refuse is left out and the account's other jobs keep running.
+	result := &provisioner.Result{}
+	enabled = slices.DeleteFunc(enabled, func(job provisioner.CronJobInfo) bool {
+		reason := p.refusedByCron(tenant.Username, job)
+		if reason == "" {
+			return false
+		}
+		slog.Warn("scheduled job left out: cron would refuse it", "tenant", tenant.Username, "job", job.ID, "reason", reason)
+		result.Messages = append(result.Messages, fmt.Sprintf("scheduled job %s left out: %s", job.ID, reason))
+		return true
+	})
 	if len(enabled) == 0 {
 		changed, err := p.removeTenantFile(tenant.Username)
 		if err != nil {
 			return nil, err
 		}
 		if changed {
-			return &provisioner.Result{Changed: 1}, nil
+			result.Changed = 1
 		}
-		return &provisioner.Result{}, nil
+		return result, nil
 	}
 
 	// Each line runs phpanel-cgexec as root, which drops to the account the
@@ -79,10 +103,10 @@ func (p *Provisioner) Provision(_ context.Context, tenant *provisioner.TenantInf
 	if err != nil {
 		return nil, err
 	}
-	if !changed {
-		return &provisioner.Result{}, nil
+	if changed {
+		result.Changed = len(enabled)
 	}
-	return &provisioner.Result{Changed: len(enabled)}, nil
+	return result, nil
 }
 
 func (p *Provisioner) Deprovision(_ context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
@@ -165,6 +189,9 @@ func validateJob(job provisioner.CronJobInfo) error {
 }
 
 func validateSchedule(schedule string) error {
+	if strings.IndexFunc(schedule, func(r rune) bool { return r != ' ' && r != '\t' && unicode.IsSpace(r) }) >= 0 {
+		return fmt.Errorf("invalid cron field separator")
+	}
 	schedule = strings.TrimSpace(schedule)
 	if schedule == "" {
 		return fmt.Errorf("schedule required")
@@ -182,6 +209,95 @@ func validateSchedule(schedule string) error {
 		}
 	}
 	return nil
+}
+
+// Debian cron refuses a filled buffer. Cronie truncates at its last byte.
+const (
+	maxDebianCommand = 998
+	maxCronieCommand = 131071
+)
+
+// refusedByCron says why the host's cron daemon would refuse a job's line, or
+// returns "".
+func (p *Provisioner) refusedByCron(username string, job provisioner.CronJobInfo) string {
+	limit, valid := maxDebianCommand, scheduleInRange
+	if p.cronie {
+		limit, valid = maxCronieCommand, func(schedule string) bool { return scheduleFits(schedule, 131071) }
+	}
+	if !valid(job.Schedule) {
+		return "the schedule has a value cron does not accept"
+	}
+	if len(p.commandField(username, job)) > limit {
+		return "the command is too long for cron"
+	}
+	return ""
+}
+
+// scheduleFields are cron's five fields: their range and, for months and week
+// days, the names that stand for the numbers from low up.
+var scheduleFields = [5]struct {
+	low, high int
+	names     []string
+}{
+	{0, 59, nil},
+	{0, 23, nil},
+	{1, 31, nil},
+	{1, 12, []string{"jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}},
+	{0, 7, []string{"sun", "mon", "tue", "wed", "thu", "fri", "sat"}},
+}
+
+// scheduleInRange reports whether cron accepts the values of a schedule that
+// passed validateSchedule. Like cron, it takes a step only after * or a range.
+func scheduleInRange(schedule string) bool {
+	return scheduleFits(schedule, 999)
+}
+
+func scheduleFits(schedule string, maxNumber int) bool {
+	if validateSchedule(schedule) != nil {
+		return false
+	}
+	schedule = strings.TrimSpace(schedule)
+	if shortcuts[schedule] {
+		return true
+	}
+	for i, text := range strings.Fields(schedule) {
+		field := scheduleFields[i]
+		value := func(s string) (int, bool) {
+			if len(s) > maxNumber {
+				return 0, false
+			}
+			if i := slices.Index(field.names, strings.ToLower(s)); i >= 0 {
+				return i + field.low, true
+			}
+			n, err := strconv.ParseUint(s, 10, 31)
+			return int(n), err == nil && int(n) >= field.low && int(n) <= field.high
+		}
+		for _, item := range strings.Split(text, ",") {
+			span, step, stepped := strings.Cut(item, "/")
+			from, to, ranged := strings.Cut(span, "-")
+			start := field.low
+			if span != "*" {
+				var valid bool
+				start, valid = value(from)
+				if !valid {
+					return false
+				}
+				if ranged {
+					if _, valid = value(to); !valid {
+						return false
+					}
+				}
+			}
+			if stepped {
+				n, err := strconv.ParseUint(step, 10, 31)
+				// Both daemons advance a signed int from the first value.
+				if err != nil || n == 0 || len(step) > maxNumber || int(n) > 1<<31-1-start || span != "*" && !ranged {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 func containsControl(value string) bool {
@@ -263,31 +379,31 @@ func (p *Provisioner) render(username string, jobs []provisioner.CronJobInfo) []
 	// every tenant job's output to root. Discard it instead.
 	b.WriteString("MAILTO=\"\"\n")
 	b.WriteString("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n\n")
-	procs := filepath.Join(p.cgroupBase, "tenant-"+username, "cgroup.procs")
 	for _, job := range jobs {
 		b.WriteString(strings.TrimSpace(job.Schedule))
 		b.WriteString(" root ")
-		b.WriteString(p.cgexecPath)
-		b.WriteByte(' ')
-		b.WriteString(procs)
-		b.WriteByte(' ')
-		b.WriteString(username)
-		b.WriteString(" -- ")
-		// Single-quote the tenant command so cron's OUTER root shell hands it to
-		// phpanel-cgexec as ONE opaque argv element. Without this, shell
-		// operators in a tenant-authored command (>>, &&, |, ;, $(...), quotes)
-		// would be interpreted by the root, non-cgroup outer shell BEFORE cgexec
-		// drops privileges. With the quoting, cgexec receives the whole command
-		// as a single argument and runs it only on the inner, post-drop,
-		// in-cgroup `bash -c` shell.
-		b.WriteString(quoteCronCommand(strings.TrimSpace(job.Command)))
-		if comment := strings.TrimSpace(job.Comment); comment != "" {
-			b.WriteString(" # ")
-			b.WriteString(escapeCronPercent(comment))
-		}
+		b.WriteString(p.commandField(username, job))
 		b.WriteByte('\n')
 	}
 	return []byte(b.String())
+}
+
+// commandField is what cron hands to its shell for a job: everything on the
+// line after the user name.
+func (p *Provisioner) commandField(username string, job provisioner.CronJobInfo) string {
+	// Single-quote the tenant command so cron's OUTER root shell hands it to
+	// phpanel-cgexec as ONE opaque argv element. Without this, shell
+	// operators in a tenant-authored command (>>, &&, |, ;, $(...), quotes)
+	// would be interpreted by the root, non-cgroup outer shell BEFORE cgexec
+	// drops privileges. With the quoting, cgexec receives the whole command
+	// as a single argument and runs it only on the inner, post-drop,
+	// in-cgroup `bash -c` shell.
+	field := p.cgexecPath + " " + filepath.Join(p.cgroupBase, "tenant-"+username, "cgroup.procs") + " " + username +
+		" -- " + quoteCronCommand(strings.TrimSpace(job.Command))
+	if comment := strings.TrimSpace(job.Comment); comment != "" {
+		field += " # " + escapeCronPercent(comment)
+	}
+	return field
 }
 
 func (p *Provisioner) tenantPath(username string) string {

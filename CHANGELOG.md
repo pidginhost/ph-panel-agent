@@ -14,18 +14,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Size temporary space for one incoming Static site when checking managed release capacity for large accounts. Keep the existing rollback and node reserve.
-
 - Allow short asset bursts on dedicated Static nodes, return HTTP 429 on throttling and document optional Cloudflare real IP handling.
-
 - Isolate sites with failed ACME validation during SAN renewal and renew the remaining sites immediately.
 - Respect HTTP 429 Retry-After across restarts and stop individual fallback on ACME rate limits.
 - Split large ACME orders at 100 names, keeping aliases with their site.
-
 - The panel can read routing settings for up to 1,000 static sites at once without starting a file worker for each site.
 
 ### Fixed
 
+- Contacts saved by any phone or address book app now appear in the panel's contact search after a rebuild.
+- Opening a file through a linked folder no longer fails at random on a busy server.
+- Calendar and contact sync now rejects incomplete uploads and uploads longer than declared.
+- Calendar and contact sign-in limits stay in effect when many mailboxes are busy.
+- Certificate renewals stop when account removal starts.
+- Removing a subdomain now clears its unused certificate.
+- A delayed certificate renewal no longer replaces a newer certificate or restores one that was removed.
+- Restarting an app leaves scheduled jobs running even when they use the same command.
+- App output no longer goes to other files linked to the account's log.
+- Upload limits now respect the exact disk quota.
+- One scheduled job with an invalid time or an overlong command no longer stops the account's other scheduled jobs.
+- PHP sites now accept larger uploads within the account's PHP settings, disk quota and server limits.
+- Blocking a PHP script now also blocks addresses that add a path after its name.
+- Password protection now works for domains with very long names.
+- Node and Python app output now goes to a log in the account's own logs folder instead of the server's system log.
+- Node and Python apps no longer run twice after the agent restarts, and starting an app never stops another service on the server.
+- A domain moved to another account on the same server keeps its new certificate.
+- Website changes on a server no longer wait while another account's certificate renewal waits for the certificate authority.
+- Every PHP domain of an account runs its own scripts, also when it shares a PHP version with another domain of the account.
+- Hosted apps can no longer read Redis server settings.
+- If Redis uses a shared server password, change it as described in the Redis guide.
+- Account removal can finish during a Redis outage, and a reused username starts with a fresh login and cache.
+- Clearing one account's Redis cache no longer delays other app installs or account removals.
+- After a state key reset, the next Redis app install replaces the account's Redis password and the reset report explains how to update other apps.
+- Visitors can no longer finish a failed WordPress install and take over the site.
+- WordPress installs in the same folder wait for each other and preserve existing setup pages.
+- File Manager lists files whose names start with a dot unless you hide them.
+- Listing a folder too large to show at once now returns an error instead of using up the node's memory.
+- File Manager extracts archives made by git, archives of a whole folder and archives with read-only folders.
+- File Manager reports damaged compressed archives and accepts stray padding after a complete archive.
+- File Manager refuses a zip archive with an extreme number of files instead of using up the node's memory.
+- Archiving a folder no longer fails because a log file in it grows meanwhile.
+- Static sites with links between their own files can go live on nodes that keep releases on a separate volume.
+- Logs, git repositories and failed commands with text in an older encoding now open instead of returning an error.
+- A cancelled cPanel migration stops working on the node right away, so its files can be removed.
+- New app installs now use Redis on nodes that set only a dedicated Redis admin password.
+- Long backups and restores now stay connected to the panel.
+- One queued email with thousands of recipients no longer stops a node's usage, alerts and mail queue from reaching the panel.
+- A webmail draft with control characters in its subject or recipients no longer delays the node's other events.
+- PostgreSQL passwords that end in a dollar sign are now accepted.
+- A MariaDB login created without a usable password can no longer be used by other accounts on the server.
+- Removing a database now succeeds when connections are open, its owner has other databases, or its owner blocked access to it.
+- One database that cannot be removed no longer stops the account's other databases and users from being updated.
+- Deleting a database that another database user has access to now removes it from the server.
+- A database, database user, domain, subdomain or cron job whose deletion fails is now removed later instead of staying on the server.
+- Repeating a change that failed now applies it again instead of reporting success.
+- Retrying a failed removal now protects sites, databases and logins that are back in use.
+- Removing a site from one account, or deleting that account, no longer takes the site offline when it now belongs to another account.
+- Sites listed under two accounts stay available after an interrupted sync and go offline when both accounts give them up.
+- Sites and scheduled jobs on suspended accounts stay offline throughout setup and retries.
+- Queued events that fit the panel's receive limit now reach it after an upgrade.
+- PostgreSQL exports keep literal quotes inside transactions, and queries after imports keep tabs inside a single value.
+- Calendar searches include properties at the start of the requested period and respect searches with only an end date.
+- Calendar and contact sync can report a busy account while listing large directories or checking a saved version before a change.
+- A sign-in refused after a mailbox change no longer counts as a successful webmail login.
+- Calendar searches include tasks, extra event dates and recurring events that started earlier and still overlap the requested dates.
+- Contact sync accepts long quoted labels with escaped line breaks.
+- Conditional updates and deletions now protect contacts, events and entire address books when clients send several versions.
+- The database manager keeps leading empty lines in PostgreSQL text output and accepts MariaDB client commands with Windows line endings.
+- Webmail remembers successful calendar and contact sign-ins even when a user first signed in from another device.
+- Calendar and contact sync now includes items saved without a file extension and events that start at the requested time.
+- Database queries preserve line endings in PostgreSQL text and report incomplete results as errors.
 - The Knot lab runs tests with the selected Go version even when you keep an older container running.
+- Saving calendar events and contacts no longer waits for another account that blocks its own storage.
+- Calendar and contact sign-in now also blocks an address that keeps failing on many different mailboxes.
+- Calendar and contact sign-in limits now also count interrupted and simultaneous attempts.
+- Calendar and contact requests with extreme content now get an error and no longer disturb other accounts.
+- One calendar event or contact that is too large no longer hides the rest of the collection.
+- Asking for more calendar or contact data than the server can load at once now returns a clear error.
+- Calendar searches by date now include repeating events with unusual rules, open-ended searches and birthdays saved without a year.
+- MariaDB table filters now match values that contain a backslash exactly as typed.
+- PostgreSQL query results now tell NULL from empty text and keep quotes, tabs and line breaks in values.
+- MariaDB and PostgreSQL query results no longer leave out rows whose only value is empty.
+- Statements run in the database manager are no longer visible to other users on the server, and long ones now work.
+- Deleting a calendar event or contact is now refused when it changed after your app last read it.
 
 ## [1.8.0] - 2026-12-21
 

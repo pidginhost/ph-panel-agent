@@ -145,6 +145,11 @@ creates a fresh log as the tenant. This migration uses directory descriptors
 and does not follow symlinks, open special files, or change an existing file's
 ownership. Tenant-owned logs and jailed launches are unchanged.
 
+What a node or python app prints goes to `<home>/logs/runtime.log`, which the
+tenant owns and logrotate rotates daily. All apps of the account share it.
+Rotation copies and truncates the log so a running app keeps writing to it.
+The app still starts if the log is unsafe, but its output is discarded.
+
 ## PHP Settings
 
 A PHP tenant's runtime settings (the panel's php.ini overrides) are written into
@@ -165,6 +170,12 @@ operators that php-fpm would parse as configuration), fails the tenant's PHP
 provisioning with an error naming the directive. The running pools keep their
 last valid configuration; nothing is silently dropped. A directive added to the
 panel's allowlist must also be added to the agent before tenants can use it.
+
+nginx's `client_max_body_size` for the account's domains follows
+`post_max_size`: at least 10 MiB, at most 512 MiB, and never more than the disk
+quota, even when the quota is a fraction of a MiB. A domain with the WAF
+on also keeps the request body limit of the
+distro's ModSecurity baseline.
 
 ## Packages
 
@@ -303,7 +314,14 @@ operator definition for another server must serve that descriptor.
 
 The listener stays open while the supervisor restarts a crashed runtime, so
 connections can queue. Reconciliation reports a restart in progress and
-leaves the queue intact. If the supervisor gives up, the agent closes the
+leaves the queue intact. Runtimes keep running while the agent restarts. When
+the new agent starts a pool, it first stops the copy the previous agent left:
+it checks the inherited listening socket even if the app changed its process
+title. It also recognizes the jail monitor and stops descendants inside the
+tenant's cgroup. If inspection or cleanup fails, the new pool waits for the
+next reconciliation. Other pools and scheduled jobs keep running.
+
+If the supervisor gives up, the agent closes the
 listener. The next reconciliation starts a new pool. Replacing, stopping,
 suspending or deleting a pool closes its listener and removes the socket.
 The agent refuses to launch while the shared directory is writable by anyone
@@ -429,6 +447,9 @@ pool-specific jail config actually changed, and pools no longer referenced
 are stopped and their conf, jail, and socket files removed. The default pool
 uses `nsjail.cfg`; override pools use `nsjail-php-<version>.cfg`, preventing a
 version-specific seccomp profile from being reused by a sibling pool.
+The domains of a pool share its settings, so the pool sets no `doc_root`: PHP
+would then open every script below that one root. It runs the script path nginx
+sends for the requested domain.
 If a default-version change transfers those paths between two desired pools,
 the agent stops every old owner and unlinks its socket before launching either
 replacement.

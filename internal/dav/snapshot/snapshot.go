@@ -608,9 +608,12 @@ func walkContactBook(stream agentv1.AgentDAVService_SnapshotServer, addressbooks
 		return status.Errorf(codes.Internal, "read addressbook %s: %v", slug, err)
 	}
 	for _, item := range items {
-		if !strings.HasSuffix(item, ".vcf") || store.ValidateUID(item) != nil {
+		if store.ValidateUID(item) != nil {
 			continue
 		}
+		// Clients may save a contact under a name without the suffix. As in
+		// the CardDAV listing, its content then tells it from other files.
+		standardName := strings.HasSuffix(item, ".vcf")
 		info, err := book.Lstat(item)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
@@ -618,7 +621,7 @@ func walkContactBook(stream agentv1.AgentDAVService_SnapshotServer, addressbooks
 		if err != nil {
 			return status.Errorf(codes.Internal, "inspect contact %s: %v", item, err)
 		}
-		if info.IsDir() {
+		if info.IsDir() || (!standardName && (!info.IsRegular() || info.Size > maxSnapshotContactBytes)) {
 			continue
 		}
 		body, err := readRegularFile(book, item, maxSnapshotContactBytes)
@@ -627,6 +630,9 @@ func walkContactBook(stream agentv1.AgentDAVService_SnapshotServer, addressbooks
 				return status.Errorf(codes.ResourceExhausted, "read contact %s: %v", item, err)
 			}
 			return status.Errorf(codes.Internal, "read contact %s: %v", item, err)
+		}
+		if !standardName && !bytes.HasPrefix(body, []byte("BEGIN:VCARD\r\n")) {
+			continue
 		}
 		meta := vcardMetadata(body)
 		meta["addressbook_slug"] = slug

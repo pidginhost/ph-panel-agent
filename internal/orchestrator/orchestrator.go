@@ -166,9 +166,7 @@ func (o *Orchestrator) syncChecked(ctx context.Context, current, desired *agentv
 	// Create new tenants
 	for _, t := range diff.ToCreate {
 		info := o.toTenantInfo(t)
-		provResults, err := o.runProvisionersInOrder(ctx, info, applyChain, func(p provisioner.Provisioner, ctx context.Context, ti *provisioner.TenantInfo) (*provisioner.Result, error) {
-			return p.Provision(ctx, ti)
-		})
+		provResults, err := o.createTenant(ctx, info)
 		results = append(results, provResults...)
 		if err != nil {
 			syncErrors = append(syncErrors, fmt.Sprintf("provision %s: %v", t.Username, err))
@@ -184,6 +182,14 @@ func (o *Orchestrator) syncChecked(ctx context.Context, current, desired *agentv
 	}
 	for _, t := range diff.ToUpdate {
 		info := o.changedTenantInfo(currentByID[t.Id], t)
+		if currentByID[t.Id].Status == creatingSuspended {
+			provResults, err := o.createTenant(ctx, info)
+			results = append(results, provResults...)
+			if err != nil {
+				syncErrors = append(syncErrors, fmt.Sprintf("retry creation %s: %v", t.Username, err))
+			}
+			continue
+		}
 		provResults, err := o.runProvisionersInOrder(ctx, info, chainFor(t.Status), func(p provisioner.Provisioner, ctx context.Context, ti *provisioner.TenantInfo) (*provisioner.Result, error) {
 			// Status-driven, matching Reconcile: a config/branding UPDATE that
 			// does not change status must NOT re-provision the active vhost for
@@ -248,6 +254,26 @@ func (o *Orchestrator) syncChecked(ctx context.Context, current, desired *agentv
 	}, nil
 }
 
+// A suspended account needs its system identity, zones and databases.
+// Publish only suspended vhosts and mail settings. Never launch a runtime
+// or install a cron job, even briefly, before the withdrawal pass.
+func (o *Orchestrator) createTenant(ctx context.Context, info *provisioner.TenantInfo) ([]*agentv1.ProvisionerResult, error) {
+	order := provisionOrder
+	if info.Status == "suspended" {
+		order = []string{"system", "dns", "db"}
+	}
+	results, err := o.runProvisioners(ctx, info, func(p provisioner.Provisioner, ctx context.Context, ti *provisioner.TenantInfo) (*provisioner.Result, error) {
+		return p.Provision(ctx, ti)
+	}, order, applyChain)
+	if info.Status != "suspended" {
+		return results, err
+	}
+	withdrawn, withdrawErr := o.runProvisionersInOrder(ctx, info, withdrawChain, func(p provisioner.Provisioner, ctx context.Context, ti *provisioner.TenantInfo) (*provisioner.Result, error) {
+		return p.Suspend(ctx, ti)
+	})
+	return append(results, withdrawn...), errors.Join(err, withdrawErr)
+}
+
 // checkDatabases refuses a tenant whose databases another one records. A
 // static node runs no database stage, and leftovers in its state must not
 // keep it from suspending an account.
@@ -297,6 +323,7 @@ func (o *Orchestrator) reconcile(ctx context.Context, desired *agentv1.DesiredSt
 	var results []*agentv1.ProvisionerResult
 	var syncErrors []string
 
+	ctx = provisioner.WithKeptSites(ctx, keptSites(tenantsByID(desired), nil, nil))
 	holdings := DatabaseHoldings(desired)
 	for _, t := range desired.Tenants {
 		if !apply(t) || t.GetStatus() == Removing {
@@ -492,7 +519,11 @@ func (o *Orchestrator) runProvisioners(ctx context.Context, tenant *provisioner.
 		}
 		p, _ := o.registry.Get(name)
 
-		result, err := fn(p, ctx, tenant)
+		target := tenant
+		if name == "dns" {
+			target = dnsTenant(ctx, tenant, kind)
+		}
+		result, err := fn(p, ctx, target)
 		pr := &agentv1.ProvisionerResult{
 			Name:    name,
 			Success: err == nil,

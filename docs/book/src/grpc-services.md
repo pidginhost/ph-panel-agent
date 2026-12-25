@@ -12,6 +12,10 @@ authenticated with mTLS once bootstrap has completed.
 
 These services run on the agent. PH Panel Core (or authorized clients) calls them.
 
+The agent accepts client keepalive pings down to 15 seconds apart, with or
+without a call in progress, so a call that stays silent until it ends, such as
+a backup or a restore, keeps its connection.
+
 Every RPC, unary and streaming, runs behind panic recovery. A panic on the
 handler goroutine ends only its own call, with `Internal` and the message
 `internal error`, and the agent keeps serving. The agent logs the RPC method
@@ -103,17 +107,18 @@ accounts refuses the change (`success=false`) or the whole `SyncState`
 `Tenant.database_users` carries standalone database credentials plus explicit
 per-database grants. A grants-only `DatabaseUser` update may omit `password`;
 the agent preserves the stored credential while reconciling the new grants.
+Deleting a database also removes the grants on it from the tenant's users.
 
 #### ApplyChange idempotency
 
 `ChangeRequest.operation_id` (a panel-generated UUID) makes `ApplyChange` safe to retry. The agent caches the response for each `operation_id` in a bbolt-backed store for `state.idempotency_ttl` (default 24 h). Within that window:
 
-- **Same `operation_id`, same payload** → the agent returns the cached response without re-executing the provisioner. This is the retry path: when the panel's RPC times out, it re-issues the same request and gets the original result.
-- **Same `operation_id`, different payload** → the agent rejects the call with `InvalidArgument`. Reusing an operation ID across different logical operations is a panel-side contract violation; returning a cached response that describes a different request would be worse than a clean error.
-- **Concurrent retries with the same `operation_id`** → singleflight collapses them so the provisioner runs exactly once, regardless of arrival timing.
+- **Same ID and payload.** The agent returns the cached result. It retries an incomplete change while that operation is still pending for the tenant. A failed account deletion can continue while the account is being removed.
+- **Same ID with another payload.** The agent returns `InvalidArgument`.
+- **Concurrent retries.** Calls with the same ID run in sequence. A successful result is reused.
 - **Empty `operation_id`** → no dedup. Every call executes. This preserves backwards compatibility with older callers.
 
-The cache is persistent: a retry that arrives after an agent crash-restart still returns the cached result.
+The cache and the record of incomplete changes both survive a restart.
 
 Cache entries are deleted lazily on read when expired and actively by a background sweep every `max(15 min, idempotency_ttl/4)`. The TTL bounds divergence between the agent's dedup memory and the panel's record of what it asked for.
 
@@ -123,7 +128,7 @@ Confined file operations within tenant home directories.
 
 | RPC | Type | Description |
 |-----|------|-------------|
-| `Browse` | Unary | List directory contents with optional offset/limit pagination and hidden-file filtering |
+| `Browse` | Unary | List directory contents with optional offset/limit pagination and hidden-file filtering. A listing over 16 MiB fails; ask for it in pages |
 | `Stat` | Unary | Return metadata for one tenant-contained file path |
 | `Read` | Server streaming | Stream file contents (chunked) |
 | `Write` | Client streaming | Write file contents (chunked) |
@@ -136,7 +141,7 @@ Confined file operations within tenant home directories.
 | `DirectoryUsage` | Unary | One-level du-style breakdown (per-child recursive totals, largest-first; max 10,000 children; symlink query paths rejected) |
 | `Search` | Unary | Recursively find matching files/directories and return tenant-relative paths |
 | `CreateArchive` | Unary | Create a zip or tar.gz archive inside the tenant home from selected paths |
-| `ExtractArchive` | Unary | Extract a zip or tar.gz archive into a tenant-relative destination |
+| `ExtractArchive` | Unary | Extract a zip or tar.gz archive into a tenant-relative destination. A zip whose list of files takes more than 64 MiB is refused, which is room for about 400,000 files. Trailing padding after a complete gzip stream is ignored. A truncated stream or a wrong checksum fails. Extracted files stay and new folders get their stored modes even on failure |
 
 All operations are confined to the tenant home (Linux): reads and chmod use `openat2` with `RESOLVE_BENEATH`, and browse, stat, write, mkdir, delete, move, search and archive operations walk the path from a descriptor of the home, following only links that stay inside it. They run in a privilege-dropped subprocess. Archive extraction rejects absolute paths, parent traversal, symlinks, and unsupported entry types. See [Security](security.md) for details.
 
@@ -157,7 +162,7 @@ requesting tenant.
 | `ListColumns` | Unary | Return typed column metadata for one table |
 | `GetTableData` | Unary | Return paginated table rows with filters/sort and primary-key metadata |
 | `ListSlowQueries` | Unary | Return bounded slow-query rows for a tenant database engine; MariaDB statistics are read with the agent's access, filtered to that database |
-| `ExecuteSQL` | Unary | Run bounded SQL through the tenant database credentials |
+| `ExecuteSQL` | Unary | Run bounded SQL through the tenant database credentials. NULL comes back as `is_null`; MariaDB values keep the client's backslash escapes, PostgreSQL values come back as stored |
 | `ExportDatabase` | Unary | Stream a native SQL dump for one tenant-owned database |
 | `ImportDatabase` | Unary | Import a bounded SQL dump into one tenant-owned database |
 | `ExportDatabaseStream` | Server stream | Stream a dump in bounded frames for cluster migration of dumps larger than the unary message cap |
@@ -222,7 +227,7 @@ credential or reading the dump.
 
 | RPC | Type | Description |
 |-----|------|-------------|
-| `TailLogs` | Server streaming | Stream the last lines of a tenant log (nginx access/error from the tenant's domlogs dir, `mail` from `~/logs`), at most 10000 lines from a tail window of 4 MiB minus 64 bytes reserved for the gRPC message envelope; a partial first line is omitted |
+| `TailLogs` | Server streaming | Stream the last lines of a tenant log (nginx access/error from the tenant's domlogs dir, `mail` from `~/logs`), at most 10000 lines from a tail window of 4 MiB minus 64 bytes reserved for the gRPC message envelope; a partial first line is omitted. Bytes that are not UTF-8 arrive as `?`; `ReadLog` sends the file as it is |
 | `ReadLog` | Server streaming | Stream raw tenant log chunks from a confined log path |
 | `DomainAccessStats` | Unary | Parse a bounded tail of `/var/log/phpanel/domlogs/<username>/<domain>-access.log` and return aggregate visitor statistics; missing logs return `log_present=false` |
 
@@ -268,6 +273,8 @@ backup step: the panel must complete and catalog a tenant backup before calling
 tenant home and fail when it lies outside the home or any path component is a
 symbolic link. An existing `wp-config.php` that is a symbolic link or not a
 regular file fails the call instead of being trusted or overwritten.
+Install and uninstall calls for the same folder wait for each other. A new
+install refuses to overwrite an existing `wp-admin/setup-config.php`.
 `UninstallApp` applies the same document root rules, removes links inside the
 document root as links, and refuses `remove_root` when the document root is the
 tenant home itself. A missing document root or tenant home returns success with
@@ -591,7 +598,8 @@ Archive entry names are matched before cleaning, so traversal segments cannot
 cancel the prefix and disguise an escape as an unrelated entry. A repacked
 Maildir spools to an unlinked temporary file inside the staging slot, so one
 mailbox's mail is never held in the agent's memory and never readable by another
-process.
+process. When the caller cancels a call, the agent stops reading the archive and
+frees the slot.
 
 Both halves of the pipeline anchor archive paths the same way, at the archive
 root or one component below it, so an archive with no `cpmove-USER/` wrapper is
@@ -680,7 +688,8 @@ pagination and is ignored by the current streaming RPC.
 `SNAPSHOT_KIND_DRAFT` is available when the Dovecot mail provisioner is
 enabled. It reads `.dav/.meta/draft-blob-refs.json` through the draft IMAP
 wrapper's index path and emits metadata only: `tenant_id`, `mailbox`,
-`draft_id`, `revision`, optional subject/to/cc previews, `attachment_count`,
+`draft_id`, `revision`, optional subject/to/cc previews (without control
+characters), `attachment_count`,
 `attachment_hashes_json`, `updated_at`, and `seq`. The agent never streams
 draft MIME bodies through this RPC; canonical draft content remains in IMAP.
 
@@ -826,7 +835,7 @@ through this channel when the control channel is enabled:
 | `backup_forget_progress` | `operation`, `step`, `status`, `snapshot_id` | Emitted around `restic forget --prune`, including already-forgotten snapshots. |
 | `runtime_progress` | `operation`, `step`, `status`, `tenant_id`, `username`, `runtime`, `version`, optional `error` | Emitted for runtime provision, package install, launch, health-check, suspend, and deprovision steps. |
 | `mail_queue_metrics` | `queue_total`, `queue_active`, `queue_deferred`, `queue_hold`, `queue_incoming`, `queue_maildrop`, `queue_corrupt`, `sample_id` | Emitted every five minutes on mail-enabled nodes from `postqueue -j` so the panel can surface aggregate queue depth and deferred backlog. |
-| `mail_queue_message` | `queue_id`, `queue_name`, `sender`, `recipients`, optional `arrival_time`, `message_size_bytes`, `sample_id` | Capped per-message queue samples emitted with `mail_queue_metrics` so admins can inspect queued sender/recipient detail in the fleet event feed without opening SSH. |
+| `mail_queue_message` | `queue_id`, `queue_name`, `sender`, `recipients`, optional `arrival_time`, `message_size_bytes`, `sample_id` | Capped per-message queue samples emitted with `mail_queue_metrics` so admins can inspect queued sender/recipient detail in the fleet event feed without opening SSH. `recipients` lists the first 20 addresses, then the number of the others as `+N more`. |
 | `rspamd_metrics` | `scanned`, `learned`, `action_*`, `sample_id` | Emitted every five minutes on mail-enabled nodes from `rspamc stat --json`; rspamd action names are normalised into metadata keys such as `action_reject` and `action_add_header`. |
 | `service_up` / `service_down` | `service`, `unit`, `state`, `previous_state`, `runbook_key`, `runbook_path` | Emitted at agent startup and on systemd state transitions for provisioner-managed services, giving the panel durable service-health history and alert runbook context. |
 

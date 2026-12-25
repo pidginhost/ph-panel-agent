@@ -233,7 +233,7 @@ func TestSupervisorStoppedDuringLastAttemptReportsNothing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		launcher := &failingLauncher{blockAt: 5, entered: make(chan struct{}), release: make(chan struct{})}
 		var degraded atomic.Int32
-		// Empty username skips host orphan reaping.
+		// No cgroup means no orphan reaping.
 		sv := runtime.NewSupervisor(launcher, func() { degraded.Add(1) }, "t1", "", "php", "8.3", runtime.LaunchRequest{})
 		done := make(chan error, 1)
 		go func() { done <- sv.Start(context.Background()) }()
@@ -327,7 +327,7 @@ func TestSupervisorFailureSequences(t *testing.T) {
 			var degraded atomic.Int32
 			synctest.Test(t, func(t *testing.T) {
 				launcher := runtime.NewFakeLauncher()
-				// Empty username skips host orphan reaping. All process exits and
+				// No cgroup means no orphan reaping. All process exits and
 				// restart timers stay inside the deterministic clock's bubble.
 				sv := runtime.NewSupervisor(launcher, func() { degraded.Add(1) }, "t1", "", "php", "8.3", runtime.LaunchRequest{})
 				setStartError := func(fail bool) {

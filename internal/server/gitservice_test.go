@@ -9,8 +9,10 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/apps"
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
@@ -89,4 +91,15 @@ func TestTenantHomeRejectsInvalidDesiredUsername(t *testing.T) {
 	_, _, err = svc.tenantHome(context.Background(), "tenant-1")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid username")
+}
+
+// Git keeps the bytes a customer committed, in whatever encoding.
+func TestGitInfoProtoCanBeSentWhenNotUTF8(t *testing.T) {
+	info := gitInfoProto("repo", apps.GitRepoStatus{
+		CloneURL: "https://example.com/\xe9.git", CurrentBranch: "caf\xe9", LastCommit: "abc1234",
+		LastCommitMessage: "caf\xe9 menu", LastCommitAt: "2026-12-25T10:00:00Z", Exists: true,
+	})
+	_, err := proto.Marshal(info)
+	require.NoError(t, err)
+	assert.Equal(t, "caf\uFFFD menu", info.LastCommitMessage)
 }

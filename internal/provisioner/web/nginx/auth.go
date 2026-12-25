@@ -315,7 +315,9 @@ func htpasswdBody(users []provisioner.ProtectedDirectoryUserInfo) ([]byte, error
 
 func authFileName(domain, location string) string {
 	sum := sha256.Sum256([]byte(domain + "\x00" + location))
-	return safeAuthStem(domain) + "-" + hex.EncodeToString(sum[:8]) + ".htpasswd"
+	suffix := "-" + hex.EncodeToString(sum[:8]) + ".htpasswd"
+	stem := safeAuthStem(domain)
+	return stem[:min(len(stem), maxFileNameLen-len(suffix))] + suffix
 }
 
 func safeAuthStem(domain string) string {

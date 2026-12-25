@@ -36,8 +36,8 @@ func (k phpIniValueKind) String() string {
 // (core/internal/api/account/runtime.go); a directive added there must be
 // added here before tenants can use it. Tenant overrides are written into the
 // php-fpm pool file as php_admin_value lines, so everything else (pool
-// directives, the agent's own admin values such as doc_root, security
-// settings such as open_basedir) must stay out of reach.
+// directives, values that would break the pool's other sites such as
+// doc_root, security settings such as open_basedir) must stay out of reach.
 var phpIniOverrides = map[string]phpIniValueKind{
 	"memory_limit":           phpIniSize,
 	"post_max_size":          phpIniSize,

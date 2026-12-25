@@ -47,8 +47,11 @@ Changing the challenge method replaces existing certificates on the next
 reconcile. While a replacement is pending, cooling down or failing, the previous
 certificate's renewal record stays until replacements are installed and
 recorded for every remaining ACME-managed domain. A failed replacement still
-reports a provisioning error. Removed domains still have their certificate
-files cleaned up.
+reports a provisioning error. Removing a domain or subdomain
+also removes its certificate files unless a vhost remains or another
+account still holds the name.
+When an account disables TLS, cleanup also checks that the web server no
+longer uses the certificate before removing it.
 
 An expired record from an earlier replacement attempt does not retire the
 serving certificate's renewal record. The replacement must pass the current
@@ -325,7 +328,7 @@ can restore the previous pair.
 - **Certificate bundles** — metadata (serial, issuance date, renewal deadline, challenge method) stored in bbolt. The actual cert/key files are on disk in `ssl.cert_dir`.
 - **Certificate pairs**: each domain directory exposes `cert.pem` and `key.pem` through a shared `live` link to a `pair-<random>` directory. Custom installs, ACME issuance and renewal sync the new pair and directory entries before switching `live`. Older regular files and readable links are adopted before publishing a TLS vhost or installing a replacement. Unreadable or non-regular entries fail adoption before either public name changes. Directory sync errors fail the operation and remain retryable.
 - **Reader coordination**: tenant vhosts, including suspended sites, include `live/ssl_certificate.conf`. Each generation's include names its own immutable certificate and key paths. An asynchronous nginx reload can finish both opens across later publications and reversals. Every generation with an include remains until domain cleanup; disk use grows with certificate rotations. The public PEM links remain available, but external readers must pin a generation or coordinate with writers. The nginx config lock still serializes agent validation, publication and cleanup.
-- **Shared mutex**: publication takes the nginx config lock before the certificate mutex. Renewal holds the certificate mutex during CA work, releases it before waiting for the config lock, then reacquires it and rechecks the bundle. A deleted or replaced bundle discards that renewal result.
+- **Shared mutex**: publication takes the nginx config lock before the certificate mutex. Renewal releases the tenant and certificate locks before contacting the CA. It takes the tenant lock again before processing the answer and takes the nginx lock before the certificate mutex for publication. It discards the result if account removal has started or if the account's names, the bundle or any installed pair changed. Accounts awaiting removal receive no new renewal orders.
 
 ## SAN bundling
 

@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
@@ -239,4 +240,14 @@ func TestProtectedDirectoryAuthTree(t *testing.T) {
 			require.Len(t, entries, 1)
 		})
 	}
+}
+
+func TestPasswordFileNameFitsLongDomains(t *testing.T) {
+	label := strings.Repeat("a", 60)
+	long := strings.Join([]string{label, label, label, strings.Repeat("b", 52), "com"}, ".")
+	one, two := authFileName("x"+long, "/a"), authFileName("y"+long, "/a")
+	assert.LessOrEqual(t, len(one), maxFileNameLen)
+	assert.NotEqual(t, one, two)
+	assert.NotEqual(t, one, authFileName("x"+long, "/b"))
+	assert.Regexp(t, `^example-com-[0-9a-f]{16}\.htpasswd$`, authFileName("example.com", "/a"), "existing names stay")
 }

@@ -6,10 +6,12 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -99,7 +101,8 @@ type source interface {
 }
 
 var (
-	errZipList    = errors.New("zip list of files over its budget")
+	// ErrZipList reports a zip whose list of files is over its budget.
+	ErrZipList    = errors.New("zip list of files over its budget")
 	errTarHeaders = errors.New("tar stream over its limit for headers")
 )
 
@@ -219,29 +222,54 @@ func (b *linkBudget) add(target string) error {
 
 // budgetReaderAt fails reads past a budget while it is on.
 type budgetReaderAt struct {
-	r    io.ReaderAt
-	left int64
-	on   bool
+	r          io.ReaderAt
+	left       int64
+	maxRecords uint64
+	on         bool
 }
 
 func (b *budgetReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	if b.on {
 		if int64(len(p)) > b.left {
-			return 0, errZipList
+			return 0, ErrZipList
 		}
 		b.left -= int64(len(p))
 	}
-	return b.r.ReadAt(p, off)
+	n, err := b.r.ReadAt(p, off)
+	// archive/zip reads the fixed ZIP64 end record before allocating its
+	// file slice. Check that very read, since a tenant can modify the file
+	// between a separate preflight and zip.NewReader. The ordinary 16-bit
+	// count is already small.
+	const zip64EndLen = 56
+	if b.on && n == zip64EndLen && string(p[:4]) == "PK\x06\x06" &&
+		binary.LittleEndian.Uint64(p[32:40]) > b.maxRecords {
+		return 0, ErrZipList
+	}
+	return n, err
+}
+
+// NewZipReader is zip.NewReader for a hostile archive: it fails with
+// ErrZipList when the list of files takes more than listBudget bytes, which
+// the reader would load whole, at several times that size.
+func NewZipReader(archive io.ReaderAt, size, listBudget int64) (*zip.Reader, error) {
+	// Each central directory record takes at least 46 bytes.
+	const recordBytes = 46
+	if listBudget < 0 || listBudget > math.MaxInt64-zipEndSearch {
+		return nil, ErrZipList
+	}
+	budget := &budgetReaderAt{r: archive, left: listBudget + zipEndSearch,
+		maxRecords: uint64(listBudget) / recordBytes, on: true}
+	zr, err := zip.NewReader(budget, size)
+	budget.on = false
+	return zr, err
 }
 
 type zipSource struct{ zr *zip.Reader }
 
 func scanZip(archive io.ReaderAt, size int64, lim Limits) (*zipSource, []member, error) {
-	budget := &budgetReaderAt{r: archive, left: zipListBudget + zipEndSearch, on: true}
-	zr, err := zip.NewReader(budget, size)
-	budget.on = false
+	zr, err := NewZipReader(archive, size, zipListBudget)
 	switch {
-	case errors.Is(err, errZipList):
+	case errors.Is(err, ErrZipList):
 		return nil, nil, refuse(CodeLimitExceeded, "The list of files in the .zip archive is larger than %s; archive fewer files or use shorter names.", formatBytes(zipListBudget))
 	case err != nil && !errors.Is(err, zip.ErrInsecurePath):
 		// Names are checked below, with a message that names them.

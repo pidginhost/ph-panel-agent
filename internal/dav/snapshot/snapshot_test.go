@@ -162,6 +162,36 @@ func TestSnapshotContactStreamsVCards(t *testing.T) {
 	assert.NotEmpty(t, meta["etag"])
 }
 
+func TestSnapshotListsContactsUnderAnyClientName(t *testing.T) {
+	home := t.TempDir()
+	files := map[string]string{}
+	for _, name := range []string{"plain", "mixed.VCF", "usual.vcf", ".hidden.vcf"} {
+		files[name] = "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:" + name + "\r\nFN:Alice\r\nEND:VCARD\r\n"
+	}
+	seedAddressbook(t, home, "contacts", files)
+	client := newTestServer(t, New(
+		&stubIdentityResolver{id: state.TenantIdentity{TenantID: "t1", Username: "alice@example.org", HomeDir: home, UID: 1, GID: 1}},
+		&stubOwner{username: "alice@example.org"},
+		nil,
+	))
+	stream, err := client.Snapshot(t.Context(), &agentv1.SnapshotRequest{
+		TenantId:       "t1",
+		MailboxAddress: "alice@example.org",
+		Kind:           agentv1.SnapshotKind_SNAPSHOT_KIND_CONTACT,
+	})
+	require.NoError(t, err)
+	var uids []string
+	for {
+		rec, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		uids = append(uids, rec.GetMetadata()["uid"])
+	}
+	assert.ElementsMatch(t, []string{"plain", "mixed.VCF", "usual.vcf"}, uids)
+}
+
 func TestSnapshotContactDoesNotLeakFoldedPhotoIntoMetadata(t *testing.T) {
 	home := t.TempDir()
 	body := "BEGIN:VCARD\r\nVERSION:4.0\r\nUID:alice\r\nFN:Alice\r\n PHOTO;ENCODING=b;TYPE=JPEG:SECRET-PHOTO-BYTES\r\nEMAIL:alice@example.org\r\nEND:VCARD\r\n"

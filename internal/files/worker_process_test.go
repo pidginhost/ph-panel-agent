@@ -52,12 +52,8 @@ func TestMain(m *testing.M) {
 	mode := flags.Uint("file-mode", 0, "")
 	offset := flags.Int("file-offset", 0, "")
 	limit := flags.Int("file-limit", 0, "")
-	hideHidden := flags.String("file-hide-hidden", "false", "")
+	hideHidden := flags.Bool("file-hide-hidden", false, "")
 	if err := flags.Parse(os.Args[1:]); err != nil {
-		os.Exit(2)
-	}
-	hide, err := strconv.ParseBool(*hideHidden)
-	if err != nil {
 		os.Exit(2)
 	}
 	if pidFile := os.Getenv("PHPANEL_FILE_WORKER_PIDFILE"); pidFile != "" {
@@ -108,7 +104,7 @@ func TestMain(m *testing.M) {
 		}
 		os.Exit(0)
 	}
-	err = RunWorker(os.Stdin, os.Stdout, *op, *base, *path, *source, *dest, os.FileMode(*mode), "", "", *offset, *limit, hide)
+	err := RunWorker(os.Stdin, os.Stdout, *op, *base, *path, *source, *dest, os.FileMode(*mode), "", "", *offset, *limit, *hideHidden)
 	if peakFile := os.Getenv("PHPANEL_FILE_WORKER_PEAK_FILE"); peakFile != "" {
 		peak, peakErr := peakMemory()
 		if peakErr != nil || os.WriteFile(peakFile, []byte(strconv.FormatUint(peak, 10)), 0o600) != nil {

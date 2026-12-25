@@ -425,7 +425,7 @@ func runResetStateKey(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "- Shared app databases (tenants %s): the next shared-database app install for a tenant sets a new password on its database user; update that tenant's existing shared-database apps afterwards.\n", strings.Join(sharedDB, ", "))
 	}
 	if len(redisACL) > 0 {
-		fmt.Fprintf(stdout, "- Redis ACL users (tenants %s): the next app install with Redis for a tenant adds a new password; existing apps keep theirs until Redis loses its runtime ACL.\n", strings.Join(redisACL, ", "))
+		fmt.Fprintf(stdout, "- Redis ACL users (tenants %s): the next app install with Redis for a tenant sets a new password and clears its cache; existing apps then lose Redis until you copy the Redis password from the new app's configuration into theirs.\n", strings.Join(redisACL, ", "))
 	}
 	fmt.Fprintln(stdout, "\nStart the agent: systemctl start phpanel-agent")
 	if err := writeAudit(*auditFlag, action, "operator", "ok", "discarded sealed secrets; previous state saved to "+preserved); err != nil {

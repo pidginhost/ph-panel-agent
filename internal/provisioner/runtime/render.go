@@ -477,13 +477,14 @@ func renderGeneratedFile(templateName string, tenant *provisioner.TenantInfo, ct
 	}
 }
 
-// phpPoolDocRoot picks the pool's chdir/doc_root: the first domain (in
+// phpPoolDocRoot picks the pool's chdir: the first domain (in
 // input order) served by this pool with a non-empty DocumentRoot, else
 // the tenant's default docroot. In single-pool mode "served by this
 // pool" is every domain — the historical behavior. A static site is served
 // by no pool, and its root changes with every version, so it is skipped.
-// The root lands in the pool's chdir and doc_root lines, so an unsafe one
-// fails the render.
+// The root lands in the pool's chdir line, so an unsafe one fails the render.
+// Never set PHP's doc_root from it: PHP then opens every script below that
+// root, and the pool's other sites run the first one's scripts.
 func phpPoolDocRoot(tenant *provisioner.TenantInfo, pool poolParams) (string, error) {
 	for _, domain := range tenant.Domains {
 		if domain.DocumentRoot == "" || domain.StaticSite != nil {
@@ -508,21 +509,24 @@ func phpPoolDocRoot(tenant *provisioner.TenantInfo, pool poolParams) (string, er
 	return docRoot, nil
 }
 
+// phpPoolName is the pool's section name. It doubles as the process title
+// suffix ("php-fpm: pool <name>") that orphan reaping matches on, so override
+// pools need a name no sibling pool has. The dot separator sits outside the
+// username alphabet, mirroring provisioner.PHPSocketName.
+func phpPoolName(tenant *provisioner.TenantInfo, effective string) string {
+	if (poolParams{Effective: effective}).isOverride(tenant.Runtime.Version) {
+		return tenant.Username + ".php-" + effective
+	}
+	return tenant.Username
+}
+
 func renderPHPPoolConfig(tenant *provisioner.TenantInfo, ctx *RenderContext, pool poolParams) (string, error) {
 	docRoot, err := phpPoolDocRoot(tenant, pool)
 	if err != nil {
 		return "", err
 	}
 
-	// The pool section name doubles as the process title suffix
-	// ("php-fpm: pool <name>") that orphan reaping matches on, so
-	// override pools need a name no other tenant/pool can produce.
-	// The dot separator sits outside the username alphabet, mirroring
-	// provisioner.PHPSocketName.
-	poolName := tenant.Username
-	if pool.isOverride(tenant.Runtime.Version) {
-		poolName = tenant.Username + ".php-" + pool.Effective
-	}
+	poolName := phpPoolName(tenant, pool.Effective)
 
 	// MaxEntryProcs is a per-tenant worker budget. Zero means the
 	// historical default budget of 10, which must also be shared by
@@ -593,7 +597,6 @@ pm.max_requests = 500
 catch_workers_output = yes
 clear_env = no
 chdir = %s
-php_admin_value[doc_root] = %s
 php_admin_value[mysqli.default_socket] = /run/mysqld/mysqld.sock
 php_admin_value[pdo_mysql.default_socket] = /run/mysqld/mysqld.sock
 php_admin_value[mysql.default_socket] = /run/mysqld/mysqld.sock
@@ -603,7 +606,7 @@ php_admin_value[pgsql.default_socket_dir] = /run/postgresql
 ; the pool removes the handler.
 php_admin_flag[session.upload_progress.enabled] = off
 `, errorLog, poolName, tenant.Username, tenant.Username, ctx.SocketPath,
-		maxChildren, startServers, minSpare, maxSpare, docRoot, docRoot)
+		maxChildren, startServers, minSpare, maxSpare, docRoot)
 
 	// php.ini overrides as php_admin_value (not php_value, so
 	// ini_set() can't undo). "workers" is the agent's own knob. Keys and

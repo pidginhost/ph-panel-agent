@@ -495,8 +495,11 @@ The command prints what has to be configured again:
   app install for a tenant sets a new password on its database user, so that
   tenant's existing shared-database apps need the new password. The agent keeps
   its ownership record of those databases.
-- Redis ACL passwords, listed by tenant: the next app install with Redis adds
-  a new password to the tenant's ACL user.
+- Redis ACL passwords, listed by tenant: the next app install with Redis sets
+  a new password on the tenant's Redis login and clears the tenant's cached
+  data. The tenant's existing apps then lose their Redis connection and may
+  show errors until you copy the Redis password from the new app's
+  configuration into theirs.
 - DNS cluster state: the panel's last cluster snapshot for this node, which
   carries the transfer TSIG secrets. The node keeps serving its zones and
   keeps its enrollment, accepted generation and record of the Knot objects it

@@ -253,6 +253,13 @@ Directory traversal uses lookup-only handles, so it does not require permission 
 
 Returned entry paths and extraction destinations preserve parent components after directory links. Reading a listed path therefore reaches the listed file. Archive creation excludes only its own temporary output and destination; other entries with similar names remain included.
 
+The file manager limits the zip listing and the list of folders awaiting
+permission changes to 64 MiB each. Both lists take several times their size in
+memory. Extraction keeps the permissions of existing folders. Before applying
+a stored mode it checks the identity of the open folder and refuses a
+replacement. The agent reads up to 16 MiB of a worker's reply. A longer
+answer stops the worker and fails the call.
+
 ### Subprocess isolation
 
 File operations run in a separate subprocess (the `--file-op` worker) that:
@@ -312,8 +319,9 @@ but never unpacks it. The file worker does that after dropping to the tenant's
 UID and GID, so the kernel applies the tenant's quota and permissions. It gets
 the upload as an open file and never learns its path. Names that are absolute,
 climb out of the archive or hold control characters are refused, and so are links
-that lead out of it. The sizes an archive claims are not trusted; what is written
-is counted.
+that lead out of it. A link to a file or folder of the same release is kept, also
+when a release moves to the managed release volume, where it is checked again.
+The sizes an archive claims are not trusted; what is written is counted.
 
 The tenant can change its releases and their links over SFTP at any time. nginx
 therefore serves them under the same
@@ -448,6 +456,12 @@ What each operation does with that:
   On extraction failure, completed files remain for a retry, the temporary
   file for an interrupted write is removed, and WordPress does not write
   `wp-config.php` or run its setup command.
+  WordPress installs and removals in the same folder run one at a time.
+  The installer refuses an existing `wp-admin/setup-config.php` before
+  extraction and creates `wp-config.php` only if its name is free. On failure
+  it removes the setup page and configuration it installed so a visitor
+  cannot finish setup. It holds both files open through wp-cli and leaves
+  replacements in place.
 - Generic app removal (`UninstallApp`) deletes every entry relative to the
   document root's descriptor and refuses to remove the tenant home itself.
 - ACME HTTP-01 tokens for tenant domains are written into the document root
@@ -568,6 +582,23 @@ refuses `system`, `\!`, `source` and the other file and shell commands. The
 agent asks the client first: `--sandbox` arrived in MariaDB 10.5.25, 10.6.18,
 10.11.8 and 11.4.2, and an older client, such as the 10.11.7 in Ubuntu 24.04's
 release pocket, rejects it and runs without it.
+
+SQL a tenant sends through db-manager reaches both clients on standard input,
+never the command line, which every local user can read. psql gets it as one
+string that it passes on with `\gexec`. This preserves line endings and sends
+all statements as one query without client variable expansion. A single psql
+command such as `\dt` also travels on standard input. The agent rejects
+multiline psql commands. A batch that streams `COPY TO STDOUT` uses plain
+tab-separated output throughout, even inside a transaction. As with psql
+commands, the agent keeps empty lines and literal quotes. Run queries that
+need distinct NULLs or embedded tabs separately from such exports.
+`COPY FROM` leaves normal query formatting intact.
+
+MariaDB uses binary mode for CRLF inside
+quoted values. That mode disables client commands such as `\G`, so use a
+semicolon to terminate statements in those requests. Ordinary CRLF line
+endings between statements allow client commands. Both clients stop on
+statement errors.
 
 Tenant backups follow the same rule. Each dump and reload runs as the tenant
 with the database's own login; only dropping and recreating the database runs
@@ -825,9 +856,48 @@ entry below it is reached one at a time without following links.
   The opened file's size is checked and the read remains bounded if the
   tenant grows it afterwards. Runtime PUT encoding has the same limit,
   advertised through `max-resource-size`; oversized PUTs return HTTP 413
-  before changing the resource or its sequence. Oversized files placed
-  directly in the home must be removed or reduced before DAV can read or
-  overwrite them. Import limits remain 1 MiB per event and 4 MiB per contact.
+  before changing the resource or its sequence. Import limits remain 1 MiB
+  per event and 4 MiB per contact.
+- The iCalendar, vCard and XML decoders recurse per nesting level and copy
+  long parameters many times, and a stack overflow would end the agent. PUT,
+  reads, listings and imports therefore check the raw bytes first.
+  PUT also checks the encoded object before saving it. Calendar and contact
+  listings include objects saved without the usual filename extension.
+  For each object,
+  components nest at most 16 deep, and the parameters of one object stay
+  below a fixed amount of copying (one 64 KiB value fits). Other request
+  bodies are capped at 256 KiB, 256 elements besides the hrefs of a multiget,
+  256 bytes per name or namespace, and one request for object data.
+  Oversized bodies and unsupported PUT content return 413. Invalid XML
+  requests return 400.
+- A file over the size or content limits that was placed directly in the home
+  is left out of listings with a warning in the agent log, so the rest of the
+  collection stays readable. Reading or overwriting it by name fails until it
+  is removed or reduced.
+- All calendar and contact requests of a tenant share a 512 MiB limit on the
+  estimated memory of the objects they load. The agent reserves space
+  for the declared size of a request body before buffering it, or for the
+  largest body when the size is unknown. A body longer than its declared
+  length returns 413 and an incomplete body returns 400. Metadata lookups
+  reuse a single read allowance.
+  The same budget covers directory names as the agent collects them for
+  sorting and reads of the stored version before a PUT or DELETE.
+  A request over the limit fails with 507,
+  or with 503 when parallel requests use the memory; objects are never left
+  out silently, because a client would take that for a deletion. A PROPFIND
+  that names its properties and asks for no object data does not decode
+  objects, so clients can synchronize larger collections by ETag. A refused
+  object counts with its size each time a request names it.
+- A calendar-query evaluates a time range only on series that are cheap to
+  expand: one rule per object, at most 24 times a day, a range of at most 400
+  days that ends within 290 years of the start, and 2 seconds for the whole
+  query. The search includes recurring events that start before the range
+  and end inside it. Property dates and occurrence starts include the
+  range start and exclude its end. An end date alone sets an upper bound
+  for property dates and single events.
+  Clients filter dates again for tasks, explicit recurrence dates without
+  a rule, dates that do not parse and events outside these limits.
+  The agent returns these items if the other filters match.
 - The recipient recorder reaches `.dav` the same way. Its history lock is
   opened or created without following a link and handed to the tenant only
   when the recorder created it, and the history is read and appended
@@ -861,14 +931,16 @@ entry below it is reached one at a time without following links.
   removes entries only through the directory handle.
 - Resource reads, precondition reads and the sequence file (`.meta/seq.json`)
   refuse links, FIFOs and other non-regular files instead of following or
-  blocking on them, so a planted FIFO cannot stall the backend's global write
-  lock. The sequence lock file is opened or created without following a link,
+  blocking on them, so a planted FIFO cannot stall the tenant's write lock.
+  The sequence lock file is opened or created without following a link,
   so it can never create a file outside the tenant tree, and `seq.json` is
   replaced by rename and read with a 4 MiB cap. Sequence writes enforce the
   same cap after JSON encoding; an increment that would exceed it fails
-  without replacing the readable file or advancing its counters. Waits for
-  the sequence lock and the backend's global write mutex end with the
-  request's context, including when another request still holds the mutex.
+  without replacing the readable file or advancing its counters. Writes are
+  serialized per tenant home, so a tenant that holds its own sequence lock
+  delays no other tenant. A wait for the sequence lock ends after 5 seconds
+  and fails the request before it changes anything. Waits for the sequence
+  lock and the write mutex also end with the request's context.
 
 The DAV listener accepts only HTTP Basic over its HTTPS listener. The username
 must be a full active mailbox address from desired state; suspended, missing,
@@ -884,15 +956,36 @@ credentials are cached only as HKDF-derived HMAC tags with a
 desired password hash and the published password file's generation. Publishing
 credentials after a failed apply invalidates logins cached while Dovecot still
 used the old password. Missing or non-regular password files fail closed.
-Authentication errors never include text from malformed Dovecot replies.
+The agent rechecks mailbox ownership and the credential version after a
+password check. Only a login that passes the recheck can establish trust
+for the mailbox at that address. Authentication errors omit text from malformed Dovecot replies.
 Failed authentication is
-rate-limited per remote IP and mailbox, and unknown mailboxes still traverse the
-Dovecot verifier path so missing-account and bad-password failures return the
-same 401 challenge shape.
+rate-limited per remote IP and mailbox. An address refused for 20 different
+mailboxes within a minute is also locked for a minute, with an IPv6 /64 counted
+as one address. The webmail panel sends the logins of all its users from one
+address, so a mailbox that logged in from an address in the last 30 days
+neither counts against it nor is refused by that lock. Cached sign-ins also
+establish that history. Dovecot outages do not count against the address.
+Each failure window starts with its first failed verdict. A password check
+goes on when its client disconnects, for at most 30
+seconds, so its verdict always counts. Running checks count towards both limits
+until they end; a login that only running checks stand in the way of waits for
+them instead of being refused. The limiter keeps at most 65536 entries, in
+memory only. When full, it drops the least recently used idle login history.
+It then drops unlocked entries before active locks. It keeps running
+checks and both entries needed by the incoming login. If there is no
+room for both entries, the login fails and all counters stay in place.
+Unknown mailboxes still traverse the Dovecot verifier path so
+missing-account and bad-password failures return the same 401 challenge shape.
 
 Conditional DAV writes honor strong ETags through `If-Match` and
 `If-None-Match`, so clients cannot silently overwrite a resource they did not
 read or accidentally replace an existing object during create-only writes.
+PUT and DELETE accept lists of tags across repeated header fields. Empty
+conditions are rejected. Only a matching strong tag or a wildcard for an
+existing object satisfies `If-Match`. A weak match also blocks a write
+with `If-None-Match`. Address books have no entity tag, so only a wildcard
+matches an existing book on DELETE.
 
 Draft attachment uploads share the same Basic-auth chain. The
 `/api/drafts/blob/{sha256}` handler requires a 64-character lowercase hex
@@ -979,9 +1072,16 @@ the tenant's vhosts, and never follows a symlink while doing so. On RHEL the
 web provisioner labels the directory `httpd_log_t` on every pass.
 
 Logs the tenant's own processes write stay under `<home>/logs`: php-fpm runs
-as the tenant inside nsjail and opens `php-fpm.log` itself. The logrotate
+as the tenant inside nsjail and opens `php-fpm.log` itself. A node or python
+app gets `runtime.log` as its stdout and stderr, so nothing a tenant prints
+reaches the agent's journal and the output counts against the tenant's quota.
+The agent opens that file through directory descriptors and checks the owner,
+write permission, link count and inode before passing it to the app. It
+rejects links and special files. If the log is unusable, the app still starts
+and its output is discarded.
+nsjail's own messages stay in the journal. The logrotate
 policy has one stanza per directory. The domlogs stanza rotates as
-`su root <tenant>`; the home stanza names `php-fpm.log` only and rotates as
+`su root <tenant>`; the home stanza names those two files only and rotates as
 `su <tenant> <tenant>`, so logrotate never creates, renames, or compresses
 files as root inside a directory the tenant controls.
 

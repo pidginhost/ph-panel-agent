@@ -189,7 +189,7 @@ type DatabaseImporter interface {
 // and the underlying file open for as long as the caller reads from it.
 // Close releases both, in the order they were acquired.
 type archiveEntry struct {
-	tr  *tar.Reader
+	tr  contextReader
 	gzr *gzip.Reader
 	f   *os.File
 }
@@ -210,13 +210,27 @@ func (e *archiveEntry) Close() error {
 	return nil
 }
 
+// contextReader stops reading a staged archive once the call is over. Check both
+// compressed reads and buffered output, including sparse tar entries.
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (c contextReader) Read(p []byte) (int, error) {
+	if err := c.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return c.r.Read(p)
+}
+
 // openArchiveEntry returns a ReadCloser positioned at entryName inside the
 // staged archive, matched through the same cpanelarchive.RelPath the extraction and
 // repack paths use so all three agree on where the archive's root is. A
 // database dump is read straight from this node-local file into the node's own
 // client, which is the entire reason import moved off the panel, so there is
 // no size limit here.
-func openArchiveEntry(archivePath, entryName string) (io.ReadCloser, error) {
+func openArchiveEntry(ctx context.Context, archivePath, entryName string) (io.ReadCloser, error) {
 	if entryName == "" {
 		return nil, errors.New("database import needs an archive path")
 	}
@@ -234,7 +248,7 @@ func openArchiveEntry(archivePath, entryName string) (io.ReadCloser, error) {
 		}
 	}()
 
-	gzr, err := gzip.NewReader(f)
+	gzr, err := gzip.NewReader(contextReader{ctx, f})
 	if err != nil {
 		return nil, fmt.Errorf("open archive gzip: %w", err)
 	}
@@ -245,7 +259,7 @@ func openArchiveEntry(archivePath, entryName string) (io.ReadCloser, error) {
 		}
 	}()
 
-	tr := tar.NewReader(gzr)
+	tr := tar.NewReader(contextReader{ctx, gzr})
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -261,7 +275,7 @@ func openArchiveEntry(archivePath, entryName string) (io.ReadCloser, error) {
 		}
 		closeFile = false
 		closeGzip = false
-		return &archiveEntry{tr: tr, gzr: gzr, f: f}, nil
+		return &archiveEntry{tr: contextReader{ctx, tr}, gzr: gzr, f: f}, nil
 	}
 
 	return nil, fmt.Errorf("entry %q not found in archive %s", entryName, archivePath)
@@ -277,7 +291,11 @@ func applyDatabases(ctx context.Context, logger *slog.Logger, archivePath string
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := emit(applyDatabase(ctx, logger, archivePath, tenant, imp, db)); err != nil {
+		result := applyDatabase(ctx, logger, archivePath, tenant, imp, db)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := emit(result); err != nil {
 			return err
 		}
 	}
@@ -291,7 +309,7 @@ func applyDatabase(ctx context.Context, logger *slog.Logger, archivePath string,
 		return &agentv1.ApplyProgress{Kind: "database", Name: name, Status: "error", Detail: "database import is not configured on this agent"}
 	}
 
-	rc, err := openArchiveEntry(archivePath, db.GetArchivePath())
+	rc, err := openArchiveEntry(ctx, archivePath, db.GetArchivePath())
 	if err != nil {
 		return databaseFailure(ctx, logger, db, "the dump could not be read from the archive", err)
 	}
@@ -368,7 +386,7 @@ const (
 // serves every tenant on the node out of a single address space. limits
 // bound the mailbox's entries and expanded bytes: the archive is
 // attacker-supplied, and a small gzip can declare a huge file.
-func repackMaildir(archivePath, prefix string, limits mail.ArchiveLimits) (*os.File, error) {
+func repackMaildir(ctx context.Context, archivePath, prefix string, limits mail.ArchiveLimits) (*os.File, error) {
 	if prefix == "" {
 		return nil, errors.New("mailbox needs an archive prefix")
 	}
@@ -379,7 +397,7 @@ func repackMaildir(archivePath, prefix string, limits mail.ArchiveLimits) (*os.F
 	}
 	defer src.Close() //nolint:errcheck
 
-	gzr, err := gzip.NewReader(src)
+	gzr, err := gzip.NewReader(contextReader{ctx, src})
 	if err != nil {
 		return nil, fmt.Errorf("open archive gzip: %w", err)
 	}
@@ -402,7 +420,7 @@ func repackMaildir(archivePath, prefix string, limits mail.ArchiveLimits) (*os.F
 	tw := tar.NewWriter(gzw)
 
 	var entries, written int64
-	tr := tar.NewReader(gzr)
+	tr := tar.NewReader(contextReader{ctx, gzr})
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -447,7 +465,7 @@ func repackMaildir(archivePath, prefix string, limits mail.ArchiveLimits) (*os.F
 			if err := tw.WriteHeader(&tar.Header{Name: rel, Typeflag: tar.TypeReg, Mode: maildirFileMode, Size: hdr.Size}); err != nil {
 				return nil, fmt.Errorf("write maildir header %s: %w", rel, err)
 			}
-			if _, err := io.Copy(tw, io.LimitReader(tr, hdr.Size)); err != nil {
+			if _, err := io.Copy(tw, io.LimitReader(contextReader{ctx, tr}, hdr.Size)); err != nil {
 				return nil, fmt.Errorf("copy maildir entry %s: %w", rel, err)
 			}
 			written += hdr.Size
@@ -500,7 +518,11 @@ func applyMailboxes(ctx context.Context, logger *slog.Logger, archivePath string
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := emit(applyMailbox(ctx, logger, archivePath, tenant, imp, mb)); err != nil {
+		result := applyMailbox(ctx, logger, archivePath, tenant, imp, mb)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := emit(result); err != nil {
 			return err
 		}
 	}
@@ -514,7 +536,7 @@ func applyMailbox(ctx context.Context, logger *slog.Logger, archivePath string, 
 		return &agentv1.ApplyProgress{Kind: "mailbox", Name: address, Status: "error", Detail: "mail is not enabled on this node"}
 	}
 
-	spool, err := repackMaildir(archivePath, mb.GetArchivePrefix(), mail.ArchiveLimitsFor(tenant.DiskQuotaBytes, tenant.InodesHard))
+	spool, err := repackMaildir(ctx, archivePath, mb.GetArchivePrefix(), mail.ArchiveLimitsFor(tenant.DiskQuotaBytes, tenant.InodesHard))
 	switch {
 	case errors.Is(err, errMaildirAbsent):
 		return &agentv1.ApplyProgress{Kind: "mailbox", Name: address, Status: "skip", Detail: "the archive holds no maildir for this mailbox"}

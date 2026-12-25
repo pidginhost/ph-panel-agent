@@ -231,3 +231,58 @@ func TestManagedDisableWhileServing(t *testing.T) {
 	_, err = Run(home, Request{Op: OpPrune, Domain: testDomain}, nil, deployTime)
 	require.Error(t, err, "legacy worker cannot mutate a managed site")
 }
+
+func TestManagedReleaseKeepsInternalLinks(t *testing.T) {
+	dir, external := t.TempDir(), t.TempDir()
+	home, store := openHome(t, dir), openHome(t, external)
+	run := func(op, id string, archive *os.File) *Response {
+		resp, err := RunManaged(home, store, Request{Op: op, Domain: testDomain, ReleaseID: id, LiveLimit: 1 << 20}, archive, time.Now())
+		require.NoError(t, err)
+		return resp
+	}
+	for i := 1; i <= 2; i++ {
+		name := filepath.Join(t.TempDir(), "site.tgz")
+		require.NoError(t, os.WriteFile(name, tarGzOf(t, file("index.html", "home"), file("docs/v2/a.html", "a"),
+			symlink("docs/latest", "v2"), symlink("docs/home.html", "../index.html")), 0o600))
+		archive, err := os.Open(name)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, archive.Close()) })
+		for _, op := range []string{OpExtract, OpActivate} {
+			resp := run(op, rid(i), archive)
+			require.True(t, resp.Done, "%s: %+v", op, resp.Error)
+		}
+	}
+	for _, version := range []string{filepath.Join(siteDir(dir), "current"), filepath.Join(releasesDir(external), rid(1))} {
+		for p, want := range map[string]string{"docs/latest/a.html": "a", "docs/home.html": "home"} {
+			body, err := os.ReadFile(filepath.Join(version, p))
+			require.NoError(t, err)
+			require.Equal(t, want, string(body))
+		}
+	}
+	target, err := os.Readlink(filepath.Join(releasesDir(external), rid(1), "docs", "latest"))
+	require.NoError(t, err)
+	require.Equal(t, "v2", target)
+}
+
+func TestManagedReleaseRefusesLinksThatLeadOut(t *testing.T) {
+	for name, target := range map[string]string{
+		"parent": "../../../..", "absolute": "/etc/passwd", "through a link": "up/../../..", "missing": "gone", "loop": "alias",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir, external := t.TempDir(), t.TempDir()
+			home, store := openHome(t, dir), openHome(t, external)
+			addVersion(t, external, rid(1), deployTime, "")
+			version := filepath.Join(releasesDir(external), rid(1))
+			require.NoError(t, os.Symlink(".", filepath.Join(version, "up")))
+			require.NoError(t, os.Symlink(target, filepath.Join(version, "alias")))
+			_, err := siteBytes(store, testDomain, rid(1), MaxEntries)
+			require.Error(t, err)
+			resp, err := RunManaged(home, store, Request{Op: OpActivate, Domain: testDomain, ReleaseID: rid(1)}, nil, time.Now())
+			require.NoError(t, err)
+			require.Equal(t, CodePathConflict, resp.Error.Code)
+
+			src, dst := openHome(t, version), openHome(t, t.TempDir())
+			require.Error(t, copyTree(src, dst))
+		})
+	}
+}

@@ -4,6 +4,7 @@
 package listener
 
 import (
+	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -14,7 +15,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,7 +51,10 @@ var (
 	ErrMailboxIdentityInvalid   = errors.New("dav/listener: mailbox identity is invalid")
 )
 
-const maxAuthorizationHeaderBytes = 8192
+const (
+	maxAuthorizationHeaderBytes = 8192
+	maxMailboxAddressBytes      = 320
+)
 
 // StateMailboxResolver resolves a Basic-auth mailbox address through
 // the desired-state cache, then loads the tenant's persisted Unix
@@ -284,19 +290,66 @@ type AuthOptions struct {
 	RateLimiter *AuthRateLimiter
 }
 
+const (
+	// maxFailedMailboxesPerAddress is how many different mailboxes may be
+	// refused for one address within the window before it is locked.
+	maxFailedMailboxesPerAddress = 20
+	// knownMailboxTTL is how long an address stays trusted for a mailbox it
+	// logged in to.
+	knownMailboxTTL = 30 * 24 * time.Hour
+	// maxAuthAttempts bounds the attempts kept in memory.
+	maxAuthAttempts = 1 << 16
+	// evictionSample is how many of them compete to make room for a new one.
+	evictionSample = 64
+)
+
+// loginResult is the outcome of one password check.
+type loginResult int
+
+const (
+	// loginFailed is a check without a verdict, such as an outage of the
+	// auth service. It must not lock out the address of the webmail panel.
+	loginFailed loginResult = iota
+	loginRejected
+	loginAccepted
+)
+
+// AuthRateLimiter limits failed logins per address and mailbox, and per
+// address over all mailboxes, so one address cannot try a password on every
+// mailbox. The webmail panel sends the logins of all its users from one
+// address. A mailbox that logged in from an address before therefore neither
+// counts against that address nor is refused when the address is locked.
+//
+// Running checks count as failures until they are settled, so parallel
+// guesses cannot pass the limits. A login that only running checks stand in
+// the way of waits for them, because they may well succeed.
 type AuthRateLimiter struct {
 	mu          sync.Mutex
-	attempts    map[string]authAttempt
+	attempts    map[string]*authAttempt
+	idle        list.List // least recently used successful mailbox keys first
+	unlocked    list.List // other finished checks
+	locked      list.List // oldest lock first
 	maxFailures int
 	window      time.Duration
 	lockout     time.Duration
 	now         func() time.Time
+	lastSweep   time.Time
 }
 
+// authAttempt counts the failures of one address and mailbox, or, under the
+// empty mailbox, the mailboxes refused for one address.
 type authAttempt struct {
 	failures      int
 	windowStarted time.Time
 	lockedUntil   time.Time
+	succeededAt   time.Time
+	// The address window can start at a different time from this pair's.
+	chargedWindow time.Time
+	running       int
+	queue         *list.List
+	element       *list.Element
+	// settled is closed when a running check ends; nil without waiters.
+	settled chan struct{}
 }
 
 func NewAuthRateLimiter(maxFailures int, window, lockout time.Duration) *AuthRateLimiter {
@@ -310,7 +363,7 @@ func NewAuthRateLimiter(maxFailures int, window, lockout time.Duration) *AuthRat
 		lockout = time.Minute
 	}
 	return &AuthRateLimiter{
-		attempts:    map[string]authAttempt{},
+		attempts:    map[string]*authAttempt{},
 		maxFailures: maxFailures,
 		window:      window,
 		lockout:     lockout,
@@ -318,58 +371,278 @@ func NewAuthRateLimiter(maxFailures int, window, lockout time.Duration) *AuthRat
 	}
 }
 
-func (l *AuthRateLimiter) Allow(remoteIP, username string) bool {
-	if l == nil {
-		return true
+// reserve admits one password check and counts it as running. The caller must
+// call settle once with the result. It reports false when the mailbox or the
+// address is locked, or when ctx ends first.
+func (l *AuthRateLimiter) reserve(ctx context.Context, remoteIP, username string) (settle func(loginResult), ok bool) {
+	pairKey, addressKey := l.key(remoteIP, username), l.key(remoteIP, "")
+	for ctx.Err() == nil {
+		l.mu.Lock()
+		now := l.now()
+		l.sweep(now)
+		pair := l.attempt(pairKey, now)
+		var address *authAttempt
+		if !l.known(pair, now) {
+			address = l.attempt(addressKey, now)
+		}
+		if pair.lockedUntil.After(now) || address != nil && address.lockedUntil.After(now) {
+			l.mu.Unlock()
+			return nil, false
+		}
+		wait := pair.full(l.maxFailures)
+		if wait == nil && address != nil {
+			wait = address.full(maxFailedMailboxesPerAddress)
+		}
+		if wait == nil {
+			// Admit both keys together. A known pair needs no new keys
+			// and cannot itself be evicted to make room.
+			needed := 0
+			if l.attempts[pairKey] == nil {
+				needed++
+			}
+			if address != nil && l.attempts[addressKey] == nil {
+				needed++
+			}
+			if ctx.Err() != nil || !l.makeRoom(needed, pairKey, addressKey) {
+				l.mu.Unlock()
+				return nil, false
+			}
+			pair.unqueue()
+			pair.running++
+			l.attempts[pairKey] = pair
+			if address != nil {
+				address.unqueue()
+				address.running++
+				l.attempts[addressKey] = address
+			}
+			l.mu.Unlock()
+			return func(result loginResult) { l.settle(pairKey, addressKey, pair, address, result) }, true
+		}
+		l.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+		}
 	}
-	key := l.key(remoteIP, username)
-	now := l.now()
+	return nil, false
+}
+
+// settle ends a running check. address is nil for a mailbox that logged in
+// from there before.
+func (l *AuthRateLimiter) settle(pairKey, addressKey string, pair, address *authAttempt, result loginResult) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	attempt, ok := l.attempts[key]
-	if !ok {
+	now := l.now()
+	l.roll(pair, now)
+	pair.release()
+	if address != nil {
+		l.roll(address, now)
+		address.release()
+	}
+	if result == loginAccepted {
+		pair.failures = 0
+		pair.lockedUntil, pair.succeededAt = time.Time{}, now
+	} else {
+		l.fail(pair, l.maxFailures, now)
+	}
+	if result == loginRejected && address != nil && !l.known(pair, now) &&
+		(address.failures == 0 || !pair.chargedWindow.Equal(address.windowStarted)) {
+		l.fail(address, maxFailedMailboxesPerAddress, now)
+		pair.chargedWindow = address.windowStarted
+	}
+	l.queueFinished(pairKey, pair, now)
+	if address != nil {
+		l.queueFinished(addressKey, address, now)
+	}
+}
+
+// full returns a channel to wait on when the running checks could use up the
+// limit, or nil.
+func (a *authAttempt) full(limit int) <-chan struct{} {
+	if a.running == 0 || a.failures+a.running < limit {
+		return nil
+	}
+	if a.settled == nil {
+		a.settled = make(chan struct{})
+	}
+	return a.settled
+}
+
+func (a *authAttempt) release() {
+	a.running--
+	if a.settled != nil {
+		close(a.settled)
+		a.settled = nil
+	}
+}
+
+func (l *AuthRateLimiter) known(pair *authAttempt, now time.Time) bool {
+	return !pair.succeededAt.IsZero() && now.Sub(pair.succeededAt) <= knownMailboxTTL
+}
+
+func (l *AuthRateLimiter) fail(a *authAttempt, limit int, now time.Time) {
+	if a.failures == 0 {
+		a.windowStarted = now
+	}
+	a.failures++
+	if a.failures >= limit {
+		a.lockedUntil = now.Add(l.lockout)
+	}
+}
+
+// roll starts a new window when the last one is over.
+func (l *AuthRateLimiter) roll(a *authAttempt, now time.Time) {
+	if now.Sub(a.windowStarted) >= l.window || (!a.lockedUntil.IsZero() && !a.lockedUntil.After(now)) {
+		a.failures = 0
+		if !a.lockedUntil.After(now) {
+			a.lockedUntil = time.Time{}
+		}
+	}
+}
+
+// attempt returns the entry for key, or a new one that is not stored yet.
+func (l *AuthRateLimiter) attempt(key string, now time.Time) *authAttempt {
+	a := l.attempts[key]
+	if a == nil {
+		a = &authAttempt{}
+	}
+	l.roll(a, now)
+	return a
+}
+
+// makeRoom drops old login history first, then other finished entries:
+// clients choose the keys, and failed logins from many addresses must not lock
+// everyone else out. It never drops a running check, whose verdict must reach
+// the next reservation, or the entries in keep.
+func (l *AuthRateLimiter) makeRoom(needed int, keep ...string) bool {
+	excess := len(l.attempts) + needed - maxAuthAttempts
+	if excess <= 0 {
 		return true
 	}
-	if attempt.lockedUntil.After(now) {
+	// Select both victims before dropping either. If all other entries
+	// are running, a refused reservation must leave the counters intact.
+	victims := make([]string, 0, excess)
+	for _, queue := range []*list.List{&l.idle, &l.unlocked, &l.locked} {
+		for len(victims) < excess {
+			key, ok := l.leastUseful(queue, keep, victims)
+			if !ok {
+				break
+			}
+			victims = append(victims, key)
+		}
+	}
+	if len(victims) != excess {
 		return false
 	}
-	if !attempt.windowStarted.IsZero() && now.Sub(attempt.windowStarted) > l.window {
+	for _, key := range victims {
+		l.attempts[key].unqueue()
 		delete(l.attempts, key)
 	}
 	return true
 }
 
-func (l *AuthRateLimiter) RecordFailure(remoteIP, username string) {
-	if l == nil {
+// Sample only within the unlocked queue to prefer low failure counts.
+// Idle history and locks are already ordered. Running checks are never
+// queued, so the work under the mutex is bounded even at capacity.
+func (l *AuthRateLimiter) leastUseful(queue *list.List, keep, victims []string) (string, bool) {
+	var key string
+	var least *authAttempt
+	seen := 0
+	for e := queue.Front(); e != nil; e = e.Next() {
+		k := e.Value.(string)
+		if slices.Contains(keep, k) || slices.Contains(victims, k) {
+			continue
+		}
+		a := l.attempts[k]
+		if least == nil || a.failures < least.failures {
+			key, least = k, a
+		}
+		if seen++; queue != &l.unlocked || least.failures == 0 || seen == evictionSample {
+			break
+		}
+	}
+	return key, least != nil
+}
+
+func (a *authAttempt) unqueue() {
+	if a.queue != nil {
+		a.queue.Remove(a.element)
+		a.queue, a.element = nil, nil
+	}
+}
+
+func (l *AuthRateLimiter) inactive(a *authAttempt, now time.Time) bool {
+	return a.running == 0 && a.failures == 0 && !a.lockedUntil.After(now) && now.Sub(a.chargedWindow) >= l.window
+}
+
+// A fixed lockout puts locks in expiry order. A cache hit must not
+// move an existing lock behind newer ones.
+func (l *AuthRateLimiter) queueFinished(key string, a *authAttempt, now time.Time) {
+	if a.running != 0 {
 		return
 	}
-	key := l.key(remoteIP, username)
+	queue := &l.unlocked
+	if a.lockedUntil.After(now) {
+		queue = &l.locked
+	} else if l.known(a, now) && l.inactive(a, now) {
+		queue = &l.idle
+	}
+	if a.queue != queue {
+		a.unqueue()
+		a.queue = queue
+		a.element = queue.PushBack(key)
+	}
+}
+
+// sweep only removes inactive entries. Running checks must settle against
+// the same counters that the next reservation will see.
+func (l *AuthRateLimiter) sweep(now time.Time) {
+	if now.Sub(l.lastSweep) < l.window {
+		return
+	}
+	l.lastSweep = now
+	for key, a := range l.attempts {
+		l.roll(a, now)
+		if !l.known(a, now) && l.inactive(a, now) {
+			a.unqueue()
+			delete(l.attempts, key)
+			continue
+		}
+		l.queueFinished(key, a, now)
+	}
+}
+
+// A cache hit can be this mailbox's first login through the webmail
+// address. Refresh trust without clearing failures of other credentials.
+func (l *AuthRateLimiter) cachedLogin(remoteIP, username string) {
+	key, addressKey := l.key(remoteIP, username), l.key(remoteIP, "")
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	now := l.now()
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	attempt := l.attempts[key]
-	if attempt.windowStarted.IsZero() || now.Sub(attempt.windowStarted) > l.window {
-		attempt = authAttempt{windowStarted: now}
-	}
-	attempt.failures++
-	if attempt.failures >= l.maxFailures {
-		attempt.lockedUntil = now.Add(l.lockout)
-	}
-	l.attempts[key] = attempt
-}
-
-func (l *AuthRateLimiter) RecordSuccess(remoteIP, username string) {
-	if l == nil {
+	l.sweep(now)
+	if l.attempts[key] == nil && !l.makeRoom(1, key, addressKey) {
 		return
 	}
-	key := l.key(remoteIP, username)
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.attempts, key)
+	a := l.attempt(key, now)
+	if a.queue == &l.idle {
+		a.unqueue()
+	}
+	a.succeededAt = now
+	l.attempts[key] = a
+	l.queueFinished(key, a, now)
 }
 
+// key treats an IPv6 /64 as one address: a subscriber can use all of it.
 func (l *AuthRateLimiter) key(remoteIP, username string) string {
-	return strings.TrimSpace(remoteIP) + "\x00" + strings.ToLower(strings.TrimSpace(username))
+	remoteIP = strings.TrimSpace(remoteIP)
+	if addr, err := netip.ParseAddr(remoteIP); err == nil {
+		addr = addr.Unmap()
+		remoteIP = addr.String()
+		if addr.Is6() {
+			remoteIP = netip.PrefixFrom(addr.WithZone(""), 64).Masked().String()
+		}
+	}
+	return remoteIP + "\x00" + strings.ToLower(strings.TrimSpace(username))
 }
 
 // AuthMiddleware returns an http.Handler that parses HTTP Basic
@@ -407,24 +680,56 @@ func AuthMiddlewareWithOptions(verifier IMAPVerifier, identity IdentityResolver,
 		id, version, identityErr := identity.ResolveMailboxIdentity(r.Context(), mailbox)
 		if identityErr == nil {
 			if cached, ok := cache.Lookup(mailbox, password, version); ok && cachedIdentityMatches(cached, id) {
+				opts.RateLimiter.cachedLogin(remoteIP, mailbox)
 				next.ServeHTTP(w, r.WithContext(backend.ContextWithAuth(r.Context(), id)))
 				return
 			}
 		}
-		if !opts.RateLimiter.Allow(remoteIP, mailbox) {
+		settle, ok := opts.RateLimiter.reserve(r.Context(), remoteIP, mailbox)
+		if !ok {
 			writeUnauthorized(w)
 			return
 		}
-		verifyErr := verifier.Verify(r.Context(), mailbox, password)
-		if verifyErr != nil || identityErr != nil {
-			opts.RateLimiter.RecordFailure(remoteIP, mailbox)
+		// Waiting for admission and Dovecot can span a mailbox reassignment
+		// or credential change. Only a current verdict establishes trust.
+		current, ok := func() (state.TenantIdentity, bool) {
+			result := loginFailed
+			defer func() { settle(result) }()
+			verdict := checkLogin(r.Context(), verifier, mailbox, password, identityErr)
+			if verdict != loginAccepted {
+				result = verdict
+				return state.TenantIdentity{}, false
+			}
+			current, currentVersion, err := identity.ResolveMailboxIdentity(r.Context(), mailbox)
+			if r.Context().Err() != nil || err != nil || currentVersion != version || !cachedIdentityMatches(id, current) {
+				return state.TenantIdentity{}, false
+			}
+			result = loginAccepted
+			return current, true
+		}()
+		if !ok {
 			writeUnauthorized(w)
 			return
 		}
-		opts.RateLimiter.RecordSuccess(remoteIP, mailbox)
-		cache.Store(mailbox, password, version, id)
-		next.ServeHTTP(w, r.WithContext(backend.ContextWithAuth(r.Context(), id)))
+		cache.Store(mailbox, password, version, current)
+		next.ServeHTTP(w, r.WithContext(backend.ContextWithAuth(r.Context(), current)))
 	})
+}
+
+// checkLogin verifies the password even after disconnection. Dovecot
+// delays only refusals, so a client that hangs up early has learned its guess
+// was wrong: the check outlives the request, and the verdict always counts.
+func checkLogin(ctx context.Context, verifier IMAPVerifier, mailbox, password string, identityErr error) loginResult {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dovecotAuthTimeout)
+	defer cancel()
+	err := verifier.Verify(ctx, mailbox, password)
+	switch {
+	case err == nil && identityErr == nil:
+		return loginAccepted
+	case errors.Is(err, ErrCredentialsRejected), err == nil && errors.Is(identityErr, ErrMailboxIdentityNotFound):
+		return loginRejected
+	}
+	return loginFailed
 }
 
 func parseBasic(header string) (username, password string, ok bool) {
@@ -450,6 +755,9 @@ func canonicalMailbox(mailbox string) (string, error) {
 	address := strings.ToLower(strings.TrimSpace(mailbox))
 	if address == "" {
 		return "", fmt.Errorf("%w: mailbox is empty", ErrMailboxIdentityInvalid)
+	}
+	if len(address) > maxMailboxAddressBytes {
+		return "", fmt.Errorf("%w: mailbox is too long", ErrMailboxIdentityInvalid)
 	}
 	if strings.Count(address, "@") != 1 {
 		return "", fmt.Errorf("%w: mailbox must be a full address", ErrMailboxIdentityInvalid)

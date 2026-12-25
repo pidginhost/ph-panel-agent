@@ -123,6 +123,7 @@ func syncDirectory(root *os.Root, name string) error {
 
 func copyTree(src, dst *os.Root) error {
 	dirs := []string{""}
+	var links []string
 	left := MaxEntries
 	remaining := MaxExtractedBytes
 	for i := 0; i < len(dirs); i++ {
@@ -148,6 +149,14 @@ func copyTree(src, dst *os.Root) error {
 				}
 				return dst.Chmod(p, 0755)
 			}
+			if info.Mode()&fs.ModeSymlink != 0 {
+				target, err := src.Readlink(p)
+				if err != nil {
+					return err
+				}
+				links = append(links, p)
+				return dst.Symlink(target, p)
+			}
 			if !info.Mode().IsRegular() || !fitsBytes(info.Size(), remaining) {
 				return pathConflict(p)
 			}
@@ -156,6 +165,13 @@ func copyTree(src, dst *os.Root) error {
 		})
 		if err != nil {
 			return err
+		}
+	}
+	// Checked on the copy, once all it can lead through exists: the source may
+	// have changed since it was counted.
+	for _, p := range links {
+		if !linkStaysInside(dst, p) {
+			return pathConflict(p)
 		}
 	}
 	for i := len(dirs) - 1; i > 0; i-- {

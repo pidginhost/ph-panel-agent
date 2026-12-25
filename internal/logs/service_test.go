@@ -356,3 +356,14 @@ func TestLogReadersRejectTenantFIFOWithoutBlocking(t *testing.T) {
 		t.Fatal("log reader blocked opening a tenant FIFO")
 	}
 }
+
+// gRPC refuses text that is not UTF-8, and a request path in a log can hold
+// any byte.
+func TestTailLogsSendsLinesThatAreNotUTF8(t *testing.T) {
+	svc, _, logDir := newTestService(t)
+	require.NoError(t, os.WriteFile(filepath.Join(logDir, "example.com-error.log"), []byte("caf\xe9\nafter\n"), 0o644))
+
+	stream := &fakeEntryStream{}
+	require.NoError(t, svc.TailLogs(&agentv1.TailLogsRequest{TenantId: "tenant-1", LogType: "error", Domain: "example.com", Lines: 2}, stream))
+	assert.Equal(t, []string{"caf?", "after"}, stream.lines)
+}

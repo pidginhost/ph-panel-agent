@@ -150,8 +150,10 @@ therefore retain enqueue order when events share a timestamp.
 - **Persistent across restarts.** If the agent crashes before the
   panel accepts a queued event, the next run picks it up on its
   first drain pass.
-- **Batched.** Multiple queued events ship in a single RPC (up to 50
-  per batch) to amortise per-call overhead.
+- **Batched.** Each report carries up to 50 events and fits the panel's
+  4 MiB receive limit, including the node and event IDs. The agent logs and
+  drops an event that cannot fit alone. It removes NUL characters from queued
+  text before delivery, including events saved by older agents.
 - **Exponential backoff.** Repeated `ReportEvents` failures back off
   up to a 5-minute cap, then keep retrying.
 

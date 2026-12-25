@@ -3,6 +3,7 @@ package migration
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"fmt"
 	"io"
 	"maps"
@@ -74,7 +75,11 @@ func FilterMetadata(src io.Reader, dst io.Writer) error {
 // bound with a handful of entries rather than by building the tens of
 // megabytes of archive the production limit would need.
 func filterMetadata(src io.Reader, dst io.Writer, limit int64) error {
-	gzr, err := gzip.NewReader(src)
+	return filterMetadataContext(context.Background(), src, dst, limit)
+}
+
+func filterMetadataContext(ctx context.Context, src io.Reader, dst io.Writer, limit int64) error {
+	gzr, err := gzip.NewReader(contextReader{ctx, src})
 	if err != nil {
 		return fmt.Errorf("open archive gzip: %w", err)
 	}
@@ -83,7 +88,7 @@ func filterMetadata(src io.Reader, dst io.Writer, limit int64) error {
 	gzw := gzip.NewWriter(dst)
 	budget := &metadataWriter{dst: gzw, limit: limit}
 	tw := tar.NewWriter(budget)
-	tr := tar.NewReader(gzr)
+	tr := tar.NewReader(contextReader{ctx, gzr})
 
 	htaccessFiles := 0
 	for {
@@ -139,7 +144,7 @@ func filterMetadata(src io.Reader, dst io.Writer, limit int64) error {
 			return fmt.Errorf("write metadata header %s: %w", hdr.Name, err)
 		}
 		if keepBody {
-			if _, err := io.Copy(tw, io.LimitReader(tr, hdr.Size)); err != nil { // #nosec G110 -- bounded by hdr.Size and the running budget
+			if _, err := io.Copy(tw, io.LimitReader(contextReader{ctx, tr}, hdr.Size)); err != nil { // #nosec G110 -- bounded by hdr.Size and the running budget
 				return fmt.Errorf("copy metadata body %s: %w", hdr.Name, err)
 			}
 		}
@@ -238,15 +243,25 @@ func (s *Service) ExtractMetadata(req *agentv1.ExtractMetadataRequest, stream ag
 	}
 	defer f.Close() //nolint:errcheck
 
+	ctx, cancel := context.WithCancel(stream.Context())
 	pr, pw := io.Pipe()
-	defer pr.Close() //nolint:errcheck
+	done := make(chan struct{})
+	defer func() {
+		cancel()
+		pr.Close() //nolint:errcheck // PipeReader.Close always returns nil
+		<-done
+	}()
 	go func() {
-		pw.CloseWithError(FilterMetadata(f, pw)) //nolint:errcheck
+		defer close(done)
+		pw.CloseWithError(filterMetadataContext(ctx, f, pw, metadataLimitBytes)) //nolint:errcheck
 	}()
 
 	buf := make([]byte, metadataChunkBytes)
 	for {
 		n, err := pr.Read(buf)
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
 		if n > 0 {
 			if sendErr := stream.Send(&agentv1.MetadataChunk{Data: buf[:n]}); sendErr != nil {
 				return status.Errorf(codes.Unavailable, "send metadata chunk: %v", sendErr)

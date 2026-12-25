@@ -21,7 +21,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
 
 const (
@@ -85,6 +87,7 @@ func TestNsjailIsolationE2E(t *testing.T) {
 		{name: "name_resolution", env: "name_resolution"},
 		{name: "tls_ca", env: "tls_ca"},
 		{name: "proc_isolation", env: "proc_isolation"},
+		{name: "runtime_output", env: "runtime_output"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runNsjailE2EHelper(t, jail, helperPath, aliceHome, bobHome, socketDir, cgroupDir, listener, tc.env)
@@ -175,7 +178,7 @@ func prepareNsjailE2EHomes(t *testing.T) (helperPath, aliceHome, bobHome string)
 	base := filepath.Join("/home", fmt.Sprintf("phpanel-nsjail-e2e-%d-%d", os.Getpid(), time.Now().UnixNano()))
 	aliceHome = filepath.Join(base, "alice")
 	bobHome = filepath.Join(base, "bob")
-	for _, dir := range []string{aliceHome, bobHome} {
+	for _, dir := range []string{aliceHome, filepath.Join(aliceHome, "logs"), bobHome} {
 		if err := os.MkdirAll(dir, 0750); err != nil {
 			t.Fatalf("create tenant home %s: %v", dir, err)
 		}
@@ -276,10 +279,24 @@ func runNsjailE2EHelper(t *testing.T, jail phpruntime.NsjailConfig, helperPath, 
 		Dir:        aliceHome,
 		CgroupDir:  cgroupDir,
 		ExtraFiles: []*os.File{listener},
+		Output: &phpruntime.RuntimeOutput{
+			HomeDir: aliceHome, Owner: tenantcmd.Credential{UID: nsjailE2EAliceUID, GID: nsjailE2EAliceUID},
+		},
 	})
 	if err != nil {
 		t.Fatalf("start nsjail helper: %v", err)
 	}
+	defer func() {
+		output, err := os.ReadFile(provisioner.RuntimeLogPath(aliceHome))
+		require.NoError(t, err)
+		if t.Failed() {
+			t.Logf("helper output:\n%s", output)
+		}
+		if helperCase == "runtime_output" {
+			assert.Contains(t, string(output), "printed by the app")
+			assert.NotContains(t, string(output), "[I][", "nsjail's own messages belong to the agent")
+		}
+	}()
 	released := false
 	finished := false
 	defer func() {
@@ -457,6 +474,18 @@ func TestNsjailE2EHelper(t *testing.T) {
 				assert.Equal(t, self, e.Name(), "/proc shows a process outside the jail")
 			}
 		}
+	case "runtime_output":
+		fmt.Println("printed by the app")
+		want, err := os.Stat(provisioner.RuntimeLogPath(tenantHome))
+		require.NoError(t, err)
+		for _, f := range []*os.File{os.Stdout, os.Stderr} {
+			got, err := f.Stat()
+			require.NoError(t, err)
+			assert.True(t, os.SameFile(want, got), "the app writes to its own log")
+		}
+		_, err = unix.FcntlInt(phpruntime.ListenFD+1, unix.F_GETFD, 0)
+		link, _ := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", phpruntime.ListenFD+1))
+		assert.True(t, err != nil || strings.HasPrefix(link, "anon_inode:"), "the agent's stderr leaked into the jail: %s", link)
 	case "cross_tenant_read":
 		if data, err := os.ReadFile(filepath.Join(otherHome, "secret.txt")); err == nil {
 			t.Fatalf("tenant read another tenant home: %q", data)

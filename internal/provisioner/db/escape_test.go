@@ -35,6 +35,9 @@ func TestEscapePostgreSQL(t *testing.T) {
 	val := "has$$and$q0$both"
 	result := db.QuoteValuePG(val)
 	assert.True(t, strings.HasPrefix(result, "$q1$"))
+	// A trailing $ would join the closing delimiter.
+	assert.Equal(t, "$q0$end$$q0$", db.QuoteValuePG("end$"))
+	assert.Equal(t, "$q1$a$$b$q0$q1$", db.QuoteValuePG("a$$b$q0"))
 }
 
 func TestValidateDatabaseName(t *testing.T) {

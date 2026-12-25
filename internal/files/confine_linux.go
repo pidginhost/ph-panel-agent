@@ -3,6 +3,7 @@
 package files
 
 import (
+	"errors"
 	"fmt"
 	"os"
 
@@ -32,7 +33,12 @@ func OpenConfined(baseDir, relativePath string, flags int, mode uint32) (*os.Fil
 		Resolve: unix.RESOLVE_BENEATH,
 	}
 
+	// Any rename on the server during the lookup of a ".." fails it with
+	// EAGAIN, and the kernel leaves the retry to the caller.
 	fd, err := unix.Openat2(dirFd, relativePath, &how)
+	for tries := 0; (errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR)) && tries < 128; tries++ {
+		fd, err = unix.Openat2(dirFd, relativePath, &how)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("openat2 %s beneath %s: %w", relativePath, baseDir, err)
 	}

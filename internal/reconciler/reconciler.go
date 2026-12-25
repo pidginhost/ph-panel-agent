@@ -293,6 +293,30 @@ func (r *Reconciler) reconcileTenantLocked(ctx context.Context, tenantID string)
 	if tenant == nil {
 		return nil, nil // deleted since the pass started
 	}
+	results, err := r.reapplyTenant(ctx, current, tenant)
+	if err != nil {
+		return results, err
+	}
+	pending, err := r.orch.ReconcilePending(ctx, r.store, current, tenantID, true)
+	results = append(results, pending.GetResults()...)
+	if err != nil {
+		return results, &tenantFailure{phase: "apply", err: err}
+	}
+	if pending != nil && !pending.Success {
+		return results, &tenantFailure{phase: "apply", err: errors.New("an earlier change is still incomplete")}
+	}
+	// A site that failed to withdraw can still serve the old IP.
+	if tenant.GetStatus() != orchestrator.Removing {
+		if err := orchestrator.FinishAddressReconcile(r.store, tenantID); err != nil {
+			return results, &tenantFailure{phase: "apply", err: err}
+		}
+	}
+	return results, nil
+}
+
+// reapplyTenant converges tenant on its entry in current, the stored state.
+func (r *Reconciler) reapplyTenant(ctx context.Context, current *agentv1.DesiredState, tenant *agentv1.Tenant) ([]*agentv1.ProvisionerResult, error) {
+	tenantID := tenant.GetId()
 	// An interrupted full sync can leave a recipient serving an IP
 	// still recorded against the previous owner. Wait for its release.
 	if tenant.GetStatus() != orchestrator.Removing && len(tenant.GetAddresses().GetIps()) > 0 {
@@ -302,7 +326,7 @@ func (r *Reconciler) reconcileTenantLocked(ctx context.Context, tenantID string)
 	}
 	// The whole stored state goes in so the database ownership check sees
 	// every other tenant's names; only this tenant is re-applied.
-	result, err := r.orch.ReconcileTenant(ctx, current, tenantID)
+	result, err := r.orch.ReconcileStoredTenant(ctx, r.store, current, tenant)
 	results := result.GetResults()
 	if err != nil {
 		return results, &tenantFailure{phase: "apply", err: err}
@@ -319,11 +343,6 @@ func (r *Reconciler) reconcileTenantLocked(ctx context.Context, tenantID string)
 	// reporting the failed tenant, and let the pass continue to other tenants.
 	if !result.GetSuccess() {
 		return results, &tenantFailure{phase: "apply", err: errors.New("one or more provisioners failed")}
-	}
-	if tenant.GetStatus() != orchestrator.Removing {
-		if err := orchestrator.FinishAddressReconcile(r.store, tenantID); err != nil {
-			return results, &tenantFailure{phase: "apply", err: err}
-		}
 	}
 	return results, nil
 }

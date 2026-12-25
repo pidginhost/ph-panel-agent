@@ -437,11 +437,18 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 			desiredDomains[d.Name] = struct{}{}
 		}
 	}
-	// Also track domains with custom certs
-	customCertDomains := make(map[string]struct{})
+	// Custom certificates and subdomain vhosts can still use the
+	// same directory after a domain leaves an ACME bundle.
+	retained := make(map[string]struct{})
 	for _, d := range tenant.Domains {
 		if len(d.CustomCert) > 0 {
-			customCertDomains[d.Name] = struct{}{}
+			retained[d.Name] = struct{}{}
+		}
+	}
+
+	for _, sub := range tenant.Subdomains {
+		if sub.SSLEnabled {
+			retained[sub.Name] = struct{}{}
 		}
 	}
 
@@ -462,6 +469,13 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 		}
 	}
 
+	// A name the account still has, with TLS now off, keeps a vhost the web
+	// stage already wrote without the certificate.
+	ownDomains := make(map[string]struct{}, len(tenant.Domains))
+	for _, d := range tenant.Domains {
+		ownDomains[d.Name] = struct{}{}
+	}
+
 	// Clean up obsolete bundles + stale cert files on disk (Issue 2)
 	for _, eb := range existingBundles {
 		if _, desired := desiredBundleIDs[eb.BundleID]; !desired {
@@ -476,15 +490,16 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 						}
 						continue
 					}
-					if _, hasCustom := customCertDomains[domain]; hasCustom {
+					if _, keep := retained[domain]; keep {
 						continue
 					}
-					domainDir, err := certDomainDir(h.cfg.CertDir, domain)
-					if err != nil {
-						errs = append(errs, fmt.Errorf("remove obsolete certs: %w", err))
+					// The obsolete bundle belongs to this account, but a
+					// different account may still use the certificate directory.
+					if provisioner.KeptSitesFrom(ctx).HeldByOther(tenant.ID, domain) {
 						continue
 					}
-					if err := os.RemoveAll(domainDir); err != nil {
+					_, disabled := ownDomains[domain]
+					if _, err := removeUnusedCert(h.cfg.CertDir, h.cfg.ConfigDir, domain, disabled); err != nil {
 						errs = append(errs, fmt.Errorf("remove obsolete certs for %s: %w", domain, err))
 					}
 				}
