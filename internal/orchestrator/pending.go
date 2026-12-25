@@ -161,6 +161,7 @@ func WithPending(store *state.Store, current, desired *agentv1.DesiredState, ids
 		if old == nil {
 			continue
 		}
+		keepSharedSites(old, next, current)
 		if next == nil {
 			if entry == nil {
 				continue
@@ -296,6 +297,25 @@ func siteNames(tenants ...*agentv1.Tenant) map[string]bool {
 		}
 	}
 	return names
+}
+
+// keepSharedSites leaves out of old each site that next gives up while another
+// account in current has it too. The server knows a site by name only, so
+// removing it here would take the other account's site offline.
+func keepSharedSites(old, next *agentv1.Tenant, current *agentv1.DesiredState) {
+	shared := map[string]bool{}
+	for _, t := range current.GetTenants() {
+		if t.GetId() != old.GetId() {
+			for name := range siteNames(t) {
+				shared[name] = true
+			}
+		}
+	}
+	for name := range siteNames(next) {
+		delete(shared, name)
+	}
+	old.Domains = slices.DeleteFunc(old.Domains, func(d *agentv1.Domain) bool { return shared[siteName(d.GetName())] })
+	old.Subdomains = slices.DeleteFunc(old.Subdomains, func(s *agentv1.Subdomain) bool { return shared[siteName(s.GetName())] })
 }
 
 // RetireSiteRemovals cancels stale removals before publication. Waiting for

@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Retrying a failed removal now protects sites, databases and logins that are back in use.
 
+- Removing a site from one account, or deleting that account, no longer takes the site offline when it now belongs to another account.
+
 - Accounts created while suspended stay offline throughout setup and retries.
 
 - Queued events that fit the panel's receive limit now reach it after an upgrade.

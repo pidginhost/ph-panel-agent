@@ -113,7 +113,9 @@ func AdmitAddresses(store *state.Store, current, desired *agentv1.DesiredState, 
 		plan.incomingSites = map[string]bool{}
 		for id, t := range before {
 			for name := range siteNames(t) {
-				if next, ok := wanted[name]; !ok || next == id {
+				// Older agents could record one site for two accounts. Such
+				// an overlap must not block every later change of both.
+				if next, ok := wanted[name]; !ok || next == id || siteNames(before[next])[name] {
 					continue
 				}
 				if _, ok := owned[id]; !ok {

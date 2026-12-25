@@ -722,3 +722,30 @@ func TestPendingDatabaseSpellingAfterRestart(t *testing.T) {
 		})
 	}
 }
+
+// Older agents could record one site for two accounts. The server has one
+// vhost for it, and the account the panel still names must keep it.
+func TestSiteRecordedForTwoAccounts(t *testing.T) {
+	site := func() []*agentv1.Domain { return []*agentv1.Domain{{Name: "moved.test"}} }
+	for name, tc := range map[string]struct {
+		tenant string
+		kind   agentv1.ChangeType
+		change any
+	}{
+		"unrelated change":        {"new", agentv1.ChangeType_CREATE, &agentv1.Domain{Name: "other.test"}},
+		"old account drops it":    {"old", agentv1.ChangeType_DELETE, &agentv1.Domain{Name: "moved.test"}},
+		"old account is deleted":  {"old", agentv1.ChangeType_DELETE, &agentv1.Tenant{Id: "old", Username: "alice"}},
+		"old account gets a site": {"old", agentv1.ChangeType_CREATE, &agentv1.Domain{Name: "third.test"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPendingFixture(t, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{
+				{Id: "old", Username: "alice", Status: "active", Domains: site()},
+				{Id: "new", Username: "bobby", Status: "active", Domains: site()},
+			}})
+			result, err := f.client.ApplyChange(t.Context(), change(tc.tenant, tc.kind, tc.change))
+			require.NoError(t, err)
+			assert.True(t, result.GetSuccess(), result.GetMessage())
+			assert.True(t, f.web.sites["moved.test"], "the site of the new account went offline")
+		})
+	}
+}
