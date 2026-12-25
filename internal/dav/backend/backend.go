@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/emersion/go-ical"
@@ -49,7 +50,8 @@ type Backend struct {
 
 // tenantState is shared by all requests of one tenant home.
 type tenantState struct {
-	mu sync.Mutex // serializes writes, so sequence and files agree
+	mu        sync.Mutex   // serializes writes, so sequence and files agree
+	readBytes atomic.Int64 // estimated memory of the requests in flight
 }
 
 func (b *Backend) tenant(id state.TenantIdentity) *tenantState {
@@ -157,7 +159,7 @@ func (b *Backend) ListCalendars(ctx context.Context) ([]wcaldav.Calendar, error)
 	if err != nil {
 		return nil, err
 	}
-	slugs, err := collectionSlugs(paths, store.CalendarsSubdir)
+	slugs, err := collectionSlugs(ctx, paths, store.CalendarsSubdir)
 	if err != nil {
 		return nil, err
 	}
@@ -184,7 +186,7 @@ func (b *Backend) ListAddressBooks(ctx context.Context) ([]wcarddav.AddressBook,
 	if err != nil {
 		return nil, err
 	}
-	slugs, err := collectionSlugs(paths, store.AddressbooksSubdir)
+	slugs, err := collectionSlugs(ctx, paths, store.AddressbooksSubdir)
 	if err != nil {
 		return nil, err
 	}
@@ -352,11 +354,11 @@ func (b *Backend) GetCalendarObject(ctx context.Context, urlPath string, req *wc
 	if err != nil {
 		return nil, err
 	}
-	body, err := b.readObject(paths, store.CalendarsSubdir, slug, "calendar", resource)
+	body, err := b.readObject(ctx, paths, store.CalendarsSubdir, slug, "calendar", resource)
 	if err != nil {
 		return nil, err
 	}
-	cal, err := ical.NewDecoder(strings.NewReader(string(body))).Decode()
+	cal, err := requestFrom(ctx).decodeCalendar(body)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: decode ical: %w", err)
 	}
@@ -471,11 +473,11 @@ func (b *Backend) GetAddressObject(ctx context.Context, urlPath string, req *wca
 	if err != nil {
 		return nil, err
 	}
-	body, err := b.readObject(paths, store.AddressbooksSubdir, slug, "addressbook", resource)
+	body, err := b.readObject(ctx, paths, store.AddressbooksSubdir, slug, "addressbook", resource)
 	if err != nil {
 		return nil, err
 	}
-	card, err := vcard.NewDecoder(strings.NewReader(string(body))).Decode()
+	card, err := requestFrom(ctx).decodeCard(body)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: decode vcard: %w", err)
 	}
@@ -589,7 +591,7 @@ func (b *Backend) ListCalendarObjects(ctx context.Context, urlPath string, req *
 	collectionURL := collectionPath(CalendarPrefix, id, slug)
 	var out []wcaldav.CalendarObject
 	err = b.eachObject(ctx, paths, store.CalendarsSubdir, slug, "calendar", ".ics", func(name string, body []byte) error {
-		cal, err := ical.NewDecoder(strings.NewReader(string(body))).Decode()
+		cal, err := requestFrom(ctx).decodeCalendar(body)
 		if err != nil {
 			return fmt.Errorf("dav/backend: decode calendar object %s: %w", name, err)
 		}
@@ -619,7 +621,7 @@ func (b *Backend) ListAddressObjects(ctx context.Context, urlPath string, req *w
 	collectionURL := collectionPath(AddressbookPrefix, id, slug)
 	var out []wcarddav.AddressObject
 	err = b.eachObject(ctx, paths, store.AddressbooksSubdir, slug, "addressbook", ".vcf", func(name string, body []byte) error {
-		card, err := vcard.NewDecoder(strings.NewReader(string(body))).Decode()
+		card, err := requestFrom(ctx).decodeCard(body)
 		if err != nil {
 			return fmt.Errorf("dav/backend: decode address object %s: %w", name, err)
 		}

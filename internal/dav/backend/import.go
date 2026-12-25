@@ -220,7 +220,7 @@ func ValidateContactBody(body []byte) (vcard.Card, error) {
 	if int64(len(body)) > maxImportContactBytes {
 		return nil, fmt.Errorf("dav/backend: vcard body exceeds %d bytes", maxImportContactBytes)
 	}
-	card, err := vcard.NewDecoder(strings.NewReader(string(body))).Decode()
+	card, err := (*request)(nil).decodeCard(body)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: parse vcard: %w", err)
 	}
@@ -351,7 +351,7 @@ func ValidateEventBody(body []byte) (*ical.Calendar, error) {
 	if int64(len(body)) > maxImportEventBytes {
 		return nil, fmt.Errorf("dav/backend: ical body exceeds %d bytes", maxImportEventBytes)
 	}
-	cal, err := ical.NewDecoder(strings.NewReader(string(body))).Decode()
+	cal, err := (*request)(nil).decodeCalendar(body)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: parse ical: %w", err)
 	}

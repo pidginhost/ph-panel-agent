@@ -114,8 +114,8 @@ func NewServer(cfg Config, b *backend.Backend, verifier IMAPVerifier, identity I
 		}
 		http.Redirect(w, r, principalPath, http.StatusPermanentRedirect)
 	}))
-	mux.Handle(backend.CalendarPrefix+"/", cal)
-	mux.Handle(backend.AddressbookPrefix+"/", ab)
+	mux.Handle(backend.CalendarPrefix+"/", b.LimitRequests(cal))
+	mux.Handle(backend.AddressbookPrefix+"/", b.LimitRequests(ab))
 	mux.Handle(backend.Prefix+"/principals/", newPrincipalHandler(b))
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)

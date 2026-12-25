@@ -825,9 +825,26 @@ entry below it is reached one at a time without following links.
   The opened file's size is checked and the read remains bounded if the
   tenant grows it afterwards. Runtime PUT encoding has the same limit,
   advertised through `max-resource-size`; oversized PUTs return HTTP 413
-  before changing the resource or its sequence. Oversized files placed
-  directly in the home must be removed or reduced before DAV can read or
-  overwrite them. Import limits remain 1 MiB per event and 4 MiB per contact.
+  before changing the resource or its sequence. Import limits remain 1 MiB
+  per event and 4 MiB per contact.
+- The iCalendar, vCard and XML decoders recurse per nesting level and copy
+  long parameters many times, and a stack overflow would end the agent. PUT,
+  reads, listings and event imports therefore check the raw bytes first:
+  components nest at most 16 deep, and the parameters of one object stay
+  below a fixed amount of copying (one 64 KiB value fits). Other request
+  bodies are capped at 256 KiB, 256 elements besides the hrefs of a multiget,
+  and one request for object data. PUT returns 413 for refused content, and
+  other methods return 400.
+- A file over the size or content limits that was placed directly in the home
+  is left out of listings with a warning in the agent log, so the rest of the
+  collection stays readable. Reading or overwriting it by name fails until it
+  is removed or reduced.
+- All calendar and contact requests of a tenant share a 512 MiB limit on the
+  estimated memory of the objects they load. A request over it fails with 507,
+  or with 503 when parallel requests use the memory; objects are never left
+  out silently, because a client would take that for a deletion. A PROPFIND
+  that names its properties and asks for no object data does not decode
+  objects, so clients can synchronize larger collections by ETag.
 - The recipient recorder reaches `.dav` the same way. Its history lock is
   opened or created without following a link and handed to the tenant only
   when the recorder created it, and the history is read and appended
