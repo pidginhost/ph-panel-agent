@@ -41,13 +41,15 @@ func QuoteIdentPG(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 }
 
+// QuoteValuePG dollar-quotes val. A value that ends in $ joins the closing
+// delimiter's first character, so the delimiter must not occur in val+"$".
 func QuoteValuePG(val string) string {
-	if !strings.Contains(val, "$$") {
+	if !strings.Contains(val+"$", "$$") {
 		return "$$" + val + "$$"
 	}
 	for i := 0; ; i++ {
 		tag := fmt.Sprintf("$q%d$", i)
-		if !strings.Contains(val, tag) {
+		if !strings.Contains(val+"$", tag) {
 			return tag + val + tag
 		}
 	}

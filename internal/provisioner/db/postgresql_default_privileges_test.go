@@ -445,3 +445,13 @@ func (f defaultPrivilegesFixture) user(privileges []string) provisioner.Database
 		Grants: []provisioner.DatabaseGrantInfo{{DatabaseName: f.database, Privileges: privileges}},
 	}
 }
+
+func TestPostgresPasswordsWithDollarsWithLiveServer(t *testing.T) {
+	f := newDefaultPrivilegesFixture(t)
+	for _, password := range []string{"abc$", "$", "$$", "a$$b$", "$$x$q0", "$q0$$$"} {
+		info := provisioner.DatabaseInfo{Name: f.database, Engine: "postgresql", Username: f.owner, Password: password}
+		_, err := f.engine.SyncDatabase(f.ctx, info, &provisioner.DatabaseInfo{Username: f.owner})
+		require.NoError(t, err, "%q", password)
+		assert.Equal(t, password, f.sql("postgres", "SELECT "+db.QuoteValuePG(password)+";"), "%q", password)
+	}
+}
