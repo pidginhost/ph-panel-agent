@@ -87,10 +87,11 @@ func (b *Backend) importCollection(ctx context.Context, id state.TenantIdentity,
 	if err != nil {
 		return false, err
 	}
-	if err := store.LockContext(ctx, &b.mu); err != nil {
+	mu := &b.tenant(id).mu
+	if err := store.LockContext(ctx, mu); err != nil {
 		return false, err
 	}
-	defer b.mu.Unlock()
+	defer mu.Unlock()
 	parent, err := store.OpenCollections(paths, subdir)
 	if err != nil {
 		return false, err
@@ -171,10 +172,11 @@ func (b *Backend) ImportContact(ctx context.Context, id state.TenantIdentity, sl
 	}
 	incoming := resourceETag(body)
 
-	if err := store.LockContext(ctx, &b.mu); err != nil {
+	mu := &b.tenant(id).mu
+	if err := store.LockContext(ctx, mu); err != nil {
 		return "", false, err
 	}
-	defer b.mu.Unlock()
+	defer mu.Unlock()
 	coll, err := openCollection(paths, store.AddressbooksSubdir, slug, "addressbook")
 	if errors.Is(err, errCollectionMissing) {
 		return "", false, fmt.Errorf("%w: %v", ErrAddressBookMissing, err)
@@ -301,10 +303,11 @@ func (b *Backend) ImportEvent(ctx context.Context, id state.TenantIdentity, slug
 	}
 	incoming := resourceETag(body)
 
-	if err := store.LockContext(ctx, &b.mu); err != nil {
+	mu := &b.tenant(id).mu
+	if err := store.LockContext(ctx, mu); err != nil {
 		return "", false, err
 	}
-	defer b.mu.Unlock()
+	defer mu.Unlock()
 	coll, err := openCollection(paths, store.CalendarsSubdir, slug, "calendar")
 	if errors.Is(err, errCollectionMissing) {
 		return "", false, fmt.Errorf("%w: %v", ErrCalendarMissing, err)

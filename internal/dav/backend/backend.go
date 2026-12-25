@@ -39,12 +39,22 @@ const (
 // the per-tenant file store. The Backend is constructed once at agent
 // startup; per-request tenant identity rides on the context.
 type Backend struct {
-	mu        sync.Mutex
+	tenants   sync.Map // tenant home -> *tenantState
 	eventSink EventSink
 	// beforeUse, when set, runs after an operation has resolved and checked
 	// its collection and right before it reads or writes there. Tests use
 	// it to swap the collection for a symbolic link inside that window.
 	beforeUse func()
+}
+
+// tenantState is shared by all requests of one tenant home.
+type tenantState struct {
+	mu sync.Mutex // serializes writes, so sequence and files agree
+}
+
+func (b *Backend) tenant(id state.TenantIdentity) *tenantState {
+	t, _ := b.tenants.LoadOrStore(id.HomeDir, &tenantState{})
+	return t.(*tenantState)
 }
 
 // Option customises the DAV backend.
@@ -291,10 +301,11 @@ func (b *Backend) DeleteAddressBook(ctx context.Context, urlPath string) error {
 	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		parent, err := store.OpenCollections(paths, store.AddressbooksSubdir)
 		if err != nil {
 			return err
@@ -373,10 +384,11 @@ func (b *Backend) PutCalendarObject(ctx context.Context, urlPath string, cal *ic
 	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		coll, err := openCollection(paths, store.CalendarsSubdir, slug, "calendar")
 		if err != nil {
 			return err
@@ -419,10 +431,11 @@ func (b *Backend) DeleteCalendarObject(ctx context.Context, urlPath string) erro
 	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		coll, err := openCollection(paths, store.CalendarsSubdir, slug, "calendar")
 		if err != nil {
 			return err
@@ -490,10 +503,11 @@ func (b *Backend) PutAddressObject(ctx context.Context, urlPath string, card vca
 	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		coll, err := openCollection(paths, store.AddressbooksSubdir, slug, "addressbook")
 		if err != nil {
 			return err
@@ -532,10 +546,11 @@ func (b *Backend) DeleteAddressObject(ctx context.Context, urlPath string) error
 	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		coll, err := openCollection(paths, store.AddressbooksSubdir, slug, "addressbook")
 		if err != nil {
 			return err

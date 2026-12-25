@@ -861,14 +861,16 @@ entry below it is reached one at a time without following links.
   removes entries only through the directory handle.
 - Resource reads, precondition reads and the sequence file (`.meta/seq.json`)
   refuse links, FIFOs and other non-regular files instead of following or
-  blocking on them, so a planted FIFO cannot stall the backend's global write
-  lock. The sequence lock file is opened or created without following a link,
+  blocking on them, so a planted FIFO cannot stall the tenant's write lock.
+  The sequence lock file is opened or created without following a link,
   so it can never create a file outside the tenant tree, and `seq.json` is
   replaced by rename and read with a 4 MiB cap. Sequence writes enforce the
   same cap after JSON encoding; an increment that would exceed it fails
-  without replacing the readable file or advancing its counters. Waits for
-  the sequence lock and the backend's global write mutex end with the
-  request's context, including when another request still holds the mutex.
+  without replacing the readable file or advancing its counters. Writes are
+  serialized per tenant home, so a tenant that holds its own sequence lock
+  delays no other tenant. A wait for the sequence lock ends after 5 seconds
+  and fails the request before it changes anything. Waits for the sequence
+  lock and the write mutex also end with the request's context.
 
 The DAV listener accepts only HTTP Basic over its HTTPS listener. The username
 must be a full active mailbox address from desired state; suspended, missing,

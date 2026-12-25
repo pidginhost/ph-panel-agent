@@ -68,13 +68,14 @@ func TestMutationCancelsBehindBackendWriter(t *testing.T) {
 			require.NoError(t, err)
 			before := treeSnapshot(t, id.HomeDir)
 			b := New()
-			// A different request holds the global mutex while waiting for
-			// its tenant's sequence lock; cancellation must release this waiter.
-			b.mu.Lock()
+			// A different request holds the tenant's mutex while waiting for
+			// its sequence lock; cancellation must release this waiter.
+			mu := &b.tenant(id).mu
+			mu.Lock()
 			done := make(chan error, 1)
 			pending := true
 			t.Cleanup(func() {
-				b.mu.Unlock()
+				mu.Unlock()
 				if pending {
 					_ = <-done
 				}
