@@ -1127,11 +1127,10 @@ func launchRequestEqual(a, b LaunchRequest) bool {
 		slices.Equal(a.Env, b.Env) &&
 		a.Dir == b.Dir &&
 		a.CgroupDir == b.CgroupDir &&
-		sameAccount(a.Tenant, b.Tenant)
+		sameValue(a.Tenant, b.Tenant) && sameValue(a.Output, b.Output)
 }
 
-// sameAccount reports whether two launch accounts name the same ids.
-func sameAccount(a, b *tenantcmd.Credential) bool {
+func sameValue[T comparable](a, b *T) bool {
 	if a == nil || b == nil {
 		return a == b
 	}

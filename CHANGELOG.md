@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A delayed certificate renewal no longer replaces a newer certificate or restores one that was removed.
+- Restarting an app leaves scheduled jobs running even when they use the same command.
+- App output no longer goes to other files linked to the account's log.
+- Upload limits now respect the exact disk quota.
 - One scheduled job with an invalid time or an overlong command no longer stops the account's other scheduled jobs.
 - PHP sites now accept uploads as large as the account's PHP settings allow.
 - Blocking a PHP script now also blocks addresses that add a path after its name.

@@ -32,7 +32,14 @@ func (o *RuntimeOutput) open() (*os.File, error) {
 	return os.OpenFile(os.DevNull, os.O_WRONLY, 0)
 }
 
-func openRuntimeLog(homeDir string, owner tenantcmd.Credential) (_ *os.File, err error) {
+func openRuntimeLog(homeDir string, owner tenantcmd.Credential) (log *os.File, err error) {
+	// A close error from either directory must not leak the append handle.
+	defer func() {
+		if err != nil && log != nil {
+			err = errors.Join(err, log.Close())
+			log = nil
+		}
+	}()
 	home, err := tenantfs.OpenRoot(homeDir)
 	if err != nil {
 		return nil, fmt.Errorf("open home for runtime log: %w", err)
@@ -46,7 +53,7 @@ func openRuntimeLog(homeDir string, owner tenantcmd.Credential) (_ *os.File, err
 
 	name := filepath.Base(provisioner.RuntimeLogPath(homeDir))
 	root := os.Geteuid() == 0
-	f, _, created, err := logs.OpenOrCreate(name, 0o640)
+	f, original, created, err := logs.OpenOrCreate(name, 0o640)
 	if err != nil {
 		return nil, fmt.Errorf("create runtime log: %w", err)
 	}
@@ -60,8 +67,11 @@ func openRuntimeLog(homeDir string, owner tenantcmd.Credential) (_ *os.File, err
 	if err != nil {
 		return nil, fmt.Errorf("open runtime log: %w", err)
 	}
-	if root && int(info.UID) != owner.UID {
-		return nil, errors.Join(errors.New("runtime log belongs to another account"), f.Close())
+	// Never pass a different file than the one we prepared, or a hard
+	// link that copytruncate would refuse to rotate. A privileged open
+	// must not grant write access the tenant owner lacks.
+	if !tenantfs.SameFile(original, info) || info.Nlink != 1 || info.Mode.Perm()&0o200 == 0 || root && info.UID != owner.UID {
+		return nil, errors.Join(errors.New("unsafe runtime log"), f.Close())
 	}
 	return f, nil
 }

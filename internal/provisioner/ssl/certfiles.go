@@ -35,18 +35,27 @@ func certDomainDir(certDir, domain string) (string, error) {
 	return dir, nil
 }
 
-// removeUnusedCert deletes the certificate directory of a name the account no
-// longer has and reports whether it did. The web stage withdrew the account's
-// own vhost earlier in the pass, so a vhost with that name belongs to the
-// account that took the domain over: without its certificate nginx -t fails
-// for the whole node. The caller holds the nginx config lock.
-func removeUnusedCert(certDir, configDir, domain string) (bool, error) {
+// A dropped name with a vhost may already have a new owner. For a name
+// retained without TLS, only remove the pair once the actual vhost no
+// longer uses it. The caller holds the nginx config lock.
+func removeUnusedCert(certDir, configDir, domain string, disabled bool) (bool, error) {
 	dir, err := certDomainDir(certDir, domain)
 	if err != nil {
 		return false, err
 	}
-	if _, err := os.Lstat(filepath.Join(configDir, domain+".conf")); err == nil {
-		return false, nil
+	vhost := filepath.Join(configDir, domain+".conf")
+	if info, err := os.Lstat(vhost); err == nil {
+		if !disabled || !info.Mode().IsRegular() {
+			return false, nil
+		}
+		body, err := os.ReadFile(vhost) // #nosec G304 -- agent-owned nginx directory and validated domain
+		if err != nil {
+			return false, fmt.Errorf("read vhost: %w", err)
+		}
+		// Both legacy PEM directives and the managed include contain this name.
+		if bytes.Contains(body, []byte("ssl_certificate")) {
+			return false, nil
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return false, fmt.Errorf("inspect vhost: %w", err)
 	}

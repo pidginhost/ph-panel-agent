@@ -31,7 +31,8 @@ func TestVHostBodyLimitFollowsPHPSettings(t *testing.T) {
 		{"node", "512M", 0, "10m"},
 		{"php", "512M", 100 * mib, "100m"},
 		{"php", "", 5 * mib, "5m"},
-		{"php", "", mib / 2, "1m"},
+		{"php", "", mib / 2, "524288"},
+		{"php", "64M", 11*mib + 1, "11534337"},
 	} {
 		tenant := goldenTenant(tc.runtime, "8.4")
 		tenant.Runtime.Settings = map[string]string{"post_max_size": tc.postMaxSize}

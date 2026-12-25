@@ -86,3 +86,23 @@ func TestScheduleVerdictsMatchCron(t *testing.T) {
 		assert.Equal(t, valid, validateSchedule(schedule) == nil && scheduleInRange(schedule), "%q", schedule)
 	}
 }
+
+func TestCronScheduleBoundaries(t *testing.T) {
+	for _, schedule := range []string{"0\n0 * * *", "0\r0 * * *", "0\v0 * * *", "0\u00a00 * * *", "@daily\n"} {
+		assert.Error(t, validateSchedule(schedule), "%q", schedule)
+	}
+	assert.NoError(t, validateSchedule("0\t0 * * *"))
+	for _, schedule := range []string{"", "1 2 3", "1 2 3 4 5 6", strings.Repeat("0", 1000) + " * * * *", "1-2/2147483647 * * * *"} {
+		assert.False(t, scheduleInRange(schedule), "%q", schedule)
+	}
+	assert.True(t, scheduleInRange(strings.Repeat("0", 999)+" * * * *"))
+}
+
+func TestCronieCommandLimit(t *testing.T) {
+	p := NewProvisioner(t.TempDir(), "/cg", "/cgexec").WithCronie()
+	j := provisioner.CronJobInfo{Schedule: "@daily"}
+	j.Command = strings.Repeat("x", 131071-len(p.commandField("alice", j)))
+	assert.Empty(t, p.refusedByCron("alice", j))
+	j.Command += "x"
+	assert.NotEmpty(t, p.refusedByCron("alice", j))
+}

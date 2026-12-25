@@ -53,8 +53,8 @@ therefore leaves out an enabled job cron would refuse and writes the account's
 other jobs. That is a job with a value outside its field's range, an unknown
 name, a step of zero or a step after a single value. On Debian and Ubuntu it is
 also a job whose command field, with the `phpanel-cgexec` prefix, quoting and
-comment, is over 998 bytes; Cronie has no such limit in practice. The agent
-logs a warning that names the job and the reason, never the command. Input the
+comment, is over 998 bytes. Cronie takes up to 131071 bytes. Use spaces or
+tabs between schedule fields. The agent logs a warning that names the job and the reason, never the command. Input the
 panel never stores, such as a line break or a wrong number of fields, still
 fails the stage.
 

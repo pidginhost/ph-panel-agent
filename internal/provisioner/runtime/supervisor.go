@@ -104,8 +104,11 @@ func (s *Supervisor) Start(ctx context.Context) error {
 
 	// Reap the runtime that survived a previous agent process exit.
 	// Without this an agent restart leaves the old copy running beside
-	// the new one, with its timers and queue workers. Best effort.
-	s.killOrphans()
+	// the new one, with its timers and queue workers. A failed inspection
+	// must be retried by reconciliation before starting a second copy.
+	if err := s.killOrphans(); err != nil {
+		return fmt.Errorf("stop previous runtime for %s: %w", s.username, err)
+	}
 
 	for {
 		s.mu.Lock()

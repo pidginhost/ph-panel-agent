@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 
@@ -188,6 +189,9 @@ func validateJob(job provisioner.CronJobInfo) error {
 }
 
 func validateSchedule(schedule string) error {
+	if strings.IndexFunc(schedule, func(r rune) bool { return r != ' ' && r != '\t' && unicode.IsSpace(r) }) >= 0 {
+		return fmt.Errorf("invalid cron field separator")
+	}
 	schedule = strings.TrimSpace(schedule)
 	if schedule == "" {
 		return fmt.Errorf("schedule required")
@@ -207,16 +211,23 @@ func validateSchedule(schedule string) error {
 	return nil
 }
 
-// maxDebianCommand is the longest command field Debian cron reads.
-const maxDebianCommand = 998
+// Debian cron refuses a filled buffer. Cronie truncates at its last byte.
+const (
+	maxDebianCommand = 998
+	maxCronieCommand = 131071
+)
 
 // refusedByCron says why the host's cron daemon would refuse a job's line, or
 // returns "".
 func (p *Provisioner) refusedByCron(username string, job provisioner.CronJobInfo) string {
-	if !scheduleInRange(job.Schedule) {
+	limit, valid := maxDebianCommand, scheduleInRange
+	if p.cronie {
+		limit, valid = maxCronieCommand, func(schedule string) bool { return scheduleFits(schedule, 131071) }
+	}
+	if !valid(job.Schedule) {
 		return "the schedule has a value cron does not accept"
 	}
-	if !p.cronie && len(p.commandField(username, job)) > maxDebianCommand {
+	if len(p.commandField(username, job)) > limit {
 		return "the command is too long for cron"
 	}
 	return ""
@@ -238,28 +249,49 @@ var scheduleFields = [5]struct {
 // scheduleInRange reports whether cron accepts the values of a schedule that
 // passed validateSchedule. Like cron, it takes a step only after * or a range.
 func scheduleInRange(schedule string) bool {
+	return scheduleFits(schedule, 999)
+}
+
+func scheduleFits(schedule string, maxNumber int) bool {
+	if validateSchedule(schedule) != nil {
+		return false
+	}
 	schedule = strings.TrimSpace(schedule)
 	if shortcuts[schedule] {
 		return true
 	}
 	for i, text := range strings.Fields(schedule) {
 		field := scheduleFields[i]
-		value := func(s string) bool {
-			if slices.Contains(field.names, strings.ToLower(s)) {
-				return true
+		value := func(s string) (int, bool) {
+			if len(s) > maxNumber {
+				return 0, false
+			}
+			if i := slices.Index(field.names, strings.ToLower(s)); i >= 0 {
+				return i + field.low, true
 			}
 			n, err := strconv.ParseUint(s, 10, 31)
-			return err == nil && int(n) >= field.low && int(n) <= field.high
+			return int(n), err == nil && int(n) >= field.low && int(n) <= field.high
 		}
 		for _, item := range strings.Split(text, ",") {
 			span, step, stepped := strings.Cut(item, "/")
 			from, to, ranged := strings.Cut(span, "-")
-			if span != "*" && (!value(from) || ranged && !value(to)) {
-				return false
+			start := field.low
+			if span != "*" {
+				var valid bool
+				start, valid = value(from)
+				if !valid {
+					return false
+				}
+				if ranged {
+					if _, valid = value(to); !valid {
+						return false
+					}
+				}
 			}
 			if stepped {
 				n, err := strconv.ParseUint(step, 10, 31)
-				if err != nil || n == 0 || span != "*" && !ranged {
+				// Both daemons advance a signed int from the first value.
+				if err != nil || n == 0 || len(step) > maxNumber || int(n) > 1<<31-1-start || span != "*" && !ranged {
 					return false
 				}
 			}

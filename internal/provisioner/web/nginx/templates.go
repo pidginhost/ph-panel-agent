@@ -1000,8 +1000,8 @@ func ownsStaticSite(tenant *provisioner.TenantInfo, site string) bool {
 
 // maxBodySize is the largest request body nginx passes on, in whole MiB: 10,
 // or the account's PHP post_max_size when that is more, up to the 512 the
-// panel allows. A smaller disk quota lowers it. It is never 0, which nginx
-// reads as no limit.
+// panel allows. A smaller disk quota caps it at the exact byte count.
+// It is never 0, which nginx reads as no limit.
 func maxBodySize(tenant *provisioner.TenantInfo) string {
 	const mib, floor, ceiling = 1 << 20, 10, 512
 	limit := uint64(floor)
@@ -1015,8 +1015,11 @@ func maxBodySize(tenant *provisioner.TenantInfo) string {
 			limit = max(floor, (n<<shift+mib-1)/mib)
 		}
 	}
-	if quota := tenant.Limits.DiskQuotaBytes; quota > 0 {
-		limit = max(1, min(limit, quota/mib))
+	if quota := tenant.Limits.DiskQuotaBytes; quota > 0 && quota < limit*mib {
+		if quota%mib != 0 {
+			return strconv.FormatUint(quota, 10)
+		}
+		limit = quota / mib
 	}
 	return fmt.Sprintf("%dm", limit)
 }

@@ -128,3 +128,22 @@ func TestObsoleteRecordStillRemovesUnusedCertificate(t *testing.T) {
 	_, _ = m.p.Provision(t.Context(), tenantWith(t, "A", "y.example"))
 	assert.NoFileExists(t, m.cert)
 }
+
+func TestObsoleteRecordRespectsTLSVhostWhenFormerAccountDisablesTLS(t *testing.T) {
+	m := newMovedDomain(t)
+	old := tenantWith(t, "A", "x.example")
+	old.Domains[0].SSLEnabled = false
+	_, err := m.p.Provision(t.Context(), old)
+	require.NoError(t, err)
+	assert.FileExists(t, m.cert)
+}
+
+func TestDisabledTLSRemovesUnreferencedCertificate(t *testing.T) {
+	m := newMovedDomain(t)
+	tenant := tenantWith(t, "B", "x.example")
+	tenant.Domains[0].SSLEnabled = false
+	require.NoError(t, os.WriteFile(m.vhost, []byte("server { listen 80; }"), 0o600))
+	_, err := m.p.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	assert.NoFileExists(t, m.cert)
+}

@@ -396,7 +396,7 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 
 	var cleanupErrs []error
 	for _, name := range names {
-		removed, err := removeUnusedCert(p.certDir, p.configDir, name)
+		removed, err := removeUnusedCert(p.certDir, p.configDir, name, false)
 		if err != nil {
 			cleanupErrs = append(cleanupErrs, fmt.Errorf("remove certs for %s: %w", name, err))
 			continue
@@ -441,7 +441,7 @@ func (p *Provisioner) removeDroppedCerts(tenant *provisioner.TenantInfo) error {
 		}
 	}
 	for _, removed := range tenant.RemovedDomains {
-		if _, err := removeUnusedCert(p.certDir, p.configDir, removed.Name); err != nil {
+		if _, err := removeUnusedCert(p.certDir, p.configDir, removed.Name, false); err != nil {
 			return fmt.Errorf("remove stale certs for %s: %w", removed.Name, err)
 		}
 	}

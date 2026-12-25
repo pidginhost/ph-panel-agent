@@ -33,7 +33,7 @@ func TestRenewalDiscardsAccountChangedDuringCAWait(t *testing.T) {
 		}
 		return out
 	}
-	for _, change := range []string{"bundle deleted", "bundle replaced", "domain dropped", "alias added", "own certificate", "account removed"} {
+	for _, change := range []string{"bundle deleted", "bundle replaced", "pair replaced", "pair removed", "domain dropped", "alias added", "own certificate", "account removed"} {
 		for result, issueErr := range map[string]error{"issued": nil, "refused": refused, "one site refused": badSite} {
 			t.Run(change+"/"+result, func(t *testing.T) {
 				store := openTestStore(t)
@@ -69,6 +69,11 @@ func TestRenewalDiscardsAccountChangedDuringCAWait(t *testing.T) {
 						}
 						defer certMu.Unlock()
 						switch change {
+						case "pair replaced":
+							_, err := provisioner.InstallCertPair(filepath.Join(certDir, "good.example"), []byte("replacement"), []byte("replacement-key"))
+							require.NoError(t, err)
+						case "pair removed":
+							require.NoError(t, os.RemoveAll(filepath.Join(certDir, "good.example")))
 						case "bundle deleted":
 							require.NoError(t, bundles.Delete("bundle"))
 						case "bundle replaced":
@@ -101,8 +106,16 @@ func TestRenewalDiscardsAccountChangedDuringCAWait(t *testing.T) {
 				assert.Equal(t, 1, calls)
 				for _, name := range []string{"good.example", "bad.example"} {
 					cert, err := os.ReadFile(filepath.Join(certDir, name, "cert.pem"))
+					if name == "good.example" && change == "pair removed" {
+						assert.ErrorIs(t, err, os.ErrNotExist)
+						continue
+					}
 					require.NoError(t, err)
-					assert.Equal(t, "current", string(cert))
+					wantCert := "current"
+					if name == "good.example" && change == "pair replaced" {
+						wantCert = "replacement"
+					}
+					assert.Equal(t, wantCert, string(cert))
 				}
 				got, err := bundles.All()
 				require.NoError(t, err)
@@ -111,4 +124,39 @@ func TestRenewalDiscardsAccountChangedDuringCAWait(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestRenewalRefreshesTenantBeforeDeletingStaleBundle(t *testing.T) {
+	store := openTestStore(t)
+	bundles := acme.NewBundleStore(store)
+	desired := &agentv1.DesiredState{}
+	save := func(id string) {
+		name := id + ".example"
+		desired.Tenants = append(desired.Tenants, &agentv1.Tenant{Id: id, Domains: []*agentv1.Domain{{Name: name, SslEnabled: true}}})
+		data, err := proto.Marshal(desired)
+		require.NoError(t, err)
+		require.NoError(t, store.Set("desired_state", "current", data))
+	}
+	save("a")
+	for _, id := range []string{"a", "b"} {
+		require.NoError(t, bundles.Put(&acme.BundleRecord{BundleID: id, TenantID: id, Domains: []string{id + ".example"}, ChallengeType: "dns-01"}))
+	}
+	calls := 0
+	r := acme.NewRenewer(acme.RenewerConfig{
+		BundleStore: bundles, StateStore: store, CertDir: t.TempDir(),
+		SolverFor: func(string, string, map[string]solver.Webroot) challenge.Provider { return nil },
+		Issuer: publicationIssuer(func() ([]byte, []byte, error) {
+			calls++
+			if calls == 1 {
+				save("b")
+			}
+			return []byte("new"), []byte("new-key"), nil
+		}),
+	})
+	count, err := r.CheckAndRenew(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 2, count)
+	got, err := bundles.Get("b")
+	require.NoError(t, err)
+	assert.NotNil(t, got)
 }

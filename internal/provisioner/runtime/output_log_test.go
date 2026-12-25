@@ -54,6 +54,9 @@ func TestRuntimeOutputNeverFollowsTenantLinks(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "outside")
 	require.NoError(t, os.WriteFile(outside, []byte("keep"), 0o600))
 	for name, plant := range map[string]func(t *testing.T, home string){
+		"hard link": func(t *testing.T, home string) {
+			require.NoError(t, os.Link(outside, provisioner.RuntimeLogPath(home)))
+		},
 		"linked file": func(t *testing.T, home string) {
 			require.NoError(t, os.Symlink(outside, provisioner.RuntimeLogPath(home)))
 		},
@@ -108,4 +111,33 @@ func TestNsjailLogsApartFromRuntimeOutput(t *testing.T) {
 	agentLog, err := os.Readlink("/proc/self/fd/2")
 	require.NoError(t, err)
 	assert.Equal(t, "--config /jail.cfg --log_fd 4 -- /usr/bin/node app.js\n"+agentLog+"\n", string(seen))
+}
+
+func TestRuntimeLogKeepsAppendingThroughRotation(t *testing.T) {
+	home, output := outputHome(t)
+	f, err := output.open()
+	require.NoError(t, err)
+	defer f.Close()
+	_, err = f.WriteString("before")
+	require.NoError(t, err)
+	path := provisioner.RuntimeLogPath(home)
+	require.NoError(t, os.Truncate(path, 0))
+	_, err = f.WriteString("after")
+	require.NoError(t, err)
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, "after", string(got))
+}
+
+func TestRuntimeOutputIsPartOfLaunch(t *testing.T) {
+	_, output := outputHome(t)
+	req := LaunchRequest{Output: output}
+	assert.False(t, launchRequestEqual(req, LaunchRequest{}))
+	other := *output
+	assert.True(t, launchRequestEqual(req, LaunchRequest{Output: &other}))
+	other.HomeDir = t.TempDir()
+	assert.False(t, launchRequestEqual(req, LaunchRequest{Output: &other}))
+	other = *output
+	other.Owner.UID++
+	assert.False(t, launchRequestEqual(req, LaunchRequest{Output: &other}))
 }

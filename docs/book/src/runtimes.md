@@ -147,6 +147,8 @@ ownership. Tenant-owned logs and jailed launches are unchanged.
 
 What a node or python app prints goes to `<home>/logs/runtime.log`, which the
 tenant owns and logrotate rotates daily. All apps of the account share it.
+Rotation copies and truncates the log so a running app keeps writing to it.
+The app still starts if the log is unsafe, but its output is discarded.
 
 ## PHP Settings
 
@@ -171,7 +173,8 @@ panel's allowlist must also be added to the agent before tenants can use it.
 
 nginx's `client_max_body_size` for the account's domains follows
 `post_max_size`: at least 10 MiB, at most 512 MiB, and never more than the disk
-quota. A domain with the WAF on also keeps the request body limit of the
+quota, even when the quota is a fraction of a MiB. A domain with the WAF
+on also keeps the request body limit of the
 distro's ModSecurity baseline.
 
 ## Packages
@@ -313,10 +316,10 @@ The listener stays open while the supervisor restarts a crashed runtime, so
 connections can queue. Reconciliation reports a restart in progress and
 leaves the queue intact. Runtimes keep running while the agent restarts. When
 the new agent starts a pool, it first stops the copy the previous agent left:
-the process launched with that pool's jail config or command, or carrying its
-php-fpm title, and everything below it. It looks only inside the tenant's
-cgroup, so other pools, cron jobs, other accounts and host services keep
-running whatever the account is called.
+it checks the inherited listening socket even if the app changed its process
+title. It also recognizes the jail monitor and stops descendants inside the
+tenant's cgroup. If inspection or cleanup fails, the new pool waits for the
+next reconciliation. Other pools and scheduled jobs keep running.
 
 If the supervisor gives up, the agent closes the
 listener. The next reconciliation starts a new pool. Replacing, stopping,

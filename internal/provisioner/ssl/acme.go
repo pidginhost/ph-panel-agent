@@ -486,18 +486,8 @@ func (h *ACMEHelper) Provision(ctx context.Context, tenant *provisioner.TenantIn
 					if _, hasCustom := customCertDomains[domain]; hasCustom {
 						continue
 					}
-					if _, own := ownDomains[domain]; !own {
-						if _, err := removeUnusedCert(h.cfg.CertDir, h.cfg.ConfigDir, domain); err != nil {
-							errs = append(errs, fmt.Errorf("remove obsolete certs for %s: %w", domain, err))
-						}
-						continue
-					}
-					domainDir, err := certDomainDir(h.cfg.CertDir, domain)
-					if err != nil {
-						errs = append(errs, fmt.Errorf("remove obsolete certs: %w", err))
-						continue
-					}
-					if err := os.RemoveAll(domainDir); err != nil {
+					_, disabled := ownDomains[domain]
+					if _, err := removeUnusedCert(h.cfg.CertDir, h.cfg.ConfigDir, domain, disabled); err != nil {
 						errs = append(errs, fmt.Errorf("remove obsolete certs for %s: %w", domain, err))
 					}
 				}
