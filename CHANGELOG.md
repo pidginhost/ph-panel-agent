@@ -87,6 +87,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accounts created while suspended stay offline throughout setup and retries.
 
 - Queued events that fit the panel's receive limit now reach it after an upgrade.
+- PostgreSQL exports keep literal quotes inside transactions, and queries after imports keep tabs inside a single value.
+- Calendar searches include properties at the start of the requested period and respect searches with only an end date.
+- Calendar and contact sync can report a busy account while listing large directories or checking a saved version before a change.
+
+- A sign-in refused after a mailbox change no longer counts as a successful webmail login.
+- Calendar searches include tasks, extra event dates and recurring events that started earlier and still overlap the requested dates.
+- Contact sync accepts long quoted labels with escaped line breaks.
+- Conditional updates and deletions now protect contacts, events and entire address books when clients send several versions.
+- The database manager keeps leading empty lines in PostgreSQL text output and accepts MariaDB client commands with Windows line endings.
+
+- Webmail remembers successful calendar and contact sign-ins even when a user first signed in from another device.
+- Calendar and contact sync now includes items saved without a file extension and events that start at the requested time.
+- Database queries preserve line endings in PostgreSQL text and report incomplete results as errors.
+- The Knot lab runs tests with the selected Go version even when you keep an older container running.
+- Saving calendar events and contacts no longer waits for another account that blocks its own storage.
+- Calendar and contact sign-in now also blocks an address that keeps failing on many different mailboxes.
+- Calendar and contact sign-in limits now also count interrupted and simultaneous attempts.
+- Calendar and contact requests with extreme content now get an error and no longer disturb other accounts.
+- One calendar event or contact that is too large no longer hides the rest of the collection.
+- Asking for more calendar or contact data than the server can load at once now returns a clear error.
+- Calendar searches by date now include repeating events with unusual rules, open-ended searches and birthdays saved without a year.
+- MariaDB table filters now match values that contain a backslash exactly as typed.
+- PostgreSQL query results now tell NULL from empty text and keep quotes, tabs and line breaks in values.
+- MariaDB and PostgreSQL query results no longer leave out rows whose only value is empty.
+- Statements run in the database manager are no longer visible to other users on the server, and long ones now work.
+- Deleting a calendar event or contact is now refused when it changed after your app last read it.
 
 ## [1.8.0] - 2026-12-21
 

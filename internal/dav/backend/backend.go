@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/emersion/go-ical"
@@ -39,12 +40,23 @@ const (
 // the per-tenant file store. The Backend is constructed once at agent
 // startup; per-request tenant identity rides on the context.
 type Backend struct {
-	mu        sync.Mutex
+	tenants   sync.Map // tenant home -> *tenantState
 	eventSink EventSink
 	// beforeUse, when set, runs after an operation has resolved and checked
 	// its collection and right before it reads or writes there. Tests use
 	// it to swap the collection for a symbolic link inside that window.
 	beforeUse func()
+}
+
+// tenantState is shared by all requests of one tenant home.
+type tenantState struct {
+	mu        sync.Mutex   // serializes writes, so sequence and files agree
+	readBytes atomic.Int64 // estimated memory of the requests in flight
+}
+
+func (b *Backend) tenant(id state.TenantIdentity) *tenantState {
+	t, _ := b.tenants.LoadOrStore(id.HomeDir, &tenantState{})
+	return t.(*tenantState)
 }
 
 // Option customises the DAV backend.
@@ -147,7 +159,7 @@ func (b *Backend) ListCalendars(ctx context.Context) ([]wcaldav.Calendar, error)
 	if err != nil {
 		return nil, err
 	}
-	slugs, err := collectionSlugs(paths, store.CalendarsSubdir)
+	slugs, err := collectionSlugs(ctx, paths, store.CalendarsSubdir)
 	if err != nil {
 		return nil, err
 	}
@@ -174,7 +186,7 @@ func (b *Backend) ListAddressBooks(ctx context.Context) ([]wcarddav.AddressBook,
 	if err != nil {
 		return nil, err
 	}
-	slugs, err := collectionSlugs(paths, store.AddressbooksSubdir)
+	slugs, err := collectionSlugs(ctx, paths, store.AddressbooksSubdir)
 	if err != nil {
 		return nil, err
 	}
@@ -243,11 +255,8 @@ func (b *Backend) CreateCalendar(ctx context.Context, c *wcaldav.Calendar) error
 	if err != nil {
 		return err
 	}
-	seq, err := nextSeq(ctx, paths, id.Username, store.SeqKindCalendar)
+	seq, err := b.createCollection(ctx, paths, id, store.CalendarsSubdir, store.SeqKindCalendar, slug)
 	if err != nil {
-		return err
-	}
-	if err := b.ensureCollection(paths, store.CalendarsSubdir, slug, id); err != nil {
 		return err
 	}
 	b.emitEvent(ctx, id, "calendar.changed", slug, "", collectionPath(CalendarPrefix, id, slug), seq, map[string]string{
@@ -266,17 +275,27 @@ func (b *Backend) CreateAddressBook(ctx context.Context, ab *wcarddav.AddressBoo
 	if err != nil {
 		return err
 	}
-	seq, err := nextSeq(ctx, paths, id.Username, store.SeqKindAddressbook)
+	seq, err := b.createCollection(ctx, paths, id, store.AddressbooksSubdir, store.SeqKindAddressbook, slug)
 	if err != nil {
-		return err
-	}
-	if err := b.ensureCollection(paths, store.AddressbooksSubdir, slug, id); err != nil {
 		return err
 	}
 	b.emitEvent(ctx, id, "addressbook.changed", slug, "", collectionPath(AddressbookPrefix, id, slug), seq, map[string]string{
 		"addressbook_slug": slug,
 	})
 	return nil
+}
+
+func (b *Backend) createCollection(ctx context.Context, paths store.Paths, id state.TenantIdentity, subdir, seqKind, slug string) (uint64, error) {
+	mu := &b.tenant(id).mu
+	if err := store.LockContext(ctx, mu); err != nil {
+		return 0, err
+	}
+	defer mu.Unlock()
+	seq, err := nextSeq(ctx, paths, id.Username, seqKind)
+	if err != nil {
+		return 0, err
+	}
+	return seq, b.ensureCollection(paths, subdir, slug, id)
 }
 
 // DeleteAddressBook removes the addressbook + its contents.
@@ -291,10 +310,11 @@ func (b *Backend) DeleteAddressBook(ctx context.Context, urlPath string) error {
 	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		parent, err := store.OpenCollections(paths, store.AddressbooksSubdir)
 		if err != nil {
 			return err
@@ -310,6 +330,13 @@ func (b *Backend) DeleteAddressBook(ctx context.Context, urlPath string) error {
 			return fmt.Errorf("dav/backend: addressbook %s must not be a symlink", slug)
 		case !info.IsDir():
 			return davNotFound("addressbook collection missing")
+		}
+		// Collections exist here but have no ETag. Only a wildcard can
+		// match, and a failed condition must protect the whole book.
+		if r := requestFrom(ctx); r != nil {
+			if err := checkConditions(r.ifMatch, r.ifNoneMatch, "", true); err != nil {
+				return err
+			}
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindAddressbook)
 		if err != nil {
@@ -341,11 +368,11 @@ func (b *Backend) GetCalendarObject(ctx context.Context, urlPath string, req *wc
 	if err != nil {
 		return nil, err
 	}
-	body, err := b.readObject(paths, store.CalendarsSubdir, slug, "calendar", resource)
+	body, err := b.readObject(ctx, paths, store.CalendarsSubdir, slug, "calendar", resource)
 	if err != nil {
 		return nil, err
 	}
-	cal, err := ical.NewDecoder(strings.NewReader(string(body))).Decode()
+	cal, err := requestFrom(ctx).decodeCalendar(body)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: decode ical: %w", err)
 	}
@@ -371,18 +398,24 @@ func (b *Backend) PutCalendarObject(ctx context.Context, urlPath string, cal *ic
 	if err != nil {
 		return nil, err
 	}
+	// Encoding can change parameter boundaries. Check the bytes that
+	// clients will list before advancing the sequence or replacing a file.
+	if _, err := checkICalendar(body); err != nil {
+		return nil, webdav.NewHTTPError(http.StatusRequestEntityTooLarge, err)
+	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		coll, err := openCollection(paths, store.CalendarsSubdir, slug, "calendar")
 		if err != nil {
 			return err
 		}
 		defer func() { err = withClose(err, coll.Close()) }()
-		if err := checkPutPreconditions(coll, resource, calendarIfMatch(opts), calendarIfNoneMatch(opts)); err != nil {
+		if err := checkResourcePreconditions(ctx, coll, resource, calendarIfMatch(opts), calendarIfNoneMatch(opts)); err != nil {
 			return err
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindCalendar)
@@ -419,16 +452,20 @@ func (b *Backend) DeleteCalendarObject(ctx context.Context, urlPath string) erro
 	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		coll, err := openCollection(paths, store.CalendarsSubdir, slug, "calendar")
 		if err != nil {
 			return err
 		}
 		defer func() { err = withClose(err, coll.Close()) }()
 		if err := requireResource(coll, resource, "calendar object"); err != nil {
+			return err
+		}
+		if err := checkDeletePrecondition(ctx, coll, resource); err != nil {
 			return err
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindCalendar)
@@ -458,11 +495,11 @@ func (b *Backend) GetAddressObject(ctx context.Context, urlPath string, req *wca
 	if err != nil {
 		return nil, err
 	}
-	body, err := b.readObject(paths, store.AddressbooksSubdir, slug, "addressbook", resource)
+	body, err := b.readObject(ctx, paths, store.AddressbooksSubdir, slug, "addressbook", resource)
 	if err != nil {
 		return nil, err
 	}
-	card, err := vcard.NewDecoder(strings.NewReader(string(body))).Decode()
+	card, err := requestFrom(ctx).decodeCard(body)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: decode vcard: %w", err)
 	}
@@ -488,18 +525,24 @@ func (b *Backend) PutAddressObject(ctx context.Context, urlPath string, card vca
 	if err != nil {
 		return nil, err
 	}
+	// Encoding can change parameter boundaries. Check the bytes that
+	// clients will list before advancing the sequence or replacing a file.
+	if _, err := checkVCard(body); err != nil {
+		return nil, webdav.NewHTTPError(http.StatusRequestEntityTooLarge, err)
+	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		coll, err := openCollection(paths, store.AddressbooksSubdir, slug, "addressbook")
 		if err != nil {
 			return err
 		}
 		defer func() { err = withClose(err, coll.Close()) }()
-		if err := checkPutPreconditions(coll, resource, addressIfMatch(opts), addressIfNoneMatch(opts)); err != nil {
+		if err := checkResourcePreconditions(ctx, coll, resource, addressIfMatch(opts), addressIfNoneMatch(opts)); err != nil {
 			return err
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindAddressbook)
@@ -532,16 +575,20 @@ func (b *Backend) DeleteAddressObject(ctx context.Context, urlPath string) error
 	}
 	var seq uint64
 	if err := func() (err error) {
-		if err := store.LockContext(ctx, &b.mu); err != nil {
+		mu := &b.tenant(id).mu
+		if err := store.LockContext(ctx, mu); err != nil {
 			return err
 		}
-		defer b.mu.Unlock()
+		defer mu.Unlock()
 		coll, err := openCollection(paths, store.AddressbooksSubdir, slug, "addressbook")
 		if err != nil {
 			return err
 		}
 		defer func() { err = withClose(err, coll.Close()) }()
 		if err := requireResource(coll, resource, "address object"); err != nil {
+			return err
+		}
+		if err := checkDeletePrecondition(ctx, coll, resource); err != nil {
 			return err
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindAddressbook)
@@ -574,7 +621,7 @@ func (b *Backend) ListCalendarObjects(ctx context.Context, urlPath string, req *
 	collectionURL := collectionPath(CalendarPrefix, id, slug)
 	var out []wcaldav.CalendarObject
 	err = b.eachObject(ctx, paths, store.CalendarsSubdir, slug, "calendar", ".ics", func(name string, body []byte) error {
-		cal, err := ical.NewDecoder(strings.NewReader(string(body))).Decode()
+		cal, err := requestFrom(ctx).decodeCalendar(body)
 		if err != nil {
 			return fmt.Errorf("dav/backend: decode calendar object %s: %w", name, err)
 		}
@@ -604,7 +651,7 @@ func (b *Backend) ListAddressObjects(ctx context.Context, urlPath string, req *w
 	collectionURL := collectionPath(AddressbookPrefix, id, slug)
 	var out []wcarddav.AddressObject
 	err = b.eachObject(ctx, paths, store.AddressbooksSubdir, slug, "addressbook", ".vcf", func(name string, body []byte) error {
-		card, err := vcard.NewDecoder(strings.NewReader(string(body))).Decode()
+		card, err := requestFrom(ctx).decodeCard(body)
 		if err != nil {
 			return fmt.Errorf("dav/backend: decode address object %s: %w", name, err)
 		}
@@ -635,7 +682,7 @@ func (b *Backend) QueryCalendarObjects(ctx context.Context, urlPath string, q *w
 	if q == nil || q.CompFilter.Name == "" {
 		return objects, nil
 	}
-	return wcaldav.Filter(q, objects)
+	return filterCalendarObjects(ctx, q.CompFilter, objects)
 }
 
 // QueryAddressObjects honours CardDAV prop-filter text matches and limits.
@@ -823,9 +870,56 @@ func addressIfNoneMatch(opts *wcarddav.PutAddressObjectOptions) webdav.Condition
 	return opts.IfNoneMatch
 }
 
-// checkPutPreconditions evaluates If-Match and If-None-Match against the
+// A wildcard only tests existence, already checked by requireResource.
+// Keep even an oversized resource deletable without reading it.
+func checkDeletePrecondition(ctx context.Context, coll *tenantfs.Dir, resource string) error {
+	r := requestFrom(ctx)
+	if r == nil {
+		return nil
+	}
+	if (!r.ifMatch.IsSet() || r.ifMatch.IsWildcard()) && (!r.ifNoneMatch.IsSet() || r.ifNoneMatch.IsWildcard()) {
+		return checkConditions(r.ifMatch, r.ifNoneMatch, "", true)
+	}
+	return checkResourcePreconditions(ctx, coll, resource, r.ifMatch, r.ifNoneMatch)
+}
+
+// A comma inside an opaque tag belongs to the tag. If-Match requires
+// strong comparison, while If-None-Match also matches weak validators.
+func matchesETag(condition webdav.ConditionalMatch, etag string, exists, strong bool) (bool, error) {
+	if condition.IsWildcard() {
+		return exists, nil
+	}
+	invalid := errors.New("invalid entity tag list")
+	matched := false
+	for rest := string(condition); ; {
+		tag, weak := strings.CutPrefix(strings.TrimLeft(rest, " \t"), "W/")
+		tag, ok := strings.CutPrefix(tag, `"`)
+		if !ok {
+			return false, invalid
+		}
+		value, tail, ok := strings.Cut(tag, `"`)
+		if !ok || strings.IndexFunc(value, func(r rune) bool { return r < 0x21 || r == 0x7f }) >= 0 {
+			return false, invalid
+		}
+		if (!strong || !weak) && etag != "" && value == etag {
+			matched = true
+		}
+		tail = strings.TrimLeft(tail, " \t")
+		if tail == "" {
+			return matched, nil
+		}
+		if rest, ok = strings.CutPrefix(tail, ","); !ok {
+			return false, invalid
+		}
+	}
+}
+
+// checkResourcePreconditions evaluates If-Match and If-None-Match against the
 // resource as it is in coll, the directory the write then goes to.
-func checkPutPreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneMatch webdav.ConditionalMatch) error {
+func checkResourcePreconditions(ctx context.Context, coll *tenantfs.Dir, resource string, ifMatch, ifNoneMatch webdav.ConditionalMatch) error {
+	if err := requestFrom(ctx).reserveRead(); err != nil {
+		return err
+	}
 	etag := ""
 	body, err := readCollectionResource(coll, resource)
 	if err != nil {
@@ -836,8 +930,12 @@ func checkPutPreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneM
 		etag = resourceETag(body)
 	}
 
+	return checkConditions(ifMatch, ifNoneMatch, etag, err == nil)
+}
+
+func checkConditions(ifMatch, ifNoneMatch webdav.ConditionalMatch, etag string, exists bool) error {
 	if ifMatch.IsSet() {
-		ok, err := ifMatch.MatchETag(etag)
+		ok, err := matchesETag(ifMatch, etag, exists, true)
 		if err != nil {
 			return webdav.NewHTTPError(http.StatusBadRequest, err)
 		}
@@ -846,7 +944,7 @@ func checkPutPreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneM
 		}
 	}
 	if ifNoneMatch.IsSet() {
-		ok, err := ifNoneMatch.MatchETag(etag)
+		ok, err := matchesETag(ifNoneMatch, etag, exists, false)
 		if err != nil {
 			return webdav.NewHTTPError(http.StatusBadRequest, err)
 		}

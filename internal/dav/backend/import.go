@@ -87,10 +87,11 @@ func (b *Backend) importCollection(ctx context.Context, id state.TenantIdentity,
 	if err != nil {
 		return false, err
 	}
-	if err := store.LockContext(ctx, &b.mu); err != nil {
+	mu := &b.tenant(id).mu
+	if err := store.LockContext(ctx, mu); err != nil {
 		return false, err
 	}
-	defer b.mu.Unlock()
+	defer mu.Unlock()
 	parent, err := store.OpenCollections(paths, subdir)
 	if err != nil {
 		return false, err
@@ -165,16 +166,20 @@ func (b *Backend) ImportContact(ctx context.Context, id state.TenantIdentity, sl
 	if int64(len(body)) > maxImportContactBytes {
 		return "", false, fmt.Errorf("dav/backend: vcard body exceeds %d bytes", maxImportContactBytes)
 	}
+	if _, err := ValidateContactBody(body); err != nil {
+		return "", false, err
+	}
 	paths, err := store.EnsureDAVRoot(ctx, id)
 	if err != nil {
 		return "", false, err
 	}
 	incoming := resourceETag(body)
 
-	if err := store.LockContext(ctx, &b.mu); err != nil {
+	mu := &b.tenant(id).mu
+	if err := store.LockContext(ctx, mu); err != nil {
 		return "", false, err
 	}
-	defer b.mu.Unlock()
+	defer mu.Unlock()
 	coll, err := openCollection(paths, store.AddressbooksSubdir, slug, "addressbook")
 	if errors.Is(err, errCollectionMissing) {
 		return "", false, fmt.Errorf("%w: %v", ErrAddressBookMissing, err)
@@ -218,7 +223,7 @@ func ValidateContactBody(body []byte) (vcard.Card, error) {
 	if int64(len(body)) > maxImportContactBytes {
 		return nil, fmt.Errorf("dav/backend: vcard body exceeds %d bytes", maxImportContactBytes)
 	}
-	card, err := vcard.NewDecoder(strings.NewReader(string(body))).Decode()
+	card, err := (*request)(nil).decodeCard(body)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: parse vcard: %w", err)
 	}
@@ -301,10 +306,11 @@ func (b *Backend) ImportEvent(ctx context.Context, id state.TenantIdentity, slug
 	}
 	incoming := resourceETag(body)
 
-	if err := store.LockContext(ctx, &b.mu); err != nil {
+	mu := &b.tenant(id).mu
+	if err := store.LockContext(ctx, mu); err != nil {
 		return "", false, err
 	}
-	defer b.mu.Unlock()
+	defer mu.Unlock()
 	coll, err := openCollection(paths, store.CalendarsSubdir, slug, "calendar")
 	if errors.Is(err, errCollectionMissing) {
 		return "", false, fmt.Errorf("%w: %v", ErrCalendarMissing, err)
@@ -348,7 +354,7 @@ func ValidateEventBody(body []byte) (*ical.Calendar, error) {
 	if int64(len(body)) > maxImportEventBytes {
 		return nil, fmt.Errorf("dav/backend: ical body exceeds %d bytes", maxImportEventBytes)
 	}
-	cal, err := ical.NewDecoder(strings.NewReader(string(body))).Decode()
+	cal, err := (*request)(nil).decodeCalendar(body)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: parse ical: %w", err)
 	}

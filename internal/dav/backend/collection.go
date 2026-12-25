@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -128,20 +130,61 @@ func requireCollection(paths store.Paths, subdir, slug, kind string) error {
 	return coll.Close()
 }
 
+// Read a bounded batch into the request's scratch space, then account for
+// retained names before extending the sorted list. Even entries that are
+// later skipped occupy space while the directory is being read.
+func listingNames(ctx context.Context, dir *tenantfs.Dir) (names []string, err error) {
+	req := requestFrom(ctx)
+	if err := req.reserveRead(); err != nil {
+		return nil, err
+	}
+	f, err := dir.File()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = withClose(err, f.Close()) }()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch, err := f.Readdirnames(256)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("read directory %s: %w", dir.Path(), err)
+		}
+		// Allow for string headers and slice growth as well as name bytes.
+		cost := int64(len(batch)) * 64
+		for _, name := range batch {
+			cost += int64(len(name))
+		}
+		if err := req.charge(cost); err != nil {
+			return nil, err
+		}
+		names = append(names, batch...)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
 // collectionSlugs lists the collections in .dav/<subdir>: the directories
 // whose names are valid slugs, inspected without following links.
-func collectionSlugs(paths store.Paths, subdir string) (_ []string, err error) {
+func collectionSlugs(ctx context.Context, paths store.Paths, subdir string) (_ []string, err error) {
 	dir, err := store.OpenCollections(paths, subdir)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { err = withClose(err, dir.Close()) }()
-	names, err := dir.ReadDirNames()
+	names, err := listingNames(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: read %s dir: %w", subdir, err)
 	}
 	slugs := make([]string, 0, len(names))
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !isValidSlug(name) {
 			continue
 		}
@@ -153,6 +196,9 @@ func collectionSlugs(paths store.Paths, subdir string) (_ []string, err error) {
 			return nil, fmt.Errorf("dav/backend: inspect %s/%s: %w", subdir, name, err)
 		}
 		if info.IsDir() {
+			if err := requestFrom(ctx).chargeObject(); err != nil {
+				return nil, err
+			}
 			slugs = append(slugs, name)
 		}
 	}
@@ -162,7 +208,14 @@ func collectionSlugs(paths store.Paths, subdir string) (_ []string, err error) {
 // readObject reads resource from the collection slug in .dav/<subdir>. A
 // missing collection or resource is a DAV 404; a link, a FIFO or another
 // non-regular file is an error, found without blocking.
-func (b *Backend) readObject(paths store.Paths, subdir, slug, kind, resource string) (_ []byte, err error) {
+func (b *Backend) readObject(ctx context.Context, paths store.Paths, subdir, slug, kind, resource string) (_ []byte, err error) {
+	// A multiget calls this for each of thousands of names.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := requestFrom(ctx).chargeObject(); err != nil {
+		return nil, err
+	}
 	coll, err := openCollection(paths, subdir, slug, kind)
 	if err != nil {
 		return nil, err
@@ -180,9 +233,12 @@ func (b *Backend) readObject(paths store.Paths, subdir, slug, kind, resource str
 }
 
 // eachObject calls fn with the name and body of every object in the
-// collection slug in .dav/<subdir> whose name ends in suffix, in name
-// order. Directories are skipped; a link, a FIFO or another non-regular
-// file among the objects is an error, found without blocking.
+// collection slug in .dav/<subdir>, in name order. PUT accepts arbitrary
+// valid resource names, so recognize its encoded objects without a suffix.
+// Directories are skipped; a link, a FIFO or another non-regular
+// file among the objects is an error, found without blocking. An object over
+// the size or content limits is left out and logged, so that one file cannot
+// make the collection unreadable; reading it by name reports the error.
 func (b *Backend) eachObject(ctx context.Context, paths store.Paths, subdir, slug, kind, suffix string, fn func(name string, body []byte) error) (err error) {
 	coll, err := openCollection(paths, subdir, slug, kind)
 	if err != nil {
@@ -190,15 +246,17 @@ func (b *Backend) eachObject(ctx context.Context, paths store.Paths, subdir, slu
 	}
 	defer func() { err = withClose(err, coll.Close()) }()
 	b.runBeforeUse()
-	names, err := coll.ReadDirNames()
+	names, err := listingNames(ctx, coll)
 	if err != nil {
 		return fmt.Errorf("dav/backend: list %s objects: %w", kind, err)
 	}
+	refused, firstRefused := 0, ""
 	for _, name := range names {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !strings.HasSuffix(name, suffix) {
+		standardName := strings.HasSuffix(name, suffix)
+		if !standardName && store.ValidateUID(name) != nil {
 			continue
 		}
 		info, err := coll.Lstat(name)
@@ -208,16 +266,32 @@ func (b *Backend) eachObject(ctx context.Context, paths store.Paths, subdir, slu
 		if err != nil {
 			return fmt.Errorf("dav/backend: inspect %s object %s: %w", kind, name, err)
 		}
-		if info.IsDir() {
+		if info.IsDir() || (!standardName && !info.IsRegular()) {
 			continue
+		}
+		if err := requestFrom(ctx).chargeObject(); err != nil {
+			return err
 		}
 		body, err := readCollectionResource(coll, name)
 		if err != nil {
-			return fmt.Errorf("dav/backend: read %s object %s: %w", kind, name, err)
+			err = fmt.Errorf("dav/backend: read %s object %s: %w", kind, name, err)
+		} else if standardName || (suffix == ".ics" && bytes.HasPrefix(body, []byte("BEGIN:VCALENDAR\r\n"))) ||
+			(suffix == ".vcf" && bytes.HasPrefix(body, []byte("BEGIN:VCARD\r\n"))) {
+			err = fn(name, body)
 		}
-		if err := fn(name, body); err != nil {
+		if errors.Is(err, errResourceTooLarge) || errors.Is(err, errResourceContent) {
+			if refused++; refused == 1 {
+				firstRefused = name
+			}
+			continue
+		}
+		if err != nil {
 			return err
 		}
+	}
+	if refused > 0 {
+		slog.Warn("DAV listing left out objects over the supported limits",
+			"collection", coll.Path(), "count", refused, "first", firstRefused)
 	}
 	return nil
 }

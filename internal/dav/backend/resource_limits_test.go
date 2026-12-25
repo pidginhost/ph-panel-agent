@@ -114,7 +114,12 @@ func TestOversizedStoredResources(t *testing.T) {
 					case "import":
 						err = tc.imported(ctx, b, id, tc.body)
 					}
-					assert.ErrorContains(t, err, "resource exceeds 4194304 bytes")
+					if operation == "list" {
+						// One file must not make the collection unreadable.
+						assert.NoError(t, err)
+					} else {
+						assert.ErrorContains(t, err, "resource exceeds 4194304 bytes")
+					}
 					seqAfter, err := os.ReadFile(seqFile)
 					require.NoError(t, err)
 					assert.Equal(t, seqBefore, seqAfter, "rejected input must not advance the sequence")
