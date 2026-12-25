@@ -222,7 +222,7 @@ credential or reading the dump.
 
 | RPC | Type | Description |
 |-----|------|-------------|
-| `TailLogs` | Server streaming | Stream the last lines of a tenant log (nginx access/error from the tenant's domlogs dir, `mail` from `~/logs`), at most 10000 lines from a tail window of 4 MiB minus 64 bytes reserved for the gRPC message envelope; a partial first line is omitted |
+| `TailLogs` | Server streaming | Stream the last lines of a tenant log (nginx access/error from the tenant's domlogs dir, `mail` from `~/logs`), at most 10000 lines from a tail window of 4 MiB minus 64 bytes reserved for the gRPC message envelope; a partial first line is omitted. Bytes that are not UTF-8 arrive as `?`; `ReadLog` sends the file as it is |
 | `ReadLog` | Server streaming | Stream raw tenant log chunks from a confined log path |
 | `DomainAccessStats` | Unary | Parse a bounded tail of `/var/log/phpanel/domlogs/<username>/<domain>-access.log` and return aggregate visitor statistics; missing logs return `log_present=false` |
 

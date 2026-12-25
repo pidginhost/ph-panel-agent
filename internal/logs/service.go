@@ -73,7 +73,9 @@ func (s *Service) TailLogs(req *agentv1.TailLogsRequest, stream agentv1.LogServi
 
 	for _, line := range lines {
 		if err := stream.Send(&agentv1.LogEntry{
-			Line:      line,
+			// gRPC refuses other text, and one such line would end the stream.
+			// "?" never makes a line longer, so it still fits a message.
+			Line:      strings.ToValidUTF8(line, "?"),
 			Timestamp: timestamppb.Now(),
 		}); err != nil {
 			return err

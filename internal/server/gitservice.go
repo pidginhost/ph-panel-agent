@@ -155,12 +155,14 @@ func rejectSymlinkPath(path string) error {
 }
 
 func gitInfoProto(rel string, st apps.GitRepoStatus) *agentv1.GitRepositoryInfo {
+	// Git keeps names and messages in any encoding; gRPC sends only UTF-8.
+	text := func(s string) string { return strings.ToValidUTF8(s, "\uFFFD") }
 	return &agentv1.GitRepositoryInfo{
 		RepoPath:          rel,
-		CloneUrl:          st.CloneURL,
-		CurrentBranch:     st.CurrentBranch,
+		CloneUrl:          text(st.CloneURL),
+		CurrentBranch:     text(st.CurrentBranch),
 		LastCommit:        st.LastCommit,
-		LastCommitMessage: st.LastCommitMessage,
+		LastCommitMessage: text(st.LastCommitMessage),
 		LastCommitAt:      st.LastCommitAt,
 		Exists:            st.Exists,
 	}

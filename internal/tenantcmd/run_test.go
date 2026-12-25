@@ -195,3 +195,8 @@ func TestRunStreamingStillBoundsStderr(t *testing.T) {
 	}, "sh", "-c", "printf '0123456789abcdef' >&2")
 	require.ErrorIs(t, err, tenantcmd.ErrOutputLimit)
 }
+
+// The text goes into messages sent over gRPC, which refuses other encodings.
+func TestExitOutputIsUTF8(t *testing.T) {
+	assert.Equal(t, "fatal: caf\uFFFD", tenantcmd.ExitOutput("fatal: caf\xe9\n"))
+}

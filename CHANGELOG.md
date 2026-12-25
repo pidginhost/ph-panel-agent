@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - File Manager refuses a zip archive with an extreme number of files instead of using up the node's memory.
 - Archiving a folder no longer fails because a log file in it grows meanwhile.
 - Static sites with links between their own files can go live on nodes that keep releases on a separate volume.
+- Logs, git repositories and failed commands with text in an older encoding now open instead of returning an error.
 - New app installs now use Redis on nodes that set only a dedicated Redis admin password.
 
 ## [1.8.0] - 2026-12-21

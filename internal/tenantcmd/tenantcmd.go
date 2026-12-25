@@ -155,8 +155,9 @@ func wrapCommandError(ctx context.Context, timeout time.Duration, command string
 }
 
 // ExitOutput returns a compact stderr/stdout fragment for command error text.
+// The text is UTF-8: it ends up in gRPC messages, which refuse anything else.
 func ExitOutput(output string) string {
-	return strings.TrimSpace(output)
+	return strings.ToValidUTF8(strings.TrimSpace(output), "\uFFFD")
 }
 
 type limitedBuffer struct {
