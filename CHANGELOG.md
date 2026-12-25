@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- PHP sites now accept uploads as large as the account's PHP settings allow.
 - Blocking a PHP script now also blocks addresses that add a path after its name.
 - Password protection now works for domains with very long names.
 - Node and Python app output now goes to a log in the account's own logs folder instead of the server's system log.

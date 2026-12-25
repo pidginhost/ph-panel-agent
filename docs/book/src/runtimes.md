@@ -169,6 +169,11 @@ provisioning with an error naming the directive. The running pools keep their
 last valid configuration; nothing is silently dropped. A directive added to the
 panel's allowlist must also be added to the agent before tenants can use it.
 
+nginx's `client_max_body_size` for the account's domains follows
+`post_max_size`: at least 10 MiB, at most 512 MiB, and never more than the disk
+quota. A domain with the WAF on also keeps the request body limit of the
+distro's ModSecurity baseline.
+
 ## Packages
 
 Package installation happens during tenant runtime provisioning. The agent
