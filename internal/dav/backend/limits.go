@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/emersion/go-ical"
@@ -71,8 +72,8 @@ type request struct {
 	// metadataOnly is set when the response cannot contain object data, so
 	// listings skip decoding and any size of calendar can be synchronized.
 	metadataOnly bool
-	// ifMatch is the If-Match header, for deletes.
-	ifMatch webdav.ConditionalMatch
+	// go-webdav does not forward these headers on deletes.
+	ifMatch, ifNoneMatch webdav.ConditionalMatch
 }
 
 func requestFrom(ctx context.Context) *request {
@@ -177,7 +178,29 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 		if r.Body == nil { // a request that did not come through a server
 			r.Body = http.NoBody
 		}
-		req := &request{tenant: b.tenant(id), ifMatch: webdav.ConditionalMatch(strings.Join(r.Header.Values("If-Match"), ","))}
+		req := &request{tenant: b.tenant(id)}
+		r = r.WithContext(context.WithValue(r.Context(), ctxRequestKey{}, req))
+		if r.Method == http.MethodPut || r.Method == http.MethodDelete {
+			// go-webdav reads only the first header field on PUT. An empty
+			// condition cannot safely be treated as an absent condition.
+			for _, name := range []string{"If-Match", "If-None-Match"} {
+				fields := r.Header.Values(name)
+				if len(fields) == 0 {
+					continue
+				}
+				value := strings.Trim(strings.Join(fields, ","), " \t")
+				if value == "" {
+					http.Error(w, "empty "+name+" header", http.StatusBadRequest)
+					return
+				}
+				if value != fields[0] {
+					r.Header = r.Header.Clone()
+					r.Header.Set(name, value)
+				}
+			}
+			req.ifMatch = webdav.ConditionalMatch(r.Header.Get("If-Match"))
+			req.ifNoneMatch = webdav.ConditionalMatch(r.Header.Get("If-None-Match"))
+		}
 		defer func() { req.tenant.readBytes.Add(-req.used) }()
 		// Reserve before buffering, including chunked uploads and XML.
 		if err := req.charge(decodedBytesPerByte * limit); err != nil {
@@ -216,12 +239,6 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 			}
 			req.perObject = responseBytesPerProp*int64(8+elements) + decodedBytesPerByte*int64(nameBytes)
 			req.metadataOnly = r.Method == "PROPFIND" && len(body) > 0 && !data
-		}
-		r = r.WithContext(context.WithValue(r.Context(), ctxRequestKey{}, req))
-		if r.Method == http.MethodPut && len(r.Header.Values("If-Match")) > 1 {
-			// go-webdav reads only the first header field on PUT.
-			r.Header = r.Header.Clone()
-			r.Header.Set("If-Match", string(req.ifMatch))
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		next.ServeHTTP(w, r)
@@ -395,7 +412,7 @@ func checkVCard(body []byte) (cost int64, err error) {
 		if end < 0 || line[end] != ';' {
 			continue
 		}
-		values, size := vcardParams(line[end+1:])
+		values, size := vcardParams(string(line[end+1:]))
 		// Each appended parameter also copies the group and property name.
 		// Check before multiplying: a single name can be repeated many times.
 		lineSize := int64(end) + size
@@ -411,9 +428,9 @@ func checkVCard(body []byte) (cost int64, err error) {
 // vcardParams splits the parameters at the start of s exactly as go-vcard
 // does, which can take text after the first colon for parameters. It returns
 // the number of values, or more, and the bytes they take encoded.
-func vcardParams(s []byte) (values, size int64) {
+func vcardParams(s string) (values, size int64) {
 	for len(s) > 0 {
-		i := bytes.IndexAny(s, "=;:")
+		i := strings.IndexAny(s, "=;:")
 		if i < 0 {
 			break
 		}
@@ -423,22 +440,30 @@ func vcardParams(s []byte) (values, size int64) {
 		}
 		name := int64(i)
 		s = s[i+1:]
-		quoted := len(s) > 0 && s[0] == '"'
-		end := bytes.IndexAny(s, ";:")
-		if quoted {
-			for end = 1; end < len(s) && s[end] != '"'; end++ {
-				if s[end] == '\\' {
-					end++
+		var end int
+		n := int64(1)
+		if len(s) > 0 && s[0] == '"' {
+			// Like go-vcard, unquote before splitting on commas. Counting
+			// every escape as a separator rejects valid multi-line labels.
+			tail := s[1:]
+			for len(tail) > 0 && tail[0] != '"' {
+				ch, _, rest, err := strconv.UnquoteChar(tail, '"')
+				if err != nil {
+					// go-vcard discards the malformed property.
+					return values, size
 				}
+				if ch == ',' {
+					n++
+				}
+				tail = rest
 			}
-			end = min(end+1, len(s))
-		} else if end < 0 {
-			end = len(s)
-		}
-		n := 1 + int64(bytes.Count(s[:end], []byte(",")))
-		if quoted {
-			// Escapes are resolved before the split, so one can be a comma.
-			n += int64(bytes.Count(s[:end], []byte("\\")))
+			end = min(len(s)-len(tail)+1, len(s))
+		} else {
+			end = strings.IndexAny(s, ";:")
+			if end < 0 {
+				end = len(s)
+			}
+			n += int64(strings.Count(s[:end], ","))
 		}
 		values += n
 		size += n*(name+2) + int64(end)

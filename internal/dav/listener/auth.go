@@ -623,14 +623,28 @@ func AuthMiddlewareWithOptions(verifier IMAPVerifier, identity IdentityResolver,
 			}
 		}
 		settle, ok := opts.RateLimiter.reserve(r.Context(), remoteIP, mailbox)
-		if !ok || !checkLogin(r.Context(), verifier, mailbox, password, identityErr, settle) {
+		if !ok {
 			writeUnauthorized(w)
 			return
 		}
-		// Waiting for an admission slot and for Dovecot can span a mailbox
-		// reassignment or credential change. Never use a stale verdict.
-		current, currentVersion, err := identity.ResolveMailboxIdentity(r.Context(), mailbox)
-		if r.Context().Err() != nil || err != nil || currentVersion != version || !cachedIdentityMatches(id, current) {
+		// Waiting for admission and Dovecot can span a mailbox reassignment
+		// or credential change. Only a current verdict establishes trust.
+		current, ok := func() (state.TenantIdentity, bool) {
+			result := loginFailed
+			defer func() { settle(result) }()
+			verdict := checkLogin(r.Context(), verifier, mailbox, password, identityErr)
+			if verdict != loginAccepted {
+				result = verdict
+				return state.TenantIdentity{}, false
+			}
+			current, currentVersion, err := identity.ResolveMailboxIdentity(r.Context(), mailbox)
+			if r.Context().Err() != nil || err != nil || currentVersion != version || !cachedIdentityMatches(id, current) {
+				return state.TenantIdentity{}, false
+			}
+			result = loginAccepted
+			return current, true
+		}()
+		if !ok {
 			writeUnauthorized(w)
 			return
 		}
@@ -639,22 +653,20 @@ func AuthMiddlewareWithOptions(verifier IMAPVerifier, identity IdentityResolver,
 	})
 }
 
-// checkLogin verifies the password and settles the reserved attempt. Dovecot
+// checkLogin verifies the password even after disconnection. Dovecot
 // delays only refusals, so a client that hangs up early has learned its guess
 // was wrong: the check outlives the request, and the verdict always counts.
-func checkLogin(ctx context.Context, verifier IMAPVerifier, mailbox, password string, identityErr error, settle func(loginResult)) bool {
-	result := loginFailed // also when the verifier panics
-	defer func() { settle(result) }()
+func checkLogin(ctx context.Context, verifier IMAPVerifier, mailbox, password string, identityErr error) loginResult {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dovecotAuthTimeout)
 	defer cancel()
 	err := verifier.Verify(ctx, mailbox, password)
 	switch {
 	case err == nil && identityErr == nil:
-		result = loginAccepted
+		return loginAccepted
 	case errors.Is(err, ErrCredentialsRejected), err == nil && errors.Is(identityErr, ErrMailboxIdentityNotFound):
-		result = loginRejected
+		return loginRejected
 	}
-	return result == loginAccepted
+	return loginFailed
 }
 
 func parseBasic(header string) (username, password string, ok bool) {

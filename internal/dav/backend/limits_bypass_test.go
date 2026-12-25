@@ -377,3 +377,60 @@ func TestCalendarQueryIncludesRangeBoundaryEvents(t *testing.T) {
 	}
 	assert.NotContains(t, w.Body.String(), "prior.ics")
 }
+
+func TestCalendarRecurringOverlap(t *testing.T) {
+	ctx, b, dir, _ := davDirs(t)
+	for name, lines := range map[string]string{
+		"overnight": "DTSTART:20260525T230000Z\r\nDTEND:20260526T010000Z\r\n",
+		"duration":  "DTSTART:20260525T230000Z\r\nDURATION:PT2H\r\n",
+		"excluded":  "DTSTART:20260525T230000Z\r\nDURATION:PT2H\r\nEXDATE:20260601T230000Z\r\n",
+		"ended":     "DTSTART:20260525T230000Z\r\nDURATION:PT1H\r\n",
+		"later":     "DTSTART:20260527T000000Z\r\nDURATION:PT2H\r\n",
+	} {
+		body := event(lines + "RRULE:FREQ=WEEKLY\r\n")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name+".ics"), []byte(body), 0o600))
+	}
+	w := limitedRequest(ctx, b, "REPORT", limitsCalendarURL, timeRangeQuery("20260602", "20260603"))
+	require.Equal(t, http.StatusMultiStatus, w.Code)
+	for _, name := range []string{"overnight", "duration"} {
+		assert.Contains(t, w.Body.String(), name+".ics")
+	}
+	for _, name := range []string{"excluded", "ended", "later"} {
+		assert.NotContains(t, w.Body.String(), name+".ics")
+	}
+}
+
+func TestCalendarQueryKeepsExplicitDatesAndTasks(t *testing.T) {
+	ctx, b, dir, _ := davDirs(t)
+	for _, tc := range []struct {
+		name, component, lines string
+	}{
+		{"extra", "VEVENT", "DTSTART:20260501T080000Z\r\nRDATE:20260601T080000Z\r\n"},
+		{"task", "VTODO", "DUE:20260601T120000Z\r\n"},
+	} {
+		body := strings.ReplaceAll(event(tc.lines), "VEVENT", tc.component)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, tc.name+".ics"), []byte(body), 0o600))
+	}
+	for _, tc := range []struct{ component, want, other string }{
+		{"VEVENT", "extra.ics", "task.ics"},
+		{"VTODO", "task.ics", "extra.ics"},
+	} {
+		query := strings.ReplaceAll(timeRangeQuery("20260601", "20260602"), "VEVENT", tc.component)
+		w := limitedRequest(ctx, b, "REPORT", limitsCalendarURL, query)
+		require.Equal(t, http.StatusMultiStatus, w.Code)
+		assert.Contains(t, w.Body.String(), tc.want)
+		assert.NotContains(t, w.Body.String(), tc.other)
+	}
+}
+
+func TestCardParameterWorkCountsOnlyDecodedSeparators(t *testing.T) {
+	// Escaped line breaks and backslashes do not split a quoted parameter.
+	for _, escape := range []string{`\n`, `\\`, `\u00e9`} {
+		body := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bob\r\nNOTE;LABEL=\"" +
+			strings.Repeat("Main Street"+escape, 20000) + "\":home\r\nEND:VCARD\r\n")
+		card, err := ValidateContactBody(body)
+		require.NoError(t, err)
+		require.Len(t, card["NOTE"], 1)
+		assert.Len(t, card["NOTE"][0].Params["LABEL"], 1)
+	}
+}

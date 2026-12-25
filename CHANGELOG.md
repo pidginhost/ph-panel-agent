@@ -25,6 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A sign-in refused after a mailbox change no longer counts as a successful webmail login.
+- Calendar searches include tasks, extra event dates and recurring events that started earlier and still overlap the requested dates.
+- Contact sync accepts long quoted labels with escaped line breaks.
+- Conditional updates and deletions now protect contacts, events and entire address books when clients send several versions.
+- The database manager keeps leading empty lines in PostgreSQL text output and accepts MariaDB client commands with Windows line endings.
+
 - Webmail remembers successful calendar and contact sign-ins even when a user first signed in from another device.
 - Calendar and contact sync now includes items saved without a file extension and events that start at the requested time.
 - Database queries preserve line endings in PostgreSQL text and report incomplete results as errors.

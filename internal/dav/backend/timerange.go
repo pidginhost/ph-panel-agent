@@ -51,8 +51,11 @@ func filterCalendarObjects(ctx context.Context, filter wcaldav.CompFilter, objec
 		}
 		match := anyTime
 		recurring, values := 0, 0
-		if time.Now().Before(deadline) && canMatchTimeRange(filter, objects[i].Data.Component, &recurring, &values) {
-			match = filter
+		if time.Now().Before(deadline) {
+			candidate := filter
+			if prepareTimeRange(&candidate, objects[i].Data.Component, &recurring, &values) {
+				match = candidate
+			}
 		}
 		ok, err := wcaldav.Match(match, &objects[i])
 		if err != nil {
@@ -72,10 +75,10 @@ func filterCalendarObjects(ctx context.Context, filter wcaldav.CompFilter, objec
 	return out, nil
 }
 
-// canMatchTimeRange walks the components wcaldav.Match evaluates a time range
+// prepareTimeRange walks the components wcaldav.Match evaluates a time range
 // on. All components of a calendar object share one series (RFC 4791, section
 // 4.1), so a second rule is not evaluated.
-func canMatchTimeRange(filter wcaldav.CompFilter, comp *ical.Component, recurring, values *int) bool {
+func prepareTimeRange(filter *wcaldav.CompFilter, comp *ical.Component, recurring, values *int) bool {
 	if comp.Name != filter.Name {
 		return true
 	}
@@ -84,21 +87,42 @@ func canMatchTimeRange(filter wcaldav.CompFilter, comp *ical.Component, recurrin
 		if *values > maxTimeRangeValues {
 			return false
 		}
-		if prop := comp.Props.Get(ical.PropRecurrenceRule); prop != nil {
+		prop := comp.Props.Get(ical.PropRecurrenceRule)
+		// go-webdav only evaluates VEVENT time ranges outside a series,
+		// and go-ical ignores explicit dates without a recurrence rule.
+		// Keep the component and property filters in both cases.
+		if comp.Name != ical.CompEvent || (prop == nil && len(comp.Props[ical.PropRecurrenceDates]) != 0) {
+			return false
+		}
+		event := ical.Event{Component: comp}
+		if prop != nil {
 			*recurring++
 			// wcaldav.Match finds no occurrence in a range without an end.
 			if *recurring > 1 || !expandableRule(prop.Value) || filter.End.IsZero() || filter.End.Sub(filter.Start) > maxTimeRange {
 				return false
 			}
 			start, err := comp.Props.DateTime(ical.PropDateTimeStart, filter.Start.Location())
-			if err != nil || filter.End.Sub(start) > maxSeriesAge {
+			if err != nil || start.IsZero() || filter.End.Sub(start) > maxSeriesAge {
 				return false
 			}
-		} else if comp.Name == ical.CompEvent {
+			end, err := event.DateTimeEnd(filter.Start.Location())
+			if err != nil || end.Before(start) {
+				return false
+			}
+			// go-webdav checks only occurrence starts and includes both
+			// endpoints. Include earlier starts that still overlap, and
+			// exclude occurrences starting at the end of the range.
+			if duration := end.Sub(start); duration > 0 {
+				filter.Start = filter.Start.Add(-duration + time.Nanosecond)
+			}
+			if filter.End.Sub(filter.Start) > maxTimeRange {
+				return false
+			}
+			filter.End = filter.End.Add(-time.Nanosecond)
+		} else {
 			// go-webdav uses strict inequalities at both boundaries. It
 			// misses an event starting on the boundary (including an
 			// all-day event) or covering the range up to its exact end.
-			event := ical.Event{Component: comp}
 			start, err := event.DateTimeStart(filter.Start.Location())
 			if err != nil || start.Equal(filter.Start) {
 				return false
@@ -111,9 +135,22 @@ func canMatchTimeRange(filter wcaldav.CompFilter, comp *ical.Component, recurrin
 			}
 		}
 	}
-	for _, childFilter := range filter.Comps {
+	// A filter can be shared by multiple objects. Never change the next
+	// object's search window, or apply a series window to its overrides.
+	filter.Comps = slices.Clone(filter.Comps)
+	for i := range filter.Comps {
+		childFilter := &filter.Comps[i]
+		start, end := childFilter.Start, childFilter.End
+		matched := 0
 		for _, child := range comp.Children {
-			if !canMatchTimeRange(childFilter, child, recurring, values) {
+			if child.Name != childFilter.Name {
+				continue
+			}
+			matched++
+			if !prepareTimeRange(childFilter, child, recurring, values) {
+				return false
+			}
+			if matched > 1 && (childFilter.Start != start || childFilter.End != end) {
 				return false
 			}
 		}

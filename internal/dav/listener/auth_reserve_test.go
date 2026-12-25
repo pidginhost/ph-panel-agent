@@ -318,6 +318,7 @@ func TestAuthRechecksIdentityAfterSlowLogin(t *testing.T) {
 			assert.False(t, cached)
 			for _, attempt := range limiter.attempts {
 				assert.Zero(t, attempt.running)
+				assert.True(t, attempt.succeededAt.IsZero(), "a refused login must not establish trusted history")
 			}
 		})
 	}

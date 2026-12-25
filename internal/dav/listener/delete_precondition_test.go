@@ -102,3 +102,49 @@ func TestDAVDeleteHonorsIfMatch(t *testing.T) {
 		}
 	}
 }
+
+func TestDAVConditionalWritesKeepCurrentResource(t *testing.T) {
+	const mailbox = "a@example.com"
+	const book = "/dav/contacts/" + mailbox + "/contacts/"
+	const path = book + "item"
+	const card = "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bob\r\nEND:VCARD\r\n"
+	for _, tc := range []struct {
+		name, method, target, header string
+		values                       []string
+		status                       int
+	}{
+		{"stale collection", "DELETE", book, "If-Match", []string{`"old"`}, 412},
+		{"empty match", "DELETE", path, "If-Match", []string{""}, 400},
+		{"empty put match", "PUT", path, "If-Match", []string{""}, 400},
+		{"existing collection", "DELETE", book, "If-None-Match", []string{"*"}, 412},
+		{"existing contact", "DELETE", path, "If-None-Match", []string{"*"}, 412},
+		{"weak comparison", "DELETE", path, "If-None-Match", []string{`"old", W/CURRENT`}, 412},
+		{"repeated header", "PUT", path, "If-None-Match", []string{`"old"`, "CURRENT"}, 412},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, homes := davTestServer(t, mailbox)
+			first := davRequest(t.Context(), s, mailbox, "PUT", path, "text/vcard", strings.NewReader(card))
+			require.Equal(t, http.StatusCreated, first.Code)
+			seq := filepath.Join(homes[mailbox], ".dav/.meta/seq.json")
+			before, err := os.ReadFile(seq)
+			require.NoError(t, err)
+			var body string
+			if tc.method == "PUT" {
+				body = strings.Replace(card, "Bob", "Rob", 1)
+			}
+			r := httptest.NewRequest(tc.method, tc.target, strings.NewReader(body))
+			r.Header.Set("Authorization", basicHeader(mailbox, "pw"))
+			r.Header.Set("Content-Type", "text/vcard")
+			for _, value := range tc.values {
+				r.Header.Add(tc.header, strings.ReplaceAll(value, "CURRENT", first.Header().Get("ETag")))
+			}
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, r)
+			assert.Equal(t, tc.status, w.Code)
+			after, err := os.ReadFile(seq)
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+			assert.Equal(t, http.StatusOK, davRequest(t.Context(), s, mailbox, "GET", path, "", nil).Code)
+		})
+	}
+}

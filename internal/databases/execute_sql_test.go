@@ -166,3 +166,50 @@ func TestPostgresDoesNotReturnPartialOutput(t *testing.T) {
 		assert.Nil(t, resp)
 	}
 }
+
+func TestPostgresPlainOutputPreservesLeadingEmptyValue(t *testing.T) {
+	// COPY and meta-commands have no column metadata. The first line is
+	// still the header in the panel's tabular representation.
+	resp, err := parsePsqlRows("\nsecond\n\n", "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{""}, resp.Columns)
+	assert.Equal(t, [][]string{{"second"}, {""}}, rowText(resp))
+}
+
+func TestMariaDBClientCommandsWithCRLF(t *testing.T) {
+	bin, cred := databaseClientTestAccount(t)
+	writeDatabaseTimeoutExecutable(t, filepath.Join(bin, "mariadb"), `#!/bin/sh
+case "$*" in *--help*) exit 0 ;; esac
+cat >/dev/null
+case "$*" in *--binary-mode*) exit 1 ;; esac
+printf 'col\nvalue\n'
+`)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, sql := range []string{
+		"SELECT 'value'\\G\r\n",
+		"-- comment\r\nSELECT 1\\G\r\nSELECT 2\\G\r\n",
+		"SELECT 'one'\\G\r\nSELECT 'two'\\G\r\n",
+	} {
+		resp, err := executeMySQL(t.Context(), cred, &agentv1.Database{Name: "app", Username: "alice"}, sql)
+		require.NoError(t, err)
+		assert.Equal(t, [][]string{{"value"}}, rowText(resp))
+	}
+}
+
+func TestMariaDBQuotedLineEnds(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"SELECT 'it''s\r\ntext'", true},
+		{"SELECT 'it\\'s\r\ntext'", true},
+		{"SELECT \"first\r\nsecond\"", true},
+		{"SELECT `a\r\nb` FROM t", true},
+		{"SELECT 1 /* don't */\r\n-- don't\r\nSELECT 2", false},
+		{"# don't\r\nSELECT 1\\G", false},
+		{"SELECT 'a''b'\r\nFROM t", false},
+		{"SELECT 1- -1\r\n", false},
+	} {
+		assert.Equal(t, tc.want, mariaDBQuotedCRLF(tc.sql), "%q", tc.sql)
+	}
+}

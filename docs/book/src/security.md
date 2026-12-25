@@ -574,7 +574,12 @@ never the command line, which every local user can read. psql gets it as one
 string that it passes on with `\gexec`. This preserves line endings and sends
 all statements as one query without client variable expansion. A single psql
 command such as `\dt` also travels on standard input. The agent rejects
-multiline client commands. Both clients stop on statement errors.
+multiline psql commands. Plain output from COPY and psql commands keeps
+empty lines, including the first. MariaDB uses binary mode for CRLF inside
+quoted values. That mode disables client commands such as `\G`, so use a
+semicolon to terminate statements in those requests. Ordinary CRLF line
+endings between statements allow client commands. Both clients stop on
+statement errors.
 
 Tenant backups follow the same rule. Each dump and reload runs as the tenant
 with the database's own login; only dropping and recreating the database runs
@@ -861,8 +866,11 @@ entry below it is reached one at a time without following links.
 - A calendar-query evaluates a time range only on series that are cheap to
   expand: one rule per object, at most 24 times a day, a range of at most 400
   days that ends within 290 years of the start, and 2 seconds for the whole
-  query. An event outside these limits, or with a date that does not parse, is
-  returned instead of hidden, because clients filter the answer again.
+  query. The search includes recurring events that start before the range
+  and end inside it. The range end is exclusive for occurrence starts.
+  Clients filter dates again for tasks, explicit recurrence dates without
+  a rule, dates that do not parse and events outside these limits.
+  The agent returns these items if the other filters match.
 - The recipient recorder reaches `.dav` the same way. Its history lock is
   opened or created without following a link and handed to the tenant only
   when the recorder created it, and the history is read and appended
@@ -922,7 +930,8 @@ desired password hash and the published password file's generation. Publishing
 credentials after a failed apply invalidates logins cached while Dovecot still
 used the old password. Missing or non-regular password files fail closed.
 The agent rechecks mailbox ownership and the credential version after a
-password check. Authentication errors omit text from malformed Dovecot replies.
+password check. Only a login that passes the recheck can establish trust
+for the mailbox at that address. Authentication errors omit text from malformed Dovecot replies.
 Failed authentication is
 rate-limited per remote IP and mailbox. An address refused for 20 different
 mailboxes within a minute is also locked for a minute, with an IPv6 /64 counted
@@ -943,8 +952,11 @@ missing-account and bad-password failures return the same 401 challenge shape.
 Conditional DAV writes honor strong ETags through `If-Match` and
 `If-None-Match`, so clients cannot silently overwrite a resource they did not
 read or accidentally replace an existing object during create-only writes.
-PUT and DELETE accept a list of tags in `If-Match`. Only a matching strong
-tag or a wildcard for an existing object authorizes the write.
+PUT and DELETE accept lists of tags across repeated header fields. Empty
+conditions are rejected. Only a matching strong tag or a wildcard for an
+existing object satisfies `If-Match`. A weak match also blocks a write
+with `If-None-Match`. Address books have no entity tag, so only a wildcard
+matches an existing book on DELETE.
 
 Draft attachment uploads share the same Basic-auth chain. The
 `/api/drafts/blob/{sha256}` handler requires a 64-character lowercase hex

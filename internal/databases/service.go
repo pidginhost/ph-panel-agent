@@ -871,7 +871,7 @@ func executeMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.D
 		"-u", db.Username,
 		db.Name,
 	}
-	if strings.Contains(sql, "\r\n") {
+	if mariaDBQuotedCRLF(sql) {
 		// The client otherwise rewrites these line ends inside values. The
 		// mode also refuses client commands such as \G, so it is not general.
 		options = append(options, "--binary-mode")
@@ -892,6 +892,47 @@ func executeMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.D
 		return nil, fmt.Errorf("mariadb: %s: %w", dbprov.MariaDBClientMessage(stderr), err)
 	}
 	return parseMySQLOutput(stdout)
+}
+
+// mariaDBQuotedCRLF selects binary mode only for line ends in quoted
+// text. Ordinary CRLF scripts need the normal client command parser.
+// This does not rewrite SQL or change the client's sandbox setting.
+func mariaDBQuotedCRLF(sql string) bool {
+	if !strings.Contains(sql, "\r\n") {
+		return false
+	}
+	var quote byte
+	for i := 0; i < len(sql); i++ {
+		c := sql[i]
+		if quote != 0 {
+			switch {
+			case c == '\r' && i+1 < len(sql) && sql[i+1] == '\n':
+				return true
+			case c == quote:
+				quote = 0
+			case c == '\\' && quote != '`' && i+1 < len(sql) && sql[i+1] != '\r':
+				i++
+			}
+			continue
+		}
+		switch {
+		case c == '\'' || c == '"' || c == '`':
+			quote = c
+		case c == '#' || (strings.HasPrefix(sql[i:], "--") && i+2 < len(sql) && sql[i+2] <= ' '):
+			end := strings.IndexByte(sql[i:], '\n')
+			if end < 0 {
+				return false
+			}
+			i += end
+		case strings.HasPrefix(sql[i:], "/*") && !strings.HasPrefix(sql[i:], "/*!") && !strings.HasPrefix(sql[i:], "/*M!"):
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				return false
+			}
+			i += end + 3
+		}
+	}
+	return false
 }
 
 // queryMariaDBAsAgent runs agent-built SQL with the agent's own server
@@ -1521,7 +1562,7 @@ func parsePsqlRows(out, null string) (*agentv1.ExecuteSQLResponse, error) {
 		}
 		if !header {
 			resp.Rows = append(resp.Rows, row)
-		} else if len(resp.Columns) == 1 && resp.Columns[0] == "" {
+		} else if null != "" && len(resp.Columns) == 1 && resp.Columns[0] == "" {
 			resp.Columns = nil // a result without columns prints empty lines
 		}
 	}

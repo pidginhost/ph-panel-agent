@@ -331,6 +331,13 @@ func (b *Backend) DeleteAddressBook(ctx context.Context, urlPath string) error {
 		case !info.IsDir():
 			return davNotFound("addressbook collection missing")
 		}
+		// Collections exist here but have no ETag. Only a wildcard can
+		// match, and a failed condition must protect the whole book.
+		if r := requestFrom(ctx); r != nil {
+			if err := checkConditions(r.ifMatch, r.ifNoneMatch, "", true); err != nil {
+				return err
+			}
+		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindAddressbook)
 		if err != nil {
 			return err
@@ -408,7 +415,7 @@ func (b *Backend) PutCalendarObject(ctx context.Context, urlPath string, cal *ic
 			return err
 		}
 		defer func() { err = withClose(err, coll.Close()) }()
-		if err := checkPutPreconditions(coll, resource, calendarIfMatch(opts), calendarIfNoneMatch(opts)); err != nil {
+		if err := checkResourcePreconditions(coll, resource, calendarIfMatch(opts), calendarIfNoneMatch(opts)); err != nil {
 			return err
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindCalendar)
@@ -535,7 +542,7 @@ func (b *Backend) PutAddressObject(ctx context.Context, urlPath string, card vca
 			return err
 		}
 		defer func() { err = withClose(err, coll.Close()) }()
-		if err := checkPutPreconditions(coll, resource, addressIfMatch(opts), addressIfNoneMatch(opts)); err != nil {
+		if err := checkResourcePreconditions(coll, resource, addressIfMatch(opts), addressIfNoneMatch(opts)); err != nil {
 			return err
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindAddressbook)
@@ -863,24 +870,26 @@ func addressIfNoneMatch(opts *wcarddav.PutAddressObjectOptions) webdav.Condition
 	return opts.IfNoneMatch
 }
 
-// checkDeletePrecondition evaluates If-Match, which go-webdav does not pass to
-// a delete. A wildcard needs no read: the resource is known to exist, and one
-// too large to read must stay deletable.
+// A wildcard only tests existence, already checked by requireResource.
+// Keep even an oversized resource deletable without reading it.
 func checkDeletePrecondition(ctx context.Context, coll *tenantfs.Dir, resource string) error {
 	r := requestFrom(ctx)
-	if r == nil || !r.ifMatch.IsSet() || r.ifMatch.IsWildcard() {
+	if r == nil {
 		return nil
 	}
-	return checkPutPreconditions(coll, resource, r.ifMatch, "")
+	if (!r.ifMatch.IsSet() || r.ifMatch.IsWildcard()) && (!r.ifNoneMatch.IsSet() || r.ifNoneMatch.IsWildcard()) {
+		return checkConditions(r.ifMatch, r.ifNoneMatch, "", true)
+	}
+	return checkResourcePreconditions(coll, resource, r.ifMatch, r.ifNoneMatch)
 }
 
-// If-Match uses strong comparison. A comma inside an opaque tag belongs
-// to the tag, and a weak validator can never authorize a write.
-func matchesIfMatch(condition webdav.ConditionalMatch, etag string) (bool, error) {
+// A comma inside an opaque tag belongs to the tag. If-Match requires
+// strong comparison, while If-None-Match also matches weak validators.
+func matchesETag(condition webdav.ConditionalMatch, etag string, exists, strong bool) (bool, error) {
 	if condition.IsWildcard() {
-		return etag != "", nil
+		return exists, nil
 	}
-	invalid := errors.New("invalid If-Match header")
+	invalid := errors.New("invalid entity tag list")
 	matched := false
 	for rest := string(condition); ; {
 		tag, weak := strings.CutPrefix(strings.TrimLeft(rest, " \t"), "W/")
@@ -892,7 +901,7 @@ func matchesIfMatch(condition webdav.ConditionalMatch, etag string) (bool, error
 		if !ok || strings.IndexFunc(value, func(r rune) bool { return r < 0x21 || r == 0x7f }) >= 0 {
 			return false, invalid
 		}
-		if !weak && etag != "" && value == etag {
+		if (!strong || !weak) && etag != "" && value == etag {
 			matched = true
 		}
 		tail = strings.TrimLeft(tail, " \t")
@@ -905,9 +914,9 @@ func matchesIfMatch(condition webdav.ConditionalMatch, etag string) (bool, error
 	}
 }
 
-// checkPutPreconditions evaluates If-Match and If-None-Match against the
+// checkResourcePreconditions evaluates If-Match and If-None-Match against the
 // resource as it is in coll, the directory the write then goes to.
-func checkPutPreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneMatch webdav.ConditionalMatch) error {
+func checkResourcePreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneMatch webdav.ConditionalMatch) error {
 	etag := ""
 	body, err := readCollectionResource(coll, resource)
 	if err != nil {
@@ -918,8 +927,12 @@ func checkPutPreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneM
 		etag = resourceETag(body)
 	}
 
+	return checkConditions(ifMatch, ifNoneMatch, etag, err == nil)
+}
+
+func checkConditions(ifMatch, ifNoneMatch webdav.ConditionalMatch, etag string, exists bool) error {
 	if ifMatch.IsSet() {
-		ok, err := matchesIfMatch(ifMatch, etag)
+		ok, err := matchesETag(ifMatch, etag, exists, true)
 		if err != nil {
 			return webdav.NewHTTPError(http.StatusBadRequest, err)
 		}
@@ -928,7 +941,7 @@ func checkPutPreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneM
 		}
 	}
 	if ifNoneMatch.IsSet() {
-		ok, err := ifNoneMatch.MatchETag(etag)
+		ok, err := matchesETag(ifNoneMatch, etag, exists, false)
 		if err != nil {
 			return webdav.NewHTTPError(http.StatusBadRequest, err)
 		}
