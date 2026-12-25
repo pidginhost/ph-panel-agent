@@ -54,6 +54,9 @@ type Provisioner struct {
 	// a node). Empty disables tenant cgroup management, for hosts and
 	// tests without cgroup v2.
 	cgroupBase string
+	// redisCleanup removes a deleted tenant's Redis login, keys and stored
+	// credentials. Nil skips it.
+	redisCleanup func(ctx context.Context, username string) error
 }
 
 func New(plat platform.Platform, homeBase string, q quota.Backend) *Provisioner {
@@ -90,6 +93,13 @@ func (p *Provisioner) WithIdentityStore(store IdentityStore) *Provisioner {
 // leaf and refuses to run a job when it is missing.
 func (p *Provisioner) WithCgroupBase(base string) *Provisioner {
 	p.cgroupBase = base
+	return p
+}
+
+// WithRedisCleanup makes Deprovision remove what the tenant had in the shared
+// app Redis. A failure is returned, so the removal is repeated.
+func (p *Provisioner) WithRedisCleanup(cleanup func(ctx context.Context, username string) error) *Provisioner {
+	p.redisCleanup = cleanup
 	return p
 }
 
@@ -401,6 +411,13 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 			if err := cleaner.DeleteTenantGroup(ctx, tenant.Username, tenant.GID); err != nil {
 				return nil, fmt.Errorf("delete tenant group: %w", err)
 			}
+		}
+	}
+
+	// After the account is gone nothing of the tenant's can write to Redis.
+	if p.redisCleanup != nil {
+		if err := p.redisCleanup(ctx, tenant.Username); err != nil {
+			return nil, fmt.Errorf("remove tenant redis access: %w", err)
 		}
 	}
 

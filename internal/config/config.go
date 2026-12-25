@@ -450,8 +450,8 @@ type RedisAppCfg struct {
 	// (e.g. "phpanel-acl-admin"). Empty means the default Redis user is used.
 	ACLAdminUser string `koanf:"acl_admin_user"`
 	// ACLAdminPassword is the password for ACLAdminUser. When empty, Password
-	// is used as the fallback. The agent uses this credential only for
-	// ACL SETUSER calls — never for tenant-facing Redis connections.
+	// is used as the fallback. The agent uses this credential itself and
+	// never hands it to tenant applications.
 	ACLAdminPassword string `koanf:"acl_admin_password"`
 }
 

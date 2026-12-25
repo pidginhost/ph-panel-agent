@@ -1021,17 +1021,9 @@ func run(configPath string) (err error) {
 	// bootstrap-restart call below.
 	appStore := apps.NewStore(cfg.Apps.Dir)
 	appEngine := &apps.Engine{
-		HTTP:     &http.Client{Timeout: 10 * time.Minute},
-		CacheDir: cfg.Apps.CacheDir,
-		Launcher: appLauncher{},
-		Redis: apps.RedisConfig{
-			Enabled:      cfg.Apps.Redis.Enabled,
-			Host:         cfg.Apps.Redis.Host,
-			Port:         cfg.Apps.Redis.Port,
-			Socket:       cfg.Apps.Redis.Socket,
-			Password:     cfg.Apps.Redis.Password,
-			ACLAdminUser: cfg.Apps.Redis.ACLAdminUser,
-		},
+		HTTP:       &http.Client{Timeout: 10 * time.Minute},
+		CacheDir:   cfg.Apps.CacheDir,
+		Launcher:   appLauncher{},
 		RedisProbe: apps.DefaultRedisProbe,
 	}
 
@@ -1040,6 +1032,9 @@ func run(configPath string) (err error) {
 	// enabled; when disabled the manager is nil and the engine skips ACL setup.
 	if cfg.Apps.Redis.Enabled {
 		wireRedisACL(appEngine, cfg.Apps.Redis, store, stateEnc, stateEncErr)
+		workers.Go(func(ctx context.Context) {
+			apps.KeepRedisLoginsCurrent(ctx, adminRedisConfig(cfg.Apps.Redis), 5*time.Minute)
+		})
 
 		// Warn loudly if per-tenant ACL isolation is active but the agent has no
 		// admin credentials configured. In that case it is using the shared
@@ -2088,22 +2083,17 @@ func nsjailHelpSupportsCoreScheduling(out []byte) bool {
 // connection with no per-tenant user, so a node without the encryptor
 // withholds Redis from new installs instead.
 func wireRedisACL(appEngine *apps.Engine, redisCfg config.RedisAppCfg, store *state.Store, enc *state.Encryptor, encErr error) {
+	appEngine.Redis = adminRedisConfig(redisCfg)
 	if enc == nil {
 		appEngine.Redis.Enabled = false
 		slog.Warn("redis ACL manager disabled: state encryptor unavailable; new app installs get no Redis", "error", encErr)
 		return
 	}
-	ensureACL := func(ctx context.Context, creds apps.RedisACLCreds, keyPattern string) error {
-		rcfg := adminRedisConfig(redisCfg)
-		// +@all minus the dangerous/admin/scripting/acl categories confines the
-		// tenant to its own keys with no cross-tenant or destructive commands.
-		// INFO and CONFIG|GET are re-granted (read-only diagnostics the WordPress
-		// Redis Object Cache plugin issues on connect; without them the drop-in
-		// fails to establish a connection). CONFIG|SET stays denied.
-		reply, err := apps.RedisDo(rcfg, "ACL", "SETUSER", creds.User, "on",
-			">"+creds.Password, "resetkeys", keyPattern, "resetchannels",
-			"+@all", "-@dangerous", "-@admin", "-@scripting", "-acl",
-			"+info", "+config|get")
+	ensureACL := func(_ context.Context, creds apps.RedisACLCreds, keyPattern string) error {
+		args := append([]string{"ACL", "SETUSER", creds.User, "on",
+			">" + creds.Password, "resetkeys", keyPattern, "resetchannels"},
+			apps.RedisTenantCommands()...)
+		reply, err := apps.RedisDo(appEngine.Redis, args...)
 		if err != nil {
 			return err
 		}
@@ -2165,7 +2155,10 @@ func defaultResourceLimits(defaults config.DefaultLimits) provisioner.ResourceLi
 func registerAccountProvisioners(reg *provisioner.Registry, cfg *config.Config, plat platform.Platform, quotaBackend quota.Backend, store *state.Store) {
 	sysProv := system.New(plat, cfg.Tenants.HomeBase, quotaBackend).
 		WithIdentityStore(store).
-		WithCgroupBase(tenantCgroupBase).WithStaticProfile(cfg.IsStatic())
+		WithCgroupBase(tenantCgroupBase).WithStaticProfile(cfg.IsStatic()).
+		WithRedisCleanup(func(ctx context.Context, username string) error {
+			return apps.RemoveRedisTenant(ctx, store, adminRedisConfig(cfg.Apps.Redis), username)
+		})
 	if cfg.IsStatic() && cfg.Tenants.StaticReleaseQuotas {
 		sysProv.WithReleaseQuotas(cfg.Tenants.StaticReleaseRoot)
 	}

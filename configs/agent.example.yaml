@@ -243,10 +243,11 @@ apps:
                             # acl_admin_password is not set
     # Per-tenant ACL isolation: the agent provisions a dedicated Redis ACL user
     # (t_<8hex>) per tenant so each install only accesses its own key namespace
-    # (ph_<tenantTag>_*). This requires a Redis user with ACL SETUSER permission.
+    # (ph_<tenantTag>_*). This requires an admin login; docs/book/src/redis-acl.md
+    # lists the permissions it needs.
     # IMPORTANT: lock down the default Redis user (nopass → requirepass / ACL)
     # before enabling ACL isolation — otherwise tenants could connect as default.
-    acl_admin_user: ""      # Redis user with ACL SETUSER permission; empty = default user
+    acl_admin_user: ""      # Redis user that manages tenant logins; empty = default user
     acl_admin_password: ""  # password for acl_admin_user; falls back to password when empty
 
 # DNS clustering is configured in the panel (Settings > Nameservers). The

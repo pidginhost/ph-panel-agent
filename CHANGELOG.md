@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The Knot lab runs tests with the selected Go version even when you keep an older container running.
+- Hosted apps can no longer read the Redis server settings. If your Redis uses requirepass, change that password after the upgrade, as the Redis guide describes.
+- Removing an account now also removes its Redis login and cached data.
+- New app installs now use Redis on nodes that set only a dedicated Redis admin password.
 
 ## [1.8.0] - 2026-12-21
 

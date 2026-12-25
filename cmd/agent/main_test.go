@@ -1254,6 +1254,24 @@ func TestWireRedisACLInstallsManagerWithStateEncryptor(t *testing.T) {
 	assert.True(t, engine.Redis.Enabled)
 }
 
+// With a named admin and no shared password the probe must log in as that
+// admin, or every install on the node goes without Redis.
+func TestWireRedisACLProbesWithAdminCredentials(t *testing.T) {
+	cfg := stateEncryptorTestConfig(t)
+	st, err := state.Open(cfg.State.Path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	enc, err := openStateEncryptor(st, cfg, nil)
+	require.NoError(t, err)
+	engine := &apps.Engine{}
+
+	wireRedisACL(engine, config.RedisAppCfg{Enabled: true, Host: "127.0.0.1", Port: 6379,
+		ACLAdminUser: "phpanel", ACLAdminPassword: "secret"}, st, enc, nil)
+
+	assert.Equal(t, apps.RedisConfig{Enabled: true, Host: "127.0.0.1", Port: 6379,
+		ACLAdminUser: "phpanel", Password: "secret"}, engine.Redis)
+}
+
 func TestLoadAgentKeyPreservesIdentityOnMigrationFailure(t *testing.T) {
 	for _, registered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("registered=%t", registered), func(t *testing.T) {

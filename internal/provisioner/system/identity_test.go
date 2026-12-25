@@ -2,6 +2,7 @@ package system_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/user"
 	"testing"
@@ -238,6 +239,31 @@ func TestDeprovisionAlreadyAbsentAccount(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The identity stays until Redis cleanup succeeds, so a repeated removal still
+// finds the tenant and finishes.
+func TestDeprovisionRepeatsRedisCleanup(t *testing.T) {
+	mock := &mockPlatform{exists: true, managed: true, lookupUID: 1234, lookupGID: 1234}
+	store := &fakeIdentityStore{}
+	var cleaned []string
+	cleanupErr := errors.New("redis is down")
+	p := system.New(mock, "/home", &fakeQuota{}).WithIdentityStore(store).
+		WithRedisCleanup(func(_ context.Context, username string) error {
+			assert.Contains(t, mock.actions, "delete-user:alice", "tenant processes must be gone first")
+			cleaned = append(cleaned, username)
+			return cleanupErr
+		})
+
+	_, err := p.Deprovision(context.Background(), newTenant())
+	require.ErrorIs(t, err, cleanupErr)
+	assert.Empty(t, store.deleted)
+
+	cleanupErr = nil
+	_, err = p.Deprovision(context.Background(), newTenant())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"alice", "alice"}, cleaned)
+	assert.Equal(t, []string{"t1"}, store.deleted)
 }
 
 func TestSuspendPublishesOnlyVerifiedIdentity(t *testing.T) {

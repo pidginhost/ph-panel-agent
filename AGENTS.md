@@ -160,6 +160,10 @@ The optional real PostgreSQL catalog test uses `PHPANEL_TEST_POSTGRES_PORT` and
 `PHPANEL_TEST_POSTGRES_PASSWORD` with local `psql` against a disposable server:
 `GOWORK=off go test -race ./internal/provisioner/db -run TestPostgresOwnershipWithLiveCatalog`. CI runs every such test in the `test:pg` job against a PostgreSQL 18 service and fails it if any test skips.
 
+The optional Redis login test runs against a disposable server with `requirepass`:
+`GOWORK=off PHPANEL_TEST_REDIS_PORT=<port> PHPANEL_TEST_REDIS_PASSWORD=<password> go test -race ./internal/apps -run TestRedisLoginLifecycleWithLiveRedis -count=1`.
+Run it after any change to the tenant Redis rule.
+
 ### Dedicated addresses
 
 After profile checks, call `AdmitAddresses` under the affected tenant locks.

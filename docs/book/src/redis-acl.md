@@ -21,7 +21,7 @@ The following rule is applied via `ACL SETUSER` on each install:
 
 ```
 ACL SETUSER t_<tag> on ><password> resetkeys ~ph_<tag>_* resetchannels
-    +@all -@dangerous -@admin -@scripting -acl +info +config|get
+    +@all -@dangerous -@admin -@scripting -acl +info
 ```
 
 | Modifier | Effect |
@@ -32,13 +32,41 @@ ACL SETUSER t_<tag> on ><password> resetkeys ~ph_<tag>_* resetchannels
 | `-@admin` | Removes `CLUSTER`, `REPLICAOF`, `SAVE`, `BGSAVE`, etc. |
 | `-@scripting` | Removes `EVAL`, `EVALSHA`, `FCALL`, `SCRIPT LOAD` — a large CVE-prone surface that the WordPress object cache does not need |
 | `-acl` | The user cannot read or modify ACL rules |
-| `+info +config|get` | Re-grants the two **read-only** diagnostics the Redis Object Cache plugin issues when establishing a connection. Without them the drop-in cannot connect. `CONFIG SET` stays denied. |
+| `+info` | Grants `INFO` again, which the Redis Object Cache plugin reads for its diagnostics. The plugin does not use `CONFIG`. |
 
-**Residual disclosure (accepted):** because `INFO` and `CONFIG GET` are re-granted, a
-tenant authenticated as its own ACL user can read server-wide statistics (memory,
-client counts, aggregate key counts) and read-only config — but **not** any other
-tenant's key values (the key pattern still applies) and **not** any destructive or
-write-config command. This is an acceptable trade-off for a working object cache.
+`CONFIG GET` stays denied because it returns the `requirepass` password in plain
+text.
+
+**Residual disclosure (accepted):** with `INFO`, a tenant authenticated as its own
+ACL user can read server-wide statistics (memory, client counts, aggregate key
+counts) but **not** any other tenant's key values and **not** the server
+configuration.
+
+The agent applies the command part of this rule to every existing `t_<tag>` login
+when it starts and every 5 minutes. Passwords and key patterns do not change, so
+running applications keep their connection.
+
+### Account removal
+
+Removing an account deletes its Redis login, its `ph_<tag>_*` keys in database 0
+and its stored credentials. If Redis does not answer, the removal of an account
+that uses Redis reports an error and is tried again.
+
+## Upgrading from an agent that allowed `CONFIG GET`
+
+Agents up to 1.8.0 let tenant logins run `CONFIG GET`. If your Redis uses
+`requirepass`, treat that password as known to tenants and change it:
+
+1. Upgrade the agent and wait until it has started. Run `ACL LIST` as the admin
+   and check that no `t_` login has `+config|get`. If one still has it, look for
+   a Redis warning in the agent log.
+2. In `ACL LIST`, look for logins you do not know and remove them.
+3. In an interactive `redis-cli` session, run `CONFIG SET requirepass <new>` and
+   then `CLIENT KILL USER default`. Open sessions stay logged in until they are
+   closed, even after a password change.
+4. Put the new password in `redis.conf` and in `apps.redis.password` (or
+   `acl_admin_password`), and restart the agent. Do not restart Redis for this:
+   a restart drops tenant logins that are not in an ACL file.
 
 **Drop-in install:** WordPress enables the object cache by **copying** the
 `object-cache.php` drop-in and setting `WP_REDIS_SELECTIVE_FLUSH` — it does NOT run
@@ -72,12 +100,22 @@ apps:
 
 ### Choosing admin credentials
 
-The agent uses the admin credentials only for `ACL SETUSER` calls. For maximum
-isolation, create a dedicated Redis user that has exactly `+acl|setuser` and
-nothing else, and point `acl_admin_user` / `acl_admin_password` at it. For
-simpler setups, `requirepass` on the default user and setting `password` to
-that value achieves the same result, but the agent's admin user will also have
-full access to all keys.
+The agent uses the admin credentials to manage tenant logins, measure and evict
+tenant keys, and clean up removed accounts. For a dedicated admin user, grant what
+the agent needs and point `acl_admin_user` / `acl_admin_password` at it:
+
+```
+ACL SETUSER phpanel on ><password> ~* +ping +scan +unlink +memory|usage
+    +object|idletime +acl|setuser +acl|deluser +acl|users
+```
+
+Without `acl|users` the agent cannot update existing tenant logins and logs a
+warning. Without `acl|deluser` the login of a removed account is disabled but
+stays listed. Keep this password secret: a user that can run `ACL SETUSER` can give
+itself any permission.
+
+For simpler setups, set `requirepass` on the default user and use that value as
+`password`. The agent's admin user then has full access to the instance.
 
 ## MANDATORY operator step: lock down the `default` Redis user
 
@@ -112,8 +150,8 @@ ACL SETUSER default off
 ```
 
 This disables the `default` user entirely. The agent's `acl_admin_user` must
-then be a separately created user with `+acl|setuser` permission (or broader
-admin access if preferred).
+then be a separately created user with the permissions listed under
+[Choosing admin credentials](#choosing-admin-credentials).
 
 ### Verification
 
@@ -191,7 +229,7 @@ reports aggregate usage back to the panel:
 The panel stores `redis_used_mb` and exposes it in the account view as
 `used / quota` (e.g. `14 MB / 64 MB`).
 
-**Residual:** because `INFO` and `CONFIG GET` are re-granted to the per-tenant
+**Residual:** because `INFO` is granted again to the per-tenant
 ACL user (see the residual-disclosure note above), the Redis `INFO memory`
 output seen by a tenant's own WordPress Redis plugin reports instance-wide
 memory — not that tenant's own footprint. A tenant's own usage is therefore
@@ -226,5 +264,6 @@ short-lived.
 | Tenant bypasses ACL via unauthenticated `default` | No until operator locks it down | See mandatory step above |
 | Tenant executes EVAL/Lua scripts | No | `-@scripting` removes EVAL/EVALSHA/FCALL/SCRIPT |
 | Tenant flushes the whole instance | No | `-@dangerous` removes FLUSHALL/FLUSHDB |
-| Tenant reconfigures Redis | No | `-@admin` + `-acl` removes CONFIG/CLUSTER/ACL commands |
+| Tenant reads or changes the Redis configuration | No | `-@admin` + `-acl` removes CONFIG/CLUSTER/ACL commands |
+| New account with a reused username inherits cache access | No | Account removal deletes the login, keys and stored credentials |
 | Tenant consumes unbounded cache memory | Yes, if quota > 0 on their plan | Agent-side eviction (coldest-first UNLINK) keeps each tenant's `ph_<tag>_*` footprint under its plan quota; enforcement is tick-based (~5 min) |
