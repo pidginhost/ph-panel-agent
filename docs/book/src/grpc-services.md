@@ -107,6 +107,7 @@ accounts refuses the change (`success=false`) or the whole `SyncState`
 `Tenant.database_users` carries standalone database credentials plus explicit
 per-database grants. A grants-only `DatabaseUser` update may omit `password`;
 the agent preserves the stored credential while reconciling the new grants.
+Deleting a database also removes the grants on it from the tenant's users.
 
 #### ApplyChange idempotency
 

@@ -33,6 +33,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	dbprov "github.com/pidginhost/ph-panel-agent/internal/provisioner/db"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
 	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
@@ -1399,6 +1400,12 @@ func applyDatabaseChange(tenant *agentv1.Tenant, ct agentv1.ChangeType, db *agen
 		for i, d := range tenant.Databases {
 			if d.Name == db.Name {
 				tenant.Databases = append(tenant.Databases[:i], tenant.Databases[i+1:]...)
+				// The request names only the database; its grants go with it.
+				for _, u := range tenant.DatabaseUsers {
+					if dbprov.Family(u.Engine) == dbprov.Family(d.Engine) {
+						u.Grants = slices.DeleteFunc(u.Grants, func(g *agentv1.DatabaseGrant) bool { return g.DatabaseName == d.Name })
+					}
+				}
 				return nil
 			}
 		}
