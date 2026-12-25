@@ -28,6 +28,9 @@ const (
 	// of a multiget, and with them the nesting. Each property is answered
 	// for every listed object, and each filter is run on it.
 	maxXMLElements = 256
+	// maxXMLNameBytes bounds a name or namespace, which the answer repeats
+	// for every listed object.
+	maxXMLNameBytes = 256
 	// maxICalDepth leaves room above VCALENDAR, VEVENT, VALARM.
 	maxICalDepth = 16
 	// maxParamWork bounds the bytes parameter decoding copies per object,
@@ -42,7 +45,8 @@ const (
 	decodedBytesPerByte = 4
 	// decodedBytesPerItem covers the structs of a content line or parameter.
 	decodedBytesPerItem = 200
-	// responseBytesPerProp covers one property of one listed object.
+	// responseBytesPerProp covers one property of one listed object, with
+	// names of usual length.
 	responseBytesPerProp = 256
 	// paramWorkPerByte prices parameter decoding in the same budget, so a
 	// listing cannot burn CPU on many objects that each stay in bounds.
@@ -95,7 +99,20 @@ func (r *request) chargeObject() error {
 	return r.charge(r.perObject)
 }
 
+// chargeRead charges an object before it is checked and keeps the charge when
+// it is refused, since one multiget can name the same object many times. A
+// metadata listing reads each object once and does not keep it.
+func (r *request) chargeRead(body []byte) error {
+	if r == nil || r.metadataOnly {
+		return nil
+	}
+	return r.charge(int64(len(body)))
+}
+
 func (r *request) decodeCalendar(body []byte) (*ical.Calendar, error) {
+	if err := r.chargeRead(body); err != nil {
+		return nil, err
+	}
 	cost, err := checkICalendar(body)
 	if err != nil {
 		return nil, err
@@ -110,6 +127,9 @@ func (r *request) decodeCalendar(body []byte) (*ical.Calendar, error) {
 }
 
 func (r *request) decodeCard(body []byte) (vcard.Card, error) {
+	if err := r.chargeRead(body); err != nil {
+		return nil, err
+	}
 	cost, err := checkVCard(body)
 	if err != nil {
 		return nil, err
@@ -164,12 +184,12 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 				return
 			}
 		} else {
-			elements, data, err := inspectXML(body)
+			elements, nameBytes, data, err := inspectXML(body)
 			if err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			req.perObject = responseBytesPerProp * int64(8+elements)
+			req.perObject = responseBytesPerProp*int64(8+elements) + decodedBytesPerByte*int64(nameBytes)
 			req.metadataOnly = r.Method == "PROPFIND" && len(body) > 0 && !data
 		}
 		r = r.WithContext(context.WithValue(r.Context(), ctxRequestKey{}, req))
@@ -179,15 +199,27 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 }
 
 // inspectXML counts the elements of a request body, leaving out the hrefs a
-// multiget lists, and reports whether the answer may contain object data.
-// The handler reports malformed XML; it stops at the same token.
-func inspectXML(body []byte) (elements int, data bool, err error) {
+// multiget lists, and the bytes their names and namespaces take in the
+// answer, and reports whether that may contain object data. The handler
+// reports malformed XML; it stops at the same token.
+func inspectXML(body []byte) (elements, nameBytes int, data bool, err error) {
 	dec := xml.NewDecoder(bytes.NewReader(body))
-	depth, dataElements := 0, 0
+	depth, dataElements, longestSpace := 0, 0, 0
 	for tok, err := dec.RawToken(); err == nil; tok, err = dec.RawToken() {
 		switch tok := tok.(type) {
 		case xml.StartElement:
 			depth++
+			// The prefix is short while the namespace it stands for is not.
+			// A prefix that is not declared serves as the namespace.
+			longestSpace = max(longestSpace, len(tok.Name.Space))
+			for _, attr := range tok.Attr {
+				if attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns" {
+					longestSpace = max(longestSpace, len(attr.Value))
+				}
+			}
+			if longestSpace > maxXMLNameBytes || len(tok.Name.Local) > maxXMLNameBytes {
+				return 0, 0, false, errors.New("request uses a name or namespace that is too long")
+			}
 			switch tok.Name.Local {
 			case "href":
 				if depth == 2 {
@@ -200,14 +232,15 @@ func inspectXML(body []byte) (elements int, data bool, err error) {
 				data = true
 			}
 			elements++
+			nameBytes += len(tok.Name.Local)
 			if elements > maxXMLElements || dataElements > 1 {
-				return 0, false, errors.New("request asks for too many properties or filters")
+				return 0, 0, false, errors.New("request asks for too many properties or filters")
 			}
 		case xml.EndElement:
 			depth--
 		}
 	}
-	return elements, data, nil
+	return elements, nameBytes + elements*longestSpace, data, nil
 }
 
 // nextContentLine returns the first content line of body, unfolded as the
@@ -238,6 +271,12 @@ func checkICalendar(body []byte) (cost int64, err error) {
 		if end < 0 {
 			continue
 		}
+		// go-ical decodes the parameters of every line, BEGIN and END too.
+		values, lineWork := icalParams(line[end:])
+		if work += lineWork; work > maxParamWork {
+			return 0, fmt.Errorf("%w: property parameters too long", errResourceContent)
+		}
+		cost += decodedBytesPerItem * int64(1+values)
 		// ToUpper as in go-ical, which folds some non-ASCII letters too.
 		switch strings.ToUpper(string(line[:end])) {
 		case "BEGIN":
@@ -249,11 +288,6 @@ func checkICalendar(body []byte) (cost int64, err error) {
 				return objectCost(cost, work)
 			}
 		}
-		values, lineWork := icalParams(line[end:])
-		if work += lineWork; work > maxParamWork {
-			return 0, fmt.Errorf("%w: property parameters too long", errResourceContent)
-		}
-		cost += decodedBytesPerItem * int64(1+values)
 	}
 	return objectCost(cost, work)
 }
@@ -300,21 +334,66 @@ func icalParams(s []byte) (values int, work int64) {
 }
 
 // checkVCard is checkICalendar for vCards, which do not nest. go-vcard
-// rebuilds a line for each parameter it encodes. Its parser can take text
-// after the first colon for parameters, so the whole line counts.
+// repeats the parameter name for each value it encodes, and copies the line
+// so far for each of them.
 func checkVCard(body []byte) (cost int64, err error) {
 	cost = decodedBytesPerByte * int64(len(body))
 	var work int64
 	for len(body) > 0 {
 		var line []byte
 		line, body = nextContentLine(body)
-		items := int64(bytes.Count(line, []byte(";")) + bytes.Count(line, []byte(",")))
-		if end := bytes.IndexAny(line, ";:"); end >= 0 && line[end] == ';' {
-			if work += items * int64(len(line)); work > maxParamWork {
-				return 0, fmt.Errorf("%w: too many property parameters", errResourceContent)
-			}
+		cost += decodedBytesPerItem
+		end := bytes.IndexAny(line, ";:")
+		if end < 0 || line[end] != ';' {
+			continue
 		}
-		cost += decodedBytesPerItem * (1 + items)
+		values, size := vcardParams(line[end+1:])
+		if work += values * size; work > maxParamWork {
+			return 0, fmt.Errorf("%w: too many property parameters", errResourceContent)
+		}
+		cost += decodedBytesPerItem*values + decodedBytesPerByte*size
 	}
 	return objectCost(cost, work)
+}
+
+// vcardParams splits the parameters at the start of s exactly as go-vcard
+// does, which can take text after the first colon for parameters. It returns
+// the number of values, or more, and the bytes they take encoded.
+func vcardParams(s []byte) (values, size int64) {
+	for len(s) > 0 {
+		i := bytes.IndexAny(s, "=;:")
+		if i < 0 {
+			break
+		}
+		if s[i] == ';' {
+			s = s[i+1:]
+			continue
+		}
+		name := int64(i)
+		s = s[i+1:]
+		quoted := len(s) > 0 && s[0] == '"'
+		end := bytes.IndexAny(s, ";:")
+		if quoted {
+			for end = 1; end < len(s) && s[end] != '"'; end++ {
+				if s[end] == '\\' {
+					end++
+				}
+			}
+			end = min(end+1, len(s))
+		} else if end < 0 {
+			end = len(s)
+		}
+		n := 1 + int64(bytes.Count(s[:end], []byte(",")))
+		if quoted {
+			// Escapes are resolved before the split, so one can be a comma.
+			n += int64(bytes.Count(s[:end], []byte("\\")))
+		}
+		values += n
+		size += n*(name+2) + int64(end)
+		if end == len(s) || s[end] != ';' {
+			break
+		}
+		s = s[end+1:]
+	}
+	return values, size
 }

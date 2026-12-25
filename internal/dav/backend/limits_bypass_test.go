@@ -1,0 +1,259 @@
+package backend
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// guarded ends the test process when fn takes over a minute or 1 GiB of new
+// heap: nothing else stops a decoder that runs away.
+func guarded(t *testing.T, fn func()) {
+	t.Helper()
+	var m runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&m)
+	start, limit := time.Now(), m.HeapAlloc+1<<30
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		case <-time.After(5 * time.Millisecond):
+			if runtime.ReadMemStats(&m); m.HeapAlloc > limit || time.Since(start) > time.Minute {
+				panic(fmt.Sprintf("%s: heap %d MiB after %s", t.Name(), m.HeapAlloc>>20, time.Since(start)))
+			}
+		}
+	}
+}
+
+// davDirs returns the default calendar and address book directory.
+func davDirs(t *testing.T) (ctx context.Context, b *Backend, calendar, contacts string) {
+	t.Helper()
+	home := t.TempDir()
+	ctx, b = authCtx(t, home), New()
+	_, err := b.ListCalendars(ctx)
+	require.NoError(t, err)
+	return ctx, b, filepath.Join(home, ".dav/calendars/default"), filepath.Join(home, ".dav/addressbooks/contacts")
+}
+
+func event(lines string) string {
+	return "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:x\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTAMP:20260101T000000Z\r\n" + lines + "END:VEVENT\r\nEND:VCALENDAR\r\n"
+}
+
+func timeRangeQuery(start, end string) string {
+	if end != "" {
+		end = ` end="` + end + `T000000Z"`
+	}
+	return `<c:calendar-query xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><prop><getetag/></prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="VEVENT"><c:time-range start="` + start + `T000000Z"` + end + `/></c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`
+}
+
+func calendarMultiget(names ...string) string {
+	var hrefs strings.Builder
+	for _, name := range names {
+		hrefs.WriteString("<href>" + limitsCalendarURL + name + "</href>")
+	}
+	return `<c:calendar-multiget xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><prop><getetag/><c:calendar-data/></prop>` + hrefs.String() + `</c:calendar-multiget>`
+}
+
+func contactsMultiget(names ...string) string {
+	var hrefs strings.Builder
+	for _, name := range names {
+		hrefs.WriteString("<href>" + limitsContactsURL + name + "</href>")
+	}
+	return `<c:addressbook-multiget xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><prop><getetag/><c:address-data/></prop>` + hrefs.String() + `</c:addressbook-multiget>`
+}
+
+func TestEscapedSeparatorsInCardParametersAreCounted(t *testing.T) {
+	ctx, b, _, dir := davDirs(t)
+	for name, separator := range map[string]string{"hex": `\x2c`, "octal": `\054`, "unicode": `\u002c`} {
+		t.Run(name, func(t *testing.T) {
+			line := "NOTE;" + strings.Repeat("N", 5000) + `="` + strings.Repeat(separator, 30_000) + `":v`
+			card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bob\r\n" + line + "\r\nEND:VCARD\r\n"
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "x.vcf"), []byte(card), 0o600))
+			guarded(t, func() {
+				w := limitedRequest(ctx, b, "REPORT", limitsContactsURL, contactsMultiget("x.vcf"))
+				assert.Contains(t, w.Body.String(), "too many property parameters")
+				w = limitedRequest(ctx, b, "PUT", limitsContactsURL+"y.vcf", card)
+				assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+			})
+		})
+	}
+}
+
+func TestParametersOfTheLastLineAreCounted(t *testing.T) {
+	ctx, b, dir, _ := davDirs(t)
+	body := strings.TrimSuffix(event("DTSTART:20260101T000000Z\r\n"), "END:VCALENDAR\r\n") +
+		`END;P="` + strings.Repeat("a", 3<<20) + `":VCALENDAR` + "\r\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "x.ics"), []byte(body), 0o600))
+	guarded(t, func() {
+		w := limitedRequest(ctx, b, "REPORT", limitsCalendarURL, calendarMultiget("x.ics"))
+		assert.Contains(t, w.Body.String(), "property parameters too long")
+		w = limitedRequest(ctx, b, "PUT", limitsCalendarURL+"y.ics", body)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	})
+}
+
+// A series that costs too much to evaluate is returned rather than hidden.
+func TestTimeRangeQueryBoundsRecurrence(t *testing.T) {
+	const start = "DTSTART:20200101T000000Z\r\n"
+	list := func(limit int) string {
+		var values []string
+		for i := range limit {
+			values = append(values, fmt.Sprint(i))
+		}
+		return strings.Join(values, ",")
+	}
+	for name, tc := range map[string]struct{ body, start, end string }{
+		"every second":      {event(start + "RRULE:FREQ=SECONDLY\r\n"), "20200101", "21200101"},
+		"every second set":  {event(start + "RRULE:FREQ=YEARLY;BYHOUR=" + list(24) + ";BYMINUTE=" + list(60) + ";BYSECOND=" + list(60) + "\r\n"), "20200101", "20210101"},
+		"wide range":        {event(start + "RRULE:FREQ=DAILY;BYHOUR=" + list(24) + "\r\n"), "20200101", "99990101"},
+		"distant range":     {event("DTSTART:00020101T000000Z\r\nRRULE:FREQ=DAILY;BYHOUR=" + list(24) + "\r\n"), "99980101", "99990101"},
+		"endless loop":      {event(start + "RRULE:FREQ=MONTHLY;BYDAY=20MO\r\n"), "20200101", "20210101"},
+		"many series":       {event(start + strings.Repeat("RRULE:FREQ=DAILY\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\n"+start, 20_000)), "20250101", "20250201"},
+		"many exceptions":   {event(start + "RRULE:FREQ=DAILY\r\n" + strings.Repeat("EXDATE;TZID=Europe/Bucharest:20200101T000000\r\n", 80_000)), "20250101", "20250201"},
+		"yearless birthday": {event("DTSTART;VALUE=DATE:16040615\r\nRRULE:FREQ=YEARLY\r\n"), "20260601", "20260701"},
+		"broken date":       {event("DTSTART:sometime\r\n"), "20260601", "20260701"},
+		"range without end": {event(start + "RRULE:FREQ=DAILY\r\n"), "20250101", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, b, dir, _ := davDirs(t)
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "x.ics"), []byte(tc.body), 0o600))
+			guarded(t, func() {
+				w := limitedRequest(ctx, b, "REPORT", limitsCalendarURL, timeRangeQuery(tc.start, tc.end))
+				assert.Equal(t, http.StatusMultiStatus, w.Code)
+				assert.Contains(t, w.Body.String(), "x.ics")
+			})
+		})
+	}
+
+	// Each of these is evaluated, but takes a while and finds nothing.
+	t.Run("many costly events", func(t *testing.T) {
+		ctx, b, dir, _ := davDirs(t)
+		body := event(start + "RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30\r\n")
+		for i := range 500 {
+			require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("e%d.ics", i)), []byte(body), 0o600))
+		}
+		guarded(t, func() {
+			w := limitedRequest(ctx, b, "REPORT", limitsCalendarURL, timeRangeQuery("20250101", "20250201"))
+			assert.Equal(t, http.StatusMultiStatus, w.Code)
+		})
+	})
+}
+
+func TestRefusedObjectsAreCharged(t *testing.T) {
+	ctx, b, dir, contacts := davDirs(t)
+	slow := event("X-A;P=" + strings.Repeat("a", 100_000) + ":v\r\nX-B:" + strings.Repeat("b", 3<<20) + "\r\nDTSTART:20260101T000000Z\r\n")
+	card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bob\r\nX-B:" + strings.Repeat("b", 3<<20) + "\r\nNOTE;A=" + strings.Repeat("1,", 100_000) + ":v\r\nEND:VCARD\r\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "x.ics"), []byte(slow), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(contacts, "x.vcf"), []byte(card), 0o600))
+	const hrefs = 1000
+	for name, tc := range map[string]struct{ url, body string }{
+		"calendar": {limitsCalendarURL, calendarMultiget(strings.Fields(strings.Repeat("x.ics ", hrefs))...)},
+		"contacts": {limitsContactsURL, contactsMultiget(strings.Fields(strings.Repeat("x.vcf ", hrefs))...)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			guarded(t, func() {
+				w := limitedRequest(ctx, b, "REPORT", tc.url, tc.body)
+				assert.Equal(t, http.StatusMultiStatus, w.Code)
+				assert.Greater(t, strings.Count(w.Body.String(), "507 Insufficient Storage"), hrefs*3/4)
+			})
+		})
+	}
+	t.Run("client gone", func(t *testing.T) {
+		gone, cancel := context.WithCancel(ctx)
+		cancel()
+		_, err := b.GetCalendarObject(gone, limitsCalendarURL+"x.ics", nil)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+func TestLongXMLNamesAreRefused(t *testing.T) {
+	ctx, b, dir, _ := davDirs(t)
+	for i := range 200 {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("e%d.ics", i)), []byte(event("DTSTART:20260101T000000Z\r\n")), 0o600))
+	}
+	long := strings.Repeat("n", 100_000)
+	for name, body := range map[string]string{
+		"namespace behind a prefix": `<propfind xmlns="DAV:" xmlns:p="` + long + `"><prop>` + strings.Repeat("<p:a/>", 200) + `</prop></propfind>`,
+		"default namespace":         `<D:propfind xmlns:D="DAV:"><D:prop xmlns="` + long + `">` + strings.Repeat("<a/>", 200) + `</D:prop></D:propfind>`,
+		"unknown prefix":            `<propfind xmlns="DAV:"><prop><` + long + `:a/></prop></propfind>`,
+		"name":                      `<propfind xmlns="DAV:"><prop><` + long + `/></prop></propfind>`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			guarded(t, func() {
+				assert.Equal(t, http.StatusBadRequest, limitedRequest(ctx, b, "PROPFIND", limitsCalendarURL, body).Code)
+			})
+		})
+	}
+}
+
+// What ordinary clients do with a large calendar and address book.
+func TestOrdinaryClientsStayInsideTheLimits(t *testing.T) {
+	ctx, b, dir, contacts := davDirs(t)
+	const objects = 3000
+	attendee := "ATTENDEE;CUTYPE=INDIVIDUAL;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED;CN=\"Example, Bob\":mailto:bob@example.net\r\n"
+	photo := strings.Repeat(" "+strings.Repeat("QUJD", 18)+"\r\n", 200)
+	var events, cards []string
+	for i := range objects {
+		lines := "SUMMARY:Meeting\\, weekly\r\n" + strings.Repeat(attendee, 5)
+		switch i % 3 {
+		case 0:
+			lines += "DTSTART;TZID=Europe/Bucharest:20240103T090000\r\nDTEND;TZID=Europe/Bucharest:20240103T100000\r\nRRULE:FREQ=WEEKLY;BYDAY=WE\r\nEXDATE;TZID=Europe/Bucharest:20240110T090000\r\n"
+		case 1:
+			lines += "DTSTART;VALUE=DATE:19840615\r\nRRULE:FREQ=YEARLY;BYMONTH=6;BYMONTHDAY=15\r\n"
+		default:
+			lines += "DTSTART:20260610T090000Z\r\nDTEND:20260610T100000Z\r\n"
+		}
+		events = append(events, fmt.Sprintf("e%d.ics", i))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, events[i]), []byte(event(lines)), 0o600))
+		cards = append(cards, fmt.Sprintf("c%d.vcf", i))
+		card := "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob\r\nN:Example;Bob;;;\r\nTEL;TYPE=CELL,VOICE:+100\r\nitem1.ADR;TYPE=\"home,pref\";LABEL=\"1 Main St\\nTown\":;;1 Main St\\, Flat 2;Town;;;\r\nNOTE;LANGUAGE=en:" +
+			strings.Repeat("one\\, two\\; three\\n", 200) + "\r\nPHOTO;ENCODING=b;TYPE=JPEG:QUJD\r\n" + photo + "END:VCARD\r\n"
+		require.NoError(t, os.WriteFile(filepath.Join(contacts, cards[i]), []byte(card), 0o600))
+	}
+	for _, tc := range []struct {
+		name, method, url, body string
+		suffix                  string
+		want                    int
+	}{
+		{"calendar etags", "PROPFIND", limitsCalendarURL, etagPropFind, ".ics</href>", objects},
+		{"calendar query", "REPORT", limitsCalendarURL, calendarQuery, ".ics</href>", objects},
+		{"calendar multiget", "REPORT", limitsCalendarURL, calendarMultiget(events[:1000]...), "END:VCALENDAR", 1000},
+		{"week with yearly series", "REPORT", limitsCalendarURL, timeRangeQuery("20260614", "20260617"), ".ics</href>", objects / 3},
+		{"week with single events", "REPORT", limitsCalendarURL, timeRangeQuery("20260610", "20260611"), ".ics</href>", objects * 2 / 3},
+		{"skipped occurrence", "REPORT", limitsCalendarURL, timeRangeQuery("20240110", "20240111"), ".ics</href>", 0},
+		{"contact etags", "PROPFIND", limitsContactsURL, etagPropFind, ".vcf</href>", objects},
+		{"contact multiget", "REPORT", limitsContactsURL, contactsMultiget(cards[:1000]...), "END:VCARD", 1000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var w *httptest.ResponseRecorder
+			guarded(t, func() { w = limitedRequest(ctx, b, tc.method, tc.url, tc.body) })
+			require.Equal(t, http.StatusMultiStatus, w.Code, w.Body.String()[:min(300, w.Body.Len())])
+			assert.Equal(t, tc.want, strings.Count(w.Body.String(), tc.suffix))
+			assert.NotContains(t, w.Body.String(), "507 ")
+		})
+	}
+	card, err := os.ReadFile(filepath.Join(contacts, cards[0]))
+	require.NoError(t, err)
+	big := strings.Replace(string(card), photo, strings.Repeat(photo, 100), 1)
+	r := httptest.NewRequest("PUT", limitsContactsURL+"new.vcf", strings.NewReader(big)).WithContext(ctx)
+	r.Header.Set("Content-Type", "text/vcard")
+	w := httptest.NewRecorder()
+	cardHandler(b).ServeHTTP(w, r)
+	assert.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+}

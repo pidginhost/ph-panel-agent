@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Calendar and contact requests with extreme content now get an error and no longer disturb other accounts.
 - One calendar event or contact that is too large no longer hides the rest of the collection.
 - Asking for more calendar or contact data than the server can load at once now returns a clear error.
+- Calendar searches by date now include repeating events with unusual rules, open-ended searches and birthdays saved without a year.
 
 ## [1.8.0] - 2026-12-21
 

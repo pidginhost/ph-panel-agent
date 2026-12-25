@@ -652,7 +652,7 @@ func (b *Backend) QueryCalendarObjects(ctx context.Context, urlPath string, q *w
 	if q == nil || q.CompFilter.Name == "" {
 		return objects, nil
 	}
-	return wcaldav.Filter(q, objects)
+	return filterCalendarObjects(ctx, q.CompFilter, objects)
 }
 
 // QueryAddressObjects honours CardDAV prop-filter text matches and limits.

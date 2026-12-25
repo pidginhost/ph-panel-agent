@@ -833,7 +833,7 @@ entry below it is reached one at a time without following links.
   components nest at most 16 deep, and the parameters of one object stay
   below a fixed amount of copying (one 64 KiB value fits). Other request
   bodies are capped at 256 KiB, 256 elements besides the hrefs of a multiget,
-  and one request for object data. PUT returns 413 for refused content, and
+  256 bytes per name or namespace, and one request for object data. PUT returns 413 for refused content, and
   other methods return 400.
 - A file over the size or content limits that was placed directly in the home
   is left out of listings with a warning in the agent log, so the rest of the
@@ -844,7 +844,13 @@ entry below it is reached one at a time without following links.
   or with 503 when parallel requests use the memory; objects are never left
   out silently, because a client would take that for a deletion. A PROPFIND
   that names its properties and asks for no object data does not decode
-  objects, so clients can synchronize larger collections by ETag.
+  objects, so clients can synchronize larger collections by ETag. A refused
+  object counts with its size each time a request names it.
+- A calendar-query evaluates a time range only on series that are cheap to
+  expand: one rule per object, at most 24 times a day, a range of at most 400
+  days that ends within 290 years of the start, and 2 seconds for the whole
+  query. An event outside these limits, or with a date that does not parse, is
+  returned instead of hidden, because clients filter the answer again.
 - The recipient recorder reaches `.dav` the same way. Its history lock is
   opened or created without following a link and handed to the tenant only
   when the recorder created it, and the history is read and appended
@@ -914,8 +920,8 @@ not count. A password check goes on when its client disconnects, for at most 30
 seconds, so its verdict always counts. Running checks count towards both limits
 until they end; a login that only running checks stand in the way of waits for
 them instead of being refused. The limiter keeps at most 65536 entries, in
-memory only. Unknown mailboxes still traverse the Dovecot verifier path so missing-account and
-bad-password failures return the same 401 challenge shape.
+memory only. Unknown mailboxes still traverse the Dovecot verifier path so
+missing-account and bad-password failures return the same 401 challenge shape.
 
 Conditional DAV writes honor strong ETags through `If-Match` and
 `If-None-Match`, so clients cannot silently overwrite a resource they did not

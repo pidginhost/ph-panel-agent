@@ -27,16 +27,20 @@ const (
 	etagPropFind  = `<propfind xmlns="DAV:"><prop><getetag/><resourcetype/></prop></propfind>`
 )
 
+func cardHandler(b *Backend) http.Handler {
+	return b.LimitRequests(&wcarddav.Handler{Backend: b, Prefix: Prefix})
+}
+
 func limitedRequest(ctx context.Context, b *Backend, method, path, body string) *httptest.ResponseRecorder {
-	var h http.Handler = &wcaldav.Handler{Backend: b, Prefix: Prefix}
+	h := b.LimitRequests(&wcaldav.Handler{Backend: b, Prefix: Prefix})
 	if strings.HasPrefix(path, AddressbookPrefix) {
-		h = &wcarddav.Handler{Backend: b, Prefix: Prefix}
+		h = cardHandler(b)
 	}
 	r := httptest.NewRequest(method, path, strings.NewReader(body)).WithContext(ctx)
 	r.Header.Set("Content-Type", "application/xml")
 	r.Header.Set("Depth", "1")
 	w := httptest.NewRecorder()
-	b.LimitRequests(h).ServeHTTP(w, r)
+	h.ServeHTTP(w, r)
 	return w
 }
 

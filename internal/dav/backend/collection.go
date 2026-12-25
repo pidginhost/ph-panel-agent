@@ -167,6 +167,10 @@ func collectionSlugs(ctx context.Context, paths store.Paths, subdir string) (_ [
 // missing collection or resource is a DAV 404; a link, a FIFO or another
 // non-regular file is an error, found without blocking.
 func (b *Backend) readObject(ctx context.Context, paths store.Paths, subdir, slug, kind, resource string) (_ []byte, err error) {
+	// A multiget calls this for each of thousands of names.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := requestFrom(ctx).chargeObject(); err != nil {
 		return nil, err
 	}
