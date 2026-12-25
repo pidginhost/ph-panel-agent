@@ -684,7 +684,8 @@ pagination and is ignored by the current streaming RPC.
 `SNAPSHOT_KIND_DRAFT` is available when the Dovecot mail provisioner is
 enabled. It reads `.dav/.meta/draft-blob-refs.json` through the draft IMAP
 wrapper's index path and emits metadata only: `tenant_id`, `mailbox`,
-`draft_id`, `revision`, optional subject/to/cc previews, `attachment_count`,
+`draft_id`, `revision`, optional subject/to/cc previews (without control
+characters), `attachment_count`,
 `attachment_hashes_json`, `updated_at`, and `seq`. The agent never streams
 draft MIME bodies through this RPC; canonical draft content remains in IMAP.
 
