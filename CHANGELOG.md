@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The Knot lab runs tests with the selected Go version even when you keep an older container running.
 - Hosted apps can no longer read the Redis server settings. If your Redis uses requirepass, change that password after the upgrade, as the Redis guide describes.
-- Removing an account now also removes its Redis login and cached data.
+- Removing an account now also removes its Redis login and cached data, and a new account with the same username starts with neither.
+- After a state key reset, the next app install with Redis replaces the account's Redis password. The reset report now says how to update its other apps.
 - A visitor can no longer finish a failed WordPress install and take over the site. You can run the install again without deleting files first.
 - New app installs now use Redis on nodes that set only a dedicated Redis admin password.
 

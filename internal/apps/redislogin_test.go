@@ -3,17 +3,20 @@ package apps_test
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pidginhost/ph-panel-agent/internal/apps"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // recordRedis serves one reply per command line and records every line.
@@ -87,81 +90,168 @@ func TestRefreshRedisLoginsReportsRefusal(t *testing.T) {
 	require.ErrorContains(t, apps.RefreshRedisLogins(cfg), "ACL USERS")
 }
 
-func TestRemoveRedisTenant(t *testing.T) {
-	tag := apps.RedisTenantTag("alice")
-	reply := func(line string) string {
-		switch {
-		case strings.HasPrefix(line, "SCAN 0 "):
-			return scanReply("7", []string{"ph_" + tag + "_1_a", "ph_" + tag + "_1_b"})
-		case strings.HasPrefix(line, "SCAN 7 "):
-			return scanReply("0", nil)
-		case strings.HasPrefix(line, "UNLINK"), strings.HasPrefix(line, "ACL DELUSER"):
-			return ":1\r\n"
-		}
-		return "+OK\r\n"
-	}
-	removed := []string{
-		"ACL SETUSER t_" + tag + " reset",
-		"ACL DELUSER t_" + tag,
-		"SCAN 0 MATCH ph_" + tag + "_* COUNT 500",
-		"UNLINK ph_" + tag + "_1_a ph_" + tag + "_1_b",
-		"SCAN 7 MATCH ph_" + tag + "_* COUNT 500",
-	}
-	down := func(string) string { return "-LOADING not ready\r\n" }
-
-	t.Run("removes login, keys and credentials", func(t *testing.T) {
-		store, _ := redisACLFixture(t)
-		require.NoError(t, store.Set("redis_acl", "alice", []byte("sealed")))
-		require.NoError(t, store.Set("redis_acl", "bob", []byte("sealed")))
-		cfg, lines := recordRedis(t, reply)
-
-		require.NoError(t, apps.RemoveRedisTenant(context.Background(), store, cfg, "alice"))
-
-		assert.Equal(t, removed, lines())
-		alice, err := store.Get("redis_acl", "alice")
-		require.NoError(t, err)
-		assert.Empty(t, alice)
-		bob, err := store.Get("redis_acl", "bob")
-		require.NoError(t, err)
-		assert.NotEmpty(t, bob)
-	})
-	t.Run("an admin without DELUSER still closes the login", func(t *testing.T) {
-		store, _ := redisACLFixture(t)
-		cfg, lines := recordRedis(t, func(line string) string {
-			if strings.HasPrefix(line, "ACL DELUSER") {
-				return "-NOPERM no permission\r\n"
+// redisStub answers the cleanup commands of a server with two databases, the
+// first of which takes two key scans. failing holds prefixes it refuses.
+func redisStub(failing ...string) func(string) string {
+	return func(line string) string {
+		for _, prefix := range failing {
+			if strings.HasPrefix(line, prefix) {
+				return "-ERR refused\r\n"
 			}
-			return reply(line)
+		}
+		fields := strings.Fields(line)
+		if fields[0] != "EVAL" {
+			return "+OK\r\n"
+		}
+		switch db, cursor := fields[len(fields)-3], fields[len(fields)-2]; {
+		case db == "0" && cursor == "0":
+			return "$1\r\n7\r\n"
+		case db == "2":
+			return "-ERR DB index is out of range script: 1f, on @user_script:1.\r\n"
+		}
+		return "$1\r\n0\r\n"
+	}
+}
+
+// cleanupSteps shortens the recorded cleanup commands of tenant.
+func cleanupSteps(t *testing.T, tenant string, lines []string) []string {
+	t.Helper()
+	tag := apps.RedisTenantTag(tenant)
+	steps := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.HasPrefix(line, "EVAL ") {
+			fields := strings.Fields(line)
+			require.Equal(t, "ph_"+tag+"_*", fields[len(fields)-1])
+			line = "keys " + fields[len(fields)-3] + " " + fields[len(fields)-2]
+		}
+		steps = append(steps, strings.ReplaceAll(line, "t_"+tag, "login"))
+	}
+	return steps
+}
+
+var fullCleanup = []string{"ACL SETUSER login reset", "ACL DELUSER login", "keys 0 0", "keys 0 7", "keys 1 0", "keys 2 0"}
+
+func TestRemoveRedisTenant(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stored   bool
+		disabled bool
+		failing  []string
+		steps    []string
+		wantErr  bool
+	}{
+		{name: "removes login, keys and credentials", stored: true, steps: fullCleanup},
+		{name: "an admin without DELUSER still closes the login", stored: true, failing: []string{"ACL DELUSER"}, steps: fullCleanup},
+		{name: "leftover keys do not block removal", stored: true, failing: []string{"EVAL"}, steps: fullCleanup[:3]},
+		{name: "an open login is tried again", stored: true, failing: []string{"ACL"}, steps: fullCleanup[:1], wantErr: true},
+		{name: "a tenant that never used Redis is not blocked", failing: []string{"ACL"}, steps: fullCleanup[:1]},
+		{name: "disabled Redis is not contacted", stored: true, disabled: true, steps: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _ := redisACLFixture(t)
+			if tc.stored {
+				require.NoError(t, store.Set("redis_acl", "alice", []byte("sealed")))
+			}
+			require.NoError(t, store.Set("redis_acl", "bob", []byte("sealed")))
+			require.NoError(t, store.PutRedisQuota("alice", 1))
+			cfg, lines := recordRedis(t, redisStub(tc.failing...))
+			cfg.Enabled = !tc.disabled
+
+			err := apps.RemoveRedisTenant(context.Background(), store, cfg, "alice")
+
+			assert.Equal(t, tc.wantErr, err != nil, "error: %v", err)
+			assert.Equal(t, tc.steps, cleanupSteps(t, "alice", lines()))
+			alice, err := store.Get("redis_acl", "alice")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantErr, len(alice) > 0, "credentials stay only for a retry")
+			_, quota, err := store.GetRedisQuota("alice")
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantErr, quota)
+			bob, err := store.Get("redis_acl", "bob")
+			require.NoError(t, err)
+			assert.NotEmpty(t, bob)
 		})
+	}
+}
 
-		require.NoError(t, apps.RemoveRedisTenant(context.Background(), store, cfg, "alice"))
-		assert.Equal(t, removed, lines())
-	})
-	t.Run("keeps credentials for a retry when Redis fails", func(t *testing.T) {
-		store, _ := redisACLFixture(t)
-		require.NoError(t, store.Set("redis_acl", "alice", []byte("sealed")))
-		cfg, _ := recordRedis(t, down)
+// Whatever an earlier account with the same username left in Redis is gone
+// before the first login for the new one exists.
+func TestFirstRedisLoginStartsClean(t *testing.T) {
+	newManager := func(t *testing.T, failing ...string) (*apps.RedisACLManager, *state.Store, func() []string) {
+		store, enc := redisACLFixture(t)
+		cfg, lines := recordRedis(t, redisStub(failing...))
+		return apps.NewRedisACLManager(store, enc, func(_ context.Context, creds apps.RedisACLCreds, _ string) error {
+			_, err := apps.RedisDo(cfg, "CREATE", creds.User)
+			return err
+		}, apps.WithACLReset(func(ctx context.Context, tenant string) error {
+			return apps.ResetRedisTenant(ctx, store, cfg, tenant)
+		})), store, lines
+	}
+	created := append(append([]string{}, fullCleanup...), "CREATE login")
 
-		require.Error(t, apps.RemoveRedisTenant(context.Background(), store, cfg, "alice"))
-		alice, err := store.Get("redis_acl", "alice")
+	t.Run("only the first login clears", func(t *testing.T) {
+		m, store, lines := newManager(t)
+		require.NoError(t, store.PutRedisQuota("alice", 1))
+		_, err := m.Ensure(context.Background(), "alice")
 		require.NoError(t, err)
-		assert.NotEmpty(t, alice)
-	})
-	t.Run("a Redis failure does not block a tenant that never used it", func(t *testing.T) {
-		store, _ := redisACLFixture(t)
-		cfg, _ := recordRedis(t, down)
+		assert.Equal(t, created, cleanupSteps(t, "alice", lines()))
 
-		require.NoError(t, apps.RemoveRedisTenant(context.Background(), store, cfg, "alice"))
+		_, err = m.Ensure(context.Background(), "alice")
+		require.NoError(t, err)
+		assert.Equal(t, append(created, "CREATE login"), cleanupSteps(t, "alice", lines()))
 	})
-	t.Run("disabled Redis is not contacted", func(t *testing.T) {
-		store, _ := redisACLFixture(t)
-		require.NoError(t, store.Set("redis_acl", "alice", []byte("sealed")))
-
+	for _, failing := range []string{"ACL SETUSER", "EVAL"} {
+		t.Run("no login when "+failing+" fails", func(t *testing.T) {
+			m, store, lines := newManager(t, failing)
+			require.NoError(t, store.PutRedisQuota("alice", 1))
+			_, err := m.Ensure(context.Background(), "alice")
+			require.Error(t, err)
+			assert.NotContains(t, cleanupSteps(t, "alice", lines()), "CREATE login")
+		})
+	}
+	t.Run("an install that outlives the account gets no login", func(t *testing.T) {
+		m, store, lines := newManager(t)
+		require.NoError(t, store.PutRedisQuota("alice", 1))
 		require.NoError(t, apps.RemoveRedisTenant(context.Background(), store, apps.RedisConfig{}, "alice"))
-		alice, err := store.Get("redis_acl", "alice")
-		require.NoError(t, err)
-		assert.Empty(t, alice)
+
+		_, err := m.Ensure(context.Background(), "alice")
+		require.ErrorContains(t, err, "no longer has a Redis limit")
+		assert.Empty(t, lines())
 	})
+}
+
+// A removal waits for an install that is creating the login, then finds and
+// deletes what it stored.
+func TestRemoveRedisTenantWaitsForInstall(t *testing.T) {
+	store, enc := redisACLFixture(t)
+	creating, finish := make(chan struct{}), make(chan struct{})
+	m := apps.NewRedisACLManager(store, enc, func(context.Context, apps.RedisACLCreds, string) error {
+		close(creating)
+		<-finish
+		return nil
+	})
+	ensured, removed := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := m.Ensure(context.Background(), "alice")
+		ensured <- err
+	}()
+	<-creating
+	go func() {
+		removed <- apps.RemoveRedisTenant(context.Background(), store, apps.RedisConfig{}, "alice")
+	}()
+	select {
+	case err := <-removed:
+		t.Errorf("removal ran during the install: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(finish)
+	require.NoError(t, <-ensured)
+	if !t.Failed() {
+		require.NoError(t, <-removed)
+	}
+	raw, err := store.Get("redis_acl", "alice")
+	require.NoError(t, err)
+	assert.Empty(t, raw)
 }
 
 // TestRedisLoginLifecycleWithLiveRedis runs against a disposable server, see
@@ -201,9 +291,41 @@ func TestRedisLoginLifecycleWithLiveRedis(t *testing.T) {
 	assert.Contains(t, do(alice, "GET", bobKey), "NOPERM")
 
 	store, _ := redisACLFixture(t)
+	// Databases other than 0 and a name far larger than a reply may be.
+	fill := func(cfg apps.RedisConfig, key string) {
+		conn, err := net.Dial("tcp", net.JoinHostPort(cfg.Host, strconv.Itoa(port)))
+		require.NoError(t, err)
+		defer func() { _ = conn.Close() }()
+		require.NoError(t, conn.SetDeadline(time.Now().Add(30*time.Second)))
+		huge := key + strings.Repeat("x", 80<<20)
+		_, err = fmt.Fprintf(conn, "AUTH %s %s\r\nSELECT 9\r\nSET %s 1\r\n*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$1\r\n1\r\n",
+			cfg.ACLAdminUser, cfg.Password, key, len(huge), huge)
+		require.NoError(t, err)
+		replies := bufio.NewReader(conn)
+		for range 4 {
+			line, err := replies.ReadString('\n')
+			require.NoError(t, err)
+			require.Equal(t, "+OK\r\n", line)
+		}
+	}
+	keyspace := func() string { return do(admin, "INFO", "keyspace") }
+	fill(alice, aliceKey)
+	require.Contains(t, keyspace(), "db9:keys=2")
+
 	require.NoError(t, apps.RemoveRedisTenant(context.Background(), store, admin, "alice"))
 	assert.Contains(t, do(alice, "PING"), "WRONGPASS")
 	assert.Empty(t, do(admin, "GET", aliceKey))
+	assert.NotContains(t, keyspace(), "db9")
+	assert.Equal(t, "b", do(bob, "GET", bobKey))
+
+	// Left over from an earlier account when a new one takes the username.
+	old := login("alice", tenantRule)
+	fill(old, aliceKey)
+	require.ErrorContains(t, apps.ResetRedisTenant(context.Background(), store, admin, "alice"), "no longer has a Redis limit")
+	require.NoError(t, store.PutRedisQuota("alice", 1))
+	require.NoError(t, apps.ResetRedisTenant(context.Background(), store, admin, "alice"))
+	assert.Contains(t, do(old, "PING"), "WRONGPASS")
+	assert.NotContains(t, keyspace(), "db9")
 	assert.Equal(t, "b", do(bob, "GET", bobKey))
 	require.NoError(t, apps.RemoveRedisTenant(context.Background(), store, admin, "alice"), "repeat must succeed")
 }

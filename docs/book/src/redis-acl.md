@@ -20,12 +20,13 @@ idempotently on every install (surviving Redis restarts or ACL reloads).
 The following rule is applied via `ACL SETUSER` on each install:
 
 ```
-ACL SETUSER t_<tag> on ><password> resetkeys ~ph_<tag>_* resetchannels
+ACL SETUSER t_<tag> on resetpass ><password> resetkeys ~ph_<tag>_* resetchannels
     +@all -@dangerous -@admin -@scripting -acl +info
 ```
 
 | Modifier | Effect |
 |---|---|
+| `resetpass ><password>` | Only the stored password works; an earlier one stops working |
 | `~ph_<tag>_*` | Key-pattern filter: the user can only access keys whose name starts with `ph_<tag>_` |
 | `+@all` | All commands are allowed as a base |
 | `-@dangerous` | Removes `FLUSHALL`, `FLUSHDB`, `KEYS`, `CONFIG SET`, `DEBUG`, `MIGRATE`, and similar |
@@ -48,9 +49,14 @@ running applications keep their connection.
 
 ### Account removal
 
-Removing an account deletes its Redis login, its `ph_<tag>_*` keys in database 0
-and its stored credentials. If Redis does not answer, the removal of an account
-that uses Redis reports an error and is tried again.
+Removing an account deletes its Redis login, its `ph_<tag>_*` keys in every
+database and its stored credentials. If the login of an account that uses Redis
+cannot be disabled, the removal reports an error and is tried again. Keys that
+cannot be deleted are logged and do not stop the removal.
+
+The first login of an account starts clean: the agent deletes any login and keys
+that an earlier account with the same username left behind. If that fails, the
+app is installed without Redis.
 
 ## Upgrading from an agent that allowed `CONFIG GET`
 
@@ -105,11 +111,13 @@ tenant keys, and clean up removed accounts. For a dedicated admin user, grant wh
 the agent needs and point `acl_admin_user` / `acl_admin_password` at it:
 
 ```
-ACL SETUSER phpanel on ><password> ~* +ping +scan +unlink +memory|usage
-    +object|idletime +acl|setuser +acl|deluser +acl|users
+ACL SETUSER phpanel on ><password> ~* +ping +select +scan +unlink +eval
+    +memory|usage +object|idletime +acl|setuser +acl|deluser +acl|users
 ```
 
-Without `acl|users` the agent cannot update existing tenant logins and logs a
+`eval` runs the agent's own cleanup script, which also needs `select`, `scan` and
+`unlink`. Without them an account's first app install gets no Redis. Without
+`acl|users` the agent cannot update existing tenant logins and logs a
 warning. Without `acl|deluser` the login of a removed account is disabled but
 stays listed. Keep this password secret: a user that can run `ACL SETUSER` can give
 itself any permission.

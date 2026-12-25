@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
-	"sync"
 
 	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
@@ -31,6 +30,12 @@ func WithACLGenPassword(fn func() (string, error)) RedisACLOption {
 	return func(m *RedisACLManager) { m.genPass = fn }
 }
 
+// WithACLReset sets what runs before a tenant's first login is created. An
+// error stops the login.
+func WithACLReset(fn func(ctx context.Context, tenant string) error) RedisACLOption {
+	return func(m *RedisACLManager) { m.reset = fn }
+}
+
 // RedisACLManager ensures a per-tenant Redis ACL user exists and returns its
 // credentials, persisting them sealed (AES-256-GCM) in the state store so
 // every install for the same tenant reuses the same credentials.
@@ -39,11 +44,11 @@ func WithACLGenPassword(fn func() (string, error)) RedisACLOption {
 // even when creds are already stored — to make the ACL idempotent and
 // resilient to Redis restarts or config reloads that might drop ACL rules.
 type RedisACLManager struct {
-	mu        sync.Mutex
 	store     *state.Store
 	enc       *state.Encryptor
 	ensureACL func(ctx context.Context, creds RedisACLCreds, keyPattern string) error
 	genPass   func() (string, error)
+	reset     func(ctx context.Context, tenant string) error
 }
 
 // NewRedisACLManager constructs a RedisACLManager. ensureACL is called on
@@ -70,10 +75,10 @@ func NewRedisACLManager(
 // a 32-char alphanumeric password, calls ensureACL to create/update the ACL
 // rule, and persists the credentials sealed under AES-256-GCM. On subsequent
 // calls it loads the persisted credentials and calls ensureACL again (idempotent
-// re-assert). A mutex serialises concurrent Ensure calls for the same tenant.
+// re-assert). redisACLMu keeps account removal and other calls out meanwhile.
 func (m *RedisACLManager) Ensure(ctx context.Context, tenant string) (RedisACLCreds, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	redisACLMu.Lock()
+	defer redisACLMu.Unlock()
 
 	if tenant == "" {
 		return RedisACLCreds{}, fmt.Errorf("redisacl: tenant must not be empty")
@@ -104,7 +109,12 @@ func (m *RedisACLManager) Ensure(ctx context.Context, tenant string) (RedisACLCr
 		return creds, nil
 	}
 
-	// First use: generate password, create ACL, then persist.
+	// First use: clear leftovers, generate password, create ACL, then persist.
+	if m.reset != nil {
+		if err := m.reset(ctx, tenant); err != nil {
+			return RedisACLCreds{}, fmt.Errorf("redisacl: prepare first login for %s: %w", tenant, err)
+		}
+	}
 	pw, err := m.genPass()
 	if err != nil {
 		return RedisACLCreds{}, fmt.Errorf("redisacl: generate password for %s: %w", tenant, err)

@@ -2091,7 +2091,7 @@ func wireRedisACL(appEngine *apps.Engine, redisCfg config.RedisAppCfg, store *st
 	}
 	ensureACL := func(_ context.Context, creds apps.RedisACLCreds, keyPattern string) error {
 		args := append([]string{"ACL", "SETUSER", creds.User, "on",
-			">" + creds.Password, "resetkeys", keyPattern, "resetchannels"},
+			"resetpass", ">" + creds.Password, "resetkeys", keyPattern, "resetchannels"},
 			apps.RedisTenantCommands()...)
 		reply, err := apps.RedisDo(appEngine.Redis, args...)
 		if err != nil {
@@ -2102,7 +2102,10 @@ func wireRedisACL(appEngine *apps.Engine, redisCfg config.RedisAppCfg, store *st
 		}
 		return nil
 	}
-	appEngine.RedisACL = apps.NewRedisACLManager(store, enc, ensureACL)
+	appEngine.RedisACL = apps.NewRedisACLManager(store, enc, ensureACL,
+		apps.WithACLReset(func(ctx context.Context, tenant string) error {
+			return apps.ResetRedisTenant(ctx, store, appEngine.Redis, tenant)
+		}))
 }
 
 // adminRedisConfig converts the agent's Redis app config into an

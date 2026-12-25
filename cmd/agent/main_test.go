@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1270,6 +1271,42 @@ func TestWireRedisACLProbesWithAdminCredentials(t *testing.T) {
 
 	assert.Equal(t, apps.RedisConfig{Enabled: true, Host: "127.0.0.1", Port: 6379,
 		ACLAdminUser: "phpanel", Password: "secret"}, engine.Redis)
+}
+
+// Runs against a disposable server, see AGENTS.md.
+func TestTenantRedisPasswordReplacesOldOneWithLiveRedis(t *testing.T) {
+	port, err := strconv.Atoi(os.Getenv("PHPANEL_TEST_REDIS_PORT"))
+	if err != nil {
+		t.Skip("PHPANEL_TEST_REDIS_PORT is not set")
+	}
+	cfg := stateEncryptorTestConfig(t)
+	st, err := state.Open(cfg.State.Path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = st.Close() })
+	enc, err := openStateEncryptor(st, cfg, nil)
+	require.NoError(t, err)
+	engine := &apps.Engine{}
+	wireRedisACL(engine, config.RedisAppCfg{Enabled: true, Host: "127.0.0.1", Port: port, Password: os.Getenv("PHPANEL_TEST_REDIS_PASSWORD")}, st, enc, nil)
+	require.NoError(t, st.PutRedisQuota("dave", 1))
+	creds, err := engine.RedisACL.Ensure(t.Context(), "dave")
+	require.NoError(t, err)
+	_, err = apps.RedisDo(engine.Redis, "ACL", "SETUSER", creds.User, ">earlier")
+	require.NoError(t, err)
+	login := func(password string) apps.RedisConfig {
+		return apps.RedisConfig{Enabled: true, Host: "127.0.0.1", Port: port, ACLAdminUser: creds.User, Password: password}
+	}
+	require.True(t, apps.DefaultRedisProbe(login("earlier")))
+
+	_, err = engine.RedisACL.Ensure(t.Context(), "dave")
+	require.NoError(t, err)
+
+	assert.False(t, apps.DefaultRedisProbe(login("earlier")), "an old password must stop working")
+	assert.True(t, apps.DefaultRedisProbe(login(creds.Password)))
+
+	// The production wiring refuses a first login for an account that is gone.
+	require.NoError(t, apps.RemoveRedisTenant(t.Context(), st, engine.Redis, "dave"))
+	_, err = engine.RedisACL.Ensure(t.Context(), "dave")
+	require.Error(t, err)
 }
 
 func TestLoadAgentKeyPreservesIdentityOnMigrationFailure(t *testing.T) {
