@@ -299,6 +299,8 @@ const (
 	knownMailboxTTL = 30 * 24 * time.Hour
 	// maxAuthAttempts bounds the attempts kept in memory.
 	maxAuthAttempts = 1 << 16
+	// evictionSample is how many of them compete to make room for a new one.
+	evictionSample = 64
 )
 
 // loginResult is the outcome of one password check.
@@ -503,7 +505,7 @@ func (l *AuthRateLimiter) attempt(key string, now time.Time) *authAttempt {
 	return a
 }
 
-// makeRoom drops old login history first, then arbitrary finished entries:
+// makeRoom drops old login history first, then other finished entries:
 // clients choose the keys, and failed logins from many addresses must not lock
 // everyone else out. It never drops a running check, whose verdict must reach
 // the next reservation, or the entries in keep.
@@ -512,18 +514,35 @@ func (l *AuthRateLimiter) makeRoom(needed int, keep ...string) bool {
 	for ; excess > 0 && l.idle.Len() > 0; excess-- {
 		delete(l.attempts, l.idle.Remove(l.idle.Front()).(string))
 	}
-	if excess <= 0 {
-		return true
+	for ; excess > 0; excess-- {
+		key, ok := l.leastUseful(keep)
+		if !ok {
+			return false
+		}
+		delete(l.attempts, key)
 	}
-	for key, a := range l.attempts {
-		if a.running == 0 && !slices.Contains(keep, key) {
-			delete(l.attempts, key)
-			if excess--; excess == 0 {
-				return true
-			}
+	return true
+}
+
+// leastUseful picks the finished entry with the oldest lock, or none, and the
+// fewest failures. It looks at a few entries, starting anywhere in the map: a
+// full search on every login would slow down a server under attack.
+func (l *AuthRateLimiter) leastUseful(keep []string) (key string, ok bool) {
+	var least *authAttempt
+	seen := 0
+	for k, a := range l.attempts {
+		if a.running > 0 || slices.Contains(keep, k) {
+			continue
+		}
+		if least == nil || a.lockedUntil.Before(least.lockedUntil) ||
+			a.lockedUntil.Equal(least.lockedUntil) && a.failures < least.failures {
+			key, least = k, a
+		}
+		if seen++; seen == evictionSample {
+			break
 		}
 	}
-	return false
+	return key, least != nil
 }
 
 func (l *AuthRateLimiter) removeIdle(a *authAttempt) {

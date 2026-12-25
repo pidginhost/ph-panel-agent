@@ -970,8 +970,9 @@ seconds, so its verdict always counts. Running checks count towards both limits
 until they end; a login that only running checks stand in the way of waits for
 them instead of being refused. The limiter keeps at most 65536 entries, in
 memory only. When full, it drops the least recently used idle login history.
-Then it drops other finished entries, so failed logins from many addresses
-cannot lock everyone out. Only running checks are never dropped.
+Then it drops other finished entries, those without a lock first, so failed
+logins from many addresses cannot lock everyone out. Only running checks are
+never dropped.
 Unknown mailboxes still traverse the Dovecot verifier path so
 missing-account and bad-password failures return the same 401 challenge shape.
 

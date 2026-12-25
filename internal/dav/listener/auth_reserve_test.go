@@ -342,3 +342,22 @@ func TestAuthFullOfFailuresStillAdmitsLogins(t *testing.T) {
 	assert.False(t, allowed(l, ip, user), "a new address is still limited")
 	assert.LessOrEqual(t, len(l.attempts), maxAuthAttempts)
 }
+
+// A flood that fills the table must not free a locked mailbox for more
+// guesses while entries that matter less can go.
+func TestAuthFloodKeepsActiveLocks(t *testing.T) {
+	l, now := newTestLimiter()
+	const ip, user = "192.0.2.1", "user@example.org"
+	for range 3 {
+		attemptLogin(l, ip, user, loginRejected)
+	}
+	require.False(t, allowed(l, ip, user))
+	for i := range maxAuthAttempts - len(l.attempts) {
+		l.attempts[fmt.Sprint(i)] = &authAttempt{failures: 1, windowStarted: *now}
+	}
+	for i := range 2 * maxAuthAttempts {
+		attemptLogin(l, fmt.Sprintf("2001:db8:%x:%x::1", i>>16, i&0xffff), "m@example.org", loginRejected)
+	}
+	assert.False(t, allowed(l, ip, user))
+	assert.LessOrEqual(t, len(l.attempts), maxAuthAttempts)
+}
