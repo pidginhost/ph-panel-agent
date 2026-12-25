@@ -327,6 +327,8 @@ type AuthRateLimiter struct {
 	mu          sync.Mutex
 	attempts    map[string]*authAttempt
 	idle        list.List // least recently used successful mailbox keys first
+	unlocked    list.List // other finished checks
+	locked      list.List // oldest lock first
 	maxFailures int
 	window      time.Duration
 	lockout     time.Duration
@@ -344,7 +346,8 @@ type authAttempt struct {
 	// The address window can start at a different time from this pair's.
 	chargedWindow time.Time
 	running       int
-	idle          *list.Element
+	queue         *list.List
+	element       *list.Element
 	// settled is closed when a running check ends; nil without waiters.
 	settled chan struct{}
 }
@@ -380,8 +383,6 @@ func (l *AuthRateLimiter) reserve(ctx context.Context, remoteIP, username string
 		pair := l.attempt(pairKey, now)
 		var address *authAttempt
 		if !l.known(pair, now) {
-			// Its history may have expired between sweeps.
-			l.removeIdle(pair)
 			address = l.attempt(addressKey, now)
 		}
 		if pair.lockedUntil.After(now) || address != nil && address.lockedUntil.After(now) {
@@ -406,15 +407,16 @@ func (l *AuthRateLimiter) reserve(ctx context.Context, remoteIP, username string
 				l.mu.Unlock()
 				return nil, false
 			}
-			l.removeIdle(pair)
+			pair.unqueue()
 			pair.running++
 			l.attempts[pairKey] = pair
 			if address != nil {
+				address.unqueue()
 				address.running++
 				l.attempts[addressKey] = address
 			}
 			l.mu.Unlock()
-			return func(result loginResult) { l.settle(pairKey, pair, address, result) }, true
+			return func(result loginResult) { l.settle(pairKey, addressKey, pair, address, result) }, true
 		}
 		l.mu.Unlock()
 		select {
@@ -427,7 +429,7 @@ func (l *AuthRateLimiter) reserve(ctx context.Context, remoteIP, username string
 
 // settle ends a running check. address is nil for a mailbox that logged in
 // from there before.
-func (l *AuthRateLimiter) settle(pairKey string, pair, address *authAttempt, result loginResult) {
+func (l *AuthRateLimiter) settle(pairKey, addressKey string, pair, address *authAttempt, result loginResult) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -440,14 +442,17 @@ func (l *AuthRateLimiter) settle(pairKey string, pair, address *authAttempt, res
 	if result == loginAccepted {
 		pair.failures = 0
 		pair.lockedUntil, pair.succeededAt = time.Time{}, now
-		l.markIdle(pairKey, pair, now)
-		return
+	} else {
+		l.fail(pair, l.maxFailures, now)
 	}
-	l.fail(pair, l.maxFailures, now)
 	if result == loginRejected && address != nil && !l.known(pair, now) &&
 		(address.failures == 0 || !pair.chargedWindow.Equal(address.windowStarted)) {
 		l.fail(address, maxFailedMailboxesPerAddress, now)
 		pair.chargedWindow = address.windowStarted
+	}
+	l.queueFinished(pairKey, pair, now)
+	if address != nil {
+		l.queueFinished(addressKey, address, now)
 	}
 }
 
@@ -511,44 +516,58 @@ func (l *AuthRateLimiter) attempt(key string, now time.Time) *authAttempt {
 // the next reservation, or the entries in keep.
 func (l *AuthRateLimiter) makeRoom(needed int, keep ...string) bool {
 	excess := len(l.attempts) + needed - maxAuthAttempts
-	for ; excess > 0 && l.idle.Len() > 0; excess-- {
-		delete(l.attempts, l.idle.Remove(l.idle.Front()).(string))
+	if excess <= 0 {
+		return true
 	}
-	for ; excess > 0; excess-- {
-		key, ok := l.leastUseful(keep)
-		if !ok {
-			return false
+	// Select both victims before dropping either. If all other entries
+	// are running, a refused reservation must leave the counters intact.
+	victims := make([]string, 0, excess)
+	for _, queue := range []*list.List{&l.idle, &l.unlocked, &l.locked} {
+		for len(victims) < excess {
+			key, ok := l.leastUseful(queue, keep, victims)
+			if !ok {
+				break
+			}
+			victims = append(victims, key)
 		}
+	}
+	if len(victims) != excess {
+		return false
+	}
+	for _, key := range victims {
+		l.attempts[key].unqueue()
 		delete(l.attempts, key)
 	}
 	return true
 }
 
-// leastUseful picks the finished entry with the oldest lock, or none, and the
-// fewest failures. It looks at a few entries, starting anywhere in the map: a
-// full search on every login would slow down a server under attack.
-func (l *AuthRateLimiter) leastUseful(keep []string) (key string, ok bool) {
+// Sample only within the unlocked queue to prefer low failure counts.
+// Idle history and locks are already ordered. Running checks are never
+// queued, so the work under the mutex is bounded even at capacity.
+func (l *AuthRateLimiter) leastUseful(queue *list.List, keep, victims []string) (string, bool) {
+	var key string
 	var least *authAttempt
 	seen := 0
-	for k, a := range l.attempts {
-		if a.running > 0 || slices.Contains(keep, k) {
+	for e := queue.Front(); e != nil; e = e.Next() {
+		k := e.Value.(string)
+		if slices.Contains(keep, k) || slices.Contains(victims, k) {
 			continue
 		}
-		if least == nil || a.lockedUntil.Before(least.lockedUntil) ||
-			a.lockedUntil.Equal(least.lockedUntil) && a.failures < least.failures {
+		a := l.attempts[k]
+		if least == nil || a.failures < least.failures {
 			key, least = k, a
 		}
-		if seen++; seen == evictionSample {
+		if seen++; queue != &l.unlocked || least.failures == 0 || seen == evictionSample {
 			break
 		}
 	}
 	return key, least != nil
 }
 
-func (l *AuthRateLimiter) removeIdle(a *authAttempt) {
-	if a.idle != nil {
-		l.idle.Remove(a.idle)
-		a.idle = nil
+func (a *authAttempt) unqueue() {
+	if a.queue != nil {
+		a.queue.Remove(a.element)
+		a.queue, a.element = nil, nil
 	}
 }
 
@@ -556,9 +575,22 @@ func (l *AuthRateLimiter) inactive(a *authAttempt, now time.Time) bool {
 	return a.running == 0 && a.failures == 0 && !a.lockedUntil.After(now) && now.Sub(a.chargedWindow) >= l.window
 }
 
-func (l *AuthRateLimiter) markIdle(key string, a *authAttempt, now time.Time) {
-	if a.idle == nil && l.inactive(a, now) {
-		a.idle = l.idle.PushBack(key)
+// A fixed lockout puts locks in expiry order. A cache hit must not
+// move an existing lock behind newer ones.
+func (l *AuthRateLimiter) queueFinished(key string, a *authAttempt, now time.Time) {
+	if a.running != 0 {
+		return
+	}
+	queue := &l.unlocked
+	if a.lockedUntil.After(now) {
+		queue = &l.locked
+	} else if l.known(a, now) && l.inactive(a, now) {
+		queue = &l.idle
+	}
+	if a.queue != queue {
+		a.unqueue()
+		a.queue = queue
+		a.element = queue.PushBack(key)
 	}
 }
 
@@ -571,31 +603,33 @@ func (l *AuthRateLimiter) sweep(now time.Time) {
 	l.lastSweep = now
 	for key, a := range l.attempts {
 		l.roll(a, now)
-		if l.known(a, now) {
-			l.markIdle(key, a, now)
-		} else if l.inactive(a, now) {
-			l.removeIdle(a)
+		if !l.known(a, now) && l.inactive(a, now) {
+			a.unqueue()
 			delete(l.attempts, key)
+			continue
 		}
+		l.queueFinished(key, a, now)
 	}
 }
 
 // A cache hit can be this mailbox's first login through the webmail
 // address. Refresh trust without clearing failures of other credentials.
 func (l *AuthRateLimiter) cachedLogin(remoteIP, username string) {
-	key := l.key(remoteIP, username)
+	key, addressKey := l.key(remoteIP, username), l.key(remoteIP, "")
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
 	l.sweep(now)
-	if l.attempts[key] == nil && !l.makeRoom(1, key) {
+	if l.attempts[key] == nil && !l.makeRoom(1, key, addressKey) {
 		return
 	}
 	a := l.attempt(key, now)
-	l.removeIdle(a)
+	if a.queue == &l.idle {
+		a.unqueue()
+	}
 	a.succeededAt = now
 	l.attempts[key] = a
-	l.markIdle(key, a, now)
+	l.queueFinished(key, a, now)
 }
 
 // key treats an IPv6 /64 as one address: a subscriber can use all of it.

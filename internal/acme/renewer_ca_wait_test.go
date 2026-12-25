@@ -33,7 +33,7 @@ func TestRenewalDiscardsAccountChangedDuringCAWait(t *testing.T) {
 		}
 		return out
 	}
-	for _, change := range []string{"bundle deleted", "bundle replaced", "pair replaced", "pair removed", "domain dropped", "alias added", "own certificate", "account removed"} {
+	for _, change := range []string{"bundle deleted", "bundle replaced", "pair replaced", "pair removed", "domain dropped", "alias added", "own certificate", "removal started", "account removed"} {
 		for result, issueErr := range map[string]error{"issued": nil, "refused": refused, "one site refused": badSite} {
 			t.Run(change+"/"+result, func(t *testing.T) {
 				store := openTestStore(t)
@@ -90,6 +90,8 @@ func TestRenewalDiscardsAccountChangedDuringCAWait(t *testing.T) {
 							changed := domains("good.example", "bad.example")
 							changed[0].Ssl = &agentv1.SSLConfig{CustomCert: []byte("custom")}
 							save(&agentv1.Tenant{Id: "a", Username: "alice", Domains: changed})
+						case "removal started":
+							save(&agentv1.Tenant{Id: "a", Username: "alice", Status: "removing", Domains: domains("good.example", "bad.example")})
 						case "account removed":
 							save()
 						}
@@ -103,6 +105,11 @@ func TestRenewalDiscardsAccountChangedDuringCAWait(t *testing.T) {
 				renewed, err := renewer.CheckAndRenew(t.Context())
 				require.NoError(t, err)
 				assert.Zero(t, renewed)
+				if change == "removal started" {
+					renewed, err = renewer.CheckAndRenew(t.Context())
+					require.NoError(t, err)
+					assert.Zero(t, renewed)
+				}
 				assert.Equal(t, 1, calls)
 				for _, name := range []string{"good.example", "bad.example"} {
 					cert, err := os.ReadFile(filepath.Join(certDir, name, "cert.pem"))

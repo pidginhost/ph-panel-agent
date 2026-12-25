@@ -214,15 +214,19 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 		defer func() { req.tenant.readBytes.Add(-req.used) }()
 		// Reserve before buffering. A chunked body has no known size and
 		// may take all of the limit.
-		size := limit
-		if r.ContentLength >= 0 {
-			size = min(limit, r.ContentLength)
+		size := r.ContentLength
+		if size > limit {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		if size < 0 {
+			size = limit
 		}
 		if err := req.charge(decodedBytesPerByte * size); err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
-		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, size))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
 			if errors.As(err, &tooLarge) {
@@ -230,6 +234,10 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 				return
 			}
 			http.Error(w, "could not read request body", http.StatusBadRequest)
+			return
+		}
+		if r.ContentLength >= 0 && int64(len(body)) != r.ContentLength {
+			http.Error(w, "incomplete request body", http.StatusBadRequest)
 			return
 		}
 		if r.Method == http.MethodPut {

@@ -224,18 +224,37 @@ func TestAuthLateRejectionAfterSuccess(t *testing.T) {
 }
 
 func TestAuthCapacityPreservesRunningChecks(t *testing.T) {
-	l, now := newTestLimiter()
+	l, _ := newTestLimiter()
 	const ip, user = "192.0.2.1", "m@example.org"
+	both, ok := l.reserve(t.Context(), ip, user)
+	require.True(t, ok)
 	attemptLogin(l, ip, user, loginAccepted)
-	for i := range maxAuthAttempts - len(l.attempts) {
-		l.attempts[fmt.Sprint(i)] = &authAttempt{running: 1, windowStarted: *now}
+	// Fill the table with real reservations so all eviction queues and
+	// running counters reflect the same checks.
+	var pending []func(loginResult)
+	for i := range (maxAuthAttempts - 2) / 2 {
+		settle, ok := l.reserve(t.Context(), fmt.Sprintf("2001:db8:%x::1", i), user)
+		require.True(t, ok)
+		pending = append(pending, settle)
 	}
+	require.Len(t, l.attempts, maxAuthAttempts)
 	assert.True(t, allowed(l, ip, user), "a known mailbox needs no room")
-	for _, a := range l.attempts {
-		a.running = 1
-	}
+	assert.False(t, allowed(l, "192.0.2.2", "other@example.org"), "all entries are running")
+	require.Len(t, l.attempts, maxAuthAttempts)
+	both(loginAccepted)
+	// With the pair running, only its address is available. Refusing
+	// a two-key request must leave that address in the table.
+	pair, ok := l.reserve(t.Context(), ip, user)
+	require.True(t, ok)
 	assert.False(t, allowed(l, "192.0.2.2", "other@example.org"))
 	assert.Len(t, l.attempts, maxAuthAttempts)
+	address, ok := l.reserve(t.Context(), ip, "other@example.org")
+	assert.False(t, ok, "the only finished entry is the address we need")
+	assert.Nil(t, address)
+	pair(loginAccepted)
+	for _, settle := range pending {
+		settle(loginAccepted)
+	}
 }
 
 func TestAuthCapacityReusesIdleHistory(t *testing.T) {
@@ -346,15 +365,16 @@ func TestAuthFullOfFailuresStillAdmitsLogins(t *testing.T) {
 // A flood that fills the table must not free a locked mailbox for more
 // guesses while entries that matter less can go.
 func TestAuthFloodKeepsActiveLocks(t *testing.T) {
-	l, now := newTestLimiter()
+	l, _ := newTestLimiter()
 	const ip, user = "192.0.2.1", "user@example.org"
 	for range 3 {
 		attemptLogin(l, ip, user, loginRejected)
 	}
 	require.False(t, allowed(l, ip, user))
-	for i := range maxAuthAttempts - len(l.attempts) {
-		l.attempts[fmt.Sprint(i)] = &authAttempt{failures: 1, windowStarted: *now}
+	for i := range (maxAuthAttempts - len(l.attempts)) / 2 {
+		attemptLogin(l, fmt.Sprintf("2001:db8:ffff:%x::1", i), "m@example.org", loginRejected)
 	}
+	require.Len(t, l.attempts, maxAuthAttempts)
 	for i := range 2 * maxAuthAttempts {
 		attemptLogin(l, fmt.Sprintf("2001:db8:%x:%x::1", i>>16, i&0xffff), "m@example.org", loginRejected)
 	}

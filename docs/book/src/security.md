@@ -867,8 +867,9 @@ entry below it is reached one at a time without following links.
   components nest at most 16 deep, and the parameters of one object stay
   below a fixed amount of copying (one 64 KiB value fits). Other request
   bodies are capped at 256 KiB, 256 elements besides the hrefs of a multiget,
-  256 bytes per name or namespace, and one request for object data. PUT returns 413 for refused content, and
-  other methods return 400.
+  256 bytes per name or namespace, and one request for object data.
+  Oversized bodies and unsupported PUT content return 413. Invalid XML
+  requests return 400.
 - A file over the size or content limits that was placed directly in the home
   is left out of listings with a warning in the agent log, so the rest of the
   collection stays readable. Reading or overwriting it by name fails until it
@@ -876,8 +877,9 @@ entry below it is reached one at a time without following links.
 - All calendar and contact requests of a tenant share a 512 MiB limit on the
   estimated memory of the objects they load. The agent reserves space
   for the declared size of a request body before buffering it, or for the
-  largest body when the size is unknown. It reuses a read allowance across
-  metadata lookups.
+  largest body when the size is unknown. A body longer than its declared
+  length returns 413 and an incomplete body returns 400. Metadata lookups
+  reuse a single read allowance.
   The same budget covers directory names as the agent collects them for
   sorting and reads of the stored version before a PUT or DELETE.
   A request over the limit fails with 507,
@@ -970,9 +972,9 @@ seconds, so its verdict always counts. Running checks count towards both limits
 until they end; a login that only running checks stand in the way of waits for
 them instead of being refused. The limiter keeps at most 65536 entries, in
 memory only. When full, it drops the least recently used idle login history.
-Then it drops other finished entries, those without a lock first, so failed
-logins from many addresses cannot lock everyone out. Only running checks are
-never dropped.
+It then drops unlocked entries before active locks. It keeps running
+checks and both entries needed by the incoming login. If there is no
+room for both entries, the login fails and all counters stay in place.
 Unknown mailboxes still traverse the Dovecot verifier path so
 missing-account and bad-password failures return the same 401 challenge shape.
 

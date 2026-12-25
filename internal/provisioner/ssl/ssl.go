@@ -173,10 +173,9 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	// an ACME email arrives mid-pass.
 	acmeReady := p.acme != nil && p.acme.ready()
 
-	for _, removed := range tenant.RemovedDomains {
-		if _, err := certDomainDir(p.certDir, removed.Name); err != nil {
-			return nil, err
-		}
+	dropped, err := p.droppedCertNames(ctx, tenant.ID, tenant.RemovedDomains, tenant.RemovedSubdomains)
+	if err != nil {
+		return nil, err
 	}
 	for _, domain := range tenant.Domains {
 		if domain.SSLEnabled {
@@ -215,7 +214,7 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 		}
 	}()
 
-	if err := p.removeDroppedCerts(tenant); err != nil {
+	if err := p.removeDroppedCerts(dropped); err != nil {
 		return nil, err
 	}
 
@@ -366,27 +365,9 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 	defer unlock()
 
 	result := &provisioner.Result{}
-	names := make([]string, 0, len(tenant.Domains)+len(tenant.Subdomains))
-	seenNames := make(map[string]struct{}, cap(names))
-	for _, domain := range tenant.Domains {
-		if _, seen := seenNames[domain.Name]; !seen {
-			seenNames[domain.Name] = struct{}{}
-			names = append(names, domain.Name)
-		}
-	}
-	// Subdomains carry their own vhost-level certs; without this they
-	// leaked on disk forever after tenant deletion.
-	for _, sub := range tenant.Subdomains {
-		if _, seen := seenNames[sub.Name]; !seen {
-			seenNames[sub.Name] = struct{}{}
-			names = append(names, sub.Name)
-		}
-	}
-
-	for _, name := range names {
-		if _, err := certDomainDir(p.certDir, name); err != nil {
-			return nil, err
-		}
+	names, err := p.droppedCertNames(ctx, tenant.ID, tenant.Domains, tenant.Subdomains)
+	if err != nil {
+		return nil, err
 	}
 
 	if p.certMu != nil {
@@ -430,36 +411,55 @@ func (p *Provisioner) Deprovision(ctx context.Context, tenant *provisioner.Tenan
 	return result, nil
 }
 
-// removeDroppedCerts deletes the certificate directories of the domains the
-// tenant dropped. Every name is checked before the first removal. The caller
-// holds the nginx config lock, and the orchestrator runs ssl only after web
-// withdrew the vhosts that name these files.
-func (p *Provisioner) removeDroppedCerts(tenant *provisioner.TenantInfo) error {
-	for _, removed := range tenant.RemovedDomains {
-		if _, err := certDomainDir(p.certDir, removed.Name); err != nil {
-			return err
+// A domain and a subdomain can use the same certificate directory.
+// Validate the entire withdrawal before changing files or retry records.
+// A co-owner can still need its certificate while its vhost is missing.
+func (p *Provisioner) droppedCertNames(ctx context.Context, id string, domains []provisioner.DomainInfo, subs []provisioner.SubdomainInfo) ([]string, error) {
+	names := make([]string, 0, len(domains)+len(subs))
+	for _, d := range domains {
+		names = append(names, d.Name)
+	}
+	for _, sub := range subs {
+		names = append(names, sub.Name)
+	}
+	kept := provisioner.KeptSitesFrom(ctx)
+	dropped := names[:0]
+	for _, name := range names {
+		if _, err := certDomainDir(p.certDir, name); err != nil {
+			return nil, err
+		}
+		if !kept.HeldByOther(id, name) {
+			dropped = append(dropped, name)
 		}
 	}
-	for _, removed := range tenant.RemovedDomains {
-		if _, err := removeUnusedCert(p.certDir, p.configDir, removed.Name, false); err != nil {
-			return fmt.Errorf("remove stale certs for %s: %w", removed.Name, err)
-		}
+	return dropped, nil
+}
+
+// The caller holds the nginx config lock after web withdrew the vhosts.
+func (p *Provisioner) removeDroppedCerts(names []string) error {
+	if len(names) == 0 {
+		return nil
 	}
-	return nil
+	return p.withCertLock(func() error {
+		for _, name := range names {
+			if _, err := removeUnusedCert(p.certDir, p.configDir, name, false); err != nil {
+				return fmt.Errorf("remove stale certs for %s: %w", name, err)
+			}
+		}
+		return nil
+	})
 }
 
 func (p *Provisioner) Suspend(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {
 	unlock := nginx.LockConfigMutation()
 	defer unlock()
-	// Reject malformed removals before any retry records can be cleared.
-	for _, removed := range tenant.RemovedDomains {
-		if _, err := certDomainDir(p.certDir, removed.Name); err != nil {
-			return nil, err
-		}
+	dropped, err := p.droppedCertNames(ctx, tenant.ID, tenant.RemovedDomains, tenant.RemovedSubdomains)
+	if err != nil {
+		return nil, err
 	}
 	// Certificates and retry state of managed domains stay during suspension.
 	// Those of a domain dropped meanwhile go: no later pass sees the removal.
-	return &provisioner.Result{}, errors.Join(p.removeDroppedCerts(tenant), forgetIssueFailures(p.bundles, tenant))
+	return &provisioner.Result{}, errors.Join(p.removeDroppedCerts(dropped), forgetIssueFailures(p.bundles, tenant))
 }
 
 func (p *Provisioner) Resume(ctx context.Context, tenant *provisioner.TenantInfo) (*provisioner.Result, error) {

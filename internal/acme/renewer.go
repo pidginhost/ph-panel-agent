@@ -23,6 +23,7 @@ import (
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/acme/solver"
 	"github.com/pidginhost/ph-panel-agent/internal/control"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
@@ -225,6 +226,11 @@ func (r *Renewer) lockCerts() func() {
 // belong to another account. The next sync issues a new bundle when the set
 // changes.
 func bundleMatchesTenant(bundle *BundleRecord, tenant *agentv1.Tenant) bool {
+	// A teardown marker retains all names until every stage succeeds.
+	// Leave the records for teardown, but never renew them.
+	if tenant.GetStatus() == orchestrator.Removing {
+		return false
+	}
 	managed := make(map[string]bool, len(tenant.GetDomains()))
 	var aliases []string
 	for _, d := range tenant.GetDomains() {

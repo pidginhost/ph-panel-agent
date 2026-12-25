@@ -24,12 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Contacts saved by any phone or address book app now appear in the panel's contact search after a rebuild.
 - Opening a file through a linked folder no longer fails at random on a busy server.
+- Calendar and contact sync now rejects incomplete uploads and uploads longer than declared.
+- Calendar and contact sign-in limits stay in effect when many mailboxes are busy.
+- Certificate renewals stop when account removal starts.
+- Removing a subdomain now clears its unused certificate.
 - A delayed certificate renewal no longer replaces a newer certificate or restores one that was removed.
 - Restarting an app leaves scheduled jobs running even when they use the same command.
 - App output no longer goes to other files linked to the account's log.
 - Upload limits now respect the exact disk quota.
 - One scheduled job with an invalid time or an overlong command no longer stops the account's other scheduled jobs.
-- PHP sites now accept uploads as large as the account's PHP settings allow.
+- PHP sites now accept larger uploads within the account's PHP settings, disk quota and server limits.
 - Blocking a PHP script now also blocks addresses that add a path after its name.
 - Password protection now works for domains with very long names.
 - Node and Python app output now goes to a log in the account's own logs folder instead of the server's system log.
@@ -37,14 +41,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A domain moved to another account on the same server keeps its new certificate.
 - Website changes on a server no longer wait while another account's certificate renewal waits for the certificate authority.
 - Every PHP domain of an account runs its own scripts, also when it shares a PHP version with another domain of the account.
-- The Knot lab runs tests with the selected Go version even when you keep an older container running.
-- Hosted apps can no longer read the Redis server settings. If your Redis uses requirepass, change that password after the upgrade, as the Redis guide describes.
+- Hosted apps can no longer read Redis server settings.
+- If Redis uses a shared server password, change it as described in the Redis guide.
 - Account removal can finish during a Redis outage, and a reused username starts with a fresh login and cache.
 - Clearing one account's Redis cache no longer delays other app installs or account removals.
-- After a state key reset, the next app install with Redis replaces the account's Redis password. The reset report now says how to update its other apps.
+- After a state key reset, the next Redis app install replaces the account's Redis password and the reset report explains how to update other apps.
 - Visitors can no longer finish a failed WordPress install and take over the site.
 - WordPress installs in the same folder wait for each other and preserve existing setup pages.
-- File Manager lists files whose name starts with a dot, such as .htaccess and .env, unless you hide them.
+- File Manager lists files whose names start with a dot unless you hide them.
 - Listing a folder too large to show at once now returns an error instead of using up the node's memory.
 - File Manager extracts archives made by git, archives of a whole folder and archives with read-only folders.
 - File Manager reports damaged compressed archives and accepts stray padding after a complete archive.
@@ -54,21 +58,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Logs, git repositories and failed commands with text in an older encoding now open instead of returning an error.
 - A cancelled cPanel migration stops working on the node right away, so its files can be removed.
 - New app installs now use Redis on nodes that set only a dedicated Redis admin password.
-- Backups and restores that take longer than two minutes no longer fail because the panel lost its connection to the agent.
+- Long backups and restores now stay connected to the panel.
 - One queued email with thousands of recipients no longer stops a node's usage, alerts and mail queue from reaching the panel.
 - A webmail draft with control characters in its subject or recipients no longer delays the node's other events.
 - PostgreSQL passwords that end in a dollar sign are now accepted.
 - A MariaDB login created without a usable password can no longer be used by other accounts on the server.
 - Removing a database now succeeds when connections are open, its owner has other databases, or its owner blocked access to it.
 - One database that cannot be removed no longer stops the account's other databases and users from being updated.
-- An account created on a server while suspended no longer runs its sites and cron jobs.
 - Deleting a database that another database user has access to now removes it from the server.
 - A database, database user, domain, subdomain or cron job whose deletion fails is now removed later instead of staying on the server.
 - Repeating a change that failed now applies it again instead of reporting success.
 - Retrying a failed removal now protects sites, databases and logins that are back in use.
 - Removing a site from one account, or deleting that account, no longer takes the site offline when it now belongs to another account.
 - Sites listed under two accounts stay available after an interrupted sync and go offline when both accounts give them up.
-- Accounts created while suspended stay offline throughout setup and retries.
+- Sites and scheduled jobs on suspended accounts stay offline throughout setup and retries.
 - Queued events that fit the panel's receive limit now reach it after an upgrade.
 - PostgreSQL exports keep literal quotes inside transactions, and queries after imports keep tabs inside a single value.
 - Calendar searches include properties at the start of the requested period and respect searches with only an end date.
