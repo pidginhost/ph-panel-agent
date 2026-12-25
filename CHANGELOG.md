@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The Knot lab runs tests with the selected Go version even when you keep an older container running.
 - Saving calendar events and contacts no longer waits for another account that blocks its own storage.
+- Calendar and contact sign-in now also blocks an address that keeps failing on many different mailboxes.
 
 ## [1.8.0] - 2026-12-21
 

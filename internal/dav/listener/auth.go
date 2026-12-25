@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -48,7 +49,10 @@ var (
 	ErrMailboxIdentityInvalid   = errors.New("dav/listener: mailbox identity is invalid")
 )
 
-const maxAuthorizationHeaderBytes = 8192
+const (
+	maxAuthorizationHeaderBytes = 8192
+	maxMailboxAddressBytes      = 320
+)
 
 // StateMailboxResolver resolves a Basic-auth mailbox address through
 // the desired-state cache, then loads the tenant's persisted Unix
@@ -284,6 +288,22 @@ type AuthOptions struct {
 	RateLimiter *AuthRateLimiter
 }
 
+const (
+	// maxFailedMailboxesPerAddress is how many different mailboxes may be
+	// refused for one address within the window before it is locked.
+	maxFailedMailboxesPerAddress = 20
+	// knownMailboxTTL is how long an address stays trusted for a mailbox it
+	// logged in to.
+	knownMailboxTTL = 30 * 24 * time.Hour
+	// maxAuthAttempts bounds the attempts kept in memory.
+	maxAuthAttempts = 1 << 16
+)
+
+// AuthRateLimiter limits failed logins per address and mailbox, and per
+// address over all mailboxes, so one address cannot try a password on every
+// mailbox. The webmail panel sends the logins of all its users from one
+// address. A mailbox that logged in from an address before therefore neither
+// counts against that address nor is refused when the address is locked.
 type AuthRateLimiter struct {
 	mu          sync.Mutex
 	attempts    map[string]authAttempt
@@ -291,12 +311,16 @@ type AuthRateLimiter struct {
 	window      time.Duration
 	lockout     time.Duration
 	now         func() time.Time
+	lastSweep   time.Time
 }
 
+// authAttempt counts the failures of one address and mailbox, or, under the
+// empty mailbox, the mailboxes refused for one address.
 type authAttempt struct {
 	failures      int
 	windowStarted time.Time
 	lockedUntil   time.Time
+	succeededAt   time.Time
 }
 
 func NewAuthRateLimiter(maxFailures int, window, lockout time.Duration) *AuthRateLimiter {
@@ -322,54 +346,91 @@ func (l *AuthRateLimiter) Allow(remoteIP, username string) bool {
 	if l == nil {
 		return true
 	}
-	key := l.key(remoteIP, username)
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	attempt, ok := l.attempts[key]
-	if !ok {
-		return true
-	}
-	if attempt.lockedUntil.After(now) {
+	pair := l.attempts[l.key(remoteIP, username)]
+	if pair.lockedUntil.After(now) {
 		return false
 	}
-	if !attempt.windowStarted.IsZero() && now.Sub(attempt.windowStarted) > l.window {
-		delete(l.attempts, key)
-	}
-	return true
+	return l.known(pair, now) || !l.attempts[l.key(remoteIP, "")].lockedUntil.After(now)
 }
 
-func (l *AuthRateLimiter) RecordFailure(remoteIP, username string) {
+// RecordFailure counts a failed login. rejected tells that the mailbox or
+// password was wrong, not that the check itself failed: an outage of the
+// auth service must not lock out the address of the webmail panel.
+func (l *AuthRateLimiter) RecordFailure(remoteIP, username string, rejected bool) {
 	if l == nil {
 		return
 	}
-	key := l.key(remoteIP, username)
 	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	attempt := l.attempts[key]
-	if attempt.windowStarted.IsZero() || now.Sub(attempt.windowStarted) > l.window {
-		attempt = authAttempt{windowStarted: now}
+	pair := l.fail(l.key(remoteIP, username), l.maxFailures, now)
+	if rejected && pair.failures == 1 && !l.known(pair, now) {
+		l.fail(l.key(remoteIP, ""), maxFailedMailboxesPerAddress, now)
 	}
-	attempt.failures++
-	if attempt.failures >= l.maxFailures {
-		attempt.lockedUntil = now.Add(l.lockout)
-	}
-	l.attempts[key] = attempt
 }
 
 func (l *AuthRateLimiter) RecordSuccess(remoteIP, username string) {
 	if l == nil {
 		return
 	}
-	key := l.key(remoteIP, username)
+	now := l.now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.attempts, key)
+	l.store(l.key(remoteIP, username), authAttempt{succeededAt: now}, now)
 }
 
+func (l *AuthRateLimiter) known(pair authAttempt, now time.Time) bool {
+	return !pair.succeededAt.IsZero() && now.Sub(pair.succeededAt) <= knownMailboxTTL
+}
+
+func (l *AuthRateLimiter) fail(key string, limit int, now time.Time) authAttempt {
+	attempt := l.attempts[key]
+	if now.Sub(attempt.windowStarted) > l.window {
+		attempt.failures, attempt.windowStarted = 0, now
+	}
+	attempt.failures++
+	if attempt.failures >= limit {
+		attempt.lockedUntil = now.Add(l.lockout)
+	}
+	l.store(key, attempt, now)
+	return attempt
+}
+
+// store keeps the map bounded: clients choose the keys, so entries that no
+// longer affect a decision are dropped once per window, and a full map loses
+// an arbitrary entry rather than refusing logins.
+func (l *AuthRateLimiter) store(key string, attempt authAttempt, now time.Time) {
+	if now.Sub(l.lastSweep) > l.window {
+		l.lastSweep = now
+		for k, a := range l.attempts {
+			if !a.lockedUntil.After(now) && now.Sub(a.windowStarted) > l.window && !l.known(a, now) {
+				delete(l.attempts, k)
+			}
+		}
+	}
+	if _, ok := l.attempts[key]; !ok && len(l.attempts) >= maxAuthAttempts {
+		for k := range l.attempts {
+			delete(l.attempts, k)
+			break
+		}
+	}
+	l.attempts[key] = attempt
+}
+
+// key treats an IPv6 /64 as one address: a subscriber can use all of it.
 func (l *AuthRateLimiter) key(remoteIP, username string) string {
-	return strings.TrimSpace(remoteIP) + "\x00" + strings.ToLower(strings.TrimSpace(username))
+	remoteIP = strings.TrimSpace(remoteIP)
+	if addr, err := netip.ParseAddr(remoteIP); err == nil {
+		addr = addr.Unmap()
+		remoteIP = addr.String()
+		if addr.Is6() {
+			remoteIP = netip.PrefixFrom(addr.WithZone(""), 64).Masked().String()
+		}
+	}
+	return remoteIP + "\x00" + strings.ToLower(strings.TrimSpace(username))
 }
 
 // AuthMiddleware returns an http.Handler that parses HTTP Basic
@@ -417,7 +478,9 @@ func AuthMiddlewareWithOptions(verifier IMAPVerifier, identity IdentityResolver,
 		}
 		verifyErr := verifier.Verify(r.Context(), mailbox, password)
 		if verifyErr != nil || identityErr != nil {
-			opts.RateLimiter.RecordFailure(remoteIP, mailbox)
+			rejected := errors.Is(verifyErr, ErrCredentialsRejected) ||
+				(verifyErr == nil && errors.Is(identityErr, ErrMailboxIdentityNotFound))
+			opts.RateLimiter.RecordFailure(remoteIP, mailbox, rejected)
 			writeUnauthorized(w)
 			return
 		}
@@ -450,6 +513,9 @@ func canonicalMailbox(mailbox string) (string, error) {
 	address := strings.ToLower(strings.TrimSpace(mailbox))
 	if address == "" {
 		return "", fmt.Errorf("%w: mailbox is empty", ErrMailboxIdentityInvalid)
+	}
+	if len(address) > maxMailboxAddressBytes {
+		return "", fmt.Errorf("%w: mailbox is too long", ErrMailboxIdentityInvalid)
 	}
 	if strings.Count(address, "@") != 1 {
 		return "", fmt.Errorf("%w: mailbox must be a full address", ErrMailboxIdentityInvalid)

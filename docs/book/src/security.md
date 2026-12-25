@@ -888,9 +888,14 @@ credentials after a failed apply invalidates logins cached while Dovecot still
 used the old password. Missing or non-regular password files fail closed.
 Authentication errors never include text from malformed Dovecot replies.
 Failed authentication is
-rate-limited per remote IP and mailbox, and unknown mailboxes still traverse the
-Dovecot verifier path so missing-account and bad-password failures return the
-same 401 challenge shape.
+rate-limited per remote IP and mailbox. An address refused for 20 different
+mailboxes within a minute is also locked for a minute, with an IPv6 /64 counted
+as one address. The webmail panel sends the logins of all its users from one
+address, so a mailbox that logged in from an address in the last 30 days
+neither counts against it nor is refused by that lock, and Dovecot outages do
+not count. The limiter keeps at most 65536 entries, in memory only. Unknown
+mailboxes still traverse the Dovecot verifier path so missing-account and
+bad-password failures return the same 401 challenge shape.
 
 Conditional DAV writes honor strong ETags through `If-Match` and
 `If-None-Match`, so clients cannot silently overwrite a resource they did not
