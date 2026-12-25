@@ -1,7 +1,6 @@
 package usage
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -120,10 +119,8 @@ func (r *MailOpsReporter) collectQueue(ctx context.Context) (mailQueueSnapshot, 
 
 func parsePostqueueJSON(stdout string) (mailQueueSnapshot, error) {
 	out := mailQueueSnapshot{counts: make(map[string]int)}
-	scanner := bufio.NewScanner(strings.NewReader(stdout))
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
+	for line := range strings.Lines(stdout) {
+		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
@@ -152,9 +149,6 @@ func parsePostqueueJSON(stdout string) (mailQueueSnapshot, error) {
 			arrivalTimestamp: row.ArrivalTime,
 			messageSizeBytes: row.MessageSize,
 		})
-	}
-	if err := scanner.Err(); err != nil {
-		return mailQueueSnapshot{}, fmt.Errorf("scan postqueue output: %w", err)
 	}
 	return out, nil
 }
@@ -322,7 +316,7 @@ func (r *MailOpsReporter) emitQueueMessages(messages []mailQueueMessage) {
 			"queue_id":   id,
 			"queue_name": msg.queueName,
 			"sender":     msg.sender,
-			"recipients": strings.Join(msg.recipients, ","),
+			"recipients": recipientSample(msg.recipients),
 			"sample_id":  uuid.NewString(),
 		}
 		if msg.arrivalTimestamp > 0 {
@@ -340,6 +334,16 @@ func (r *MailOpsReporter) emitQueueMessages(messages []mailQueueMessage) {
 			Metadata:     meta,
 		})
 	}
+}
+
+// recipientSample lists the first recipients and counts the rest: a local
+// submission has no recipient limit, and events must stay small.
+func recipientSample(recipients []string) string {
+	const shown = 20
+	if len(recipients) <= shown {
+		return strings.Join(recipients, ",")
+	}
+	return fmt.Sprintf("%s,+%d more", strings.Join(recipients[:shown], ","), len(recipients)-shown)
 }
 
 func (r *MailOpsReporter) emitRspamd(snapshot rspamdSnapshot) {

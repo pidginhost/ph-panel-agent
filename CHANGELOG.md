@@ -29,6 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Backups and restores that take longer than two minutes no longer fail because the panel lost its connection to the agent.
 
+- One queued email with thousands of recipients no longer stops a node's usage, alerts and mail queue from reaching the panel.
+
 ## [1.8.0] - 2026-12-21
 
 Paired with PH Panel 1.8.0. Back up any older releases you need before upgrading. Each static site now keeps one previous release for rollback.

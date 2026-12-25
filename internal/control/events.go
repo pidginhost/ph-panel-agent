@@ -184,9 +184,13 @@ func (l *EventLoop) Run(ctx context.Context) {
 	}
 }
 
+// maxBatchBytes keeps a report under the 4 MiB message limit of the panel,
+// which refuses a larger one whole on every retry.
+const maxBatchBytes = 3 << 20
+
 // drainOnce reads one batch, sends it, and acks the accepted events.
 // Returns an error only for transient conditions worth retrying with
-// backoff (RPC failure). Malformed outbox entries are cleaned up
+// backoff (RPC failure). Malformed and oversized outbox entries are cleaned up
 // inline without surfacing an error.
 func (l *EventLoop) drainOnce(ctx context.Context) error {
 	entries, err := l.emitter.outboxRef().Drain(l.config.BatchSize)
@@ -200,13 +204,23 @@ func (l *EventLoop) drainOnce(ctx context.Context) error {
 	req := &panelv1.ReportEventsRequest{NodeId: l.identity.NodeID}
 	idToSeq := make(map[string]uint64, len(entries))
 
-	var corrupted []uint64
+	var undeliverable []uint64
+	size := 0
 	for _, e := range entries {
+		if len(e.Data) > maxBatchBytes {
+			l.logger.Warn("oversized event in outbox, will be ack'd away",
+				"seq", e.Seq, "bytes", len(e.Data))
+			undeliverable = append(undeliverable, e.Seq)
+			continue
+		}
+		if size += len(e.Data); size > maxBatchBytes {
+			break // the rest goes with the next batch
+		}
 		var evt panelv1.Event
 		if err := proto.Unmarshal(e.Data, &evt); err != nil {
 			l.logger.Warn("malformed event in outbox, will be ack'd away",
 				"seq", e.Seq, "error", err)
-			corrupted = append(corrupted, e.Seq)
+			undeliverable = append(undeliverable, e.Seq)
 			continue
 		}
 		// Events queued by an older agent carry no id; derive it from the
@@ -217,9 +231,9 @@ func (l *EventLoop) drainOnce(ctx context.Context) error {
 		idToSeq[evt.EventId] = e.Seq
 		req.Events = append(req.Events, &evt)
 	}
-	// Clean up corrupt entries even on an otherwise empty batch.
-	if len(corrupted) > 0 {
-		_ = l.emitter.outboxRef().Ack(corrupted)
+	// Clean up undeliverable entries even on an otherwise empty batch.
+	if len(undeliverable) > 0 {
+		_ = l.emitter.outboxRef().Ack(undeliverable)
 	}
 	if len(req.Events) == 0 {
 		return nil

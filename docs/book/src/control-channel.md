@@ -151,7 +151,8 @@ therefore retain enqueue order when events share a timestamp.
   panel accepts a queued event, the next run picks it up on its
   first drain pass.
 - **Batched.** Multiple queued events ship in a single RPC (up to 50
-  per batch) to amortise per-call overhead.
+  events or 3 MiB per batch) to amortise per-call overhead. An event that
+  alone exceeds 3 MiB is logged and dropped.
 - **Exponential backoff.** Repeated `ReportEvents` failures back off
   up to a 5-minute cap, then keep retrying.
 
