@@ -1,6 +1,7 @@
 package nginx
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -330,4 +331,22 @@ func TestSiteRedirectLocationPrecedence(t *testing.T) {
 	d.Redirects[2].SourcePath = "/docs/" + strings.Repeat("+", maxStaticToken/4)
 	_, err = renderWithSiteRules(t, "php", d)
 	assert.ErrorContains(t, err, "too long")
+}
+
+// PHP runs /a.php for /a.php/x too, so a denied script stays denied there.
+func TestDeniedScriptStaysDeniedWithPathInfo(t *testing.T) {
+	var b strings.Builder
+	require.NoError(t, writeSiteDeny(&b, []string{"/xmlrpc.php", "/backup.zip"}))
+	patterns := regexp.MustCompile(`"(.+)"`).FindAllStringSubmatch(b.String(), -1)
+	require.Len(t, patterns, 2)
+	matches := func(i int, uri string) bool {
+		// The guard is a lookahead, which RE2 lacks; it does not apply here.
+		return regexp.MustCompile(strings.Replace(patterns[i][1], denyGuard, "", 1)).MatchString(uri)
+	}
+	for _, uri := range []string{"/xmlrpc.php", "/xmlrpc.php/", "/xmlrpc.php/x"} {
+		assert.True(t, matches(0, uri), uri)
+	}
+	assert.False(t, matches(0, "/xmlrpc.phps"))
+	assert.True(t, matches(1, "/backup.zip"))
+	assert.False(t, matches(1, "/backup.zip/x"), "an exact path that is no script stays exact")
 }

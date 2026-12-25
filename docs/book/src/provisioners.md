@@ -195,7 +195,9 @@ it. No rule touches `/.well-known/acme-challenge/`.
 - **Denied paths** (`site_rules.deny_paths`) answer `403` before any redirect,
   with the domain's 403 page if it has one, even with a catch-all
   redirect. Use a password or IP restrictions to close a whole site.
-  The agent refuses `/*`.
+  A path that ends in `.php` also covers what follows the script name, such
+  as `/x.php/y`, because PHP runs the script for those too. The agent
+  refuses `/*`.
 - **Headers** (`site_rules.headers`) are set on every answer for the paths
   they name, from the decoded path of the original request, so an error page
   gets the headers of the address asked for. Redirects and denials keep
