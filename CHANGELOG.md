@@ -25,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- PostgreSQL exports keep literal quotes inside transactions, and queries after imports keep tabs inside a single value.
+- Calendar searches include properties at the start of the requested period and respect searches with only an end date.
+- Calendar and contact sync can report a busy account while listing large directories or checking a saved version before a change.
+
 - A sign-in refused after a mailbox change no longer counts as a successful webmail login.
 - Calendar searches include tasks, extra event dates and recurring events that started earlier and still overlap the requested dates.
 - Contact sync accepts long quoted labels with escaped line breaks.

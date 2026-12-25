@@ -102,7 +102,7 @@ func (r *request) charge(n int64) error {
 	return r.refused
 }
 
-func (r *request) chargeObject() error {
+func (r *request) reserveRead() error {
 	if r == nil {
 		return nil
 	}
@@ -113,6 +113,16 @@ func (r *request) chargeObject() error {
 			return err
 		}
 		r.readReserved = true
+	}
+	return nil
+}
+
+func (r *request) chargeObject() error {
+	if r == nil {
+		return nil
+	}
+	if err := r.reserveRead(); err != nil {
+		return err
 	}
 	return r.charge(r.perObject)
 }

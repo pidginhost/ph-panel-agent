@@ -415,7 +415,7 @@ func (b *Backend) PutCalendarObject(ctx context.Context, urlPath string, cal *ic
 			return err
 		}
 		defer func() { err = withClose(err, coll.Close()) }()
-		if err := checkResourcePreconditions(coll, resource, calendarIfMatch(opts), calendarIfNoneMatch(opts)); err != nil {
+		if err := checkResourcePreconditions(ctx, coll, resource, calendarIfMatch(opts), calendarIfNoneMatch(opts)); err != nil {
 			return err
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindCalendar)
@@ -542,7 +542,7 @@ func (b *Backend) PutAddressObject(ctx context.Context, urlPath string, card vca
 			return err
 		}
 		defer func() { err = withClose(err, coll.Close()) }()
-		if err := checkResourcePreconditions(coll, resource, addressIfMatch(opts), addressIfNoneMatch(opts)); err != nil {
+		if err := checkResourcePreconditions(ctx, coll, resource, addressIfMatch(opts), addressIfNoneMatch(opts)); err != nil {
 			return err
 		}
 		seq, err = nextSeq(ctx, paths, id.Username, store.SeqKindAddressbook)
@@ -880,7 +880,7 @@ func checkDeletePrecondition(ctx context.Context, coll *tenantfs.Dir, resource s
 	if (!r.ifMatch.IsSet() || r.ifMatch.IsWildcard()) && (!r.ifNoneMatch.IsSet() || r.ifNoneMatch.IsWildcard()) {
 		return checkConditions(r.ifMatch, r.ifNoneMatch, "", true)
 	}
-	return checkResourcePreconditions(coll, resource, r.ifMatch, r.ifNoneMatch)
+	return checkResourcePreconditions(ctx, coll, resource, r.ifMatch, r.ifNoneMatch)
 }
 
 // A comma inside an opaque tag belongs to the tag. If-Match requires
@@ -916,7 +916,10 @@ func matchesETag(condition webdav.ConditionalMatch, etag string, exists, strong 
 
 // checkResourcePreconditions evaluates If-Match and If-None-Match against the
 // resource as it is in coll, the directory the write then goes to.
-func checkResourcePreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneMatch webdav.ConditionalMatch) error {
+func checkResourcePreconditions(ctx context.Context, coll *tenantfs.Dir, resource string, ifMatch, ifNoneMatch webdav.ConditionalMatch) error {
+	if err := requestFrom(ctx).reserveRead(); err != nil {
+		return err
+	}
 	etag := ""
 	body, err := readCollectionResource(coll, resource)
 	if err != nil {

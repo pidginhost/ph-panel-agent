@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	wcaldav "github.com/emersion/go-webdav/caldav"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -433,4 +434,91 @@ func TestCardParameterWorkCountsOnlyDecodedSeparators(t *testing.T) {
 		require.Len(t, card["NOTE"], 1)
 		assert.Len(t, card["NOTE"][0].Params["LABEL"], 1)
 	}
+}
+
+func TestCalendarQueryPropertyRangeBoundaries(t *testing.T) {
+	ctx, b, dir, _ := davDirs(t)
+	for _, date := range []string{"20260531", "20260601", "20260602"} {
+		body := event("DTSTART:" + date + "T000000Z\r\n")
+		require.NoError(t, os.WriteFile(filepath.Join(dir, date+".ics"), []byte(body), 0o600))
+	}
+	for _, tc := range []struct {
+		name, filter string
+		before       bool
+	}{
+		{"property", `<c:prop-filter name="DTSTART"><c:time-range start="20260601T000000Z" end="20260602T000000Z"/></c:prop-filter>`, false},
+		{"property end only", `<c:prop-filter name="DTSTART"><c:time-range end="20260602T000000Z"/></c:prop-filter>`, true},
+		{"event end only", `<c:time-range end="20260602T000000Z"/>`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			query := strings.Replace(timeRangeQuery("20260601", ""), `<c:time-range start="20260601T000000Z"/>`, tc.filter, 1)
+			w := limitedRequest(ctx, b, "REPORT", limitsCalendarURL, query)
+			require.Equal(t, http.StatusMultiStatus, w.Code)
+			assert.Equal(t, tc.before, strings.Contains(w.Body.String(), "20260531.ics"))
+			assert.Contains(t, w.Body.String(), "20260601.ics")
+			assert.NotContains(t, w.Body.String(), "20260602.ics")
+		})
+	}
+}
+
+func TestDAVDirectoryNamesShareRequestBudget(t *testing.T) {
+	ctx, b, calendar, _ := davDirs(t)
+	id, err := AuthFromContext(ctx)
+	require.NoError(t, err)
+	tenant := b.tenant(id)
+	require.NoError(t, os.WriteFile(filepath.Join(calendar, "event.ics"), []byte(event("DTSTART:20260601T000000Z\r\n")), 0o600))
+	for _, tc := range []struct{ path, dir string }{
+		{limitsCalendarURL, calendar},
+		{strings.TrimSuffix(limitsCalendarURL, "default/"), filepath.Dir(calendar)},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			// Non-resource names still occupy the sorted directory listing.
+			for i := range 500 {
+				name := fmt.Sprintf(".hidden-%d-%s", i, strings.Repeat("x", 200))
+				require.NoError(t, os.WriteFile(filepath.Join(tc.dir, name), nil, 0o600))
+			}
+			const held = maxTenantReadBytes - decodedBytesPerByte*(maxXMLBodyBytes+maxResourceBytes) - 32768
+			tenant.readBytes.Store(held)
+			w := limitedRequest(ctx, b, "PROPFIND", tc.path, etagPropFind)
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+			assert.EqualValues(t, held, tenant.readBytes.Swap(0))
+			assert.Equal(t, http.StatusMultiStatus, limitedRequest(ctx, b, "PROPFIND", tc.path, etagPropFind).Code)
+		})
+	}
+}
+
+func TestDAVConditionalWritesReserveReadSpace(t *testing.T) {
+	ctx, b, calendar, _ := davDirs(t)
+	id, err := AuthFromContext(ctx)
+	require.NoError(t, err)
+	tenant := b.tenant(id)
+	body := []byte(event("DTSTART:20260601T000000Z\r\n"))
+	file := filepath.Join(calendar, "event.ics")
+	require.NoError(t, os.WriteFile(file, body, 0o600))
+	tag := `"` + resourceETag(body) + `"`
+	for _, tc := range []struct {
+		method, tag, upload string
+		space               int64
+		status              int
+	}{
+		{"PUT", tag, event("DTSTART:20260602T000000Z\r\n"), decodedBytesPerByte*maxResourceBytes + 32768, http.StatusServiceUnavailable},
+		{"DELETE", tag, "", decodedBytesPerByte * maxXMLBodyBytes, http.StatusServiceUnavailable},
+		{"DELETE", "*", "", decodedBytesPerByte * maxXMLBodyBytes, http.StatusNoContent},
+	} {
+		held := maxTenantReadBytes - tc.space
+		tenant.readBytes.Store(held)
+		r := httptest.NewRequestWithContext(ctx, tc.method, limitsCalendarURL+"event.ics", strings.NewReader(tc.upload))
+		r.Header.Set("If-Match", tc.tag)
+		r.Header.Set("Content-Type", "text/calendar")
+		w := httptest.NewRecorder()
+		b.LimitRequests(&wcaldav.Handler{Backend: b, Prefix: Prefix}).ServeHTTP(w, r)
+		assert.Equal(t, tc.status, w.Code)
+		assert.Equal(t, held, tenant.readBytes.Swap(0))
+		if tc.status == http.StatusServiceUnavailable {
+			got, err := os.ReadFile(file)
+			require.NoError(t, err)
+			assert.Equal(t, body, got)
+		}
+	}
+	assert.NoFileExists(t, file)
 }

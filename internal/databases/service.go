@@ -1011,14 +1011,16 @@ func executePostgres(ctx context.Context, cred *tenantcmd.Credential, db *agentv
 		args = append(args, "--no-align", "--field-separator=\t")
 		stdin = command + "\n"
 	} else {
-		// CSV cannot distinguish a fixed NULL marker from that same text
-		// stored in a column. Choose a fresh marker for each execution.
-		null = rand.Text()
-		args = append(args, "--csv", "--pset=csv_fieldsep=\t", "--pset=null="+null)
 		stdin = "SELECT E'" + psqlLiteralEscaper.Replace(sql) + "' \\gexec\n"
 		if postgresCopy(sql) {
-			// COPY streams its own bytes regardless of psql's format.
-			null = ""
+			// A batch has one output stream. Keep plain text throughout
+			// when the server also writes raw COPY rows into it.
+			args = append(args, "--no-align", "--field-separator=\t")
+		} else {
+			// CSV cannot distinguish a fixed NULL marker from that same text
+			// stored in a column. Choose a fresh marker for each execution.
+			null = rand.Text()
+			args = append(args, "--csv", "--pset=csv_fieldsep=\t", "--pset=null="+null)
 		}
 	}
 	args = append(args, postgresConnectionArgs(db)...)
@@ -1030,16 +1032,60 @@ func executePostgres(ctx context.Context, cred *tenantcmd.Credential, db *agentv
 	return parsePsqlRows(stdout, null)
 }
 
-// postgresCopy recognizes a leading COPY statement after whitespace and
-// PostgreSQL comments. It only selects an output format, never rewrites SQL.
+// postgresCopy reports whether any statement streams COPY data to stdout.
+// The server supplies those bytes verbatim. COPY FROM and file destinations
+// leave psql's normal result formatting intact. This only chooses a display
+// format; the entire query still reaches the server unchanged.
 func postgresCopy(sql string) bool {
+	first, copying, to := true, false, false
+	depth := 0
+	for sql != "" {
+		token, rest := postgresToken(sql)
+		sql = rest
+		switch token {
+		case "":
+			return false
+		case "(":
+			depth++
+		case ")":
+			depth--
+		case ";":
+			first, copying, to = true, false, false
+			continue
+		}
+		if depth != 0 {
+			continue
+		}
+		if first {
+			copying = strings.EqualFold(token, "COPY")
+			first = false
+		} else if copying {
+			if to && strings.EqualFold(token, "STDOUT") {
+				return true
+			}
+			to = strings.EqualFold(token, "TO")
+		}
+	}
+	return false
+}
+
+var (
+	postgresWord        = regexp.MustCompile(`^[a-zA-Z_\x80-\x{10ffff}][a-zA-Z_0-9$\x80-\x{10ffff}]*`)
+	postgresDollarQuote = regexp.MustCompile(`^\$(?:[a-zA-Z_\x80-\x{10ffff}][a-zA-Z_0-9\x80-\x{10ffff}]*)?\$`)
+)
+
+// postgresToken skips comments and consumes quoted text as one token so
+// statement separators and keywords inside it cannot select a format.
+func postgresToken(sql string) (token, rest string) {
 	for {
-		sql = strings.TrimLeft(sql, " \t\r\n\f;")
+		sql = strings.TrimLeft(sql, " \t\r\n\f")
 		switch {
+		case sql == "":
+			return "", ""
 		case strings.HasPrefix(sql, "--"):
 			i := strings.IndexAny(sql, "\r\n")
 			if i < 0 {
-				return false
+				return "", ""
 			}
 			sql = sql[i:]
 		case strings.HasPrefix(sql, "/*"):
@@ -1047,7 +1093,7 @@ func postgresCopy(sql string) bool {
 			for depth := 1; depth != 0; {
 				switch {
 				case sql == "":
-					return false
+					return "", ""
 				case strings.HasPrefix(sql, "/*"):
 					depth++
 					sql = sql[2:]
@@ -1059,9 +1105,40 @@ func postgresCopy(sql string) bool {
 				}
 			}
 		default:
-			return len(sql) > 4 && strings.EqualFold(sql[:4], "COPY") && strings.ContainsAny(sql[4:5], " \t\r\n\f(/\"-")
+			return postgresTokenAtStart(sql)
 		}
 	}
+}
+
+// sql starts with a non-space byte outside a comment.
+func postgresTokenAtStart(sql string) (token, rest string) {
+	escape := strings.HasPrefix(sql, "E'") || strings.HasPrefix(sql, "e'")
+	if escape {
+		sql = sql[1:]
+	}
+	switch sql[0] {
+	case '\'', '"':
+		for i := 1; i < len(sql); i++ {
+			if escape && sql[i] == '\\' {
+				i++
+			} else if sql[i] == sql[0] {
+				if i+1 == len(sql) || sql[i+1] != sql[0] {
+					return sql[:i+1], sql[i+1:]
+				}
+				i++
+			}
+		}
+		return "", ""
+	case '$':
+		if tag := postgresDollarQuote.FindString(sql); tag != "" {
+			_, rest, _ := strings.Cut(sql[len(tag):], tag)
+			return tag, rest
+		}
+	}
+	if word := postgresWord.FindString(sql); word != "" {
+		return word, sql[len(word):]
+	}
+	return sql[:1], sql[1:]
 }
 
 func runPostgresCommand(ctx context.Context, cred *tenantcmd.Credential, password, stdin string, args []string) (stdout, stderr string, err error) {

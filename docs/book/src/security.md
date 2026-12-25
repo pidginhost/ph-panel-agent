@@ -574,8 +574,13 @@ never the command line, which every local user can read. psql gets it as one
 string that it passes on with `\gexec`. This preserves line endings and sends
 all statements as one query without client variable expansion. A single psql
 command such as `\dt` also travels on standard input. The agent rejects
-multiline psql commands. Plain output from COPY and psql commands keeps
-empty lines, including the first. MariaDB uses binary mode for CRLF inside
+multiline psql commands. A batch that streams `COPY TO STDOUT` uses plain
+tab-separated output throughout, even inside a transaction. As with psql
+commands, the agent keeps empty lines and literal quotes. Run queries that
+need distinct NULLs or embedded tabs separately from such exports.
+`COPY FROM` leaves normal query formatting intact.
+
+MariaDB uses binary mode for CRLF inside
 quoted values. That mode disables client commands such as `\G`, so use a
 semicolon to terminate statements in those requests. Ordinary CRLF line
 endings between statements allow client commands. Both clients stop on
@@ -857,6 +862,8 @@ entry below it is reached one at a time without following links.
 - All calendar and contact requests of a tenant share a 512 MiB limit on the
   estimated memory of the objects they load. The agent reserves space before
   buffering a request and reuses a read allowance across metadata lookups.
+  The same budget covers directory names as the agent collects them for
+  sorting and reads of the stored version before a PUT or DELETE.
   A request over the limit fails with 507,
   or with 503 when parallel requests use the memory; objects are never left
   out silently, because a client would take that for a deletion. A PROPFIND
@@ -867,7 +874,9 @@ entry below it is reached one at a time without following links.
   expand: one rule per object, at most 24 times a day, a range of at most 400
   days that ends within 290 years of the start, and 2 seconds for the whole
   query. The search includes recurring events that start before the range
-  and end inside it. The range end is exclusive for occurrence starts.
+  and end inside it. Property dates and occurrence starts include the
+  range start and exclude its end. An end date alone sets an upper bound
+  for property dates and single events.
   Clients filter dates again for tasks, explicit recurrence dates without
   a rule, dates that do not parse and events outside these limits.
   The agent returns these items if the other filters match.

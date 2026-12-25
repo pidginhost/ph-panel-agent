@@ -33,7 +33,8 @@ const (
 func filterCalendarObjects(ctx context.Context, filter wcaldav.CompFilter, objects []wcaldav.CalendarObject) ([]wcaldav.CalendarObject, error) {
 	var out []wcaldav.CalendarObject
 	deadline := time.Now().Add(maxTimeRangeWork)
-	anyTime := withoutTimeRange(filter)
+	anyTime := calendarRanges(filter, false)
+	filter = calendarRanges(filter, true)
 	// Match depends only on the calendar bytes. A repeated object should
 	// have the same verdict even if the expansion deadline passes between
 	// copies. Each resource still contributes its own path to the response.
@@ -181,15 +182,33 @@ func expandableRule(rule string) bool {
 	})
 }
 
-func withoutTimeRange(filter wcaldav.CompFilter) wcaldav.CompFilter {
-	filter.Start, filter.End = time.Time{}, time.Time{}
+// calendarRanges clones the query for go-webdav, with or without date
+// filtering. It treats a missing start as no filter at all, even if an end
+// was given. Use a start before the first possible four-digit year instead.
+func calendarRanges(filter wcaldav.CompFilter, enabled bool) wcaldav.CompFilter {
+	earliest := time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC)
+	if !enabled {
+		filter.Start, filter.End = time.Time{}, time.Time{}
+	} else if filter.Start.IsZero() && !filter.End.IsZero() {
+		filter.Start = earliest
+	}
 	filter.Comps = slices.Clone(filter.Comps)
 	for i := range filter.Comps {
-		filter.Comps[i] = withoutTimeRange(filter.Comps[i])
+		filter.Comps[i] = calendarRanges(filter.Comps[i], enabled)
 	}
 	filter.Props = slices.Clone(filter.Props)
 	for i := range filter.Props {
-		filter.Props[i].Start, filter.Props[i].End = time.Time{}, time.Time{}
+		prop := &filter.Props[i]
+		switch {
+		case !enabled:
+			prop.Start, prop.End = time.Time{}, time.Time{}
+		case !prop.Start.IsZero():
+			// go-webdav uses After for property values. CalDAV includes
+			// the lower bound and excludes the upper bound.
+			prop.Start = prop.Start.Add(-time.Nanosecond)
+		case !prop.End.IsZero():
+			prop.Start = earliest
+		}
 	}
 	return filter
 }

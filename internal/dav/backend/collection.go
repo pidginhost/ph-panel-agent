@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -129,6 +130,44 @@ func requireCollection(paths store.Paths, subdir, slug, kind string) error {
 	return coll.Close()
 }
 
+// Read a bounded batch into the request's scratch space, then account for
+// retained names before extending the sorted list. Even entries that are
+// later skipped occupy space while the directory is being read.
+func listingNames(ctx context.Context, dir *tenantfs.Dir) (names []string, err error) {
+	req := requestFrom(ctx)
+	if err := req.reserveRead(); err != nil {
+		return nil, err
+	}
+	f, err := dir.File()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = withClose(err, f.Close()) }()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		batch, err := f.Readdirnames(256)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("read directory %s: %w", dir.Path(), err)
+		}
+		// Allow for string headers and slice growth as well as name bytes.
+		cost := int64(len(batch)) * 64
+		for _, name := range batch {
+			cost += int64(len(name))
+		}
+		if err := req.charge(cost); err != nil {
+			return nil, err
+		}
+		names = append(names, batch...)
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
 // collectionSlugs lists the collections in .dav/<subdir>: the directories
 // whose names are valid slugs, inspected without following links.
 func collectionSlugs(ctx context.Context, paths store.Paths, subdir string) (_ []string, err error) {
@@ -137,12 +176,15 @@ func collectionSlugs(ctx context.Context, paths store.Paths, subdir string) (_ [
 		return nil, err
 	}
 	defer func() { err = withClose(err, dir.Close()) }()
-	names, err := dir.ReadDirNames()
+	names, err := listingNames(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("dav/backend: read %s dir: %w", subdir, err)
 	}
 	slugs := make([]string, 0, len(names))
 	for _, name := range names {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !isValidSlug(name) {
 			continue
 		}
@@ -204,7 +246,7 @@ func (b *Backend) eachObject(ctx context.Context, paths store.Paths, subdir, slu
 	}
 	defer func() { err = withClose(err, coll.Close()) }()
 	b.runBeforeUse()
-	names, err := coll.ReadDirNames()
+	names, err := listingNames(ctx, coll)
 	if err != nil {
 		return fmt.Errorf("dav/backend: list %s objects: %w", kind, err)
 	}

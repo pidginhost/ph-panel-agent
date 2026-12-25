@@ -23,6 +23,8 @@ func TestExecuteSQLKeepsStatementOffTheCommandLine(t *testing.T) {
 		{"mariadb", "mariadb", "mariadb", "SELECT 'card-4111'", "SELECT 'card-4111'", "--batch"},
 		{"mariadb keeps line ends", "mariadb", "mariadb", "SELECT 'card-4111\r\nx'", "SELECT 'card-4111\r\nx'", "--binary-mode"},
 		{"psql command", "postgresql", "psql", `\echo card-4111`, "\\echo card-4111\n", "--set=ON_ERROR_STOP=1"},
+		{"copy in transaction", "postgresql", "psql", "BEGIN; COPY t TO STDOUT; COMMIT",
+			`SELECT E'BEGIN; COPY t TO STDOUT; COMMIT' \gexec` + "\n", "--no-align"},
 		{"postgres multiline", "postgresql", "psql", "SELECT 'card-4111\r\nline'; -- note\nSELECT 2",
 			`SELECT E'SELECT ''card-4111\r\nline''; -- note\nSELECT 2' \gexec` + "\n", "--csv"},
 		{"mariadb statements", "mariadb", "mariadb", "SELECT 1; -- note\nSELECT 'card-4111';", "SELECT 1; -- note\nSELECT 'card-4111';", "--skip-force"},
@@ -139,6 +141,8 @@ case "$arg" in --pset=null=*) marker=${arg#--pset=null=} ;; esac
 done
 printf 'col\n\001N\n%s\n' "$marker"`, [][]string{{"\x01N"}, {"<null>"}}},
 		{"copy text", "/* outer /* nested */ */ -- comment\nCOPY t TO STDOUT", `printf 'col\n"unpaired\n'`, [][]string{{"\"unpaired"}}},
+		{"copy in transaction", "BEGIN; /* export */ COPY t TO STDOUT; COMMIT", `printf 'BEGIN\n"unpaired\nCOMMIT\n'`, [][]string{{"\"unpaired"}, {"COMMIT"}}},
+		{"copy from before query", "COPY t FROM STDIN; SELECT col FROM t", `printf 'col\n"a\tb"\n'`, [][]string{{"a\tb"}}},
 		{"client text", `\dt`, `printf 'col\n"unpaired\n'`, [][]string{{"\"unpaired"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -211,5 +215,27 @@ func TestMariaDBQuotedLineEnds(t *testing.T) {
 		{"SELECT 1- -1\r\n", false},
 	} {
 		assert.Equal(t, tc.want, mariaDBQuotedCRLF(tc.sql), "%q", tc.sql)
+	}
+}
+
+func TestPostgresCopyOutputSelection(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want bool
+	}{
+		{"BEGIN; -- export\r\nCOPY t TO STDOUT; COMMIT", true},
+		{"SET LOCAL application_name = 'it''s;here'; COPY (SELECT 'x') TO /* nested /* comment */ */ STDOUT", true},
+		{"COPY\"table\"(col)to stdout", true},
+		{"COPY t FROM STDIN; SELECT 1", false},
+		{"COPY t TO 'out'; SELECT 2", false},
+		{"SELECT 1 /* ; COPY t TO STDOUT */", false},
+		{"SELECT '; COPY t TO STDOUT'", false},
+		{`SELECT E'it\'s; COPY t TO STDOUT'`, false},
+		{`SELECT "col; COPY t TO STDOUT" FROM t`, false},
+		{`SELECT $q$; COPY t TO STDOUT$q$`, false},
+		{`SELECT $$; COPY t TO STDOUT$$`, false},
+		{`SELECT column$tag$ FROM t; COPY (SELECT $$to stdout$$) TO STDOUT`, true},
+	} {
+		assert.Equal(t, tc.want, postgresCopy(tc.sql), tc.sql)
 	}
 }
