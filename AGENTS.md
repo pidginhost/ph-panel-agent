@@ -309,7 +309,9 @@ temporary config and sends no mail. Run it on a disposable Linux VM only.
 
 The Knot lab runs `knotlive` tests against pinned Knot packages in a Linux
 container (Apple `container`, else podman): `scripts/knot-lab/run.sh 3.4` or
-`3.5`. The tests start their own knotd instances on loopback and skip when
+`3.5`. With `KNOT_LAB_KEEP=1`, reuse is scoped to the Knot version and Go
+image digest. Run `bash scripts/test-knot-lab.sh` to check reuse without a
+container runtime. The tests start their own knotd instances on loopback and skip when
 knotd is absent. The lab container gets `CAP_NET_ADMIN` and iproute2 so
 `TestLiveApplierTopologyA` can put `192.0.2.1` and `192.0.2.2` on `lo`:
 snapshot validation refuses loopback addresses. Host bootstrap gives Knot the persistent transfer key

@@ -104,6 +104,7 @@ scripts:
     - bash scripts/test-mail-smoke.sh
     - bash scripts/test-release-notes.sh
     - bash scripts/test-load-static-node.sh
+    - bash scripts/test-knot-lab.sh
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *script_changes
