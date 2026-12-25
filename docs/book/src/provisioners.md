@@ -19,18 +19,31 @@ The orchestrator runs provisioners in dependency order: **system → cron → ru
 
 A failing provisioner does not stop the chain, with one exception. When the system stage fails for a tenant during provision or resume, the tenant has no verified Linux account, so the stages that act as that account (cron, runtime, web, ssl, mail) are skipped for that tenant and reported as failed rows naming the system error. dns and db still converge, and other tenants are unaffected. An identity refusal from a later stage also skips subsequent account stages: a web-only host validates both IDs before changing logs, group access, or logrotate, and a failed lookup or floor check prevents SSL and mail from applying. Suspend still withdraws service without an account, but only verified accounts receive nginx group access and logrotate policy. Delete keeps reverse order and checks account ownership before mail can remove home files; independent cleanup of agent-owned cron, runtime, web, and SSL state still runs if that check fails.
 
-A tenant created as suspended is provisioned and then suspended in the same pass.
+For a new suspended tenant the agent prepares the system account, DNS and
+databases. It applies the suspended site and mail settings directly. It never
+starts a runtime or schedules jobs. If setup fails, retries include creation.
 
 Suspended tenants and status changes apply the same resource removals as provisioning. Domain and subdomain vhosts are withdrawn in the validated nginx change. Domain zones and domain certificate directories are removed, and database objects are dropped. SSL cleanup runs only after the web stage succeeds. A rejected nginx change restores removed vhosts and keeps their certificates. Invalid certificate removal names leave certificate files and issuance retry state unchanged. A change releases database admissions only when every required provisioner succeeds. On partial ApplyChange failure, desired state is saved and existing admissions remain held.
 
-A failed ApplyChange also records, per tenant, that the change is incomplete and which domains, subdomains, databases, database users and cron jobs it still had to remove. The record holds names only and survives a restart. Until it is cleared:
+A failed ApplyChange also records, per tenant, that the change is incomplete and which domains, subdomains, databases, database users and cron jobs it still had to remove. Retry records survive a restart and contain no credentials.
+The agent uses them as follows.
 
 - Sending the same change again runs the provisioners again instead of reporting success for an empty difference. An unfinished resume runs as a resume.
 - A repeated delete of a recorded resource removes it and reports the real result.
-- Each reconciliation first converges the tenant, then retries the recorded removals in a pass of their own. A removal that keeps failing is reported as a failed reconcile for that tenant and does not block its other changes.
+- After a successful reconciliation the agent retries the recorded removals in a separate pass. A removal that keeps failing is reported as a failed reconcile for that tenant and does not block its other changes.
 - Deleting the account removes the recorded resources with it.
 
-A recorded removal is dropped when the tenant has the resource again or another tenant has it now. A change that adds a site waits for the account that still has to remove that site. Recorded databases and logins keep their admissions. Mailbox removals are tracked separately, see [Mail](#mail).
+A site transfer waits for the previous account. Full sync withdraws the
+old site before publishing it for the new account. The agent cancels stale
+removals before publishing the site, even if another account later fails to sync.
+Unreadable retry records stay on disk and fail reconciliation for the affected
+account. Mailbox removals are tracked separately, see [Mail](#mail).
+
+Databases and logins awaiting removal remain reserved. Imports cannot use
+a pending removal as evidence of ownership. A login that still owns another
+database remains available. When a database returns with a different owner,
+the agent retains the previous grant information through failures and
+suspension so it can revoke the former owner's access.
 
 ## System
 

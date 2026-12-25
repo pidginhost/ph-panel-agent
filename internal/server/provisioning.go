@@ -832,7 +832,7 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 	// Unlike executeApplyChange, SyncState is not detached from the inbound
 	// RPC ctx, and waiting for the tenant locks honours it too: a canceled
 	// SyncState is retried by the panel and converges on the next pass.
-	unlock, err := s.store.TenantLocks().LockAll(ctx, tenantIDs)
+	unlock, holders, err := orchestrator.LockChanges(ctx, s.store, tenantIDs, desired.GetTenants()...)
 	if err != nil {
 		return nil, status.FromContextError(err).Err()
 	}
@@ -851,6 +851,11 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 	// takes no part in admission, the diff or the save below.
 	desired, refused := s.orch.SplitRefused(stored, desired)
 	tenantIDs = slices.DeleteFunc(tenantIDs, refused.Has)
+	// Capture former owners before admission cancels reused removals.
+	before, err := orchestrator.WithPending(s.store, stored, desired, tenantIDs...)
+	if err != nil {
+		return nil, status.Errorf(codes.FailedPrecondition, "pending changes: %v", err)
+	}
 	// Admission compares against every stored tenant, including one created
 	// since the snapshot, but admits only the tenants this sync holds.
 	if err := s.orch.AdmitDatabases(ctx, s.store, stored, desired, tenantIDs...); err != nil {
@@ -868,12 +873,12 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 		return nil, status.Errorf(codes.Internal, "record account removal: %v", err)
 	}
 
-	if current, err = orchestrator.WithPending(s.store, current, desired, tenantIDs...); err != nil {
+	if err := orchestrator.RetireSiteRemovals(s.store, holders, desired, tenantIDs...); err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 
 	// Certificates are issued by the reconciler, not inside the panel's call.
-	result, err := s.orch.SyncAdmitted(provisioner.DeferCertificateIssuance(ctx), current, desired, plan)
+	result, err := s.orch.SyncAdmitted(provisioner.DeferCertificateIssuance(ctx), keepTenants(before, tenantIDs), desired, plan)
 	if err != nil {
 		return result, err
 	}
@@ -887,7 +892,7 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 	// "delete extras"). The same transaction releases the database
 	// admissions the synced tenants no longer hold.
 	if result.Success {
-		if err := orchestrator.SaveSyncedDesiredState(s.store, desired, tenantIDs); err != nil {
+		if err := orchestrator.FinishSync(s.store, before, desired, tenantIDs); err != nil {
 			slog.Error("persist desired state failed", "error", err)
 			return nil, status.Errorf(codes.Internal, "persist desired state: %v", err)
 		}
@@ -963,7 +968,7 @@ func (s *provisioningService) applyChangeIdempotent(ctx context.Context, req *ag
 	// time, so the first to arrive executes and caches; subsequent
 	// arrivals either return the cached response (hash match) or
 	// reject as InvalidArgument (hash mismatch).
-	var failedRemoval *agentv1.ChangeResult
+	var failedChange *agentv1.ChangeResult
 	cached, cerr := s.idempotency.Get(req.OperationId)
 	switch {
 	case cerr != nil:
@@ -980,19 +985,19 @@ func (s *provisioningService) applyChangeIdempotent(ctx context.Context, req *ag
 	default:
 		var prev agentv1.ChangeResult
 		if uerr := proto.Unmarshal(cached[sha256.Size:], &prev); uerr == nil {
-			// Keep the request hash binding, but let a failed DELETE
+			// Keep the request hash binding, but let an unfinished operation
 			// continue the same incomplete teardown on retry.
-			if prev.Success || !tenantDelete(req) {
+			if prev.Success {
 				return &prev, nil
 			}
-			failedRemoval = &prev
+			failedChange = &prev
 			break
 		}
 		slog.Warn("idempotency cache entry unmarshal failed, re-executing",
 			"op_id", req.OperationId)
 	}
 
-	result, err := s.executeApplyChange(ctx, req, failedRemoval)
+	result, err := s.executeApplyChange(ctx, req, failedChange)
 	if err != nil {
 		// Do not cache RPC-level errors (Internal/Unavailable); the
 		// panel can safely retry them.
@@ -1044,7 +1049,7 @@ func hashRequest(req *agentv1.ChangeRequest) ([sha256.Size]byte, error) {
 // agent restart: provision succeeded on disk, but desired state on
 // disk is the pre-change generation, so the reconciler treats the
 // live resource as extra and deprovisions it.
-func (s *provisioningService) executeApplyChange(ctx context.Context, req *agentv1.ChangeRequest, failedRemoval *agentv1.ChangeResult) (*agentv1.ChangeResult, error) {
+func (s *provisioningService) executeApplyChange(ctx context.Context, req *agentv1.ChangeRequest, failedChange *agentv1.ChangeResult) (*agentv1.ChangeResult, error) {
 	base := s.baseCtx
 	if base == nil {
 		base = context.Background()
@@ -1068,15 +1073,11 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 	// A site this change adds can still wait for removal from the account that
 	// had it. That account is held too, so the removal cannot run meanwhile.
 	tenantID := changedTenantID(req)
-	locked := []string{tenantID}
+	var incoming *agentv1.Tenant
 	if req.Type != agentv1.ChangeType_DELETE {
-		holders, err := orchestrator.PendingSiteHolders(s.store, changedResource(req))
-		if err != nil {
-			return nil, status.Error(codes.Internal, err.Error())
-		}
-		locked = append(locked, holders...)
+		incoming = changedResource(req)
 	}
-	unlock, err := s.store.TenantLocks().LockAll(base, locked)
+	unlock, holders, err := orchestrator.LockChanges(base, s.store, []string{tenantID}, incoming)
 	if err != nil {
 		return nil, status.Errorf(codes.Unavailable, "agent shutting down: %v", err)
 	}
@@ -1092,16 +1093,30 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 
 	// A successful retry under another operation ID may already have
 	// removed this account. Never replay the old request against a restore.
-	if failedRemoval != nil {
+	if failedChange != nil && !tenantDelete(req) {
+		pending, err := orchestrator.PendingOperation(s.store, tenantID, req.OperationId)
+		if err != nil {
+			return nil, status.Errorf(codes.Internal, "read pending operation: %v", err)
+		}
+		if !pending {
+			return failedChange, nil
+		}
+		if slices.ContainsFunc(current.Tenants, func(t *agentv1.Tenant) bool { return t.Id == tenantID && t.Status == orchestrator.Removing }) {
+			return failedChange, nil
+		}
+	} else if failedChange != nil {
 		for _, a := range current.Tenants {
 			if a.GetId() == tenantID && a.GetStatus() != orchestrator.Removing {
-				return failedRemoval, nil
+				return failedChange, nil
 			}
 		}
 	}
 	// A repeated delete of a resource whose removal failed completes it.
-	if req.Type == agentv1.ChangeType_DELETE {
+	if req.Type == agentv1.ChangeType_DELETE && !tenantDelete(req) {
 		if err := orchestrator.RestorePending(s.store, current, tenantID, changedResource(req)); err != nil {
+			if errors.Is(err, dbprov.ErrOwnership) {
+				return &agentv1.ChangeResult{Message: err.Error()}, nil
+			}
 			return nil, status.Error(codes.Internal, err.Error())
 		}
 	}
@@ -1205,12 +1220,15 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 	// must neither hold this tenant's apply nor fail it for a CA refusal.
 	syncCtx := detachedSyncContext{Context: lifetime, values: provisioner.DeferCertificateIssuance(ctx)}
 	before, err := orchestrator.WithPending(s.store, oldState, current, tenantID)
+	if errors.Is(err, dbprov.ErrOwnership) {
+		return &agentv1.ChangeResult{Message: err.Error()}, nil
+	}
 	if err != nil {
 		return nil, status.Error(codes.Internal, err.Error())
 	}
 	// Admission shares the detached work lifetime: a queued RPC may already
 	// have expired, but its authorized mutation must still converge.
-	if err := s.orch.AdmitDatabases(syncCtx, s.store, before, current, tenantID); err != nil {
+	if err := s.orch.AdmitDatabases(syncCtx, s.store, oldState, current, tenantID); err != nil {
 		return &agentv1.ChangeResult{Success: false, Message: fmt.Sprintf("database ownership: %v", err)}, nil
 	}
 	plan, err := orchestrator.AdmitAddresses(s.store, oldState, current, tenantID)
@@ -1224,6 +1242,9 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 		if err := orchestrator.MarkRemovals(s.store, oldState, current); err != nil {
 			return nil, status.Errorf(codes.Internal, "record account removal: %v", err)
 		}
+	}
+	if err := orchestrator.RetireSiteRemovals(s.store, holders, current, tenantID); err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
 	}
 	result, err := s.orch.SyncAdmitted(syncCtx, before, current, plan)
 	if err != nil {
@@ -1247,8 +1268,8 @@ func (s *provisioningService) executeApplyChange(ctx context.Context, req *agent
 		// and provisioners are idempotent so the retry is safe. What the
 		// change still has to remove is recorded with it.
 		if !deleting {
-			if serr := orchestrator.FinishChange(s.store, before, current, tenantID, false); serr != nil {
-				slog.Error("persist state after partial ApplyChange failure", "error", serr, "op_id", req.OperationId)
+			if serr := orchestrator.FinishOperation(s.store, before, current, tenantID, false, req.OperationId); serr != nil {
+				return nil, status.Errorf(codes.Internal, "persist incomplete change: %v", serr)
 			}
 		}
 		message := fmt.Sprintf("provisioning failed: %v", errMsgs)

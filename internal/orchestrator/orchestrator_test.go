@@ -1200,8 +1200,6 @@ func TestDBOnlyProfileDefaultsOffSoWebStillRuns(t *testing.T) {
 	assert.Equal(t, []string{"provision:carol"}, webProv.actions)
 }
 
-// sequenceProvisioner appends "<name>:<action>" to a shared log so a
-// test can assert cross-provisioner ordering.
 // A node rebuild or a migration can create an account that is already
 // suspended. Its cron jobs, processes and sites must not stay live.
 func TestCreatingASuspendedTenantLeavesItSuspended(t *testing.T) {
@@ -1219,11 +1217,14 @@ func TestCreatingASuspendedTenantLeavesItSuspended(t *testing.T) {
 	}}})
 	require.NoError(t, err)
 	require.True(t, result.Success)
-	for _, p := range []*recordingProvisioner{system, cron, web} {
-		assert.Equal(t, []string{"provision:alice", "suspend:alice"}, p.actions, p.name)
+	assert.Equal(t, []string{"provision:alice", "suspend:alice"}, system.actions)
+	for _, p := range []*recordingProvisioner{cron, web} {
+		assert.Equal(t, []string{"suspend:alice"}, p.actions, "must never publish an active %s configuration", p.name)
 	}
 }
 
+// sequenceProvisioner appends "<name>:<action>" to a shared log so a
+// test can assert cross-provisioner ordering.
 type sequenceProvisioner struct {
 	name string
 	log  *[]string
@@ -1396,4 +1397,19 @@ func TestDNSOnlyProfileRefusesTenantRemoval(t *testing.T) {
 	require.ErrorContains(t, err, "dns-only node does not host tenants")
 	require.ErrorContains(t, o.PreflightDatabases(context.Background(), current, desired, "t1"), "dns-only node does not host tenants")
 	assert.Empty(t, dnsProv.actions, "an empty snapshot must not delete zones from stored tenant state")
+}
+
+func TestSuspendedCreationNeverStartsRuntime(t *testing.T) {
+	reg := provisioner.NewRegistry()
+	system, runtime := &recordingProvisioner{name: "system"}, &recordingProvisioner{name: "runtime"}
+	reg.Register(system)
+	reg.Register(runtime)
+	orch := orchestrator.New(reg, "/home", true, false, false)
+	result, err := orch.Sync(t.Context(), nil, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{{
+		Id: "t1", Username: "alice", Status: "suspended", Runtime: &agentv1.RuntimeConfig{Runtime: "node"},
+	}}})
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	assert.Equal(t, []string{"provision:alice", "suspend:alice"}, system.actions)
+	assert.Equal(t, []string{"suspend:alice"}, runtime.actions)
 }

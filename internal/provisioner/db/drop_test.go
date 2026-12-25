@@ -153,3 +153,37 @@ func TestPostgresRemovedDatabasesWithLiveServer(t *testing.T) {
 	assert.Empty(t, f.onMaintenanceDB(t, "SELECT datname FROM pg_database WHERE datname = '"+gone.Name+"';"))
 	assert.Equal(t, f.owner, f.onMaintenanceDB(t, "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '"+kept.Name+"';"))
 }
+
+func TestSharedOwnerSurvivesFailedDrop(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.RegisterInputFunc("mariadb", func(stdin string, _ []string) (platform.CmdResult, error) {
+		if strings.Contains(stdin, "stuck_db") {
+			return platform.CmdResult{ExitCode: 1}, nil
+		}
+		return platform.CmdResult{}, nil
+	})
+	p := db.NewProvisioner(map[string]platform.Executor{"mariadb": mock})
+	_, err := p.Deprovision(t.Context(), &provisioner.TenantInfo{Databases: []provisioner.DatabaseInfo{
+		{Name: "stuck_db", Engine: "mysql", Username: "shared_u"},
+		{Name: "second_db", Engine: "mariadb", Username: "shared_u"},
+	}})
+	require.Error(t, err)
+	require.Len(t, mock.History(), 2)
+	assert.NotContains(t, mock.History()[1].Stdin, "DROP USER")
+}
+
+// A partially successful removal may already have dropped the former role
+// when the database is requested again under another owner.
+func TestPendingPostgresFormerOwnerAlreadyGone(t *testing.T) {
+	mock := platform.NewMockExecutor()
+	mock.Register("runuser", platform.CmdResult{}, nil)
+	engine := db.NewPostgreSQLEngine(mock)
+	old := provisioner.DatabaseInfo{Name: "shop", Engine: "postgresql", Username: "old_owner"}
+	next := old
+	next.Username = "new_owner"
+	_, err := engine.SyncDatabase(t.Context(), next, &old)
+	require.NoError(t, err)
+	sql := commandInput(mock.History())
+	assert.Contains(t, sql, "IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = $$old_owner$$)")
+	assert.Contains(t, sql, `REVOKE ALL PRIVILEGES ON DATABASE "shop" FROM "old_owner"`)
+}

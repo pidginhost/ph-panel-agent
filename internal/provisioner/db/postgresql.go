@@ -158,7 +158,9 @@ func (e *PostgreSQLEngine) SyncDatabase(ctx context.Context, desired provisioner
 	)
 	if previous != nil && previous.Username != "" && previous.Username != desired.Username {
 		ownerSQL += fmt.Sprintf(
-			" REVOKE ALL PRIVILEGES ON DATABASE %s FROM %s;",
+			" DO $_phpanel_$ BEGIN IF EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = %s) THEN "+
+				"REVOKE ALL PRIVILEGES ON DATABASE %s FROM %s; END IF; END $_phpanel_$;",
+			QuoteValuePG(previous.Username),
 			QuoteIdentPG(desired.Name),
 			QuoteIdentPG(previous.Username),
 		)

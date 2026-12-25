@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -184,9 +185,26 @@ func (l *EventLoop) Run(ctx context.Context) {
 	}
 }
 
-// maxBatchBytes keeps a report under the 4 MiB message limit of the panel,
-// which refuses a larger one whole on every retry.
-const maxBatchBytes = 3 << 20
+// Include the envelope and any legacy event IDs in the panel's receive limit.
+const maxBatchBytes = 4 << 20
+
+// Events queued before an upgrade can still carry NUL in a draft header.
+// The panel cannot persist those strings. Keep the event and its stable ID.
+func cleanEventText(evt *panelv1.Event) {
+	clean := func(s string) string { return strings.ReplaceAll(s, "\x00", "") }
+	evt.EventType = clean(evt.EventType)
+	evt.Severity = clean(evt.Severity)
+	evt.ResourceType = clean(evt.ResourceType)
+	evt.ResourceId = clean(evt.ResourceId)
+	evt.Message = clean(evt.Message)
+	for k, v := range evt.Metadata {
+		if strings.ContainsRune(k, 0) {
+			delete(evt.Metadata, k)
+			continue
+		}
+		evt.Metadata[k] = clean(v)
+	}
+}
 
 // drainOnce reads one batch, sends it, and acks the accepted events.
 // Returns an error only for transient conditions worth retrying with
@@ -205,16 +223,13 @@ func (l *EventLoop) drainOnce(ctx context.Context) error {
 	idToSeq := make(map[string]uint64, len(entries))
 
 	var undeliverable []uint64
-	size := 0
+	size := proto.Size(req)
 	for _, e := range entries {
 		if len(e.Data) > maxBatchBytes {
 			l.logger.Warn("oversized event in outbox, will be ack'd away",
 				"seq", e.Seq, "bytes", len(e.Data))
 			undeliverable = append(undeliverable, e.Seq)
 			continue
-		}
-		if size += len(e.Data); size > maxBatchBytes {
-			break // the rest goes with the next batch
 		}
 		var evt panelv1.Event
 		if err := proto.Unmarshal(e.Data, &evt); err != nil {
@@ -225,15 +240,28 @@ func (l *EventLoop) drainOnce(ctx context.Context) error {
 		}
 		// Events queued by an older agent carry no id; derive it from the
 		// outbox sequence as that agent did.
-		if evt.EventId == "" {
+		if evt.EventId == "" || strings.ContainsRune(evt.EventId, 0) {
 			evt.EventId = fmt.Sprintf("%016x", e.Seq)
 		}
+		cleanEventText(&evt)
+		added := proto.Size(&panelv1.ReportEventsRequest{Events: []*panelv1.Event{&evt}})
+		if size+added > maxBatchBytes {
+			if len(req.Events) > 0 {
+				break
+			}
+			l.logger.Warn("event exceeds panel receive limit", "seq", e.Seq)
+			undeliverable = append(undeliverable, e.Seq)
+			continue
+		}
+		size += added
 		idToSeq[evt.EventId] = e.Seq
 		req.Events = append(req.Events, &evt)
 	}
 	// Clean up undeliverable entries even on an otherwise empty batch.
 	if len(undeliverable) > 0 {
-		_ = l.emitter.outboxRef().Ack(undeliverable)
+		if err := l.emitter.outboxRef().Ack(undeliverable); err != nil {
+			return fmt.Errorf("discard undeliverable events: %w", err)
+		}
 	}
 	if len(req.Events) == 0 {
 		return nil

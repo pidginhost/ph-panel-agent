@@ -395,3 +395,32 @@ func TestEventLoop_BoundsBatchBytes(t *testing.T) {
 	require.NoError(t, err)
 	assert.Zero(t, left)
 }
+
+func TestEventLoopLegacyQueue(t *testing.T) {
+	em, ob := newEmitterWithOutboxT(t, 10)
+	for _, evt := range []*panelv1.Event{
+		{EventType: "legacy", Metadata: map[string]string{"subject": "a\x00b"}},
+		{EventType: "deliverable", Message: strings.Repeat("x", (3<<20)+1)},
+		{EventType: "after"},
+	} {
+		raw, err := proto.Marshal(evt)
+		require.NoError(t, err)
+		_, err = ob.Enqueue(raw)
+		require.NoError(t, err)
+	}
+	sender := newFakeEventSender()
+	loop, err := NewEventLoop(sender, em, defaultEventConfig(), testIdentity(), quietLogger())
+	require.NoError(t, err)
+	for range 3 {
+		require.NoError(t, loop.drainOnce(t.Context()))
+	}
+	var types []string
+	for _, batch := range sender.snapshotBatches() {
+		require.LessOrEqual(t, proto.Size(&panelv1.ReportEventsRequest{NodeId: testIdentity().NodeID, Events: batch}), 4<<20)
+		for _, evt := range batch {
+			assert.NotContains(t, evt.Metadata["subject"], "\x00")
+			types = append(types, evt.EventType)
+		}
+	}
+	assert.Equal(t, []string{"legacy", "deliverable", "after"}, types)
+}

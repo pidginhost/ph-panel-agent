@@ -49,6 +49,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Repeating a change that failed now applies it again instead of reporting success.
 
+- Retrying a failed removal now protects sites, databases and logins that are back in use.
+
+- Accounts created while suspended stay offline throughout setup and retries.
+
+- Queued events that fit the panel's receive limit now reach it after an upgrade.
+
 ## [1.8.0] - 2026-12-21
 
 Paired with PH Panel 1.8.0. Back up any older releases you need before upgrading. Each static site now keeps one previous release for rollback.

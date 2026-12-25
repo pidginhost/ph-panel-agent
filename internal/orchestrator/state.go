@@ -123,6 +123,12 @@ func commitTenants(tx *state.Tx, stored, applied, desired *agentv1.DesiredState,
 // decoded is an error: SyncState refuses such a state before it provisions
 // anything.
 func SaveSyncedDesiredState(store *state.Store, desired *agentv1.DesiredState, tenantIDs []string) error {
+	return FinishSync(store, nil, desired, tenantIDs)
+}
+
+// FinishSync includes the snapshot actually applied, so a successful
+// withdrawal also clears the corresponding pending work and claims.
+func FinishSync(store *state.Store, applied, desired *agentv1.DesiredState, tenantIDs []string) error {
 	owned := idSet(tenantIDs)
 	return store.Transact(func(tx *state.Tx) error {
 		stored, err := storedStateForUpdate(tx)
@@ -135,7 +141,7 @@ func SaveSyncedDesiredState(store *state.Store, desired *agentv1.DesiredState, t
 		// Full sync replaces those fields too; retaining the old bytes would
 		// lose updates and resurrect removed settings after an upgrade.
 		stored.ProtoReflect().SetUnknown(desired.ProtoReflect().GetUnknown())
-		return commitTenants(tx, stored, nil, desired, owned)
+		return commitTenants(tx, stored, applied, desired, owned)
 	})
 }
 

@@ -10,6 +10,13 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
+// ConflictKey is the comparable form used by ObjectsConflict. Exact
+// ownership still requires the original spelling of a database name.
+func (obj Object) ConflictKey() Object {
+	k := keyFor(obj.Engine, obj.Kind, obj.Name)
+	return Object{Engine: k.family, Kind: k.kind, Name: k.name}
+}
+
 // Provisioner dispatches database provisioning requests to engine-specific
 // backends (MariaDB, PostgreSQL) keyed by the DatabaseInfo.Engine field.
 type Provisioner struct {
@@ -186,6 +193,9 @@ func (p *Provisioner) drop(ctx context.Context, users []provisioner.DatabaseUser
 		case errors.Is(err, ErrReplicaSkip):
 			result.Messages = append(result.Messages, "database drop skipped on replica: "+d.Name)
 		case err != nil:
+			// A later drop must not remove the owner of a database that
+			// may still be serving connections.
+			needed[owner]++
 			errs = append(errs, fmt.Errorf("drop database %q: %w", d.Name, err))
 		default:
 			result.Changed++

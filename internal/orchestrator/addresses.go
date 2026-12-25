@@ -21,9 +21,10 @@ var ErrAddressConflict = errors.New("dedicated address conflict")
 // AddressPlan records withdrawals that must precede another account's
 // assignment, and incomplete changes to retry even on an empty diff.
 type AddressPlan struct {
-	withdraw map[string]struct{}
-	incoming map[string]bool
-	retry    map[string]bool
+	withdraw      map[string]struct{}
+	incoming      map[string]bool
+	incomingSites map[string]bool
+	retry         map[string]bool
 }
 
 // addressHoldings includes addresses a failed or in-flight pass may still
@@ -96,6 +97,33 @@ func AdmitAddresses(store *state.Store, current, desired *agentv1.DesiredState, 
 			want[ip] = id
 		}
 	}
+	// Vhosts, like dedicated listeners, must be withdrawn before another
+	// account publishes them. A single-account change cannot give away a
+	// site another account is still serving.
+	if current != desired {
+		wanted := map[string]string{}
+		for id := range owned {
+			for name := range siteNames(after[id]) {
+				if other, ok := wanted[name]; ok && other != id {
+					return plan, fmt.Errorf("%w: site requested by multiple tenants", ErrAddressConflict)
+				}
+				wanted[name] = id
+			}
+		}
+		plan.incomingSites = map[string]bool{}
+		for id, t := range before {
+			for name := range siteNames(t) {
+				if next, ok := wanted[name]; !ok || next == id {
+					continue
+				}
+				if _, ok := owned[id]; !ok {
+					return plan, fmt.Errorf("%w: site held by another tenant", ErrAddressConflict)
+				}
+				plan.withdraw[id] = struct{}{}
+				plan.incomingSites[name] = true
+			}
+		}
+	}
 	transaction := store.Transact
 	if current == desired {
 		transaction = store.View // Reconciliation only checks existing claims.
@@ -164,6 +192,8 @@ func (o *Orchestrator) SyncAdmitted(ctx context.Context, current, desired *agent
 	before := ownedTenants(current, plan.withdraw)
 	interim := proto.Clone(ownedTenants(desired, plan.withdraw)).(*agentv1.DesiredState)
 	for _, t := range interim.Tenants {
+		t.Domains = slices.DeleteFunc(t.Domains, func(d *agentv1.Domain) bool { return plan.incomingSites[siteName(d.GetName())] })
+		t.Subdomains = slices.DeleteFunc(t.Subdomains, func(d *agentv1.Subdomain) bool { return plan.incomingSites[siteName(d.GetName())] })
 		if a := t.GetAddresses(); a != nil {
 			a.Ips = slices.DeleteFunc(a.Ips, func(ip string) bool { return plan.incoming[ip] })
 		}

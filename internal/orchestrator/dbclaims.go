@@ -121,6 +121,14 @@ func unclaimedObjects(tenantID string, objects []db.Object, claims []databaseCla
 	if strings.TrimSpace(tenantID) == "" {
 		return nil, fmt.Errorf("%w: tenant id is required", db.ErrOwnership)
 	}
+	own, foreign := map[db.Object]bool{}, map[db.Object]bool{}
+	for _, claim := range claims {
+		if claim.TenantID == tenantID {
+			own[claim.Object] = true
+		} else {
+			foreign[claim.Object.ConflictKey()] = true
+		}
+	}
 	var fresh []db.Object
 	for _, obj := range objects {
 		obj.Engine = db.Family(obj.Engine)
@@ -135,16 +143,10 @@ func unclaimedObjects(tenantID string, objects []db.Object, claims []databaseCla
 		if obj.Kind != db.KindDatabase && obj.Kind != db.KindUser {
 			return nil, fmt.Errorf("invalid database object kind %q", obj.Kind)
 		}
-		held := false
-		for _, claim := range claims {
-			if db.ObjectsConflict(claim.Object, obj) && claim.TenantID != tenantID {
-				return nil, fmt.Errorf("%w: %s %q is recorded for another tenant", db.ErrOwnership, obj.Kind, obj.Name)
-			}
-			if claim.TenantID == tenantID && claim.Object == obj {
-				held = true
-			}
+		if foreign[obj.ConflictKey()] {
+			return nil, fmt.Errorf("%w: %s %q is recorded for another tenant", db.ErrOwnership, obj.Kind, obj.Name)
 		}
-		if !held {
+		if !own[obj] {
 			fresh = append(fresh, obj)
 		}
 	}
@@ -206,8 +208,9 @@ func unrecordedObjects(r stateReader, tenantID string, objects []db.Object) ([]d
 	return claims, fresh, nil
 }
 
-// RequireDatabaseObjects guards imports: unlike creation, an import cannot
-// reserve missing names. Each target must already belong to the tenant.
+// RequireDatabaseObjects checks recorded ownership, including names still
+// reserved after a failed drop. A database and login requested together
+// (a migration target) must also be safe to use as a pair.
 func RequireDatabaseObjects(store *state.Store, tenantID string, objects []db.Object) error {
 	_, fresh, err := unrecordedObjects(store, tenantID, objects)
 	if err != nil {
@@ -215,6 +218,33 @@ func RequireDatabaseObjects(store *state.Store, tenantID string, objects []db.Ob
 	}
 	if len(fresh) != 0 {
 		return fmt.Errorf("%w: import target has not been admitted for tenant", db.ErrOwnership)
+	}
+	var database, login bool
+	targets := make(map[db.Object]bool, len(objects))
+	for _, obj := range objects {
+		database = database || obj.Kind == db.KindDatabase
+		login = login || obj.Kind == db.KindUser
+		targets[obj.ConflictKey()] = true
+	}
+	if !database || !login {
+		return nil
+	}
+	entry, err := loadPending(store, tenantID)
+	if err != nil || entry == nil {
+		return err
+	}
+	st, err := LoadDesiredState(store)
+	if err != nil {
+		return err
+	}
+	live := map[db.Object]bool{}
+	for _, obj := range tenantDatabaseObjects(tenantsByID(st)[tenantID]) {
+		live[obj] = true
+	}
+	for _, pending := range tenantDatabaseObjects(entry) {
+		if !live[pending] && targets[pending.ConflictKey()] {
+			return fmt.Errorf("%w: import target pending removal", db.ErrOwnership)
+		}
 	}
 	return nil
 }
@@ -234,24 +264,16 @@ func releaseDatabaseClaims(tx *state.Tx, before, after *agentv1.DesiredState) er
 	if err != nil {
 		return err
 	}
-	beforeClaims := recordedDatabaseClaims(before, nil)
-	afterClaims := recordedDatabaseClaims(after, nil)
+	removed := map[databaseClaim]bool{}
+	for _, old := range recordedDatabaseClaims(before, nil) {
+		removed[old] = true
+	}
+	for _, current := range recordedDatabaseClaims(after, nil) {
+		delete(removed, current)
+	}
 	kept := make([]databaseClaim, 0, len(claims))
 	for _, claim := range claims {
-		removed := false
-		for _, old := range beforeClaims {
-			if old == claim {
-				removed = true
-				break
-			}
-		}
-		for _, current := range afterClaims {
-			if current == claim {
-				removed = false
-				break
-			}
-		}
-		if !removed {
+		if !removed[claim] {
 			kept = append(kept, claim)
 		}
 	}

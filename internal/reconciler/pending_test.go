@@ -49,3 +49,29 @@ func TestReconcileCompletesUnfinishedRemoval(t *testing.T) {
 		failing = false
 	}
 }
+
+func TestPendingSiteKeepsAddressUntilRemoved(t *testing.T) {
+	const ip = "192.0.2.1"
+	p := &outcomeProvisioner{recordingProvisioner: recordingProvisioner{name: "system"}, apply: func(_ context.Context, ti *provisioner.TenantInfo) (*provisioner.Result, error) {
+		if len(ti.RemovedDomains) > 0 {
+			return nil, errors.New("old listener still serving")
+		}
+		return &provisioner.Result{}, nil
+	}}
+	orch, store := outcomeFixture(t, p, &agentv1.Tenant{Id: "t1", Username: "alice", Addresses: &agentv1.TenantAddresses{Ips: []string{ip}}, Domains: []*agentv1.Domain{{Name: "old.example.com"}}})
+	before, err := orchestrator.LoadDesiredState(store)
+	require.NoError(t, err)
+	after := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{{Id: "t1", Username: "alice"}}}
+	_, err = orchestrator.AdmitAddresses(store, before, after, "t1")
+	require.NoError(t, err)
+	require.NoError(t, orchestrator.FinishChange(store, before, after, "t1", false))
+	r, err := reconciler.New(orch, store, time.Hour, nil)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	r.ObserveFullPass(func(int, int, time.Duration) { cancel() })
+	r.Run(ctx)
+	next := &agentv1.DesiredState{Tenants: []*agentv1.Tenant{{Id: "t2", Username: "bob", Addresses: &agentv1.TenantAddresses{Ips: []string{ip}}}}}
+	_, err = orchestrator.AdmitAddresses(store, after, next, "t2")
+	require.ErrorIs(t, err, orchestrator.ErrAddressConflict)
+}

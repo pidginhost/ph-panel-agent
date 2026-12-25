@@ -294,15 +294,22 @@ func (r *Reconciler) reconcileTenantLocked(ctx context.Context, tenantID string)
 		return nil, nil // deleted since the pass started
 	}
 	results, err := r.reapplyTenant(ctx, current, tenant)
-	pending, perr := r.orch.ReconcilePending(ctx, r.store, current, tenantID, err == nil)
-	results = append(results, pending.GetResults()...)
-	switch {
-	case err != nil:
+	if err != nil {
 		return results, err
-	case perr != nil:
-		return results, &tenantFailure{phase: "apply", err: perr}
-	case pending != nil && !pending.GetSuccess():
+	}
+	pending, err := r.orch.ReconcilePending(ctx, r.store, current, tenantID, true)
+	results = append(results, pending.GetResults()...)
+	if err != nil {
+		return results, &tenantFailure{phase: "apply", err: err}
+	}
+	if pending != nil && !pending.Success {
 		return results, &tenantFailure{phase: "apply", err: errors.New("an earlier change is still incomplete")}
+	}
+	// A site that failed to withdraw can still serve the old IP.
+	if tenant.GetStatus() != orchestrator.Removing {
+		if err := orchestrator.FinishAddressReconcile(r.store, tenantID); err != nil {
+			return results, &tenantFailure{phase: "apply", err: err}
+		}
 	}
 	return results, nil
 }
@@ -319,7 +326,7 @@ func (r *Reconciler) reapplyTenant(ctx context.Context, current *agentv1.Desired
 	}
 	// The whole stored state goes in so the database ownership check sees
 	// every other tenant's names; only this tenant is re-applied.
-	result, err := r.orch.ReconcileTenant(ctx, current, tenantID)
+	result, err := r.orch.ReconcileStoredTenant(ctx, r.store, current, tenant)
 	results := result.GetResults()
 	if err != nil {
 		return results, &tenantFailure{phase: "apply", err: err}
@@ -336,11 +343,6 @@ func (r *Reconciler) reapplyTenant(ctx context.Context, current *agentv1.Desired
 	// reporting the failed tenant, and let the pass continue to other tenants.
 	if !result.GetSuccess() {
 		return results, &tenantFailure{phase: "apply", err: errors.New("one or more provisioners failed")}
-	}
-	if tenant.GetStatus() != orchestrator.Removing {
-		if err := orchestrator.FinishAddressReconcile(r.store, tenantID); err != nil {
-			return results, &tenantFailure{phase: "apply", err: err}
-		}
 	}
 	return results, nil
 }

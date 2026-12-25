@@ -113,12 +113,12 @@ Deleting a database also removes the grants on it from the tenant's users.
 
 `ChangeRequest.operation_id` (a panel-generated UUID) makes `ApplyChange` safe to retry. The agent caches the response for each `operation_id` in a bbolt-backed store for `state.idempotency_ttl` (default 24 h). Within that window:
 
-- **Same `operation_id`, same payload** → the agent returns the cached response without re-executing the provisioner. This is the retry path: when the panel's RPC times out, it re-issues the same request and gets the original result.
-- **Same `operation_id`, different payload** → the agent rejects the call with `InvalidArgument`. Reusing an operation ID across different logical operations is a panel-side contract violation; returning a cached response that describes a different request would be worse than a clean error.
-- **Concurrent retries with the same `operation_id`** → singleflight collapses them so the provisioner runs exactly once, regardless of arrival timing.
+- **Same ID and payload.** The agent returns the cached result. It retries an incomplete change while that operation is still pending for the tenant. A failed account deletion can continue while the account is being removed.
+- **Same ID with another payload.** The agent returns `InvalidArgument`.
+- **Concurrent retries.** Calls with the same ID run in sequence. A successful result is reused.
 - **Empty `operation_id`** → no dedup. Every call executes. This preserves backwards compatibility with older callers.
 
-The cache is persistent: a retry that arrives after an agent crash-restart still returns the cached result.
+The cache and the record of incomplete changes both survive a restart.
 
 Cache entries are deleted lazily on read when expired and actively by a background sweep every `max(15 min, idempotency_ttl/4)`. The TTL bounds divergence between the agent's dedup memory and the panel's record of what it asked for.
 
