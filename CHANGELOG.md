@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-25
+
+Paired with PH Panel 1.9.0. If Redis uses a shared server password, change it after the upgrade and end open sessions. A dedicated Redis admin login needs more permissions than before. The Redis guide covers both.
+
 ### Added
 
 - Opt in to automatic per-account release directories and user quotas on existing dedicated Static ext4 volumes.
