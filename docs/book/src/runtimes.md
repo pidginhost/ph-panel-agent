@@ -171,11 +171,12 @@ provisioning with an error naming the directive. The running pools keep their
 last valid configuration; nothing is silently dropped. A directive added to the
 panel's allowlist must also be added to the agent before tenants can use it.
 
-nginx's `client_max_body_size` for the account's domains follows
-`post_max_size`: at least 10 MiB, at most 512 MiB, and never more than the disk
-quota, even when the quota is a fraction of a MiB. A domain with the WAF
-on also keeps the request body limit of the
-distro's ModSecurity baseline.
+nginx rounds `post_max_size` up to whole MiB for `client_max_body_size`,
+with a minimum of 10 MiB and a maximum of 512 MiB. Setting `post_max_size`
+to zero selects that maximum. The [WAF](waf.md) in blocking mode caps
+the result at 64 MiB for the domain and its subdomains. Detection mode
+leaves the nginx limit unchanged. A lower disk quota always takes precedence,
+down to the exact byte. PHP still applies its own limits.
 
 ## Packages
 

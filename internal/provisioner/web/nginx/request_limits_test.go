@@ -78,10 +78,38 @@ func TestVHostBodyLimitOnProtectedSites(t *testing.T) {
 func TestWAFRulesTakeEveryBodyNginxPassesOn(t *testing.T) {
 	on, err := renderWAFRulesFile("on", DefaultModsecDir, "shop.example.com")
 	require.NoError(t, err)
+	base := strings.Index(on, "Include "+DefaultModsecDir+"/modsecurity.conf\n")
+	require.GreaterOrEqual(t, base, 0)
 	limit := strings.Index(on, "SecRequestBodyLimit 67108864\n")
-	assert.Greater(t, limit, strings.Index(on, "modsecurity.conf"), "it must override the distribution's limit")
+	assert.Greater(t, limit, base, "it must override the distribution's limit")
+	assert.Equal(t, 1, strings.Count(on, "SecRequestBodyLimit "))
 
 	detect, err := renderWAFRulesFile("detect", DefaultModsecDir, "shop.example.com")
 	require.NoError(t, err)
 	assert.NotContains(t, detect, "SecRequestBodyLimit")
+}
+
+func TestSubdomainUploadLimitFollowsClosestParent(t *testing.T) {
+	tenant := goldenTenant("php", "8.4",
+		provisioner.DomainInfo{Name: "example.com", WAFMode: "on"},
+		provisioner.DomainInfo{Name: "shop.example.com", WAFMode: " Detect "},
+	)
+	tenant.Runtime.Settings = map[string]string{"post_max_size": "128M"}
+	for _, tc := range []struct {
+		name  string
+		quota uint64
+		want  string
+	}{
+		{"blog.example.com", 0, "64m"},
+		{"blog.example.com", 64<<20 - 1, "67108863"},
+		{"blog.example.com", 64<<20 + 1, "64m"},
+		{"cdn.shop.example.com", 0, "128m"},
+		{"cdn.shop.example.com", 64<<20 + 1, "67108865"},
+	} {
+		tenant.Limits.DiskQuotaBytes = tc.quota
+		sub := provisioner.SubdomainInfo{Name: tc.name}
+		conf, err := renderSubdomainVHost(tenant, sub, "/run/phpanel", t.TempDir(), DefaultModsecDir, t.TempDir())
+		require.NoError(t, err)
+		assert.Contains(t, conf, "client_max_body_size "+tc.want+";", "%+v", tc)
+	}
 }

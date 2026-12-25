@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Sites with the web application firewall blocking requests now accept uploads up to 64 MB, or the site's own limit when lower.
+- Sites with the web application firewall in blocking mode can now accept larger uploads within the site's own limit.
 
 ## [1.9.0] - 2026-12-25
 
