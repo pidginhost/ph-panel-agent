@@ -615,3 +615,33 @@ func TestManagedFileMutationWaitsForPublish(t *testing.T) {
 	_, err = svc.Delete(ctx, &agentv1.DeleteRequest{TenantId: "tenant", Path: "x"})
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+func TestServiceBrowseShowsHiddenFilesUnlessAskedNotTo(t *testing.T) {
+	env := newWorkerTestEnv(t)
+	for _, name := range []string{".htaccess", "index.html"} {
+		require.NoError(t, os.WriteFile(filepath.Join(env.home, name), nil, 0o644))
+	}
+	for hide, want := range map[bool][]string{false: {".htaccess", "index.html"}, true: {"index.html"}} {
+		resp, err := env.service.Browse(t.Context(), &agentv1.BrowseRequest{TenantId: env.tenantID, HideHidden: hide})
+		require.NoError(t, err)
+		names := make([]string, 0, len(resp.Entries))
+		for _, e := range resp.Entries {
+			names = append(names, e.Name)
+		}
+		assert.ElementsMatch(t, want, names, "hide_hidden=%t", hide)
+		assert.Len(t, want, int(resp.TotalEntries))
+	}
+}
+
+// The tenant decides how much a worker answers; the agent reads a bounded
+// part of it and stops the worker.
+func TestWorkerAnswerIsBounded(t *testing.T) {
+	env := newWorkerTestEnv(t)
+	reply := filepath.Join(filepath.Dir(env.home), "reply")
+	require.NoError(t, os.WriteFile(reply, append([]byte("[]"), bytes.Repeat([]byte(" "), maxWorkerReplyBytes)...), 0o644))
+	t.Setenv("PHPANEL_FILE_WORKER_REPLY_FILE", reply)
+
+	_, err := env.service.Browse(t.Context(), &agentv1.BrowseRequest{TenantId: env.tenantID})
+
+	require.ErrorContains(t, err, "more than 16 MiB")
+}

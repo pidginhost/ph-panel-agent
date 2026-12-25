@@ -123,7 +123,7 @@ Confined file operations within tenant home directories.
 
 | RPC | Type | Description |
 |-----|------|-------------|
-| `Browse` | Unary | List directory contents with optional offset/limit pagination and hidden-file filtering |
+| `Browse` | Unary | List directory contents with optional offset/limit pagination and hidden-file filtering. A listing over 16 MiB fails; ask for it in pages |
 | `Stat` | Unary | Return metadata for one tenant-contained file path |
 | `Read` | Server streaming | Stream file contents (chunked) |
 | `Write` | Client streaming | Write file contents (chunked) |

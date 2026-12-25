@@ -66,7 +66,7 @@ func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Reque
 	cmd.Stderr = stderr
 	// The worker runs as the tenant: its answer is untrusted, and reading
 	// stops at a size no honest answer reaches.
-	stdout := &siteResponseBuffer{}
+	stdout := &replyBuffer{max: maxSiteResponseBytes}
 	cmd.Stdout = stdout
 	err = cmd.Run()
 	if stdout.overflow {
@@ -244,26 +244,6 @@ func checkRelease(r *sitefs.Release) error {
 	}
 	return nil
 }
-
-// siteResponseBuffer keeps a site worker's answer up to
-// maxSiteResponseBytes. A longer answer fails the write, which closes the
-// pipe so the worker cannot keep the agent reading. The buffer is a field,
-// not embedded: an embedded bytes.Buffer would lend its ReadFrom to
-// io.Copy, which would then read past the limit.
-type siteResponseBuffer struct {
-	buf      bytes.Buffer
-	overflow bool
-}
-
-func (b *siteResponseBuffer) Write(p []byte) (int, error) {
-	if b.buf.Len()+len(p) > maxSiteResponseBytes {
-		b.overflow = true
-		return 0, errors.New("site worker answer too long")
-	}
-	return b.buf.Write(p)
-}
-
-func (b *siteResponseBuffer) Bytes() []byte { return b.buf.Bytes() }
 
 // runSite is the worker side of Site. The tenant home is the only path it
 // names; everything below it is reached through the os.Root of the home.

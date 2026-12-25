@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removing an account now also removes its Redis login and cached data, and a new account with the same username starts with neither.
 - After a state key reset, the next app install with Redis replaces the account's Redis password. The reset report now says how to update its other apps.
 - A visitor can no longer finish a failed WordPress install and take over the site. You can run the install again without deleting files first.
+- File Manager lists files whose name starts with a dot, such as .htaccess and .env, unless you hide them.
+- Listing a folder too large to show at once now returns an error instead of using up the node's memory.
 - New app installs now use Redis on nodes that set only a dedicated Redis admin password.
 
 ## [1.8.0] - 2026-12-21
