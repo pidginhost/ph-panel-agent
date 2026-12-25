@@ -173,6 +173,17 @@ func (o *Orchestrator) syncChecked(ctx context.Context, current, desired *agentv
 		if err != nil {
 			syncErrors = append(syncErrors, fmt.Sprintf("provision %s: %v", t.Username, err))
 		}
+		if t.Status != "suspended" {
+			continue
+		}
+		// Provision creates the account; only Suspend takes it offline.
+		provResults, err = o.runProvisionersInOrder(ctx, info, withdrawChain, func(p provisioner.Provisioner, ctx context.Context, ti *provisioner.TenantInfo) (*provisioner.Result, error) {
+			return p.Suspend(ctx, ti)
+		})
+		results = append(results, provResults...)
+		if err != nil {
+			syncErrors = append(syncErrors, fmt.Sprintf("suspend %s: %v", t.Username, err))
+		}
 	}
 
 	// Update existing tenants (re-provision to apply config changes)

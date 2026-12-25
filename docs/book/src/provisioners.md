@@ -19,6 +19,8 @@ The orchestrator runs provisioners in dependency order: **system → cron → ru
 
 A failing provisioner does not stop the chain, with one exception. When the system stage fails for a tenant during provision or resume, the tenant has no verified Linux account, so the stages that act as that account (cron, runtime, web, ssl, mail) are skipped for that tenant and reported as failed rows naming the system error. dns and db still converge, and other tenants are unaffected. An identity refusal from a later stage also skips subsequent account stages: a web-only host validates both IDs before changing logs, group access, or logrotate, and a failed lookup or floor check prevents SSL and mail from applying. Suspend still withdraws service without an account, but only verified accounts receive nginx group access and logrotate policy. Delete keeps reverse order and checks account ownership before mail can remove home files; independent cleanup of agent-owned cron, runtime, web, and SSL state still runs if that check fails.
 
+A tenant created as suspended is provisioned and then suspended in the same pass.
+
 Suspended tenants and status changes apply the same resource removals as provisioning. Domain and subdomain vhosts are withdrawn in the validated nginx change. Domain zones and domain certificate directories are removed, and database objects are dropped. SSL cleanup runs only after the web stage succeeds. A rejected nginx change restores removed vhosts and keeps their certificates. Invalid certificate removal names leave certificate files and issuance retry state unchanged. A change releases database admissions only when every required provisioner succeeds. On partial ApplyChange failure, desired state is saved and existing admissions remain held.
 
 ## System

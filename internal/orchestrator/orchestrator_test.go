@@ -1202,6 +1202,28 @@ func TestDBOnlyProfileDefaultsOffSoWebStillRuns(t *testing.T) {
 
 // sequenceProvisioner appends "<name>:<action>" to a shared log so a
 // test can assert cross-provisioner ordering.
+// A node rebuild or a migration can create an account that is already
+// suspended. Its cron jobs, processes and sites must not stay live.
+func TestCreatingASuspendedTenantLeavesItSuspended(t *testing.T) {
+	reg := provisioner.NewRegistry()
+	system, cron, web := &recordingProvisioner{name: "system"}, &recordingProvisioner{name: "cron"}, &recordingProvisioner{name: "web"}
+	reg.Register(system)
+	reg.Register(cron)
+	reg.Register(web)
+	orch := orchestrator.New(reg, "/home", true, true, false)
+
+	result, err := orch.Sync(t.Context(), nil, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{{
+		Id: "t1", Username: "alice", Status: "suspended",
+		Domains:  []*agentv1.Domain{{Name: "alice.example.com"}},
+		CronJobs: []*agentv1.CronJob{{Id: "c1", Schedule: "* * * * *", Command: "true", Enabled: true}},
+	}}})
+	require.NoError(t, err)
+	require.True(t, result.Success)
+	for _, p := range []*recordingProvisioner{system, cron, web} {
+		assert.Equal(t, []string{"provision:alice", "suspend:alice"}, p.actions, p.name)
+	}
+}
+
 type sequenceProvisioner struct {
 	name string
 	log  *[]string
