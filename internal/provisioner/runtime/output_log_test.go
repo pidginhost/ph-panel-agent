@@ -3,6 +3,7 @@ package runtime
 import (
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,8 +16,17 @@ import (
 func outputHome(t *testing.T) (home string, output *RuntimeOutput) {
 	t.Helper()
 	home = t.TempDir()
-	require.NoError(t, os.Mkdir(filepath.Join(home, "logs"), 0o750))
-	return home, &RuntimeOutput{HomeDir: home, Owner: tenantcmd.Credential{UID: os.Geteuid(), GID: os.Getegid()}}
+	logs := filepath.Join(home, "logs")
+	require.NoError(t, os.Mkdir(logs, 0o750))
+	owner := tenantcmd.Credential{UID: os.Geteuid(), GID: os.Getegid()}
+	if owner.UID == 0 {
+		// A root agent launches only as a tenant, who must reach the home.
+		require.NoError(t, os.Chmod(filepath.Dir(home), 0o755)) // #nosec G302 -- test directory
+		owner = tenantcmd.Credential{UID: 65534, GID: 65534}
+		require.NoError(t, os.Chown(home, owner.UID, owner.GID))
+		require.NoError(t, os.Chown(logs, owner.UID, owner.GID))
+	}
+	return home, &RuntimeOutput{HomeDir: home, Owner: owner}
 }
 
 func TestRuntimeOutputGoesToTenantLog(t *testing.T) {
@@ -35,6 +45,7 @@ func TestRuntimeOutputGoesToTenantLog(t *testing.T) {
 	info, err := os.Stat(provisioner.RuntimeLogPath(home))
 	require.NoError(t, err)
 	assert.Zero(t, info.Mode().Perm()&0o007, "other accounts must not read the log")
+	assert.EqualValues(t, output.Owner.UID, info.Sys().(*syscall.Stat_t).Uid, "the output counts against the tenant's quota")
 }
 
 // The tenant controls the log's name. Whatever it plants there, nothing
