@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -149,6 +150,17 @@ func WithPending(store *state.Store, current, desired *agentv1.DesiredState, ids
 	}
 	out := proto.Clone(current).(*agentv1.DesiredState)
 	before, after := tenantsByID(out), tenantsByID(desired)
+	// What each account serves now and still has after this change. An
+	// account the change does not cover keeps everything.
+	kept, changed := map[string]map[string]bool{}, idSet(ids)
+	for _, t := range current.GetTenants() {
+		sites := siteNames(t)
+		if _, ok := changed[t.GetId()]; ok {
+			staying := siteNames(after[t.GetId()])
+			maps.DeleteFunc(sites, func(name string, _ bool) bool { return !staying[name] })
+		}
+		kept[t.GetId()] = sites
+	}
 	for _, id := range ids {
 		entry, err := loadPending(store, id)
 		if err != nil {
@@ -161,7 +173,7 @@ func WithPending(store *state.Store, current, desired *agentv1.DesiredState, ids
 		if old == nil {
 			continue
 		}
-		keepSharedSites(old, next, current)
+		keepSharedSites(old, next, kept)
 		if next == nil {
 			if entry == nil {
 				continue
@@ -300,15 +312,13 @@ func siteNames(tenants ...*agentv1.Tenant) map[string]bool {
 }
 
 // keepSharedSites leaves out of old each site that next gives up while another
-// account in current has it too. The server knows a site by name only, so
-// removing it here would take the other account's site offline.
-func keepSharedSites(old, next *agentv1.Tenant, current *agentv1.DesiredState) {
+// account keeps it. The server knows a site by name only, so removing it here
+// would take the other account's site offline.
+func keepSharedSites(old, next *agentv1.Tenant, kept map[string]map[string]bool) {
 	shared := map[string]bool{}
-	for _, t := range current.GetTenants() {
-		if t.GetId() != old.GetId() {
-			for name := range siteNames(t) {
-				shared[name] = true
-			}
+	for id, sites := range kept {
+		if id != old.GetId() {
+			maps.Copy(shared, sites)
 		}
 	}
 	for name := range siteNames(next) {

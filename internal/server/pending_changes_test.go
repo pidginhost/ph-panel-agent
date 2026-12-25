@@ -749,3 +749,34 @@ func TestSiteRecordedForTwoAccounts(t *testing.T) {
 		})
 	}
 }
+
+// A sync that takes a shared site from both accounts must take it offline,
+// and one that takes it from one account must not.
+func TestSyncRemovesASharedSiteNobodyKeeps(t *testing.T) {
+	tenant := func(id, user string, sites ...string) *agentv1.Tenant {
+		out := &agentv1.Tenant{Id: id, Username: user, Status: "active"}
+		for _, name := range sites {
+			out.Domains = append(out.Domains, &agentv1.Domain{Name: name})
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		desired []*agentv1.Tenant
+		served  bool
+	}{
+		"both drop it":      {[]*agentv1.Tenant{tenant("old", "alice"), tenant("new", "bobby")}, false},
+		"both are deleted":  {nil, false},
+		"one keeps it":      {[]*agentv1.Tenant{tenant("old", "alice"), tenant("new", "bobby", "moved.test")}, true},
+		"the other deleted": {[]*agentv1.Tenant{tenant("new", "bobby", "moved.test")}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPendingFixture(t, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{
+				tenant("old", "alice", "moved.test"), tenant("new", "bobby", "moved.test"),
+			}})
+			result, err := f.client.SyncState(t.Context(), &agentv1.DesiredState{Tenants: tc.desired})
+			require.NoError(t, err)
+			require.True(t, result.GetSuccess(), result.String())
+			assert.Equal(t, tc.served, f.web.sites["moved.test"])
+		})
+	}
+}
