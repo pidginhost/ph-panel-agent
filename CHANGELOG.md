@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- One scheduled job with an invalid time or an overlong command no longer stops the account's other scheduled jobs.
 - PHP sites now accept uploads as large as the account's PHP settings allow.
 - Blocking a PHP script now also blocks addresses that add a path after its name.
 - Password protection now works for domains with very long names.
