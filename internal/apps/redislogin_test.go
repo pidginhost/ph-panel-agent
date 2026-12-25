@@ -84,6 +84,16 @@ func TestRefreshRedisLoginsRewritesOnlyTenantLogins(t *testing.T) {
 	}, lines())
 }
 
+func TestRefreshRedisLoginsRejectsUnexpectedReply(t *testing.T) {
+	cfg, _ := recordRedis(t, func(line string) string {
+		if line == "ACL USERS" {
+			return respKeysArray([]string{"t_deadbeef"})
+		}
+		return ":0\r\n"
+	})
+	require.Error(t, apps.RefreshRedisLogins(cfg))
+}
+
 func TestRefreshRedisLoginsReportsRefusal(t *testing.T) {
 	cfg, _ := recordRedis(t, func(string) string { return "-NOPERM no permission\r\n" })
 
@@ -98,6 +108,9 @@ func redisStub(failing ...string) func(string) string {
 			if strings.HasPrefix(line, prefix) {
 				return "-ERR refused\r\n"
 			}
+		}
+		if strings.HasPrefix(line, "ACL DELUSER ") {
+			return ":1\r\n"
 		}
 		fields := strings.Fields(line)
 		if fields[0] != "EVAL" {
@@ -138,14 +151,14 @@ func TestRemoveRedisTenant(t *testing.T) {
 		disabled bool
 		failing  []string
 		steps    []string
-		wantErr  bool
+		pending  bool
 	}{
 		{name: "removes login, keys and credentials", stored: true, steps: fullCleanup},
-		{name: "an admin without DELUSER still closes the login", stored: true, failing: []string{"ACL DELUSER"}, steps: fullCleanup},
-		{name: "leftover keys do not block removal", stored: true, failing: []string{"EVAL"}, steps: fullCleanup[:3]},
-		{name: "an open login is tried again", stored: true, failing: []string{"ACL"}, steps: fullCleanup[:1], wantErr: true},
-		{name: "a tenant that never used Redis is not blocked", failing: []string{"ACL"}, steps: fullCleanup[:1]},
-		{name: "disabled Redis is not contacted", stored: true, disabled: true, steps: []string{}},
+		{name: "an admin without DELUSER still closes the login", stored: true, failing: []string{"ACL DELUSER"}, steps: fullCleanup, pending: true},
+		{name: "leftover keys do not block removal", stored: true, failing: []string{"EVAL"}, steps: fullCleanup[:3], pending: true},
+		{name: "an open login is tried again", stored: true, failing: []string{"ACL"}, steps: fullCleanup[:1], pending: true},
+		{name: "a tenant that never used Redis is not blocked", failing: []string{"ACL"}, steps: fullCleanup[:1], pending: true},
+		{name: "disabled Redis is not contacted", stored: true, disabled: true, steps: []string{}, pending: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store, _ := redisACLFixture(t)
@@ -159,14 +172,17 @@ func TestRemoveRedisTenant(t *testing.T) {
 
 			err := apps.RemoveRedisTenant(context.Background(), store, cfg, "alice")
 
-			assert.Equal(t, tc.wantErr, err != nil, "error: %v", err)
+			require.NoError(t, err)
 			assert.Equal(t, tc.steps, cleanupSteps(t, "alice", lines()))
 			alice, err := store.Get("redis_acl", "alice")
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantErr, len(alice) > 0, "credentials stay only for a retry")
+			assert.Empty(t, alice)
 			_, quota, err := store.GetRedisQuota("alice")
 			require.NoError(t, err)
-			assert.Equal(t, tc.wantErr, quota)
+			assert.False(t, quota)
+			marker, err := store.Get("redis_cleanup", "alice")
+			require.NoError(t, err)
+			assert.Equal(t, tc.pending, len(marker) > 0)
 			bob, err := store.Get("redis_acl", "bob")
 			require.NoError(t, err)
 			assert.NotEmpty(t, bob)
@@ -328,4 +344,141 @@ func TestRedisLoginLifecycleWithLiveRedis(t *testing.T) {
 	assert.NotContains(t, keyspace(), "db9")
 	assert.Equal(t, "b", do(bob, "GET", bobKey))
 	require.NoError(t, apps.RemoveRedisTenant(context.Background(), store, admin, "alice"), "repeat must succeed")
+}
+
+func TestRedisScanDoesNotHoldOtherLogins(t *testing.T) {
+	store, enc := redisACLFixture(t)
+	started, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	stub := redisStub()
+	cfg, _ := recordRedis(t, func(line string) string {
+		if line == "ACL USERS" {
+			return respKeysArray([]string{"t_" + apps.RedisTenantTag("alice"), "t_" + apps.RedisTenantTag("bob")})
+		}
+		if strings.HasPrefix(line, "EVAL ") && strings.Contains(line, apps.RedisTenantTag("alice")) {
+			once.Do(func() { close(started); <-resume })
+		}
+		return stub(line)
+	})
+	removed := make(chan error, 1)
+	go func() { removed <- apps.RemoveRedisTenant(t.Context(), store, cfg, "alice") }()
+	defer func() {
+		close(resume)
+		assert.NoError(t, <-removed)
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cleanup did not reach SCAN")
+	}
+	manager := apps.NewRedisACLManager(store, enc, func(context.Context, apps.RedisACLCreds, string) error { return nil })
+	done := make(chan error, 3)
+	go func() { _, err := manager.Ensure(t.Context(), "bob"); done <- err }()
+	go func() { done <- apps.RefreshRedisLogins(cfg) }()
+	go func() { done <- apps.RemoveRedisTenant(t.Context(), store, cfg, "carol") }()
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	for range 3 {
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-timer.C:
+			t.Fatal("a tenant scan blocked other Redis work")
+		}
+	}
+}
+
+func TestRedisResetRejectsIncompleteCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name, fail, answer string
+		quota              uint64
+	}{
+		{name: "zero quota"},
+		{name: "cannot end old connections", quota: 1, fail: "ACL DELUSER"},
+		{name: "invalid cursor", quota: 1, answer: "+OK\r\n"},
+		{name: "repeated cursor", quota: 1, answer: "$1\r\n7\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _ := redisACLFixture(t)
+			require.NoError(t, store.PutRedisQuota("alice", tc.quota))
+			stub := redisStub()
+			cfg, lines := recordRedis(t, func(line string) string {
+				if tc.fail != "" && strings.HasPrefix(line, tc.fail) {
+					return "-NOPERM denied\r\n"
+				}
+				if tc.answer != "" && strings.HasPrefix(line, "EVAL ") {
+					return tc.answer
+				}
+				return stub(line)
+			})
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err := apps.ResetRedisTenant(ctx, store, cfg, "alice")
+			require.Error(t, err)
+			assert.NoError(t, ctx.Err())
+			if tc.quota == 0 {
+				assert.Empty(t, lines())
+			}
+		})
+	}
+}
+
+func TestRedisRemovalRetriesAfterOutage(t *testing.T) {
+	for _, reused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reused=%t", reused), func(t *testing.T) {
+			store, _ := redisACLFixture(t)
+			require.NoError(t, store.PutRedisQuota("alice", 1))
+			require.NoError(t, store.Set("redis_acl", "alice", []byte("sealed")))
+			down := apps.RedisConfig{Enabled: true, Socket: t.TempDir() + "/missing"}
+			require.NoError(t, apps.RemoveRedisTenant(t.Context(), store, down, "alice"))
+			pending := func() bool {
+				marker, err := store.Get("redis_cleanup", "alice")
+				require.NoError(t, err)
+				return len(marker) > 0
+			}
+			require.True(t, pending())
+			if reused {
+				// Rollback to an agent that knows nothing of pending cleanup.
+				require.NoError(t, store.Set("redis_acl", "alice", []byte("replacement")))
+			}
+			cfg, lines := recordRedis(t, redisStub())
+			ctx, stop := context.WithCancel(t.Context())
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				apps.RetryRedisCleanup(ctx, store, cfg, time.Hour)
+			}()
+			defer func() { stop(); <-done }()
+			require.Eventually(t, func() bool {
+				marker, err := store.Get("redis_cleanup", "alice")
+				return err == nil && len(marker) == 0
+			}, 5*time.Second, 10*time.Millisecond)
+			if reused {
+				assert.Empty(t, lines())
+			} else {
+				assert.Equal(t, fullCleanup, cleanupSteps(t, "alice", lines()))
+			}
+		})
+	}
+}
+
+func TestRedisResetStopsDuringScan(t *testing.T) {
+	store, _ := redisACLFixture(t)
+	require.NoError(t, store.PutRedisQuota("alice", 1))
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	resume := make(chan struct{})
+	defer close(resume)
+	stub := redisStub()
+	cfg, _ := recordRedis(t, func(line string) string {
+		if strings.HasPrefix(line, "EVAL ") {
+			stop()
+			<-resume
+		}
+		return stub(line)
+	})
+	start := time.Now()
+	err := apps.ResetRedisTenant(ctx, store, cfg, "alice")
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(start), 2*time.Second)
 }

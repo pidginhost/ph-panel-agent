@@ -253,10 +253,12 @@ Directory traversal uses lookup-only handles, so it does not require permission 
 
 Returned entry paths and extraction destinations preserve parent components after directory links. Reading a listed path therefore reaches the listed file. Archive creation excludes only its own temporary output and destination; other entries with similar names remain included.
 
-Archives are the tenant's input. The list of files of a zip is read up to 64 MiB,
-because it takes several times that in memory. An archive that names a folder the
-tenant already has does not change the mode of that folder. What a worker answers
-is read up to 16 MiB; a longer answer stops the worker and fails the call.
+The file manager limits the zip listing and the list of folders awaiting
+permission changes to 64 MiB each. Both lists take several times their size in
+memory. Extraction keeps the permissions of existing folders. Before applying
+a stored mode it checks the identity of the open folder and refuses a
+replacement. The agent reads up to 16 MiB of a worker's reply. A longer
+answer stops the worker and fails the call.
 
 ### Subprocess isolation
 
@@ -454,11 +456,12 @@ What each operation does with that:
   On extraction failure, completed files remain for a retry, the temporary
   file for an interrupted write is removed, and WordPress does not write
   `wp-config.php` or run its setup command.
-  A WordPress install that fails at any later step removes the `wp-config.php`
-  it wrote. Every failed install also removes the
-  `wp-admin/setup-config.php` it extracted. Otherwise the first visitor could
-  finish the setup and become the site's administrator. Files the customer
-  already had are left alone, and a retry writes both files again.
+  WordPress installs and removals in the same folder run one at a time.
+  The installer refuses an existing `wp-admin/setup-config.php` before
+  extraction and creates `wp-config.php` only if its name is free. On failure
+  it removes the setup page and configuration it installed so a visitor
+  cannot finish setup. It holds both files open through wp-cli and leaves
+  replacements in place.
 - Generic app removal (`UninstallApp`) deletes every entry relative to the
   document root's descriptor and refuses to remove the tenant home itself.
 - ACME HTTP-01 tokens for tenant domains are written into the document root

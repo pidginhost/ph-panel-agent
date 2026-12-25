@@ -665,3 +665,62 @@ func TestWordPressFailedInstallKeepsCustomerSetupPage(t *testing.T) {
 	require.ErrorContains(t, err, "extract wordpress")
 	assert.FileExists(t, setup)
 }
+
+func TestWordPressFailedInstallPreservesSetup(t *testing.T) {
+	for _, when := range []string{"before extraction", "during setup"} {
+		t.Run(when, func(t *testing.T) {
+			i, _ := newConfinedWPInstaller(t)
+			home, _ := tenantLayout(t)
+			root := filepath.Join(home, "blog")
+			setup := filepath.Join(root, "wp-admin", "setup-config.php")
+			require.NoError(t, os.MkdirAll(filepath.Dir(setup), 0o755))
+			original := filepath.Join(home, "customer.php")
+			require.NoError(t, os.WriteFile(original, []byte("customer"), 0o644))
+			script := "#!/bin/sh\n"
+			if when == "before extraction" {
+				require.NoError(t, os.Link(original, setup))
+			} else {
+				script += "mv " + original + " " + setup + "\n"
+			}
+			bin := t.TempDir()
+			writeExecutable(t, filepath.Join(bin, "sudo"), script+"exit 1\n")
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			_, err := i.Install(t.Context(), wordPressRequest(t, home, root, 0, 0))
+			require.Error(t, err)
+			body, err := os.ReadFile(setup)
+			require.NoError(t, err)
+			assert.Equal(t, "customer", string(body))
+			assert.NoFileExists(t, filepath.Join(root, "wp-config.php"))
+		})
+	}
+}
+
+func TestWordPressConcurrentInstallWaitsForFinalResult(t *testing.T) {
+	i, _ := newConfinedWPInstaller(t)
+	home, _ := tenantLayout(t)
+	root := filepath.Join(home, "blog")
+	req := wordPressRequest(t, home, root, 0, 0)
+	bin := t.TempDir()
+	started := filepath.Join(bin, "started")
+	writeExecutable(t, filepath.Join(bin, "sudo"), "#!/bin/sh\ntouch "+started+"\nexec sleep 30\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	first, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		_, err := i.Install(first, req)
+		done <- err
+	}()
+	defer func() {
+		cancel()
+		assert.Error(t, <-done)
+		assert.NoFileExists(t, filepath.Join(root, "wp-config.php"))
+	}()
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(started)
+		return err == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	wait, stop := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer stop()
+	_, err := i.Install(wait, req)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}

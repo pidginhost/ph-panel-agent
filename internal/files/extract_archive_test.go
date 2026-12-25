@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pidginhost/ph-panel-agent/internal/files"
+	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
 )
 
 func tarGz(t *testing.T, headers ...tar.Header) []byte {
@@ -178,4 +179,60 @@ func TestExtractZipBoundsTheListOfFiles(t *testing.T) {
 			require.ErrorContains(t, files.ExtractArchive(home, "x.zip", "out"), tc.want)
 		})
 	}
+}
+
+func TestExtractTarGzTrailingData(t *testing.T) {
+	archive := tarGz(t, tar.Header{Name: "a.txt", Typeflag: tar.TypeReg, Mode: 0o644})
+	for _, padding := range []string{"x", "\x00\x00", "trailing", "extra padding"} {
+		t.Run(padding, func(t *testing.T) {
+			out, err := extract(t, "x.tgz", slices.Concat(archive, []byte(padding)))
+			require.NoError(t, err)
+			assert.FileExists(t, filepath.Join(out, "a.txt"))
+		})
+	}
+}
+
+func TestExtractDirectoryModesSurviveFailure(t *testing.T) {
+	out, err := extract(t, "x.tgz", tarGz(t,
+		tar.Header{Name: "private/", Typeflag: tar.TypeDir, Mode: 0o500},
+		tar.Header{Name: "../bad", Typeflag: tar.TypeReg, Mode: 0o644}))
+	require.Error(t, err)
+	info, err := os.Stat(filepath.Join(out, "private"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o500), info.Mode().Perm())
+}
+
+func TestExtractTarSplitAcrossGzipMembers(t *testing.T) {
+	archive := tarGz(t, tar.Header{Name: "a.txt", Typeflag: tar.TypeReg, Mode: 0o644})
+	gz, err := gzip.NewReader(bytes.NewReader(archive))
+	require.NoError(t, err)
+	var tarData bytes.Buffer
+	_, err = tarData.ReadFrom(gz)
+	require.NoError(t, err)
+	require.NoError(t, gz.Close())
+	var out bytes.Buffer
+	for _, part := range [][]byte{tarData.Bytes()[:513], tarData.Bytes()[513:]} {
+		w := gzip.NewWriter(&out)
+		_, err = w.Write(part)
+		require.NoError(t, err)
+		require.NoError(t, w.Close())
+	}
+	dir, err := extract(t, "split.tgz", append(out.Bytes(), 'x'))
+	require.NoError(t, err)
+	body, err := os.ReadFile(filepath.Join(dir, "a.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "data", string(body))
+	_, err = extract(t, "short.tgz", out.Bytes()[:out.Len()-1])
+	require.Error(t, err)
+}
+
+// The zip reader can reserve the declared file count before reading the
+// listing. A small listing does not make that count trustworthy.
+func TestZip64CountRespectsListBudget(t *testing.T) {
+	archive := zipListing(t, 1, 1)
+	end := bytes.Index(archive, []byte("PK\x06\x06"))
+	require.Positive(t, end)
+	binary.LittleEndian.PutUint64(archive[end+32:], 65537)
+	_, err := sitefs.NewZipReader(bytes.NewReader(archive), int64(len(archive)), 1024)
+	require.ErrorIs(t, err, sitefs.ErrZipList)
 }

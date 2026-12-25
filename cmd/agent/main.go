@@ -1035,6 +1035,9 @@ func run(configPath string) (err error) {
 		workers.Go(func(ctx context.Context) {
 			apps.KeepRedisLoginsCurrent(ctx, adminRedisConfig(cfg.Apps.Redis), 5*time.Minute)
 		})
+		workers.Go(func(ctx context.Context) {
+			apps.RetryRedisCleanup(ctx, store, adminRedisConfig(cfg.Apps.Redis), 5*time.Minute)
+		})
 
 		// Warn loudly if per-tenant ACL isolation is active but the agent has no
 		// admin credentials configured. In that case it is using the shared

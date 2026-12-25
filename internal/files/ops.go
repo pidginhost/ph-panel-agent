@@ -3,6 +3,7 @@ package files
 import (
 	"archive/tar"
 	"archive/zip"
+	"bufio"
 	"compress/gzip"
 	"errors"
 	"fmt"
@@ -594,50 +595,89 @@ func ExtractArchive(baseDir, archiveRel, destRel string) (err error) {
 	return extractTarGzArchive(baseDir, archive, destRel)
 }
 
-// zipListBudget bounds the list of files of a zip the file manager extracts.
+// archiveListBudget bounds the zip listing and the list of directories
+// awaiting their final permissions, including in a streaming tar extraction.
 // It takes about five times its size in memory, outside the tenant's memory
 // limit. 64 MiB is room for 400,000 files with paths of 100 bytes.
-const zipListBudget = 64 << 20
+const archiveListBudget = 64 << 20
 
 // archiveDirs creates the directories an archive names. One whose stored mode
 // keeps its owner from adding files gets that mode in finish, after the last
 // entry.
 type archiveDirs struct {
-	baseDir string
-	later   []archiveDirMode
+	baseDir   string
+	later     []archiveDirMode
+	listBytes int
 }
 
 type archiveDirMode struct {
-	rel  string
-	mode os.FileMode
+	rel     string
+	mode    os.FileMode
+	created os.FileInfo
 }
 
 func (d *archiveDirs) add(rel string, mode os.FileMode) error {
 	const ownerAll = 0o700
-	if mode&ownerAll != ownerAll {
-		_, err := StatPath(d.baseDir, rel)
-		if errors.Is(err, fs.ErrNotExist) {
-			d.later = append(d.later, archiveDirMode{rel, mode})
-		} else if err != nil {
+	if mode&ownerAll == ownerAll {
+		return MkdirPath(d.baseDir, rel, mode)
+	}
+	if _, err := StatPath(d.baseDir, rel); !errors.Is(err, fs.ErrNotExist) {
+		if err != nil {
 			return err
 		}
+		return MkdirPath(d.baseDir, rel, mode)
 	}
-	return MkdirPath(d.baseDir, rel, mode|ownerAll)
-}
-
-// finish sets the modes that add held back, inner directories first: an outer
-// one may not be searchable afterwards.
-func (d *archiveDirs) finish() error {
-	for _, dir := range slices.Backward(d.later) {
-		if err := ChmodPath(d.baseDir, dir.rel, dir.mode); err != nil {
-			return err
-		}
+	// Charge a record as well as the path, as for a zip directory entry.
+	const recordBytes = 46
+	if len(rel) > archiveListBudget-d.listBytes-recordBytes {
+		return errors.New("too many directory permissions to restore")
 	}
+	if err := MkdirPath(d.baseDir, rel, mode|ownerAll); err != nil {
+		return err
+	}
+	dir, err := OpenConfined(d.baseDir, rel, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	info, err := dir.Stat()
+	if err := errors.Join(err, dir.Close()); err != nil {
+		return err
+	}
+	d.later = append(d.later, archiveDirMode{rel, mode, info})
+	d.listBytes += len(rel) + recordBytes
 	return nil
 }
 
-func extractZipArchive(baseDir string, archive io.ReaderAt, size int64, destRel string) error {
-	zr, err := sitefs.NewZipReader(archive, size, zipListBudget)
+// finish applies modes inside out, even after an extraction error. Keep
+// trying the other directories if one has disappeared or been replaced.
+func (d *archiveDirs) finish() error {
+	var first error
+	for _, dir := range slices.Backward(d.later) {
+		if err := dir.restore(d.baseDir); err != nil && first == nil {
+			first = err
+		}
+	}
+	return first
+}
+
+func (m archiveDirMode) restore(baseDir string) (err error) {
+	dir, err := OpenConfined(baseDir, m.rel, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, dir.Close()) }()
+	info, err := dir.Stat()
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(info, m.created) {
+		return fmt.Errorf("archive directory %s was replaced", m.rel)
+	}
+	return dir.Chmod(m.mode)
+}
+
+func extractZipArchive(baseDir string, archive io.ReaderAt, size int64, destRel string) (retErr error) {
+	zr, err := sitefs.NewZipReader(archive, size, archiveListBudget)
 	if errors.Is(err, sitefs.ErrZipList) {
 		return errors.New("the zip archive holds too many files; split it into smaller archives")
 	}
@@ -646,6 +686,7 @@ func extractZipArchive(baseDir string, archive io.ReaderAt, size int64, destRel 
 	}
 
 	dirs := archiveDirs{baseDir: baseDir}
+	defer func() { retErr = errors.Join(retErr, dirs.finish()) }()
 	for _, f := range zr.File {
 		if f.FileInfo().Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("unsupported archive entry type: %s", f.Name)
@@ -683,18 +724,22 @@ func extractZipArchive(baseDir string, archive io.ReaderAt, size int64, destRel 
 			return err
 		}
 	}
-	return dirs.finish()
+	return nil
 }
 
-func extractTarGzArchive(baseDir string, archive io.Reader, destRel string) error {
-	gr, err := gzip.NewReader(archive)
+func extractTarGzArchive(baseDir string, archive io.Reader, destRel string) (retErr error) {
+	input := bufio.NewReader(archive)
+	gr, err := gzip.NewReader(input)
 	if err != nil {
 		return err
 	}
 	defer gr.Close() //nolint:errcheck
 
-	tr := tar.NewReader(gr)
+	gr.Multistream(false)
+	stream := &gzipMembers{input: input, member: gr}
+	tr := tar.NewReader(stream)
 	dirs := archiveDirs{baseDir: baseDir}
+	defer func() { retErr = errors.Join(retErr, dirs.finish()) }()
 	for {
 		header, err := tr.Next()
 		if err == io.EOF {
@@ -729,13 +774,42 @@ func extractTarGzArchive(baseDir string, archive io.Reader, destRel string) erro
 			return fmt.Errorf("unsupported archive entry type: %s", header.Name)
 		}
 	}
-	// gzip checks its checksum at the end of the stream, which the tar reader
-	// does not reach. An invalid header there is padding after a checked
-	// stream.
-	if _, err := io.Copy(io.Discard, gr); err != nil && !errors.Is(err, gzip.ErrHeader) { // #nosec G110 -- discarded, in the tenant's own worker
+	// A tar end marker can precede the gzip checksum.
+	if _, err := io.Copy(io.Discard, stream); err != nil { // #nosec G110 -- discarded in the tenant's own worker
 		return fmt.Errorf("the archive is damaged: %w", err)
 	}
-	return dirs.finish()
+	return nil
+}
+
+// gzipMembers accepts padding only after a complete gzip member. With
+// automatic multistream decoding a short suffix and a truncated checksum
+// both report unexpected EOF. A tar entry may span several members.
+type gzipMembers struct {
+	input  *bufio.Reader
+	member *gzip.Reader
+}
+
+func (g *gzipMembers) Read(p []byte) (int, error) {
+	for {
+		n, err := g.member.Read(p)
+		if err != io.EOF {
+			return n, err
+		}
+		magic, err := g.input.Peek(2)
+		if err != nil {
+			return n, err
+		}
+		if magic[0] != 0x1f || magic[1] != 0x8b {
+			return n, io.EOF
+		}
+		if err := g.member.Reset(g.input); err != nil {
+			return n, err
+		}
+		g.member.Multistream(false)
+		if n > 0 {
+			return n, nil
+		}
+	}
 }
 
 func tarEntryPerm(mode int64, fallback os.FileMode) os.FileMode {

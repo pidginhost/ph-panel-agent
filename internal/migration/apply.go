@@ -189,7 +189,7 @@ type DatabaseImporter interface {
 // and the underlying file open for as long as the caller reads from it.
 // Close releases both, in the order they were acquired.
 type archiveEntry struct {
-	tr  *tar.Reader
+	tr  contextReader
 	gzr *gzip.Reader
 	f   *os.File
 }
@@ -210,9 +210,8 @@ func (e *archiveEntry) Close() error {
 	return nil
 }
 
-// contextReader stops reading a staged archive once the call is over. It reads
-// the compressed side: gzip asks for a few KiB at a time, so even an archive
-// that expands a thousand times stops soon.
+// contextReader stops reading a staged archive once the call is over. Check both
+// compressed reads and buffered output, including sparse tar entries.
 type contextReader struct {
 	ctx context.Context
 	r   io.Reader
@@ -260,7 +259,7 @@ func openArchiveEntry(ctx context.Context, archivePath, entryName string) (io.Re
 		}
 	}()
 
-	tr := tar.NewReader(gzr)
+	tr := tar.NewReader(contextReader{ctx, gzr})
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -276,7 +275,7 @@ func openArchiveEntry(ctx context.Context, archivePath, entryName string) (io.Re
 		}
 		closeFile = false
 		closeGzip = false
-		return &archiveEntry{tr: tr, gzr: gzr, f: f}, nil
+		return &archiveEntry{tr: contextReader{ctx, tr}, gzr: gzr, f: f}, nil
 	}
 
 	return nil, fmt.Errorf("entry %q not found in archive %s", entryName, archivePath)
@@ -292,7 +291,11 @@ func applyDatabases(ctx context.Context, logger *slog.Logger, archivePath string
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := emit(applyDatabase(ctx, logger, archivePath, tenant, imp, db)); err != nil {
+		result := applyDatabase(ctx, logger, archivePath, tenant, imp, db)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := emit(result); err != nil {
 			return err
 		}
 	}
@@ -417,7 +420,7 @@ func repackMaildir(ctx context.Context, archivePath, prefix string, limits mail.
 	tw := tar.NewWriter(gzw)
 
 	var entries, written int64
-	tr := tar.NewReader(gzr)
+	tr := tar.NewReader(contextReader{ctx, gzr})
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -462,7 +465,7 @@ func repackMaildir(ctx context.Context, archivePath, prefix string, limits mail.
 			if err := tw.WriteHeader(&tar.Header{Name: rel, Typeflag: tar.TypeReg, Mode: maildirFileMode, Size: hdr.Size}); err != nil {
 				return nil, fmt.Errorf("write maildir header %s: %w", rel, err)
 			}
-			if _, err := io.Copy(tw, io.LimitReader(tr, hdr.Size)); err != nil {
+			if _, err := io.Copy(tw, io.LimitReader(contextReader{ctx, tr}, hdr.Size)); err != nil {
 				return nil, fmt.Errorf("copy maildir entry %s: %w", rel, err)
 			}
 			written += hdr.Size
@@ -515,7 +518,11 @@ func applyMailboxes(ctx context.Context, logger *slog.Logger, archivePath string
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := emit(applyMailbox(ctx, logger, archivePath, tenant, imp, mb)); err != nil {
+		result := applyMailbox(ctx, logger, archivePath, tenant, imp, mb)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := emit(result); err != nil {
 			return err
 		}
 	}

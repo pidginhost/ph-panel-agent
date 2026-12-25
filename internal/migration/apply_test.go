@@ -1337,6 +1337,7 @@ func TestCancelledCallStopsReadingTheArchive(t *testing.T) {
 	svc := NewService(Deps{StagingRoot: root, Staging: st})
 	err = svc.ExtractMetadata(&agentv1.ExtractMetadataRequest{StagingId: slot.ID}, &cancelledMetadataStream{ctx: ctx})
 	require.ErrorContains(t, err, context.Canceled.Error())
+	require.Equal(t, codes.Canceled, status.Code(err))
 }
 
 type cancelledMetadataStream struct {
@@ -1345,3 +1346,55 @@ type cancelledMetadataStream struct {
 }
 
 func (s *cancelledMetadataStream) Context() context.Context { return s.ctx }
+
+func TestArchiveEntryStopsEvenWithBufferedDump(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "archive.tar.gz")
+	require.NoError(t, os.WriteFile(archive, buildArchive(t, []tarEntry{
+		{"cpmove-bob/mysql/bob_wp.sql", "SELECT 1;"},
+	}), 0o600))
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rc, err := openArchiveEntry(ctx, archive, "mysql/bob_wp.sql")
+	require.NoError(t, err)
+	defer rc.Close()
+	cancel()
+	_, err = rc.Read(make([]byte, 1))
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+type cancellingImport struct{ stop context.CancelFunc }
+
+func (c cancellingImport) ImportDump(ctx context.Context, _ Tenant, _, _, _, _ string, _ io.Reader) error {
+	c.stop()
+	return ctx.Err()
+}
+
+func (c cancellingImport) ImportMaildir(ctx context.Context, _ Tenant, _ string, _ io.Reader) error {
+	c.stop()
+	return ctx.Err()
+}
+
+func TestCancellationDuringFinalImport(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "archive.tar.gz")
+	require.NoError(t, os.WriteFile(archive, buildArchive(t, []tarEntry{
+		{"cpmove-bob/mysql/bob_wp.sql", "SELECT 1;"},
+		{"cpmove-bob/homedir/mail/example.com/info/cur/1", "mail"},
+	}), 0o600))
+	for _, kind := range []string{"database", "mailbox"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var sent []*agentv1.ApplyProgress
+			var err error
+			if kind == "database" {
+				err = applyDatabases(ctx, testLogger(), archive, Tenant{}, cancellingImport{cancel},
+					[]*agentv1.DatabaseImport{{ArchivePath: "mysql/bob_wp.sql"}}, collectProgress(&sent))
+			} else {
+				err = applyMailboxes(ctx, testLogger(), archive, Tenant{}, cancellingImport{cancel},
+					[]*agentv1.MailboxImport{{ArchivePrefix: "homedir/mail/example.com/info"}}, collectProgress(&sent))
+			}
+			require.ErrorIs(t, err, context.Canceled)
+			require.Empty(t, sent)
+		})
+	}
+}

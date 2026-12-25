@@ -136,7 +136,7 @@ Confined file operations within tenant home directories.
 | `DirectoryUsage` | Unary | One-level du-style breakdown (per-child recursive totals, largest-first; max 10,000 children; symlink query paths rejected) |
 | `Search` | Unary | Recursively find matching files/directories and return tenant-relative paths |
 | `CreateArchive` | Unary | Create a zip or tar.gz archive inside the tenant home from selected paths |
-| `ExtractArchive` | Unary | Extract a zip or tar.gz archive into a tenant-relative destination. A zip whose list of files takes more than 64 MiB is refused, which is room for about 400,000 files. A tar.gz with a wrong checksum fails, but files read before the damage was found stay. Stored folder modes are set after the last file |
+| `ExtractArchive` | Unary | Extract a zip or tar.gz archive into a tenant-relative destination. A zip whose list of files takes more than 64 MiB is refused, which is room for about 400,000 files. Trailing padding after a complete gzip stream is ignored. A truncated stream or a wrong checksum fails. Extracted files stay and new folders get their stored modes even on failure |
 
 All operations are confined to the tenant home (Linux): reads and chmod use `openat2` with `RESOLVE_BENEATH`, and browse, stat, write, mkdir, delete, move, search and archive operations walk the path from a descriptor of the home, following only links that stay inside it. They run in a privilege-dropped subprocess. Archive extraction rejects absolute paths, parent traversal, symlinks, and unsupported entry types. See [Security](security.md) for details.
 
@@ -268,6 +268,8 @@ backup step: the panel must complete and catalog a tenant backup before calling
 tenant home and fail when it lies outside the home or any path component is a
 symbolic link. An existing `wp-config.php` that is a symbolic link or not a
 regular file fails the call instead of being trusted or overwritten.
+Install and uninstall calls for the same folder wait for each other. A new
+install refuses to overwrite an existing `wp-admin/setup-config.php`.
 `UninstallApp` applies the same document root rules, removes links inside the
 document root as links, and refuses `remove_root` when the document root is the
 tenant home itself. A missing document root or tenant home returns success with

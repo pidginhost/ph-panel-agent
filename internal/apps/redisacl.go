@@ -75,16 +75,18 @@ func NewRedisACLManager(
 // a 32-char alphanumeric password, calls ensureACL to create/update the ACL
 // rule, and persists the credentials sealed under AES-256-GCM. On subsequent
 // calls it loads the persisted credentials and calls ensureACL again (idempotent
-// re-assert). redisACLMu keeps account removal and other calls out meanwhile.
+// re-assert). The lock follows the Redis login across account reuse.
 func (m *RedisACLManager) Ensure(ctx context.Context, tenant string) (RedisACLCreds, error) {
-	redisACLMu.Lock()
-	defer redisACLMu.Unlock()
-
 	if tenant == "" {
 		return RedisACLCreds{}, fmt.Errorf("redisacl: tenant must not be empty")
 	}
 
 	tag := RedisTenantTag(tenant)
+	unlock, err := redisLogins.Lock(ctx, tag)
+	if err != nil {
+		return RedisACLCreds{}, err
+	}
+	defer unlock()
 	user := "t_" + tag
 	keyPattern := "~ph_" + tag + "_*"
 
@@ -102,6 +104,14 @@ func (m *RedisACLManager) Ensure(ctx context.Context, tenant string) (RedisACLCr
 		var creds RedisACLCreds
 		if err := json.Unmarshal(plain, &creds); err != nil {
 			return RedisACLCreds{}, fmt.Errorf("redisacl: decode creds for %s: %w", tenant, err)
+		}
+		if creds.User != user || creds.Password == "" {
+			return RedisACLCreds{}, fmt.Errorf("redisacl: invalid stored credentials for %s", tenant)
+		}
+		if m.reset != nil {
+			if err := requireRedisQuota(m.store, tenant); err != nil {
+				return RedisACLCreds{}, err
+			}
 		}
 		if err := m.ensureACL(ctx, creds, keyPattern); err != nil {
 			return RedisACLCreds{}, fmt.Errorf("redisacl: re-assert ACL for %s: %w", tenant, err)

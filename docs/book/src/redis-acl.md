@@ -49,14 +49,17 @@ running applications keep their connection.
 
 ### Account removal
 
-Removing an account deletes its Redis login, its `ph_<tag>_*` keys in every
-database and its stored credentials. If the login of an account that uses Redis
-cannot be disabled, the removal reports an error and is tried again. Keys that
-cannot be deleted are logged and do not stop the removal.
+Removing an account retires its stored Redis credentials and quota together.
+The agent disables and deletes the login, disconnects its clients and clears
+its `ph_<tag>_*` keys in every database. A Redis outage does not block account
+removal. Until cleanup succeeds, the old login may still work. The agent logs
+the failure and retries at startup and every 5 minutes while Redis is enabled.
+Cleanup scans for one account do not hold up other logins or the rule refresh.
 
-The first login of an account starts clean: the agent deletes any login and keys
-that an earlier account with the same username left behind. If that fails, the
-app is installed without Redis.
+Before granting a first login, the agent repeats the cleanup even if the
+username has no stored credentials. If the old sessions or keys cannot be
+removed, the app installs without Redis. A pending retry cannot erase a new
+login for the same username.
 
 ## Upgrading from an agent that allowed `CONFIG GET`
 
@@ -118,8 +121,8 @@ ACL SETUSER phpanel on ><password> ~* +ping +select +scan +unlink +eval
 `eval` runs the agent's own cleanup script, which also needs `select`, `scan` and
 `unlink`. Without them an account's first app install gets no Redis. Without
 `acl|users` the agent cannot update existing tenant logins and logs a
-warning. Without `acl|deluser` the login of a removed account is disabled but
-stays listed. Keep this password secret: a user that can run `ACL SETUSER` can give
+warning. Without `acl|deluser` the agent can disable a login but cannot close
+its existing connections, so it refuses to grant a new login. Keep this password secret: a user that can run `ACL SETUSER` can give
 itself any permission.
 
 For simpler setups, set `requirepass` on the default user and use that value as
