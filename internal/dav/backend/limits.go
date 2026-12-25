@@ -159,6 +159,9 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 		if r.Method == http.MethodPut {
 			limit = maxResourceBytes
 		}
+		if r.Body == nil { // a request that did not come through a server
+			r.Body = http.NoBody
+		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		if err != nil {
 			var tooLarge *http.MaxBytesError

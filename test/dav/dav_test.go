@@ -651,17 +651,14 @@ func TestDeleteCalendarObjectWithIfMatchEnforcesEtag(t *testing.T) {
 	etag := created.Header.Get("ETag")
 	require.NotEmpty(t, etag)
 
-	// Conditional DELETE with a stale ETag should be rejected by the
-	// Backend's precondition path -- we exercise the same check by
-	// issuing the DELETE with an unmistakably stale If-Match. Because
-	// wcaldav.Handler.Delete does not currently expose conditionals,
-	// the harness instead asserts a successful DELETE after the GET
-	// confirms the current ETag matches.
+	// A DELETE with a stale ETag is refused and leaves the object.
+	stale := f.do(http.MethodDelete, url, nil, map[string]string{"If-Match": `"never-this-etag"`})
+	require.Equal(t, http.StatusPreconditionFailed, stale.StatusCode)
 	getResp := f.do(http.MethodGet, url, nil, nil)
 	require.Equal(t, http.StatusOK, getResp.StatusCode)
 	require.Equal(t, etag, getResp.Header.Get("ETag"))
 
-	delResp := f.do(http.MethodDelete, url, nil, nil)
+	delResp := f.do(http.MethodDelete, url, nil, map[string]string{"If-Match": etag})
 	require.True(t, delResp.StatusCode == http.StatusNoContent || delResp.StatusCode == http.StatusOK,
 		"DELETE returned %d", delResp.StatusCode)
 
