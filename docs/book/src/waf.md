@@ -96,6 +96,13 @@ does not hold this lock. Before SSL or ACME rewrites a WAF-enabled vhost, it
 verifies that the rules file is regular, mode `0644`, and exactly matches the
 requested WAF mode; a missing or stale file fails the SSL provision without
 replacing the last known-good vhost.
+On a domain in blocking mode, nginx and ModSecurity both take request bodies
+of up to 64 MiB, or the site's own limit when that is lower. nginx refuses a
+longer upload with HTTP 413 before ModSecurity reads it. ModSecurity needs
+about six times the body size in memory, so do not raise this limit on a
+shared server. Detection mode refuses no upload and keeps the site's own limit.
+Large binary files can still match an OWASP CRS rule by chance and get HTTP 403.
+The audit log names the rule.
 The agent-controlled `/.well-known/acme-challenge/` location disables
 ModSecurity locally so tenant rules cannot block certificate issuance; the
 rest of the vhost remains protected.

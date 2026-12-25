@@ -1,10 +1,13 @@
 package nginx
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // The web server must take every upload the account's PHP settings take, and
@@ -37,7 +40,7 @@ func TestVHostBodyLimitFollowsPHPSettings(t *testing.T) {
 		tenant := goldenTenant(tc.runtime, "8.4")
 		tenant.Runtime.Settings = map[string]string{"post_max_size": tc.postMaxSize}
 		tenant.Limits.DiskQuotaBytes = tc.quota
-		assert.Equal(t, tc.want, maxBodySize(tenant), "%+v", tc)
+		assert.Equal(t, tc.want, maxBodySize(tenant, provisioner.WAFModeOff), "%+v", tc)
 	}
 
 	d := siteRulesDomain()
@@ -46,4 +49,39 @@ func TestVHostBodyLimitFollowsPHPSettings(t *testing.T) {
 	vhost, err := RenderVHostWithDirs(tenant, d, staticDirs(t))
 	require.NoError(t, err)
 	assert.Contains(t, vhost, "client_max_body_size 128m;")
+}
+
+// ModSecurity holds a request body in memory several times over, so a site it
+// protects takes at most what the rules file lets ModSecurity read. Detection
+// refuses nothing and keeps the site's own limit.
+func TestVHostBodyLimitOnProtectedSites(t *testing.T) {
+	for _, tc := range []struct{ mode, postMaxSize, want string }{
+		{"", "512M", "512m"},
+		{"detect", "512M", "512m"},
+		{"on", "512M", "64m"},
+		{"on", "0", "64m"},
+		{"on", "64M", "64m"},
+		{"on", "32M", "32m"},
+		{"on", "", "10m"},
+	} {
+		tenant := goldenTenant("php", "8.4")
+		tenant.Runtime.Settings = map[string]string{"post_max_size": tc.postMaxSize}
+		domain := provisioner.DomainInfo{Name: "shop.example.com", WAFMode: tc.mode}
+		vhost, err := RenderVHost(tenant, domain, "/run/phpanel", t.TempDir())
+		require.NoError(t, err)
+		assert.Contains(t, vhost, "client_max_body_size "+tc.want+";", "%+v", tc)
+	}
+}
+
+// The limits must agree: ModSecurity answers a longer body with 403 only after
+// it read all of it.
+func TestWAFRulesTakeEveryBodyNginxPassesOn(t *testing.T) {
+	on, err := renderWAFRulesFile("on", DefaultModsecDir, "shop.example.com")
+	require.NoError(t, err)
+	limit := strings.Index(on, "SecRequestBodyLimit 67108864\n")
+	assert.Greater(t, limit, strings.Index(on, "modsecurity.conf"), "it must override the distribution's limit")
+
+	detect, err := renderWAFRulesFile("detect", DefaultModsecDir, "shop.example.com")
+	require.NoError(t, err)
+	assert.NotContains(t, detect, "SecRequestBodyLimit")
 }
