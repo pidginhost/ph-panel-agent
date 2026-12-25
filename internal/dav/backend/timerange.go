@@ -34,9 +34,20 @@ func filterCalendarObjects(ctx context.Context, filter wcaldav.CompFilter, objec
 	var out []wcaldav.CalendarObject
 	deadline := time.Now().Add(maxTimeRangeWork)
 	anyTime := withoutTimeRange(filter)
+	// Match depends only on the calendar bytes. A repeated object should
+	// have the same verdict even if the expansion deadline passes between
+	// copies. Each resource still contributes its own path to the response.
+	results := make(map[string]bool)
 	for i := range objects {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		etag := objects[i].ETag
+		if matched, seen := results[etag]; seen {
+			if matched {
+				out = append(out, objects[i])
+			}
+			continue
 		}
 		match := anyTime
 		recurring, values := 0, 0
@@ -50,6 +61,9 @@ func filterCalendarObjects(ctx context.Context, filter wcaldav.CompFilter, objec
 		}
 		if err != nil {
 			return nil, err
+		}
+		if etag != "" {
+			results[etag] = ok
 		}
 		if ok {
 			out = append(out, objects[i])
@@ -79,6 +93,21 @@ func canMatchTimeRange(filter wcaldav.CompFilter, comp *ical.Component, recurrin
 			start, err := comp.Props.DateTime(ical.PropDateTimeStart, filter.Start.Location())
 			if err != nil || filter.End.Sub(start) > maxSeriesAge {
 				return false
+			}
+		} else if comp.Name == ical.CompEvent {
+			// go-webdav uses strict inequalities at both boundaries. It
+			// misses an event starting on the boundary (including an
+			// all-day event) or covering the range up to its exact end.
+			event := ical.Event{Component: comp}
+			start, err := event.DateTimeStart(filter.Start.Location())
+			if err != nil || start.Equal(filter.Start) {
+				return false
+			}
+			if start.Before(filter.Start) {
+				end, err := event.DateTimeEnd(filter.End.Location())
+				if err != nil || end.Equal(filter.End) {
+					return false
+				}
 			}
 		}
 	}

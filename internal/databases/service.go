@@ -14,7 +14,7 @@
 //  4. Parses tabular output into the proto SQLRow shape.
 //
 // Output parsing intentionally uses the client's batch-mode tab
-// format ("mariadb --batch" / "psql -A -F\t") rather than a real driver:
+// format ("mariadb --batch" / "psql --csv" with a tab separator) rather than a real driver:
 // keeps the agent's binary footprint tiny (no Go MySQL/PG modules),
 // while the database server enforces the tenant-scoped credentials.
 package databases
@@ -865,7 +865,8 @@ func credentialForTenant(tenant *agentv1.Tenant) (*tenantcmd.Credential, error) 
 // The SQL goes to standard input: every local user can read a command line.
 func executeMySQL(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.Database, sql string) (*agentv1.ExecuteSQLResponse, error) {
 	options := []string{
-		"--batch", // -B: tab-separated, no formatting; column names emitted by default
+		"--batch",      // Tab-separated, with column names.
+		"--skip-force", // Like -e, stop on a failed statement even with client defaults.
 		"--protocol=socket",
 		"-u", db.Username,
 		db.Name,
@@ -917,7 +918,11 @@ func parseMySQLOutput(out string) (*agentv1.ExecuteSQLResponse, error) {
 	resp := &agentv1.ExecuteSQLResponse{}
 	for first := true; out != ""; first = false {
 		var line string
-		line, out, _ = strings.Cut(out, "\n")
+		var complete bool
+		line, out, complete = strings.Cut(out, "\n")
+		if !complete {
+			return nil, errors.New("mariadb output ends inside a row")
+		}
 		fields := strings.Split(line, "\t")
 		if first {
 			resp.Columns = fields
@@ -946,32 +951,76 @@ func appendSQLRow(resp *agentv1.ExecuteSQLResponse, row *agentv1.SQLRow) error {
 	return nil
 }
 
-// psqlNull is what psql prints for NULL here. Unlike the empty default it
-// differs from every value a table normally holds.
-const psqlNull = "\x01N"
+// Keep a single physical input line, including for a multiline SQL string.
+// Otherwise psql's line reader can change line endings in quoted values.
+var psqlLiteralEscaper = strings.NewReplacer(`\`, `\\`, `'`, `''`, "\r", `\r`, "\n", `\n`)
 
-var psqlLiteralEscaper = strings.NewReplacer(`\`, `\\`, `'`, `''`)
-
-// executePostgres mirrors executeMySQL via psql. Fed to psql as it is, the
-// SQL would be split into statements with a commit after each, and psql would
-// replace :variables in it. So psql selects it as a string, and \gexec sends
-// that to the server unchanged in one query, as --command does.
+// Send SQL as one server query, like --command. Feeding it directly to the
+// psql script reader would expand variables and commit each statement.
 func executePostgres(ctx context.Context, cred *tenantcmd.Credential, db *agentv1.Database, sql string) (*agentv1.ExecuteSQLResponse, error) {
-	args := []string{"--no-psqlrc", "--pset=footer=off"}
-	stdin := ""
+	args := []string{"--no-psqlrc", "--pset=footer=off", "--set=ON_ERROR_STOP=1"}
+	var stdin, null string
 	if strings.HasPrefix(sql, `\`) {
-		// A psql command such as \dt, whose title and footer CSV leaves out.
-		args = append(args, "--no-align", "--field-separator=\t", "--command="+sql)
+		// Meta-commands can contain private text too. Accept one command,
+		// without turning subsequent lines into an executable script.
+		command := strings.TrimRight(sql, "\r\n")
+		if strings.ContainsAny(command, "\r\n") {
+			return nil, errors.New("expected a single psql command")
+		}
+		args = append(args, "--no-align", "--field-separator=\t")
+		stdin = command + "\n"
 	} else {
-		args = append(args, "--csv", "--pset=csv_fieldsep=\t", "--pset=null="+psqlNull, "--set=ON_ERROR_STOP=1")
+		// CSV cannot distinguish a fixed NULL marker from that same text
+		// stored in a column. Choose a fresh marker for each execution.
+		null = rand.Text()
+		args = append(args, "--csv", "--pset=csv_fieldsep=\t", "--pset=null="+null)
 		stdin = "SELECT E'" + psqlLiteralEscaper.Replace(sql) + "' \\gexec\n"
+		if postgresCopy(sql) {
+			// COPY streams its own bytes regardless of psql's format.
+			null = ""
+		}
 	}
 	args = append(args, postgresConnectionArgs(db)...)
-	stdout, stderr, err := runPostgresCommand(ctx, cred, db.Password, stdin, args)
+	stdout, _, err := runPostgresCommand(ctx, cred, db.Password, stdin, args)
 	if err != nil {
-		return nil, fmt.Errorf("psql: %s: %w", strings.TrimSpace(stderr), err)
+		// Diagnostics may quote the query or the contents of a row.
+		return nil, fmt.Errorf("psql: %w", err)
 	}
-	return parsePsqlOutput(stdout)
+	return parsePsqlRows(stdout, null)
+}
+
+// postgresCopy recognizes a leading COPY statement after whitespace and
+// PostgreSQL comments. It only selects an output format, never rewrites SQL.
+func postgresCopy(sql string) bool {
+	for {
+		sql = strings.TrimLeft(sql, " \t\r\n\f;")
+		switch {
+		case strings.HasPrefix(sql, "--"):
+			i := strings.IndexAny(sql, "\r\n")
+			if i < 0 {
+				return false
+			}
+			sql = sql[i:]
+		case strings.HasPrefix(sql, "/*"):
+			sql = sql[2:]
+			for depth := 1; depth != 0; {
+				switch {
+				case sql == "":
+					return false
+				case strings.HasPrefix(sql, "/*"):
+					depth++
+					sql = sql[2:]
+				case strings.HasPrefix(sql, "*/"):
+					depth--
+					sql = sql[2:]
+				default:
+					sql = sql[1:]
+				}
+			}
+		default:
+			return len(sql) > 4 && strings.EqualFold(sql[:4], "COPY") && strings.ContainsAny(sql[4:5], " \t\r\n\f(/\"-")
+		}
+	}
 }
 
 func runPostgresCommand(ctx context.Context, cred *tenantcmd.Credential, password, stdin string, args []string) (stdout, stderr string, err error) {
@@ -1439,66 +1488,72 @@ func databaseCommandEnv(overrides ...string) []string {
 	return tenantcmd.DatabaseEnv(overrides...)
 }
 
-// parsePsqlOutput reads what psql --csv prints with a tab as the separator:
-// the column header, then the rows. A statement without a result prints its
-// tag, such as UPDATE 3, in place of the header. encoding/csv does not fit: it
-// skips a row whose only value is empty and rewrites line ends in values.
-func parsePsqlOutput(out string) (*agentv1.ExecuteSQLResponse, error) {
+// parsePsqlRows reads tab-separated psql output. An empty null marker
+// selects plain text (COPY and client commands). In CSV mode quoted fields
+// can contain tabs and newlines. encoding/csv would skip single empty values
+// and rewrite CRLF inside a field. Command tags can change the row width.
+func parsePsqlRows(out, null string) (*agentv1.ExecuteSQLResponse, error) {
 	resp := &agentv1.ExecuteSQLResponse{}
 	for out != "" {
-		row := &agentv1.SQLRow{}
-		for more := true; more; {
-			var value string
-			var err error
-			if strings.HasPrefix(out, psqlNull+"\t") || strings.HasPrefix(out, psqlNull+"\n") {
-				row.Values = append(row.Values, &agentv1.SQLValue{IsNull: true})
-				out = out[len(psqlNull):]
-			} else {
-				if value, out, err = cutPsqlValue(out); err != nil {
-					return nil, err
-				}
-				row.Values = append(row.Values, &agentv1.SQLValue{Value: value})
-			}
-			more = strings.HasPrefix(out, "\t")
-			if out != "" {
-				out = out[1:]
-			}
+		if sqlMaxRows > 0 && len(resp.Rows) >= sqlMaxRows {
+			return nil, fmt.Errorf("result row limit exceeded: %d", sqlMaxRows)
 		}
-		if resp.Columns != nil {
-			if err := appendSQLRow(resp, row); err != nil {
+		header := resp.Columns == nil
+		row := &agentv1.SQLRow{}
+		for {
+			quoted := null != "" && strings.HasPrefix(out, `"`)
+			value, rest, err := cutPsqlValue(out, quoted)
+			if err != nil {
 				return nil, err
 			}
-			continue
+			switch {
+			case header:
+				resp.Columns = append(resp.Columns, value)
+			case !quoted && null != "" && value == null:
+				row.Values = append(row.Values, &agentv1.SQLValue{IsNull: true})
+			default:
+				row.Values = append(row.Values, &agentv1.SQLValue{Value: value})
+			}
+			out = rest[1:]
+			if rest[0] == '\n' {
+				break
+			}
 		}
-		if len(row.Values) == 1 && row.Values[0].Value == "" {
-			continue // a result without columns prints empty lines
-		}
-		for i := range row.Values {
-			resp.Columns = append(resp.Columns, sqlCell(row, i))
+		if !header {
+			resp.Rows = append(resp.Rows, row)
+		} else if len(resp.Columns) == 1 && resp.Columns[0] == "" {
+			resp.Columns = nil // a result without columns prints empty lines
 		}
 	}
 	return resp, nil
 }
 
-// cutPsqlValue returns the first value of out, unquoted, and the rest from
-// its separator or line end on.
-func cutPsqlValue(out string) (value, rest string, err error) {
-	var quoted strings.Builder
-	for strings.HasPrefix(out, `"`) {
+// The returned rest always starts at a field or record separator.
+func cutPsqlValue(out string, quoted bool) (value, rest string, err error) {
+	if !quoted {
+		end := strings.IndexAny(out, "\t\n")
+		if end < 0 {
+			return "", "", errors.New("psql output ends inside a row")
+		}
+		return out[:end], out[end:], nil
+	}
+	var field strings.Builder
+	for {
 		part, after, ok := strings.Cut(out[1:], `"`)
 		if !ok {
 			return "", "", errors.New("psql output ends inside a quoted value")
 		}
-		quoted.WriteString(part)
-		if out = after; strings.HasPrefix(out, `"`) {
-			quoted.WriteByte('"')
+		field.WriteString(part)
+		if strings.HasPrefix(after, `"`) {
+			field.WriteByte('"')
+			out = after
+			continue
 		}
+		if len(after) == 0 || (after[0] != '\t' && after[0] != '\n') {
+			return "", "", errors.New("missing separator after quoted psql value")
+		}
+		return field.String(), after, nil
 	}
-	end := strings.IndexAny(out, "\t\n")
-	if end < 0 {
-		end = len(out)
-	}
-	return quoted.String() + out[:end], out[end:], nil
 }
 
 var dbSafeIdentRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)

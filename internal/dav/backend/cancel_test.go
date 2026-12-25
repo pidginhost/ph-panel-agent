@@ -8,6 +8,8 @@ import (
 
 	"github.com/emersion/go-ical"
 	"github.com/emersion/go-vcard"
+	wcaldav "github.com/emersion/go-webdav/caldav"
+	wcarddav "github.com/emersion/go-webdav/carddav"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -27,6 +29,12 @@ func TestMutationCancelsBehindBackendWriter(t *testing.T) {
 		name string
 		run  func(context.Context, *Backend, state.TenantIdentity) error
 	}{
+		{"create address book", func(ctx context.Context, b *Backend, _ state.TenantIdentity) error {
+			return b.CreateAddressBook(ctx, &wcarddav.AddressBook{Path: AddressbookPrefix + "/alice@example.com/new/"})
+		}},
+		{"create calendar", func(ctx context.Context, b *Backend, _ state.TenantIdentity) error {
+			return b.CreateCalendar(ctx, &wcaldav.Calendar{Path: CalendarPrefix + "/alice@example.com/new/"})
+		}},
 		{"put contact", func(ctx context.Context, b *Backend, _ state.TenantIdentity) error {
 			_, err := b.PutAddressObject(ctx, contacts+"contact.vcf", card, nil)
 			return err

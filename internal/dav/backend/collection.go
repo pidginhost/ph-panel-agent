@@ -191,8 +191,9 @@ func (b *Backend) readObject(ctx context.Context, paths store.Paths, subdir, slu
 }
 
 // eachObject calls fn with the name and body of every object in the
-// collection slug in .dav/<subdir> whose name ends in suffix, in name
-// order. Directories are skipped; a link, a FIFO or another non-regular
+// collection slug in .dav/<subdir>, in name order. PUT accepts arbitrary
+// valid resource names, so recognize its encoded objects without a suffix.
+// Directories are skipped; a link, a FIFO or another non-regular
 // file among the objects is an error, found without blocking. An object over
 // the size or content limits is left out and logged, so that one file cannot
 // make the collection unreadable; reading it by name reports the error.
@@ -212,7 +213,8 @@ func (b *Backend) eachObject(ctx context.Context, paths store.Paths, subdir, slu
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !strings.HasSuffix(name, suffix) {
+		standardName := strings.HasSuffix(name, suffix)
+		if !standardName && store.ValidateUID(name) != nil {
 			continue
 		}
 		info, err := coll.Lstat(name)
@@ -222,7 +224,7 @@ func (b *Backend) eachObject(ctx context.Context, paths store.Paths, subdir, slu
 		if err != nil {
 			return fmt.Errorf("dav/backend: inspect %s object %s: %w", kind, name, err)
 		}
-		if info.IsDir() {
+		if info.IsDir() || (!standardName && !info.IsRegular()) {
 			continue
 		}
 		if err := requestFrom(ctx).chargeObject(); err != nil {
@@ -231,7 +233,8 @@ func (b *Backend) eachObject(ctx context.Context, paths store.Paths, subdir, slu
 		body, err := readCollectionResource(coll, name)
 		if err != nil {
 			err = fmt.Errorf("dav/backend: read %s object %s: %w", kind, name, err)
-		} else {
+		} else if standardName || (suffix == ".ics" && bytes.HasPrefix(body, []byte("BEGIN:VCALENDAR\r\n"))) ||
+			(suffix == ".vcf" && bytes.HasPrefix(body, []byte("BEGIN:VCARD\r\n"))) {
 			err = fn(name, body)
 		}
 		if errors.Is(err, errResourceTooLarge) || errors.Is(err, errResourceContent) {

@@ -166,6 +166,9 @@ func (b *Backend) ImportContact(ctx context.Context, id state.TenantIdentity, sl
 	if int64(len(body)) > maxImportContactBytes {
 		return "", false, fmt.Errorf("dav/backend: vcard body exceeds %d bytes", maxImportContactBytes)
 	}
+	if _, err := ValidateContactBody(body); err != nil {
+		return "", false, err
+	}
 	paths, err := store.EnsureDAVRoot(ctx, id)
 	if err != nil {
 		return "", false, err

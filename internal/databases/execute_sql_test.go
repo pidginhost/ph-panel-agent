@@ -22,6 +22,10 @@ func TestExecuteSQLKeepsStatementOffTheCommandLine(t *testing.T) {
 	}{
 		{"mariadb", "mariadb", "mariadb", "SELECT 'card-4111'", "SELECT 'card-4111'", "--batch"},
 		{"mariadb keeps line ends", "mariadb", "mariadb", "SELECT 'card-4111\r\nx'", "SELECT 'card-4111\r\nx'", "--binary-mode"},
+		{"psql command", "postgresql", "psql", `\echo card-4111`, "\\echo card-4111\n", "--set=ON_ERROR_STOP=1"},
+		{"postgres multiline", "postgresql", "psql", "SELECT 'card-4111\r\nline'; -- note\nSELECT 2",
+			`SELECT E'SELECT ''card-4111\r\nline''; -- note\nSELECT 2' \gexec` + "\n", "--csv"},
+		{"mariadb statements", "mariadb", "mariadb", "SELECT 1; -- note\nSELECT 'card-4111';", "SELECT 1; -- note\nSELECT 'card-4111';", "--skip-force"},
 		{"postgres", "postgresql", "psql", `SELECT 'card-4111', E'a\nb'; SELECT :x`,
 			`SELECT E'SELECT ''card-4111'', E''a\\nb''; SELECT :x' \gexec` + "\n", "--set=ON_ERROR_STOP=1"},
 	} {
@@ -66,6 +70,11 @@ func rowText(resp *agentv1.ExecuteSQLResponse) [][]string {
 	return out
 }
 
+// The fixtures use a fixed marker in place of the per-query one.
+func parsePsqlOutput(out string) (*agentv1.ExecuteSQLResponse, error) {
+	return parsePsqlRows(out, "\x01N")
+}
+
 func TestParsePsqlOutputKeepsValues(t *testing.T) {
 	for _, tc := range []struct {
 		name, out string
@@ -76,6 +85,8 @@ func TestParsePsqlOutputKeepsValues(t *testing.T) {
 		{"quotes, tab and line ends", "a\tb\tc\n\"say \"\"hi\"\"\"\t\"x\ty\"\t\"1\r\n2\n\n3\"\n", []string{"a", "b", "c"}, [][]string{{`say "hi"`, "x\ty", "1\r\n2\n\n3"}}},
 		{"single empty column", "a\n\n\nx\n\n", []string{"a"}, [][]string{{""}, {""}, {"x"}, {""}}},
 		{"only a quoted value", "a\n\"\"\"\"\n", []string{"a"}, [][]string{{`"`}}},
+		{"literal marker", "\x01N\n\"\x01N\"\n", []string{"\x01N"}, [][]string{{"\x01N"}}},
+		{"bare CR and quotes", "a\tb\n\"x\ry\"\t\"\"\"z\"\"\"\n", []string{"a", "b"}, [][]string{{"x\ry", `"z"`}}},
 		{"command tag", "UPDATE 3\n", []string{"UPDATE 3"}, nil},
 		{"tag before a result", "INSERT 0 1\na\n1\n", []string{"INSERT 0 1"}, [][]string{{"a"}, {"1"}}},
 		{"copy to stdout", "1\ta\"b\t\\N\n", []string{"1", `a"b`, `\N`}, nil},
@@ -104,4 +115,54 @@ func TestParseMySQLOutputKeepsEmptyRows(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, resp.Columns)
 	assert.Empty(t, resp.Rows)
+
+	resp, err = parseMySQLOutput("col\nvalue")
+	assert.Error(t, err)
+	assert.Nil(t, resp)
+}
+
+func TestPsqlRejectsIncompleteRecords(t *testing.T) {
+	for _, out := range []string{"header", "a\nx", "a\n\"value\"", "a\nx\t", "a\n\"x\"junk\n", "a\n\x01N"} {
+		resp, err := parsePsqlOutput(out)
+		assert.Error(t, err)
+		assert.Nil(t, resp)
+	}
+}
+
+func TestPostgresResultFormats(t *testing.T) {
+	for _, tc := range []struct {
+		name, sql, script string
+		want              [][]string
+	}{
+		{"literal and null", "SELECT col FROM t", `for arg in "$@"; do
+case "$arg" in --pset=null=*) marker=${arg#--pset=null=} ;; esac
+done
+printf 'col\n\001N\n%s\n' "$marker"`, [][]string{{"\x01N"}, {"<null>"}}},
+		{"copy text", "/* outer /* nested */ */ -- comment\nCOPY t TO STDOUT", `printf 'col\n"unpaired\n'`, [][]string{{"\"unpaired"}}},
+		{"client text", `\dt`, `printf 'col\n"unpaired\n'`, [][]string{{"\"unpaired"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, cred := databaseClientTestAccount(t)
+			writeDatabaseTimeoutExecutable(t, filepath.Join(bin, "psql"), "#!/bin/sh\ncat >/dev/null\n"+tc.script+"\n")
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			resp, err := executePostgres(t.Context(), cred, &agentv1.Database{Name: "app", Username: "alice"}, tc.sql)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, rowText(resp))
+		})
+	}
+}
+
+func TestPostgresDoesNotReturnPartialOutput(t *testing.T) {
+	bin, cred := databaseClientTestAccount(t)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	old := sqlCommandOutputLimitBytes
+	sqlCommandOutputLimitBytes = 8
+	t.Cleanup(func() { sqlCommandOutputLimitBytes = old })
+	for _, script := range []string{`printf 'col\nabc\ndef\n'`, `printf 'col\nabc\n'; echo 'LINE 1: private row' >&2; exit 3`} {
+		writeDatabaseTimeoutExecutable(t, filepath.Join(bin, "psql"), "#!/bin/sh\ncat >/dev/null\n"+script+"\n")
+		resp, err := executePostgres(t.Context(), cred, &agentv1.Database{Name: "app", Username: "alice"}, "SELECT 1; SELECT 2")
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "private row")
+		assert.Nil(t, resp)
+	}
 }

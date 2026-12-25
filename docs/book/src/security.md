@@ -571,9 +571,10 @@ release pocket, rejects it and runs without it.
 
 SQL a tenant sends through db-manager reaches both clients on standard input,
 never the command line, which every local user can read. psql gets it as one
-string that it passes on with `\gexec`, so the server still runs all statements
-in one transaction and psql expands no variables in it. The exception is a
-psql command such as `\dt`, which holds no table data and stays an argument.
+string that it passes on with `\gexec`. This preserves line endings and sends
+all statements as one query without client variable expansion. A single psql
+command such as `\dt` also travels on standard input. The agent rejects
+multiline client commands. Both clients stop on statement errors.
 
 Tenant backups follow the same rule. Each dump and reload runs as the tenant
 with the database's own login; only dropping and recreating the database runs
@@ -835,7 +836,10 @@ entry below it is reached one at a time without following links.
   per event and 4 MiB per contact.
 - The iCalendar, vCard and XML decoders recurse per nesting level and copy
   long parameters many times, and a stack overflow would end the agent. PUT,
-  reads, listings and event imports therefore check the raw bytes first:
+  reads, listings and imports therefore check the raw bytes first.
+  PUT also checks the encoded object before saving it. Calendar and contact
+  listings include objects saved without the usual filename extension.
+  For each object,
   components nest at most 16 deep, and the parameters of one object stay
   below a fixed amount of copying (one 64 KiB value fits). Other request
   bodies are capped at 256 KiB, 256 elements besides the hrefs of a multiget,
@@ -846,7 +850,9 @@ entry below it is reached one at a time without following links.
   collection stays readable. Reading or overwriting it by name fails until it
   is removed or reduced.
 - All calendar and contact requests of a tenant share a 512 MiB limit on the
-  estimated memory of the objects they load. A request over it fails with 507,
+  estimated memory of the objects they load. The agent reserves space before
+  buffering a request and reuses a read allowance across metadata lookups.
+  A request over the limit fails with 507,
   or with 503 when parallel requests use the memory; objects are never left
   out silently, because a client would take that for a deletion. A PROPFIND
   that names its properties and asks for no object data does not decode
@@ -915,24 +921,30 @@ credentials are cached only as HKDF-derived HMAC tags with a
 desired password hash and the published password file's generation. Publishing
 credentials after a failed apply invalidates logins cached while Dovecot still
 used the old password. Missing or non-regular password files fail closed.
-Authentication errors never include text from malformed Dovecot replies.
+The agent rechecks mailbox ownership and the credential version after a
+password check. Authentication errors omit text from malformed Dovecot replies.
 Failed authentication is
 rate-limited per remote IP and mailbox. An address refused for 20 different
 mailboxes within a minute is also locked for a minute, with an IPv6 /64 counted
 as one address. The webmail panel sends the logins of all its users from one
 address, so a mailbox that logged in from an address in the last 30 days
-neither counts against it nor is refused by that lock, and Dovecot outages do
-not count. A password check goes on when its client disconnects, for at most 30
+neither counts against it nor is refused by that lock. Cached sign-ins also
+establish that history. Dovecot outages do not count against the address.
+Each failure window starts with its first failed verdict. A password check
+goes on when its client disconnects, for at most 30
 seconds, so its verdict always counts. Running checks count towards both limits
 until they end; a login that only running checks stand in the way of waits for
 them instead of being refused. The limiter keeps at most 65536 entries, in
-memory only. Unknown mailboxes still traverse the Dovecot verifier path so
+memory only. When full, it drops the least recently used idle login history.
+If only active counters remain, new checks that need more space are refused.
+Unknown mailboxes still traverse the Dovecot verifier path so
 missing-account and bad-password failures return the same 401 challenge shape.
 
 Conditional DAV writes honor strong ETags through `If-Match` and
 `If-None-Match`, so clients cannot silently overwrite a resource they did not
 read or accidentally replace an existing object during create-only writes.
-DELETE of an event or contact honors `If-Match` in the same way.
+PUT and DELETE accept a list of tags in `If-Match`. Only a matching strong
+tag or a wildcard for an existing object authorizes the write.
 
 Draft attachment uploads share the same Basic-auth chain. The
 `/api/drafts/blob/{sha256}` handler requires a 64-character lowercase hex

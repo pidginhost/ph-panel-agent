@@ -144,8 +144,9 @@ func TestTimeRangeQueryBoundsRecurrence(t *testing.T) {
 	// Each of these is evaluated, but takes a while and finds nothing.
 	t.Run("many costly events", func(t *testing.T) {
 		ctx, b, dir, _ := davDirs(t)
-		body := event(start + "RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30\r\n")
 		for i := range 500 {
+			// Give each series a distinct ETag so the deadline still applies.
+			body := event(fmt.Sprintf("SUMMARY:Series %d\r\n", i) + start + "RRULE:FREQ=DAILY;BYMONTH=2;BYMONTHDAY=30\r\n")
 			require.NoError(t, os.WriteFile(filepath.Join(dir, fmt.Sprintf("e%d.ics", i)), []byte(body), 0o600))
 		}
 		guarded(t, func() {
@@ -256,4 +257,123 @@ func TestOrdinaryClientsStayInsideTheLimits(t *testing.T) {
 	w := httptest.NewRecorder()
 	cardHandler(b).ServeHTTP(w, r)
 	assert.Equal(t, http.StatusCreated, w.Code, w.Body.String())
+}
+
+func TestCardWorkIncludesUnfoldedPropertyAndGroup(t *testing.T) {
+	for name, line := range map[string]string{
+		"property":      strings.Repeat("X", 500000) + ";P=" + strings.Repeat("a,", 10000) + ":v",
+		"group":         strings.Repeat("g", 500000) + ".NOTE;P=" + strings.Repeat("a,", 10000) + ":v",
+		"folded quotes": "NOTE;" + strings.Repeat("X", 5000) + "=\r\r\n \"a;" + strings.Repeat("a,", 30000) + "\":v",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := checkVCard([]byte(line))
+			assert.ErrorIs(t, err, errResourceContent)
+		})
+	}
+}
+
+func TestDAVListsClientResourceNames(t *testing.T) {
+	ctx, b, _, _ := davDirs(t)
+	for _, name := range []string{"without-extension", "mixed.ICS"} {
+		_, err := b.PutCalendarObject(ctx, limitsCalendarURL+name, testCalendar(name, "summary", time.Now(), time.Now().Add(time.Hour)), nil)
+		require.NoError(t, err)
+		_, err = b.PutAddressObject(ctx, limitsContactsURL+name, testCard(name, "Bob"), nil)
+		require.NoError(t, err)
+		for _, path := range []string{limitsCalendarURL, limitsContactsURL} {
+			w := limitedRequest(ctx, b, "PROPFIND", path, etagPropFind)
+			require.Equal(t, http.StatusMultiStatus, w.Code)
+			assert.Contains(t, w.Body.String(), path+name)
+		}
+	}
+}
+
+func TestDAVRefusesUnreadableWrites(t *testing.T) {
+	ctx, b, calendar, contacts := davDirs(t)
+	id, err := AuthFromContext(ctx)
+	require.NoError(t, err)
+	cal := testCalendar("evt", "summary", time.Now(), time.Now().Add(time.Hour))
+	cal.Children[0].Props["SUMMARY"][0].Params = map[string][]string{"LANGUAGE": {strings.Repeat("x", 70000)}}
+	_, err = b.PutCalendarObject(ctx, limitsCalendarURL+"bad.ics", cal, nil)
+	assert.ErrorContains(t, err, "413")
+	assert.NoFileExists(t, filepath.Join(calendar, "bad.ics"))
+
+	// Removing quotes exposes semicolons as parameter separators
+	// to the next reader.
+	line := "NOTE;P=\"a;" + strings.Repeat("X=1;", 50000) + "b\":text"
+	body := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bob\r\n" + line + "\r\nEND:VCARD\r\n")
+	card, err := ValidateContactBody(body)
+	require.NoError(t, err)
+	_, err = b.PutAddressObject(ctx, limitsContactsURL+"bad.vcf", card, nil)
+	assert.ErrorContains(t, err, "413")
+	assert.NoFileExists(t, filepath.Join(contacts, "bad.vcf"))
+
+	raw := []byte("BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bob\r\nNOTE;P=" + strings.Repeat("a,", 50000) + ":v\r\nEND:VCARD\r\n")
+	_, _, err = b.ImportContact(ctx, id, "contacts", "import.vcf", raw)
+	assert.ErrorIs(t, err, errResourceContent)
+	assert.NoFileExists(t, filepath.Join(contacts, "import.vcf"))
+}
+
+func TestDAVChargeStopsAtFirstRefusal(t *testing.T) {
+	tenant := new(tenantState)
+	r := &request{tenant: tenant, perObject: 1}
+	require.NoError(t, r.charge(1))
+	require.ErrorContains(t, r.charge(maxTenantReadBytes), "507")
+	require.ErrorContains(t, r.chargeObject(), "507")
+	assert.EqualValues(t, 1, tenant.readBytes.Load())
+	assert.NoError(t, (&request{tenant: tenant}).charge(1))
+}
+
+func TestDAVBodyReservation(t *testing.T) {
+	ctx, b, _, _ := davDirs(t)
+	id, err := AuthFromContext(ctx)
+	require.NoError(t, err)
+	tenant := b.tenant(id)
+	for _, method := range []string{"PROPFIND", "PUT"} {
+		t.Run(method, func(t *testing.T) {
+			h := b.LimitRequests(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+				assert.Positive(t, tenant.readBytes.Load())
+				panic("handler")
+			}))
+			body := etagPropFind
+			if method == "PUT" {
+				body = event("")
+			}
+			r := httptest.NewRequestWithContext(ctx, method, limitsCalendarURL, strings.NewReader(body))
+			assert.Panics(t, func() { h.ServeHTTP(httptest.NewRecorder(), r) })
+			assert.Zero(t, tenant.readBytes.Load())
+			tenant.readBytes.Store(maxTenantReadBytes)
+			w := limitedRequest(ctx, b, method, limitsCalendarURL, body)
+			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+			assert.EqualValues(t, maxTenantReadBytes, tenant.readBytes.Swap(0))
+		})
+	}
+}
+
+func TestXMLInspectionValidatesStructure(t *testing.T) {
+	for _, raw := range []string{
+		"<propfind><prop></propfind>",
+		"<propfind>" + strings.Repeat("<href/>", maxXMLElements) + "</propfind>",
+		"<propfind><prop><prop-filter name=\"" + strings.Repeat("a", maxXMLNameBytes+1) + "\"/></prop></propfind>",
+	} {
+		_, _, _, err := inspectXML([]byte(raw))
+		assert.Error(t, err)
+	}
+}
+
+func TestCalendarQueryIncludesRangeBoundaryEvents(t *testing.T) {
+	ctx, b, dir, _ := davDirs(t)
+	for name, lines := range map[string]string{
+		"all-day": "DTSTART;VALUE=DATE:20260601\r\n",
+		"instant": "DTSTART:20260601T000000Z\r\n",
+		"spans":   "DTSTART:20260531T220000Z\r\nDTEND:20260602T000000Z\r\n",
+		"prior":   "DTSTART:20260531T220000Z\r\nDTEND:20260601T000000Z\r\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name+".ics"), []byte(event(lines)), 0o600))
+	}
+	w := limitedRequest(ctx, b, "REPORT", limitsCalendarURL, timeRangeQuery("20260601", "20260602"))
+	require.Equal(t, http.StatusMultiStatus, w.Code)
+	for _, name := range []string{"all-day", "instant", "spans"} {
+		assert.Contains(t, w.Body.String(), name+".ics")
+	}
+	assert.NotContains(t, w.Body.String(), "prior.ics")
 }

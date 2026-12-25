@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Webmail remembers successful calendar and contact sign-ins even when a user first signed in from another device.
+- Calendar and contact sync now includes items saved without a file extension and events that start at the requested time.
+- Database queries preserve line endings in PostgreSQL text and report incomplete results as errors.
 - The Knot lab runs tests with the selected Go version even when you keep an older container running.
 - Saving calendar events and contacts no longer waits for another account that blocks its own storage.
 - Calendar and contact sign-in now also blocks an address that keeps failing on many different mailboxes.

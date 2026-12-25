@@ -255,11 +255,8 @@ func (b *Backend) CreateCalendar(ctx context.Context, c *wcaldav.Calendar) error
 	if err != nil {
 		return err
 	}
-	seq, err := nextSeq(ctx, paths, id.Username, store.SeqKindCalendar)
+	seq, err := b.createCollection(ctx, paths, id, store.CalendarsSubdir, store.SeqKindCalendar, slug)
 	if err != nil {
-		return err
-	}
-	if err := b.ensureCollection(paths, store.CalendarsSubdir, slug, id); err != nil {
 		return err
 	}
 	b.emitEvent(ctx, id, "calendar.changed", slug, "", collectionPath(CalendarPrefix, id, slug), seq, map[string]string{
@@ -278,17 +275,27 @@ func (b *Backend) CreateAddressBook(ctx context.Context, ab *wcarddav.AddressBoo
 	if err != nil {
 		return err
 	}
-	seq, err := nextSeq(ctx, paths, id.Username, store.SeqKindAddressbook)
+	seq, err := b.createCollection(ctx, paths, id, store.AddressbooksSubdir, store.SeqKindAddressbook, slug)
 	if err != nil {
-		return err
-	}
-	if err := b.ensureCollection(paths, store.AddressbooksSubdir, slug, id); err != nil {
 		return err
 	}
 	b.emitEvent(ctx, id, "addressbook.changed", slug, "", collectionPath(AddressbookPrefix, id, slug), seq, map[string]string{
 		"addressbook_slug": slug,
 	})
 	return nil
+}
+
+func (b *Backend) createCollection(ctx context.Context, paths store.Paths, id state.TenantIdentity, subdir, seqKind, slug string) (uint64, error) {
+	mu := &b.tenant(id).mu
+	if err := store.LockContext(ctx, mu); err != nil {
+		return 0, err
+	}
+	defer mu.Unlock()
+	seq, err := nextSeq(ctx, paths, id.Username, seqKind)
+	if err != nil {
+		return 0, err
+	}
+	return seq, b.ensureCollection(paths, subdir, slug, id)
 }
 
 // DeleteAddressBook removes the addressbook + its contents.
@@ -383,6 +390,11 @@ func (b *Backend) PutCalendarObject(ctx context.Context, urlPath string, cal *ic
 	body, err := encodeResource(func(w io.Writer) error { return ical.NewEncoder(w).Encode(cal) })
 	if err != nil {
 		return nil, err
+	}
+	// Encoding can change parameter boundaries. Check the bytes that
+	// clients will list before advancing the sequence or replacing a file.
+	if _, err := checkICalendar(body); err != nil {
+		return nil, webdav.NewHTTPError(http.StatusRequestEntityTooLarge, err)
 	}
 	var seq uint64
 	if err := func() (err error) {
@@ -505,6 +517,11 @@ func (b *Backend) PutAddressObject(ctx context.Context, urlPath string, card vca
 	body, err := encodeResource(func(w io.Writer) error { return vcard.NewEncoder(w).Encode(card) })
 	if err != nil {
 		return nil, err
+	}
+	// Encoding can change parameter boundaries. Check the bytes that
+	// clients will list before advancing the sequence or replacing a file.
+	if _, err := checkVCard(body); err != nil {
+		return nil, webdav.NewHTTPError(http.StatusRequestEntityTooLarge, err)
 	}
 	var seq uint64
 	if err := func() (err error) {
@@ -857,6 +874,37 @@ func checkDeletePrecondition(ctx context.Context, coll *tenantfs.Dir, resource s
 	return checkPutPreconditions(coll, resource, r.ifMatch, "")
 }
 
+// If-Match uses strong comparison. A comma inside an opaque tag belongs
+// to the tag, and a weak validator can never authorize a write.
+func matchesIfMatch(condition webdav.ConditionalMatch, etag string) (bool, error) {
+	if condition.IsWildcard() {
+		return etag != "", nil
+	}
+	invalid := errors.New("invalid If-Match header")
+	matched := false
+	for rest := string(condition); ; {
+		tag, weak := strings.CutPrefix(strings.TrimLeft(rest, " \t"), "W/")
+		tag, ok := strings.CutPrefix(tag, `"`)
+		if !ok {
+			return false, invalid
+		}
+		value, tail, ok := strings.Cut(tag, `"`)
+		if !ok || strings.IndexFunc(value, func(r rune) bool { return r < 0x21 || r == 0x7f }) >= 0 {
+			return false, invalid
+		}
+		if !weak && etag != "" && value == etag {
+			matched = true
+		}
+		tail = strings.TrimLeft(tail, " \t")
+		if tail == "" {
+			return matched, nil
+		}
+		if rest, ok = strings.CutPrefix(tail, ","); !ok {
+			return false, invalid
+		}
+	}
+}
+
 // checkPutPreconditions evaluates If-Match and If-None-Match against the
 // resource as it is in coll, the directory the write then goes to.
 func checkPutPreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneMatch webdav.ConditionalMatch) error {
@@ -871,7 +919,7 @@ func checkPutPreconditions(coll *tenantfs.Dir, resource string, ifMatch, ifNoneM
 	}
 
 	if ifMatch.IsSet() {
-		ok, err := ifMatch.MatchETag(etag)
+		ok, err := matchesIfMatch(ifMatch, etag)
 		if err != nil {
 			return webdav.NewHTTPError(http.StatusBadRequest, err)
 		}

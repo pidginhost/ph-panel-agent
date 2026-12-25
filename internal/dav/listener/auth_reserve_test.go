@@ -180,3 +180,145 @@ func TestAuthWaitEndsWithRequest(t *testing.T) {
 	wg.Wait()
 	assert.EqualValues(t, 5, v.calls.Load())
 }
+
+func TestAddressWindowCountsDistinctRejections(t *testing.T) {
+	const ip = "192.0.2.1"
+	l, now := newTestLimiter()
+	attemptLogin(l, ip, "first@example.org", loginRejected)
+	*now = now.Add(30 * time.Second)
+	for i := range maxFailedMailboxesPerAddress - 2 {
+		attemptLogin(l, ip, fmt.Sprintf("m%d@example.org", i), loginRejected)
+	}
+	*now = now.Add(31 * time.Second)
+	for i := range maxFailedMailboxesPerAddress {
+		attemptLogin(l, ip, fmt.Sprintf("m%d@example.org", i), loginRejected)
+	}
+	assert.False(t, allowed(l, ip, "other@example.org"))
+}
+
+func TestAuthSlowVerdictsStartFailureWindow(t *testing.T) {
+	l, now := newTestLimiter()
+	const ip, user = "192.0.2.1", "m@example.org"
+	settle, ok := l.reserve(t.Context(), ip, user)
+	require.True(t, ok)
+	*now = now.Add(25 * time.Second)
+	settle(loginRejected)
+	*now = now.Add(36 * time.Second)
+	for range 2 {
+		attemptLogin(l, ip, user, loginRejected)
+	}
+	assert.False(t, allowed(l, ip, user))
+}
+
+func TestAuthLateRejectionAfterSuccess(t *testing.T) {
+	l, _ := newTestLimiter()
+	const ip, user = "192.0.2.1", "m@example.org"
+	settle, ok := l.reserve(t.Context(), ip, user)
+	require.True(t, ok)
+	attemptLogin(l, ip, user, loginAccepted)
+	settle(loginRejected)
+	for i := range maxFailedMailboxesPerAddress - 1 {
+		attemptLogin(l, ip, fmt.Sprintf("m%d@example.org", i), loginRejected)
+	}
+	assert.True(t, allowed(l, ip, "other@example.org"))
+}
+
+func TestAuthCapacityPreservesRunningChecks(t *testing.T) {
+	l, now := newTestLimiter()
+	const ip, user = "192.0.2.1", "m@example.org"
+	attemptLogin(l, ip, user, loginAccepted)
+	for i := range maxAuthAttempts - len(l.attempts) {
+		l.attempts[fmt.Sprint(i)] = &authAttempt{running: 1, windowStarted: *now}
+	}
+	assert.False(t, allowed(l, "192.0.2.2", "other@example.org"))
+	assert.True(t, allowed(l, ip, user))
+	assert.Len(t, l.attempts, maxAuthAttempts)
+}
+
+func TestAuthCapacityReusesIdleHistory(t *testing.T) {
+	l, _ := newTestLimiter()
+	const ip = "192.0.2.1"
+	for i := range maxAuthAttempts {
+		l.cachedLogin(ip, fmt.Sprintf("m%d@example.org", i))
+	}
+	l.cachedLogin(ip, "m0@example.org")
+	settle, ok := l.reserve(t.Context(), ip, "m1@example.org")
+	require.True(t, ok)
+	require.True(t, allowed(l, "192.0.2.2", "new@example.org"))
+	assert.Contains(t, l.attempts, l.key(ip, "m0@example.org"))
+	assert.Contains(t, l.attempts, l.key(ip, "m1@example.org"))
+	assert.NotContains(t, l.attempts, l.key(ip, "m2@example.org"))
+	settle(loginRejected)
+	assert.LessOrEqual(t, len(l.attempts), maxAuthAttempts)
+}
+
+func TestAuthCachedLoginRecognizesWebmailAddress(t *testing.T) {
+	l, _ := newTestLimiter()
+	cache := newTestCache(t)
+	const user = "user@example.org"
+	id, version, err := (anyMailbox{}).ResolveMailboxIdentity(t.Context(), user)
+	require.NoError(t, err)
+	cache.Store(user, "pw", version, id)
+	h := AuthMiddlewareWithOptions(&dovecotVerifier{}, anyMailbox{}, cache, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), AuthOptions{RateLimiter: l})
+	login := func() int {
+		r := httptest.NewRequest(http.MethodGet, "/dav/", nil)
+		r.RemoteAddr = "192.0.2.1:1234"
+		r.Header.Set("Authorization", basicHeader(user, "pw"))
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	require.Equal(t, http.StatusOK, login())
+	cache.Forget(user)
+	for i := range maxFailedMailboxesPerAddress {
+		attemptLogin(l, "192.0.2.1", fmt.Sprintf("m%d@example.org", i), loginRejected)
+	}
+	assert.Equal(t, http.StatusOK, login())
+}
+
+type loginChange func()
+
+func (change loginChange) Verify(context.Context, string, string) error {
+	change()
+	return nil
+}
+
+func TestAuthRechecksIdentityAfterSlowLogin(t *testing.T) {
+	id := testListenerIdentity("user@example.org")
+	for _, change := range []string{"removed", "reassigned", "disconnected"} {
+		t.Run(change, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			resolver := resolverFor(id)
+			cache := newTestCache(t)
+			limiter, _ := newTestLimiter()
+			verify := loginChange(func() {
+				switch change {
+				case "removed":
+					delete(resolver.identities, id.Username)
+				case "reassigned":
+					newID := id
+					newID.TenantID = "another"
+					resolver.identities[id.Username] = newID
+				case "disconnected":
+					cancel()
+				}
+			})
+			h := AuthMiddlewareWithOptions(verify, resolver, cache, http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+				t.Error("stale login reached backend")
+			}), AuthOptions{RateLimiter: limiter})
+			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/dav/", nil)
+			r.Header.Set("Authorization", basicHeader(id.Username, "pw"))
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			assert.Equal(t, http.StatusUnauthorized, w.Code)
+			_, cached := cache.Lookup(id.Username, "pw", "")
+			assert.False(t, cached)
+			for _, attempt := range limiter.attempts {
+				assert.Zero(t, attempt.running)
+			}
+		})
+	}
+}

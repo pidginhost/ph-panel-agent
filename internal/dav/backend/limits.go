@@ -62,8 +62,10 @@ type ctxRequestKey struct{}
 // request accounts one DAV request against its tenant. A nil request, as in
 // the migration imports, which handle one object at a time, is not charged.
 type request struct {
-	tenant *tenantState
-	used   int64
+	tenant       *tenantState
+	used         int64
+	refused      error
+	readReserved bool
 	// perObject is the response size of one listed object without its data.
 	perObject int64
 	// metadataOnly is set when the response cannot contain object data, so
@@ -84,19 +86,32 @@ func (r *request) charge(n int64) error {
 	if r == nil {
 		return nil
 	}
-	r.used += n
-	if r.tenant.readBytes.Add(n) <= maxTenantReadBytes {
-		return nil
+	if r.refused != nil {
+		return r.refused
 	}
-	if r.used <= maxTenantReadBytes {
-		return webdav.NewHTTPError(http.StatusServiceUnavailable, errors.New("dav/backend: too many large requests for this account, try again"))
+	switch {
+	case n > maxTenantReadBytes-r.used:
+		r.refused = webdav.NewHTTPError(http.StatusInsufficientStorage, errors.New("dav/backend: too much data for one request, ask for fewer objects"))
+	case r.tenant.readBytes.Add(n) > maxTenantReadBytes:
+		r.tenant.readBytes.Add(-n)
+		r.refused = webdav.NewHTTPError(http.StatusServiceUnavailable, errors.New("dav/backend: too many large requests for this account, try again"))
+	default:
+		r.used += n
 	}
-	return webdav.NewHTTPError(http.StatusInsufficientStorage, errors.New("dav/backend: too much data for one request, ask for fewer objects"))
+	return r.refused
 }
 
 func (r *request) chargeObject() error {
 	if r == nil {
 		return nil
+	}
+	// Reserve scratch space once, before reading any file. Metadata
+	// listings reuse it as each object is discarded.
+	if !r.readReserved {
+		if err := r.charge(decodedBytesPerByte * maxResourceBytes); err != nil {
+			return err
+		}
+		r.readReserved = true
 	}
 	return r.charge(r.perObject)
 }
@@ -162,6 +177,13 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 		if r.Body == nil { // a request that did not come through a server
 			r.Body = http.NoBody
 		}
+		req := &request{tenant: b.tenant(id), ifMatch: webdav.ConditionalMatch(strings.Join(r.Header.Values("If-Match"), ","))}
+		defer func() { req.tenant.readBytes.Add(-req.used) }()
+		// Reserve before buffering, including chunked uploads and XML.
+		if err := req.charge(decodedBytesPerByte * limit); err != nil {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 		if err != nil {
 			var tooLarge *http.MaxBytesError
@@ -172,8 +194,6 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 			http.Error(w, "could not read request body", http.StatusBadRequest)
 			return
 		}
-		req := &request{tenant: b.tenant(id), ifMatch: webdav.ConditionalMatch(r.Header.Get("If-Match"))}
-		defer func() { req.tenant.readBytes.Add(-req.used) }()
 		if r.Method == http.MethodPut {
 			check := checkICalendar
 			if strings.HasPrefix(r.URL.Path, AddressbookPrefix+"/") {
@@ -198,6 +218,11 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 			req.metadataOnly = r.Method == "PROPFIND" && len(body) > 0 && !data
 		}
 		r = r.WithContext(context.WithValue(r.Context(), ctxRequestKey{}, req))
+		if r.Method == http.MethodPut && len(r.Header.Values("If-Match")) > 1 {
+			// go-webdav reads only the first header field on PUT.
+			r.Header = r.Header.Clone()
+			r.Header.Set("If-Match", string(req.ifMatch))
+		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		next.ServeHTTP(w, r)
 	})
@@ -205,29 +230,38 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 
 // inspectXML counts the elements of a request body, leaving out the hrefs a
 // multiget lists, and the bytes their names and namespaces take in the
-// answer, and reports whether that may contain object data. The handler
-// reports malformed XML; it stops at the same token.
+// answer, and reports whether that may contain object data. Use the same
+// namespace resolution and nesting checks as the handler.
 func inspectXML(body []byte) (elements, nameBytes int, data bool, err error) {
 	dec := xml.NewDecoder(bytes.NewReader(body))
-	depth, dataElements, longestSpace := 0, 0, 0
-	for tok, err := dec.RawToken(); err == nil; tok, err = dec.RawToken() {
-		switch tok := tok.(type) {
+	depth, dataElements := 0, 0
+	multiget := false
+	for {
+		token, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return elements, nameBytes, data, nil
+		}
+		if err != nil {
+			return 0, 0, false, errors.New("malformed XML request")
+		}
+		switch tok := token.(type) {
 		case xml.StartElement:
 			depth++
-			// The prefix is short while the namespace it stands for is not.
-			// A prefix that is not declared serves as the namespace.
-			longestSpace = max(longestSpace, len(tok.Name.Space))
-			for _, attr := range tok.Attr {
-				if attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns" {
-					longestSpace = max(longestSpace, len(attr.Value))
-				}
+			if depth == 1 {
+				multiget = tok.Name.Local == "calendar-multiget" || tok.Name.Local == "addressbook-multiget"
 			}
-			if longestSpace > maxXMLNameBytes || len(tok.Name.Local) > maxXMLNameBytes {
+			if len(tok.Name.Space) > maxXMLNameBytes || len(tok.Name.Local) > maxXMLNameBytes {
 				return 0, 0, false, errors.New("request uses a name or namespace that is too long")
+			}
+			for _, attr := range tok.Attr {
+				if len(attr.Name.Local) > maxXMLNameBytes || len(attr.Name.Space) > maxXMLNameBytes ||
+					(attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns" || attr.Name.Local == "name") && len(attr.Value) > maxXMLNameBytes {
+					return 0, 0, false, errors.New("request uses an attribute name or namespace that is too long")
+				}
 			}
 			switch tok.Name.Local {
 			case "href":
-				if depth == 2 {
+				if multiget && depth == 2 && tok.Name.Space == "DAV:" {
 					continue
 				}
 			case "calendar-data", "address-data":
@@ -237,7 +271,7 @@ func inspectXML(body []byte) (elements, nameBytes int, data bool, err error) {
 				data = true
 			}
 			elements++
-			nameBytes += len(tok.Name.Local)
+			nameBytes += len(tok.Name.Local) + len(tok.Name.Space)
 			if elements > maxXMLElements || dataElements > 1 {
 				return 0, 0, false, errors.New("request asks for too many properties or filters")
 			}
@@ -245,21 +279,30 @@ func inspectXML(body []byte) (elements, nameBytes int, data bool, err error) {
 			depth--
 		}
 	}
-	return elements, nameBytes + elements*longestSpace, data, nil
 }
 
 // nextContentLine returns the first content line of body, unfolded as the
 // decoders do, and what follows it.
-func nextContentLine(body []byte) (line, rest []byte) {
-	line, rest, _ = bytes.Cut(body, []byte("\n"))
-	line = bytes.TrimSuffix(line, []byte("\r"))
+func nextContentLine(body []byte, card bool) (line, rest []byte) {
+	physical := func(body []byte) ([]byte, []byte) {
+		line, rest, newline := bytes.Cut(body, []byte("\n"))
+		// go-vcard trims all trailing CRs. go-ical uses bufio.ReadLine,
+		// which removes only the CR immediately before LF.
+		if card {
+			line = bytes.TrimRight(line, "\r")
+		} else if newline {
+			line = bytes.TrimSuffix(line, []byte("\r"))
+		}
+		return line, rest
+	}
+	line, rest = physical(body)
 	for folded := false; len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t'); folded = true {
 		if !folded {
 			line = bytes.Clone(line) // appending must not write into body
 		}
 		var more []byte
-		more, rest, _ = bytes.Cut(rest[1:], []byte("\n"))
-		line = append(line, bytes.TrimSuffix(more, []byte("\r"))...)
+		more, rest = physical(rest[1:])
+		line = append(line, more...)
 	}
 	return line, rest
 }
@@ -271,7 +314,7 @@ func checkICalendar(body []byte) (cost int64, err error) {
 	var work int64
 	for depth := 0; len(body) > 0; {
 		var line []byte
-		line, body = nextContentLine(body)
+		line, body = nextContentLine(body, false)
 		end := bytes.IndexAny(line, ";:")
 		if end < 0 {
 			continue
@@ -346,16 +389,20 @@ func checkVCard(body []byte) (cost int64, err error) {
 	var work int64
 	for len(body) > 0 {
 		var line []byte
-		line, body = nextContentLine(body)
+		line, body = nextContentLine(body, true)
 		cost += decodedBytesPerItem
 		end := bytes.IndexAny(line, ";:")
 		if end < 0 || line[end] != ';' {
 			continue
 		}
 		values, size := vcardParams(line[end+1:])
-		if work += values * size; work > maxParamWork {
+		// Each appended parameter also copies the group and property name.
+		// Check before multiplying: a single name can be repeated many times.
+		lineSize := int64(end) + size
+		if values > 0 && lineSize > (maxParamWork-work)/values {
 			return 0, fmt.Errorf("%w: too many property parameters", errResourceContent)
 		}
+		work += values * lineSize
 		cost += decodedBytesPerItem*values + decodedBytesPerByte*size
 	}
 	return objectCost(cost, work)

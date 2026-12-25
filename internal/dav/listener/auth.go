@@ -4,6 +4,7 @@
 package listener
 
 import (
+	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -322,6 +323,7 @@ const (
 type AuthRateLimiter struct {
 	mu          sync.Mutex
 	attempts    map[string]*authAttempt
+	idle        list.List // least recently used successful mailbox keys first
 	maxFailures int
 	window      time.Duration
 	lockout     time.Duration
@@ -336,10 +338,10 @@ type authAttempt struct {
 	windowStarted time.Time
 	lockedUntil   time.Time
 	succeededAt   time.Time
-	// charged is set once the mailbox counted against its address in this
-	// window.
-	charged bool
-	running int
+	// The address window can start at a different time from this pair's.
+	chargedWindow time.Time
+	running       int
+	idle          *list.Element
 	// settled is closed when a running check ends; nil without waiters.
 	settled chan struct{}
 }
@@ -371,9 +373,13 @@ func (l *AuthRateLimiter) reserve(ctx context.Context, remoteIP, username string
 	for ctx.Err() == nil {
 		l.mu.Lock()
 		now := l.now()
-		pair, address := l.attempt(pairKey, now), l.attempt(addressKey, now)
-		if l.known(pair, now) {
-			address = nil
+		l.sweep(now)
+		pair := l.attempt(pairKey, now)
+		var address *authAttempt
+		if !l.known(pair, now) {
+			// Its history may have expired between sweeps.
+			l.removeIdle(pair)
+			address = l.attempt(addressKey, now)
 		}
 		if pair.lockedUntil.After(now) || address != nil && address.lockedUntil.After(now) {
 			l.mu.Unlock()
@@ -384,14 +390,28 @@ func (l *AuthRateLimiter) reserve(ctx context.Context, remoteIP, username string
 			wait = address.full(maxFailedMailboxesPerAddress)
 		}
 		if wait == nil {
+			// Admit both keys together. A known pair needs no new keys
+			// and cannot itself be evicted to make room.
+			needed := 0
+			if l.attempts[pairKey] == nil {
+				needed++
+			}
+			if address != nil && l.attempts[addressKey] == nil {
+				needed++
+			}
+			if ctx.Err() != nil || !l.makeRoom(needed) {
+				l.mu.Unlock()
+				return nil, false
+			}
+			l.removeIdle(pair)
 			pair.running++
-			l.store(pairKey, pair, now)
+			l.attempts[pairKey] = pair
 			if address != nil {
 				address.running++
-				l.store(addressKey, address, now)
+				l.attempts[addressKey] = address
 			}
 			l.mu.Unlock()
-			return func(result loginResult) { l.settle(pair, address, result) }, true
+			return func(result loginResult) { l.settle(pairKey, pair, address, result) }, true
 		}
 		l.mu.Unlock()
 		select {
@@ -404,7 +424,7 @@ func (l *AuthRateLimiter) reserve(ctx context.Context, remoteIP, username string
 
 // settle ends a running check. address is nil for a mailbox that logged in
 // from there before.
-func (l *AuthRateLimiter) settle(pair, address *authAttempt, result loginResult) {
+func (l *AuthRateLimiter) settle(pairKey string, pair, address *authAttempt, result loginResult) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
@@ -415,14 +435,16 @@ func (l *AuthRateLimiter) settle(pair, address *authAttempt, result loginResult)
 		address.release()
 	}
 	if result == loginAccepted {
-		pair.failures, pair.charged = 0, false
+		pair.failures = 0
 		pair.lockedUntil, pair.succeededAt = time.Time{}, now
+		l.markIdle(pairKey, pair, now)
 		return
 	}
 	l.fail(pair, l.maxFailures, now)
-	if result == loginRejected && address != nil && !pair.charged {
-		pair.charged = true
+	if result == loginRejected && address != nil && !l.known(pair, now) &&
+		(address.failures == 0 || !pair.chargedWindow.Equal(address.windowStarted)) {
 		l.fail(address, maxFailedMailboxesPerAddress, now)
+		pair.chargedWindow = address.windowStarted
 	}
 }
 
@@ -451,6 +473,9 @@ func (l *AuthRateLimiter) known(pair *authAttempt, now time.Time) bool {
 }
 
 func (l *AuthRateLimiter) fail(a *authAttempt, limit int, now time.Time) {
+	if a.failures == 0 {
+		a.windowStarted = now
+	}
 	a.failures++
 	if a.failures >= limit {
 		a.lockedUntil = now.Add(l.lockout)
@@ -459,8 +484,11 @@ func (l *AuthRateLimiter) fail(a *authAttempt, limit int, now time.Time) {
 
 // roll starts a new window when the last one is over.
 func (l *AuthRateLimiter) roll(a *authAttempt, now time.Time) {
-	if now.Sub(a.windowStarted) > l.window {
-		a.failures, a.charged, a.windowStarted = 0, false, now
+	if now.Sub(a.windowStarted) >= l.window || (!a.lockedUntil.IsZero() && !a.lockedUntil.After(now)) {
+		a.failures = 0
+		if !a.lockedUntil.After(now) {
+			a.lockedUntil = time.Time{}
+		}
 	}
 }
 
@@ -474,28 +502,71 @@ func (l *AuthRateLimiter) attempt(key string, now time.Time) *authAttempt {
 	return a
 }
 
-// store keeps the map bounded: clients choose the keys, so entries that no
-// longer affect a decision are dropped once per window, and a full map loses
-// an arbitrary entry rather than refusing logins. An entry with a running
-// check stays, since settling it must reach the next reservation.
-func (l *AuthRateLimiter) store(key string, attempt *authAttempt, now time.Time) {
-	if now.Sub(l.lastSweep) > l.window {
-		l.lastSweep = now
-		for k, a := range l.attempts {
-			if a.running == 0 && !a.lockedUntil.After(now) && now.Sub(a.windowStarted) > l.window && !l.known(a, now) {
-				delete(l.attempts, k)
-			}
+// makeRoom can reclaim old login history, never a failure or a running
+// check. Otherwise a full month of successes could prevent all new logins.
+func (l *AuthRateLimiter) makeRoom(needed int) bool {
+	excess := len(l.attempts) + needed - maxAuthAttempts
+	if excess > l.idle.Len() {
+		return false
+	}
+	for range excess {
+		key := l.idle.Remove(l.idle.Front()).(string)
+		delete(l.attempts, key)
+	}
+	return true
+}
+
+func (l *AuthRateLimiter) removeIdle(a *authAttempt) {
+	if a.idle != nil {
+		l.idle.Remove(a.idle)
+		a.idle = nil
+	}
+}
+
+func (l *AuthRateLimiter) inactive(a *authAttempt, now time.Time) bool {
+	return a.running == 0 && a.failures == 0 && !a.lockedUntil.After(now) && now.Sub(a.chargedWindow) >= l.window
+}
+
+func (l *AuthRateLimiter) markIdle(key string, a *authAttempt, now time.Time) {
+	if a.idle == nil && l.inactive(a, now) {
+		a.idle = l.idle.PushBack(key)
+	}
+}
+
+// sweep only removes inactive entries. Running checks must settle against
+// the same counters that the next reservation will see.
+func (l *AuthRateLimiter) sweep(now time.Time) {
+	if now.Sub(l.lastSweep) < l.window {
+		return
+	}
+	l.lastSweep = now
+	for key, a := range l.attempts {
+		l.roll(a, now)
+		if l.known(a, now) {
+			l.markIdle(key, a, now)
+		} else if l.inactive(a, now) {
+			l.removeIdle(a)
+			delete(l.attempts, key)
 		}
 	}
-	if _, ok := l.attempts[key]; !ok && len(l.attempts) >= maxAuthAttempts {
-		for k, a := range l.attempts {
-			if a.running == 0 {
-				delete(l.attempts, k)
-				break
-			}
-		}
+}
+
+// A cache hit can be this mailbox's first login through the webmail
+// address. Refresh trust without clearing failures of other credentials.
+func (l *AuthRateLimiter) cachedLogin(remoteIP, username string) {
+	key := l.key(remoteIP, username)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	l.sweep(now)
+	if l.attempts[key] == nil && !l.makeRoom(1) {
+		return
 	}
-	l.attempts[key] = attempt
+	a := l.attempt(key, now)
+	l.removeIdle(a)
+	a.succeededAt = now
+	l.attempts[key] = a
+	l.markIdle(key, a, now)
 }
 
 // key treats an IPv6 /64 as one address: a subscriber can use all of it.
@@ -546,6 +617,7 @@ func AuthMiddlewareWithOptions(verifier IMAPVerifier, identity IdentityResolver,
 		id, version, identityErr := identity.ResolveMailboxIdentity(r.Context(), mailbox)
 		if identityErr == nil {
 			if cached, ok := cache.Lookup(mailbox, password, version); ok && cachedIdentityMatches(cached, id) {
+				opts.RateLimiter.cachedLogin(remoteIP, mailbox)
 				next.ServeHTTP(w, r.WithContext(backend.ContextWithAuth(r.Context(), id)))
 				return
 			}
@@ -555,8 +627,15 @@ func AuthMiddlewareWithOptions(verifier IMAPVerifier, identity IdentityResolver,
 			writeUnauthorized(w)
 			return
 		}
-		cache.Store(mailbox, password, version, id)
-		next.ServeHTTP(w, r.WithContext(backend.ContextWithAuth(r.Context(), id)))
+		// Waiting for an admission slot and for Dovecot can span a mailbox
+		// reassignment or credential change. Never use a stale verdict.
+		current, currentVersion, err := identity.ResolveMailboxIdentity(r.Context(), mailbox)
+		if r.Context().Err() != nil || err != nil || currentVersion != version || !cachedIdentityMatches(id, current) {
+			writeUnauthorized(w)
+			return
+		}
+		cache.Store(mailbox, password, version, current)
+		next.ServeHTTP(w, r.WithContext(backend.ContextWithAuth(r.Context(), current)))
 	})
 }
 

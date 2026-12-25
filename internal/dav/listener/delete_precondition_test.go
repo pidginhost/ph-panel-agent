@@ -12,6 +12,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDAVRepeatedIfMatch(t *testing.T) {
+	const mailbox = "a@example.com"
+	const path = "/dav/calendar/" + mailbox + "/default/x.ics"
+	s, _ := davTestServer(t, mailbox)
+	var current string
+	for _, method := range []string{"PUT", "PUT", "DELETE"} {
+		body := testEvent
+		if method == "DELETE" {
+			body = ""
+		}
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", basicHeader(mailbox, "pw"))
+		r.Header.Set("Content-Type", "text/calendar")
+		if current != "" {
+			r.Header.Add("If-Match", `"old"`)
+			r.Header.Add("If-Match", current)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		require.True(t, w.Code >= 200 && w.Code < 300, "%s returned %d", method, w.Code)
+		if method == "PUT" {
+			current = w.Header().Get("ETag")
+			require.NotEmpty(t, current)
+		}
+	}
+}
+
 func TestDAVDeleteHonorsIfMatch(t *testing.T) {
 	const mailbox = "a@example.com"
 	card := "BEGIN:VCARD\r\nVERSION:4.0\r\nFN:Bob\r\nEND:VCARD\r\n"
@@ -27,6 +54,11 @@ func TestDAVDeleteHonorsIfMatch(t *testing.T) {
 			{"any version", "*", http.StatusNoContent},
 			{"current version", "NEW", http.StatusNoContent},
 			{"changed since", "OLD", http.StatusPreconditionFailed},
+			{"one of several versions", "OLD, NEW", http.StatusNoContent},
+			{"quoted comma", `"old,tag", NEW`, http.StatusNoContent},
+			{"weak", "W/NEW", http.StatusPreconditionFailed},
+			{"weak among stale", "OLD, W/NEW", http.StatusPreconditionFailed},
+			{"malformed list", "NEW, invalid", http.StatusBadRequest},
 			{"malformed", "unquoted", http.StatusBadRequest},
 		} {
 			t.Run(kind.name+" "+tc.name, func(t *testing.T) {
