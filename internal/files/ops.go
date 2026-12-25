@@ -732,7 +732,7 @@ func extractTarGzArchive(baseDir string, archive io.Reader, destRel string) erro
 	// gzip checks its checksum at the end of the stream, which the tar reader
 	// does not reach. An invalid header there is padding after a checked
 	// stream.
-	if _, err := io.Copy(io.Discard, gr); err != nil && !errors.Is(err, gzip.ErrHeader) {
+	if _, err := io.Copy(io.Discard, gr); err != nil && !errors.Is(err, gzip.ErrHeader) { // #nosec G110 -- discarded, in the tenant's own worker
 		return fmt.Errorf("the archive is damaged: %w", err)
 	}
 	return dirs.finish()
