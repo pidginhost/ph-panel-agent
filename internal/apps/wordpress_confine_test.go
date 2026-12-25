@@ -39,14 +39,15 @@ func wordPressTarball(t *testing.T) []byte {
 		require.NoError(t, tw.WriteHeader(&tar.Header{Name: dir, Typeflag: tar.TypeDir, Mode: 0o755}))
 	}
 	for name, body := range map[string]string{
-		"wordpress/index.php":                "<?php require __DIR__ . '/wp-blog-header.php';",
-		"wordpress/wp-settings.php":          "<?php",
-		"wordpress/wp-login.php":             "<?php",
-		"wordpress/wp-admin/index.php":       "<?php",
-		"wordpress/wp-content/index.php":     "<?php",
-		"wordpress/wp-includes/version.php":  "<?php",
-		"wordpress/wp-config-sample.php":     "<?php",
-		"wordpress/wp-includes/js/script.js": "//",
+		"wordpress/index.php":                 "<?php require __DIR__ . '/wp-blog-header.php';",
+		"wordpress/wp-settings.php":           "<?php",
+		"wordpress/wp-login.php":              "<?php",
+		"wordpress/wp-admin/index.php":        "<?php",
+		"wordpress/wp-admin/setup-config.php": "<?php // setup",
+		"wordpress/wp-content/index.php":      "<?php",
+		"wordpress/wp-includes/version.php":   "<?php",
+		"wordpress/wp-config-sample.php":      "<?php",
+		"wordpress/wp-includes/js/script.js":  "//",
 	} {
 		require.NoError(t, tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(body))}))
 		_, err := tw.Write([]byte(body))
@@ -589,4 +590,78 @@ func TestWordPressInstallWithholdsCredentialOutput(t *testing.T) {
 			})
 		}
 	}
+}
+
+// WordPress without a config or without its tables lets the first visitor set
+// it up, so a failed install must leave neither page of its installer usable.
+func TestWordPressFailedInstallCannotBeCompletedByVisitor(t *testing.T) {
+	installer, _ := newConfinedWPInstaller(t)
+	home, _ := tenantLayout(t)
+	docroot := filepath.Join(home, "public_html")
+	config, setup := filepath.Join(docroot, "wp-config.php"), filepath.Join(docroot, "wp-admin", "setup-config.php")
+	workingPath := os.Getenv("PATH")
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+workingPath)
+	req := wordPressRequest(t, home, docroot, 0, 0)
+
+	t.Run("wp-cli fails", func(t *testing.T) {
+		writeExecutable(t, filepath.Join(bin, "sudo"), "#!/bin/sh\nexit 1\n")
+		_, err := installer.Install(context.Background(), req)
+		require.ErrorContains(t, err, "wp core install")
+		assert.NoFileExists(t, config)
+		assert.NoFileExists(t, setup)
+		assert.FileExists(t, filepath.Join(docroot, "wp-settings.php"))
+	})
+	t.Run("caller gives up", func(t *testing.T) {
+		started := filepath.Join(t.TempDir(), "started")
+		writeExecutable(t, filepath.Join(bin, "sudo"), "#!/bin/sh\ntouch "+started+"\nsleep 30\n")
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := os.Stat(started); err == nil {
+					cancel()
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+		_, err := installer.Install(ctx, req)
+		require.Error(t, err)
+		assert.FileExists(t, started)
+		assert.NoFileExists(t, config)
+		assert.NoFileExists(t, setup)
+	})
+	t.Run("a config the customer put there meanwhile stays", func(t *testing.T) {
+		writeExecutable(t, filepath.Join(bin, "sudo"), "#!/bin/sh\necho mine > "+config+".new\nmv "+config+".new "+config+"\nexit 1\n")
+		_, err := installer.Install(context.Background(), req)
+		require.Error(t, err)
+		body, err := os.ReadFile(config)
+		require.NoError(t, err)
+		assert.Equal(t, "mine\n", string(body))
+		require.NoError(t, os.Remove(config))
+	})
+	t.Run("retry installs", func(t *testing.T) {
+		t.Setenv("PATH", workingPath)
+		result, err := installer.Install(context.Background(), req)
+		require.NoError(t, err)
+		assert.False(t, result.AlreadyInstalled)
+		assert.FileExists(t, config)
+		assert.FileExists(t, setup)
+	})
+}
+
+// An extraction that stops early replaced nothing yet, so the customer's own
+// WordPress keeps its setup page.
+func TestWordPressFailedInstallKeepsCustomerSetupPage(t *testing.T) {
+	installer, _ := newConfinedWPInstaller(t)
+	require.NoError(t, os.WriteFile(filepath.Join(installer.CacheDir, "wordpress-latest.tar.gz"), []byte("damaged archive"), 0o600))
+	home, _ := tenantLayout(t)
+	docroot := filepath.Join(home, "public_html")
+	setup := filepath.Join(docroot, "wp-admin", "setup-config.php")
+	require.NoError(t, os.MkdirAll(filepath.Dir(setup), 0o755))
+	require.NoError(t, os.WriteFile(setup, []byte("mine"), 0o644))
+
+	_, err := installer.Install(context.Background(), wordPressRequest(t, home, docroot, 0, 0))
+	require.ErrorContains(t, err, "extract wordpress")
+	assert.FileExists(t, setup)
 }

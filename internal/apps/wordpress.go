@@ -232,6 +232,17 @@ func (i *WordPressInstaller) Install(ctx context.Context, req InstallRequest) (r
 		return nil, fmt.Errorf("fetch wordpress tarball: %w", err)
 	}
 
+	customerSetup, err := setupPageInfo(docroot)
+	if err != nil {
+		return nil, err
+	}
+	var writtenConfig tenantfs.Info
+	defer func() {
+		if retErr != nil {
+			retErr = errors.Join(retErr, closeFailedInstall(docroot, writtenConfig, customerSetup))
+		}
+	}()
+
 	// Strip the tarball's wordpress/ top level so the layout is
 	// <docroot>/index.php rather than <docroot>/wordpress/index.php.
 	extractCtx, cancel := context.WithTimeout(ctx, wordpressExtractTimeout)
@@ -247,6 +258,9 @@ func (i *WordPressInstaller) Install(ctx context.Context, req InstallRequest) (r
 	if err := i.writeConfig(docroot, req); err != nil {
 		return nil, fmt.Errorf("write wp-config.php: %w", err)
 	}
+	if writtenConfig, err = docroot.Lstat("wp-config.php"); err != nil {
+		return nil, fmt.Errorf("inspect wp-config.php: %w", err)
+	}
 
 	if err := i.runCoreInstall(ctx, req); err != nil {
 		return nil, fmt.Errorf("wp core install: %w", err)
@@ -257,6 +271,52 @@ func (i *WordPressInstaller) Install(ctx context.Context, req InstallRequest) (r
 		LoginURL: loginURL,
 		Message:  fmt.Sprintf("WordPress installed at %s", req.DocumentRoot),
 	}, nil
+}
+
+// setupPage is the wp-admin page that asks a visitor for database settings
+// when there is no wp-config.php.
+const setupPage = "setup-config.php"
+
+// closeFailedInstall keeps visitors from finishing a failed install and
+// becoming its administrator. With the config and no tables, install.php is
+// open to them; without the config, setup-config.php is. It removes the config
+// this install wrote and the setup page it extracted, never the customer's
+// own. A retry writes both again. It takes no context: the usual failure is
+// that the caller's has ended.
+func closeFailedInstall(docroot *tenantfs.Dir, writtenConfig, customerSetup tenantfs.Info) error {
+	info, err := docroot.Lstat("wp-config.php")
+	if err == nil && tenantfs.SameFile(info, writtenConfig) {
+		err = docroot.Remove("wp-config.php")
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	setup, setupErr := setupPageInfo(docroot)
+	if setupErr != nil || tenantfs.SameFile(setup, customerSetup) {
+		return errors.Join(err, setupErr)
+	}
+	admin, setupErr := docroot.OpenDir("wp-admin")
+	if setupErr != nil {
+		return errors.Join(err, setupErr)
+	}
+	return errors.Join(err, admin.Remove(setupPage), admin.Close())
+}
+
+// setupPageInfo describes wp-admin/setup-config.php, or returns the zero Info
+// when there is none.
+func setupPageInfo(docroot *tenantfs.Dir) (tenantfs.Info, error) {
+	admin, err := docroot.OpenDir("wp-admin")
+	if errors.Is(err, fs.ErrNotExist) {
+		return tenantfs.Info{}, nil
+	}
+	if err != nil {
+		return tenantfs.Info{}, fmt.Errorf("open wp-admin: %w", err)
+	}
+	info, err := admin.Lstat(setupPage)
+	if errors.Is(err, fs.ErrNotExist) {
+		return tenantfs.Info{}, admin.Close()
+	}
+	return info, errors.Join(err, admin.Close())
 }
 
 // wordPressConfigured reports whether the docroot holds a wp-config.php.

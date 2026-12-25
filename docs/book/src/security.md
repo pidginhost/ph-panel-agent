@@ -448,6 +448,11 @@ What each operation does with that:
   On extraction failure, completed files remain for a retry, the temporary
   file for an interrupted write is removed, and WordPress does not write
   `wp-config.php` or run its setup command.
+  A WordPress install that fails at any later step removes the `wp-config.php`
+  it wrote. Every failed install also removes the
+  `wp-admin/setup-config.php` it extracted. Otherwise the first visitor could
+  finish the setup and become the site's administrator. Files the customer
+  already had are left alone, and a retry writes both files again.
 - Generic app removal (`UninstallApp`) deletes every entry relative to the
   document root's descriptor and refuses to remove the tenant home itself.
 - ACME HTTP-01 tokens for tenant domains are written into the document root
