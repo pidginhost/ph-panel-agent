@@ -35,6 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - PostgreSQL passwords that end in a dollar sign are now accepted.
 
+- A MariaDB login created without a usable password can no longer be used by other accounts on the server.
+
 ## [1.8.0] - 2026-12-21
 
 Paired with PH Panel 1.8.0. Back up any older releases you need before upgrading. Each static site now keeps one previous release for rollback.

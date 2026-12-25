@@ -931,3 +931,22 @@ func TestPostgreSQLDatabasesRefusePublicConnections(t *testing.T) {
 		assert.Contains(t, last[len(last)-1], `REVOKE ALL ON DATABASE "shop" FROM PUBLIC;`)
 	}
 }
+
+// A bare CREATE USER makes a login every local account can use.
+func TestMariaDBLoginWithoutAPasswordIsUnusable(t *testing.T) {
+	for _, password := range []string{"", "sha256:chosen-by-the-tenant"} {
+		mock := platform.NewMockExecutor()
+		mock.Register("mariadb", platform.CmdResult{}, nil)
+		p := db.NewProvisioner(map[string]platform.Executor{"mariadb": mock})
+		_, err := p.Provision(t.Context(), &provisioner.TenantInfo{
+			Databases:     []provisioner.DatabaseInfo{{Name: "app_db", Engine: "mariadb", Username: "app_u", Password: password}},
+			DatabaseUsers: []provisioner.DatabaseUserInfo{{Username: "app_ro", Engine: "mariadb", Password: password}},
+		})
+		require.NoError(t, err)
+		history := ddlHistory(mock.History())
+		require.Len(t, history, 2)
+		for i, user := range []string{"app_u", "app_ro"} {
+			assert.Contains(t, history[i].Stdin, "CREATE USER IF NOT EXISTS '"+user+"'@'localhost' IDENTIFIED VIA mysql_native_password USING 'invalid';")
+		}
+	}
+}

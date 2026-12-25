@@ -19,6 +19,10 @@ type MariaDBEngine struct {
 	exec platform.Executor
 }
 
+// createUserLocked creates the login %s with a hash no password matches. A bare
+// CREATE USER would leave a login every local account could use.
+const createUserLocked = "CREATE USER IF NOT EXISTS %s@'localhost' IDENTIFIED VIA mysql_native_password USING 'invalid';"
+
 // NewMariaDBEngine creates a MariaDBEngine backed by the given Executor.
 func NewMariaDBEngine(exec platform.Executor) *MariaDBEngine {
 	return &MariaDBEngine{exec: exec}
@@ -101,9 +105,7 @@ func (e *MariaDBEngine) SyncDatabase(ctx context.Context, desired provisioner.Da
 			parts = append(parts, fmt.Sprintf("ALTER USER %s@'localhost' IDENTIFIED BY %s;", userVal, passVal))
 		}
 	} else {
-		parts = append(parts,
-			fmt.Sprintf("CREATE USER IF NOT EXISTS %s@'localhost';", userVal),
-		)
+		parts = append(parts, fmt.Sprintf(createUserLocked, userVal))
 	}
 	parts = append(parts, ownerGrantSQL(desired.Name, userVal, stale)...)
 	for _, pattern := range oldGrants {
@@ -211,7 +213,7 @@ func (e *MariaDBEngine) SyncDatabaseUser(ctx context.Context, desired provisione
 			parts = append(parts, fmt.Sprintf("ALTER USER %s@'localhost' IDENTIFIED BY %s;", userVal, passVal))
 		}
 	} else {
-		parts = append(parts, fmt.Sprintf("CREATE USER IF NOT EXISTS %s@'localhost';", userVal))
+		parts = append(parts, fmt.Sprintf(createUserLocked, userVal))
 	}
 	parts = append(parts, fmt.Sprintf("REVOKE ALL PRIVILEGES, GRANT OPTION FROM %s@'localhost';", userVal))
 	for _, grant := range desired.Grants {
