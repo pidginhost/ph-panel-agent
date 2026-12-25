@@ -303,7 +303,14 @@ operator definition for another server must serve that descriptor.
 
 The listener stays open while the supervisor restarts a crashed runtime, so
 connections can queue. Reconciliation reports a restart in progress and
-leaves the queue intact. If the supervisor gives up, the agent closes the
+leaves the queue intact. Runtimes keep running while the agent restarts. When
+the new agent starts a pool, it first stops the copy the previous agent left:
+the process launched with that pool's jail config or command, or carrying its
+php-fpm title, and everything below it. It looks only inside the tenant's
+cgroup, so other pools, cron jobs, other accounts and host services keep
+running whatever the account is called.
+
+If the supervisor gives up, the agent closes the
 listener. The next reconciliation starts a new pool. Replacing, stopping,
 suspending or deleting a pool closes its listener and removes the socket.
 The agent refuses to launch while the shared directory is writable by anyone

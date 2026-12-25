@@ -509,21 +509,24 @@ func phpPoolDocRoot(tenant *provisioner.TenantInfo, pool poolParams) (string, er
 	return docRoot, nil
 }
 
+// phpPoolName is the pool's section name. It doubles as the process title
+// suffix ("php-fpm: pool <name>") that orphan reaping matches on, so override
+// pools need a name no sibling pool has. The dot separator sits outside the
+// username alphabet, mirroring provisioner.PHPSocketName.
+func phpPoolName(tenant *provisioner.TenantInfo, effective string) string {
+	if (poolParams{Effective: effective}).isOverride(tenant.Runtime.Version) {
+		return tenant.Username + ".php-" + effective
+	}
+	return tenant.Username
+}
+
 func renderPHPPoolConfig(tenant *provisioner.TenantInfo, ctx *RenderContext, pool poolParams) (string, error) {
 	docRoot, err := phpPoolDocRoot(tenant, pool)
 	if err != nil {
 		return "", err
 	}
 
-	// The pool section name doubles as the process title suffix
-	// ("php-fpm: pool <name>") that orphan reaping matches on, so
-	// override pools need a name no other tenant/pool can produce.
-	// The dot separator sits outside the username alphabet, mirroring
-	// provisioner.PHPSocketName.
-	poolName := tenant.Username
-	if pool.isOverride(tenant.Runtime.Version) {
-		poolName = tenant.Username + ".php-" + pool.Effective
-	}
+	poolName := phpPoolName(tenant, pool.Effective)
 
 	// MaxEntryProcs is a per-tenant worker budget. Zero means the
 	// historical default budget of 10, which must also be shared by
