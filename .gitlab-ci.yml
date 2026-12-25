@@ -92,7 +92,7 @@ workflow:
 # hook test replaces a running binary, which only Linux refuses.
 scripts:
   stage: check
-  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   interruptible: true
   tags:
     - kubernetes
@@ -149,7 +149,7 @@ lint:
 # introduced in.
 sec:
   stage: check
-  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
+  image: golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
   interruptible: true
   tags:
     - kubernetes
@@ -173,7 +173,7 @@ sec:
 # toolchain or mitigate the affected call path.
 vuln:
   stage: check
-  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
+  image: golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
   interruptible: true
   tags:
     - kubernetes
@@ -191,7 +191,7 @@ vuln:
 
 test:
   stage: check
-  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
+  image: golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
   interruptible: true
   tags:
     - kubernetes
@@ -220,7 +220,7 @@ test:
 # service cannot pass as green.
 test:pg:
   stage: check
-  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
+  image: golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
   interruptible: true
   tags:
     - kubernetes
@@ -258,7 +258,7 @@ test:pg:
 
 release:notes:
   stage: check
-  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   interruptible: true
   tags:
     - kubernetes
@@ -277,7 +277,7 @@ release:notes:
 # Checks what the GitHub mirror would publish from a throwaway repository.
 mirror:test:
   stage: check
-  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   interruptible: true
   tags:
     - kubernetes
@@ -321,7 +321,7 @@ repo:test:
 
 build:
   stage: build
-  image: golang:1.27.5-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1
+  image: golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa
   interruptible: true
   tags:
     - kubernetes
@@ -483,7 +483,7 @@ package:rpm:
 publish:
   stage: publish
   resource_group: agent-package-registry
-  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   tags:
     - kubernetes
   needs:
@@ -567,7 +567,7 @@ publish:
 cleanup:packages:
   stage: cleanup
   resource_group: agent-package-registry
-  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   tags:
     - kubernetes
   needs:
@@ -665,7 +665,7 @@ release:
 
 pages:
   stage: deploy
-  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   tags:
     - kubernetes
   script:
@@ -691,7 +691,7 @@ pages:
 
 deploy:github:
   stage: github
-  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   tags:
     - kubernetes
   resource_group: github-mirror
@@ -713,7 +713,7 @@ deploy:github:
 # release.sh refuses to publish anything that matches the mirror denylist.
 release:github:
   stage: github
-  image: alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+  image: alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
   tags:
     - kubernetes
   resource_group: github-mirror
