@@ -162,11 +162,14 @@ func TestPostgresDoesNotReturnPartialOutput(t *testing.T) {
 	old := sqlCommandOutputLimitBytes
 	sqlCommandOutputLimitBytes = 8
 	t.Cleanup(func() { sqlCommandOutputLimitBytes = old })
-	for _, script := range []string{`printf 'col\nabc\ndef\n'`, `printf 'col\nabc\n'; echo 'LINE 1: private row' >&2; exit 3`} {
+	for script, want := range map[string]string{
+		`printf 'col\nabc\ndef\n'`: "limit",
+		// The database manager has no other text to show for a mistake.
+		`printf 'col\nabc\n'; echo 'ERROR:  syntax error at or near "SELEC"' >&2; exit 3`: `syntax error at or near "SELEC"`,
+	} {
 		writeDatabaseTimeoutExecutable(t, filepath.Join(bin, "psql"), "#!/bin/sh\ncat >/dev/null\n"+script+"\n")
 		resp, err := executePostgres(t.Context(), cred, &agentv1.Database{Name: "app", Username: "alice"}, "SELECT 1; SELECT 2")
-		require.Error(t, err)
-		assert.NotContains(t, err.Error(), "private row")
+		require.ErrorContains(t, err, want)
 		assert.Nil(t, resp)
 	}
 }

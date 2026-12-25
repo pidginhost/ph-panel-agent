@@ -230,8 +230,11 @@ func TestAuthCapacityPreservesRunningChecks(t *testing.T) {
 	for i := range maxAuthAttempts - len(l.attempts) {
 		l.attempts[fmt.Sprint(i)] = &authAttempt{running: 1, windowStarted: *now}
 	}
+	assert.True(t, allowed(l, ip, user), "a known mailbox needs no room")
+	for _, a := range l.attempts {
+		a.running = 1
+	}
 	assert.False(t, allowed(l, "192.0.2.2", "other@example.org"))
-	assert.True(t, allowed(l, ip, user))
 	assert.Len(t, l.attempts, maxAuthAttempts)
 }
 
@@ -322,4 +325,20 @@ func TestAuthRechecksIdentityAfterSlowLogin(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Failed logins from many addresses can fill the table. That must not keep
+// everyone else on the server from signing in.
+func TestAuthFullOfFailuresStillAdmitsLogins(t *testing.T) {
+	l, _ := newTestLimiter()
+	for i := 0; len(l.attempts) < maxAuthAttempts; i++ {
+		attemptLogin(l, fmt.Sprintf("2001:db8:%x:%x::1", i>>16, i&0xffff), "m@example.org", loginRejected)
+	}
+	const ip, user = "192.0.2.1", "user@example.org"
+	require.True(t, allowed(l, ip, user))
+	for range 3 {
+		attemptLogin(l, ip, user, loginRejected)
+	}
+	assert.False(t, allowed(l, ip, user), "a new address is still limited")
+	assert.LessOrEqual(t, len(l.attempts), maxAuthAttempts)
 }

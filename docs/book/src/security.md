@@ -860,8 +860,10 @@ entry below it is reached one at a time without following links.
   collection stays readable. Reading or overwriting it by name fails until it
   is removed or reduced.
 - All calendar and contact requests of a tenant share a 512 MiB limit on the
-  estimated memory of the objects they load. The agent reserves space before
-  buffering a request and reuses a read allowance across metadata lookups.
+  estimated memory of the objects they load. The agent reserves space
+  for the declared size of a request body before buffering it, or for the
+  largest body when the size is unknown. It reuses a read allowance across
+  metadata lookups.
   The same budget covers directory names as the agent collects them for
   sorting and reads of the stored version before a PUT or DELETE.
   A request over the limit fails with 507,
@@ -954,7 +956,8 @@ seconds, so its verdict always counts. Running checks count towards both limits
 until they end; a login that only running checks stand in the way of waits for
 them instead of being refused. The limiter keeps at most 65536 entries, in
 memory only. When full, it drops the least recently used idle login history.
-If only active counters remain, new checks that need more space are refused.
+Then it drops other finished entries, so failed logins from many addresses
+cannot lock everyone out. Only running checks are never dropped.
 Unknown mailboxes still traverse the Dovecot verifier path so
 missing-account and bad-password failures return the same 401 challenge shape.
 

@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -399,7 +400,7 @@ func (l *AuthRateLimiter) reserve(ctx context.Context, remoteIP, username string
 			if address != nil && l.attempts[addressKey] == nil {
 				needed++
 			}
-			if ctx.Err() != nil || !l.makeRoom(needed) {
+			if ctx.Err() != nil || !l.makeRoom(needed, pairKey, addressKey) {
 				l.mu.Unlock()
 				return nil, false
 			}
@@ -502,18 +503,27 @@ func (l *AuthRateLimiter) attempt(key string, now time.Time) *authAttempt {
 	return a
 }
 
-// makeRoom can reclaim old login history, never a failure or a running
-// check. Otherwise a full month of successes could prevent all new logins.
-func (l *AuthRateLimiter) makeRoom(needed int) bool {
+// makeRoom drops old login history first, then arbitrary finished entries:
+// clients choose the keys, and failed logins from many addresses must not lock
+// everyone else out. It never drops a running check, whose verdict must reach
+// the next reservation, or the entries in keep.
+func (l *AuthRateLimiter) makeRoom(needed int, keep ...string) bool {
 	excess := len(l.attempts) + needed - maxAuthAttempts
-	if excess > l.idle.Len() {
-		return false
+	for ; excess > 0 && l.idle.Len() > 0; excess-- {
+		delete(l.attempts, l.idle.Remove(l.idle.Front()).(string))
 	}
-	for range excess {
-		key := l.idle.Remove(l.idle.Front()).(string)
-		delete(l.attempts, key)
+	if excess <= 0 {
+		return true
 	}
-	return true
+	for key, a := range l.attempts {
+		if a.running == 0 && !slices.Contains(keep, key) {
+			delete(l.attempts, key)
+			if excess--; excess == 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (l *AuthRateLimiter) removeIdle(a *authAttempt) {
@@ -559,7 +569,7 @@ func (l *AuthRateLimiter) cachedLogin(remoteIP, username string) {
 	defer l.mu.Unlock()
 	now := l.now()
 	l.sweep(now)
-	if l.attempts[key] == nil && !l.makeRoom(1) {
+	if l.attempts[key] == nil && !l.makeRoom(1, key) {
 		return
 	}
 	a := l.attempt(key, now)

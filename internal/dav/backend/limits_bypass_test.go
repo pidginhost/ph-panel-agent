@@ -3,6 +3,7 @@ package backend
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -477,7 +478,7 @@ func TestDAVDirectoryNamesShareRequestBudget(t *testing.T) {
 				name := fmt.Sprintf(".hidden-%d-%s", i, strings.Repeat("x", 200))
 				require.NoError(t, os.WriteFile(filepath.Join(tc.dir, name), nil, 0o600))
 			}
-			const held = maxTenantReadBytes - decodedBytesPerByte*(maxXMLBodyBytes+maxResourceBytes) - 32768
+			held := maxTenantReadBytes - decodedBytesPerByte*(int64(len(etagPropFind))+maxResourceBytes) - 32768
 			tenant.readBytes.Store(held)
 			w := limitedRequest(ctx, b, "PROPFIND", tc.path, etagPropFind)
 			assert.Equal(t, http.StatusServiceUnavailable, w.Code)
@@ -501,7 +502,7 @@ func TestDAVConditionalWritesReserveReadSpace(t *testing.T) {
 		space               int64
 		status              int
 	}{
-		{"PUT", tag, event("DTSTART:20260602T000000Z\r\n"), decodedBytesPerByte*maxResourceBytes + 32768, http.StatusServiceUnavailable},
+		{"PUT", tag, event("DTSTART:20260602T000000Z\r\n"), decodedBytesPerByte * maxResourceBytes, http.StatusServiceUnavailable},
 		{"DELETE", tag, "", decodedBytesPerByte * maxXMLBodyBytes, http.StatusServiceUnavailable},
 		{"DELETE", "*", "", decodedBytesPerByte * maxXMLBodyBytes, http.StatusNoContent},
 	} {
@@ -521,4 +522,49 @@ func TestDAVConditionalWritesReserveReadSpace(t *testing.T) {
 		}
 	}
 	assert.NoFileExists(t, file)
+}
+
+// Many small uploads over slow connections are ordinary use: a body of known
+// size must not reserve the space of the largest one.
+func TestSmallUploadsReserveTheirOwnSize(t *testing.T) {
+	ctx, b, _, _ := davDirs(t)
+	const uploads = 100
+	reading := make(chan struct{}, uploads)
+	release := make(chan struct{})
+	h := b.LimitRequests(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	}))
+	codes := make(chan int, uploads)
+	for range uploads {
+		go func() {
+			body := event("DTSTART:20260101T000000Z\r\n")
+			slow := readerFunc(func() { reading <- struct{}{}; <-release })
+			r := httptest.NewRequestWithContext(ctx, http.MethodPut, limitsCalendarURL+"1.ics", io.MultiReader(slow, strings.NewReader(body)))
+			r.ContentLength = int64(len(body))
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			codes <- w.Code
+			if w.Code != http.StatusCreated {
+				reading <- struct{}{}
+			}
+		}()
+	}
+	for range uploads {
+		<-reading
+	}
+	close(release)
+	refused := 0
+	for range uploads {
+		if <-codes != http.StatusCreated {
+			refused++
+		}
+	}
+	assert.Zero(t, refused, "of %d small uploads", uploads)
+}
+
+type readerFunc func()
+
+func (f readerFunc) Read([]byte) (int, error) {
+	f()
+	return 0, io.EOF
 }

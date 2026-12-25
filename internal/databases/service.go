@@ -1024,10 +1024,9 @@ func executePostgres(ctx context.Context, cred *tenantcmd.Credential, db *agentv
 		}
 	}
 	args = append(args, postgresConnectionArgs(db)...)
-	stdout, _, err := runPostgresCommand(ctx, cred, db.Password, stdin, args)
+	stdout, stderr, err := runPostgresCommand(ctx, cred, db.Password, stdin, args)
 	if err != nil {
-		// Diagnostics may quote the query or the contents of a row.
-		return nil, fmt.Errorf("psql: %w", err)
+		return nil, fmt.Errorf("psql: %s: %w", strings.TrimSpace(stderr), err)
 	}
 	return parsePsqlRows(stdout, null)
 }

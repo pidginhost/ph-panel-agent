@@ -212,8 +212,13 @@ func (b *Backend) LimitRequests(next http.Handler) http.Handler {
 			req.ifNoneMatch = webdav.ConditionalMatch(r.Header.Get("If-None-Match"))
 		}
 		defer func() { req.tenant.readBytes.Add(-req.used) }()
-		// Reserve before buffering, including chunked uploads and XML.
-		if err := req.charge(decodedBytesPerByte * limit); err != nil {
+		// Reserve before buffering. A chunked body has no known size and
+		// may take all of the limit.
+		size := limit
+		if r.ContentLength >= 0 {
+			size = min(limit, r.ContentLength)
+		}
+		if err := req.charge(decodedBytesPerByte * size); err != nil {
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 			return
 		}
