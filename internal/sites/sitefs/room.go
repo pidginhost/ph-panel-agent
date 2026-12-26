@@ -22,7 +22,9 @@ const maxFreed = 10_000
 //
 // It touches nothing in releases/ of any site: a version not settled yet may
 // hold files that are nowhere else. A site it cannot make sense of is left as
-// it is, and so is one without a live version, as with settle. It is for a
+// it is, and so is one without a live version, as with settle. So is one that
+// is not off the release volume yet: its revision and assets are what tells
+// there that the version before is still needed. It is for a
 // full quota only, as the disk of the node is not the customer's to make room
 // on.
 //
@@ -208,6 +210,12 @@ func (r *room) look(domain string) (assets, revisions []roomStep) {
 	if !s.current.exists {
 		return nil, nil
 	}
+	if on, err := s.onVolume(); err != nil || on {
+		if err != nil {
+			skip(err)
+		}
+		return nil, nil
+	}
 	gone, at, err := s.assetsToFree(r.keptAssets(domain))
 	if err != nil {
 		skip(err)
@@ -253,10 +261,26 @@ func (r *room) take(step roomStep) (done bool, freed uint64, err error) {
 	if !s.current.exists {
 		return false, 0, nil
 	}
+	if on, err := s.onVolume(); err != nil || on {
+		return false, 0, err
+	}
 	if step.id == "" {
 		return s.freeAssets(r.keptAssets(step.domain))
 	}
 	return s.freeRevision(step.id)
+}
+
+// onVolume reports whether the site has the link to its versions on the release
+// volume. It is there from the first publish until an adoption is finished.
+func (s *site) onVolume() (bool, error) {
+	info, err := s.dir.Lstat(managedLink)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect %s/%s: %w", s.path, managedLink, err)
+	}
+	return info.Mode()&fs.ModeSymlink != 0, nil
 }
 
 // lastNames follows files as their names go. Only the last name of a file

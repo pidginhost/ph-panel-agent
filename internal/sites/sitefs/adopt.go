@@ -210,7 +210,7 @@ func (m managedSite) adoptable() error {
 			return err
 		}
 	}
-	// A stopped adoption may have removed it.
+	// A stopped adoption can do without it, as leadBack makes it again.
 	if !linked && (s.current.managed || s.previous.managed && s.unfinished == "") {
 		return held("%s/%s is missing", s.path, managedLink)
 	}
@@ -631,26 +631,20 @@ func (a *adoption) settle() error {
 	return err
 }
 
-// leave removes the link to the volume and then the site from it, once the home
-// has everything.
+// leave removes the site from the volume, once the home has everything, and
+// then the link to it. That link shows the home's worker, which cannot see the
+// volume, that the adoption is not finished, so it goes after the version, also
+// on the disk.
 func (a *adoption) leave() error {
 	s, err := openSiteOf(a.m.home, a.m.domain, true)
 	if err != nil {
 		return err
 	}
 	defer s.close()
+	linked := false
 	if s.dir != nil {
-		linked, err := a.m.linked(s)
-		if err != nil {
+		if linked, err = a.m.linked(s); err != nil {
 			return err
-		}
-		if err := settleStep("adopt managed link"); err != nil {
-			return err
-		}
-		if linked {
-			if err := removeFile(s.dir, managedLink); err != nil {
-				return err
-			}
 		}
 		if err := syncDirectory(s.dir, "."); err != nil {
 			return fmt.Errorf("sync %s: %w", s.path, err)
@@ -665,6 +659,16 @@ func (a *adoption) leave() error {
 	if err := Remove(a.m.store, a.m.domain); err != nil {
 		return err
 	}
+	if linked {
+		if err := settleStep("adopt managed link"); err != nil {
+			return err
+		}
+		if err := a.unlink(s); err != nil {
+			// The site is in the home for good. The next adoption finds only
+			// the link and removes it.
+			a.run.note(err)
+		}
+	}
 	if a.old == "" || a.manifest != nil || s.dir == nil {
 		return nil
 	}
@@ -675,4 +679,19 @@ func (a *adoption) leave() error {
 		return err
 	}
 	return s.dropManifests(a.old, before{})
+}
+
+func (a *adoption) unlink(s *site) error {
+	for _, name := range []string{s.path + "/releases", s.path, "sites"} {
+		if err := syncDirectory(a.m.store, name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("sync %s on the volume: %w", name, err)
+		}
+	}
+	if err := removeFile(s.dir, managedLink); err != nil {
+		return err
+	}
+	if err := syncDirectory(s.dir, "."); err != nil {
+		return fmt.Errorf("sync %s: %w", s.path, err)
+	}
+	return nil
 }

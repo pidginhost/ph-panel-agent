@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -68,6 +69,10 @@ func unsynced(t *testing.T) {
 	flush = func(*os.File) error { return nil }
 	t.Cleanup(func() { flush = was })
 }
+
+// offTheVolume are the steps of an adoption after the version is gone from
+// the volume.
+var offTheVolume = []string{"adopt managed link", "adopt sign"}
 
 func tryAdopt(t *testing.T, home, volume string, keep int) (*Response, error) {
 	t.Helper()
@@ -340,7 +345,7 @@ func TestDeleteOfAStoppedAdoptionWithoutHistory(t *testing.T) {
 	keep := 5
 	home, volume := managedPair(t)
 	require.NoError(t, openTestSite(t, home).writeHistory([]string{rid(8)}))
-	stopAdoptAt(t, home, volume, "adopt managed link")
+	stopAdoptAt(t, home, volume, "adopt volume")
 	was := writeBody
 	writeBody = func(*os.File, []byte) (int, error) { return 0, syscall.EDQUOT }
 	t.Cleanup(func() { writeBody = was })
@@ -658,7 +663,7 @@ func TestAdoptInterrupted(t *testing.T) {
 					home, volume = stopped(t)
 					if _, err := os.Stat(inVersion(volume, 1, "")); err != nil {
 						// All is in the home by now.
-						require.Equal(t, "adopt sign", point, "the volume goes last")
+						require.Contains(t, offTheVolume, point)
 						onVolume(t, home, volume, Request{Op: OpPrune})
 						adopted(t, home, volume, keep)
 						return
@@ -699,6 +704,9 @@ func TestAdoptWhileTheCustomerEdits(t *testing.T) {
 		adopted(t, home, volume, 5)
 		points := *seen
 		for i, point := range points {
+			if slices.Contains(offTheVolume, point) {
+				continue // an edit costs the revision that file, as ever
+			}
 			for _, killed := range []bool{false, true} {
 				t.Run(fmt.Sprint(kind, "/", i, " ", point, "/", killed), func(t *testing.T) {
 					home, volume := managedPairOf(t, one)
@@ -766,7 +774,7 @@ func TestAdoptUndoneAfterAStop(t *testing.T) {
 			adopted(t, home, volume, keep)
 			points := *seen
 			for i, point := range points {
-				if point == "adopt sign" {
+				if slices.Contains(offTheVolume, point) {
 					continue // the volume has nothing any more
 				}
 				t.Run(fmt.Sprint(kind, "/", keep, "/", i, " ", point), func(t *testing.T) {
@@ -854,7 +862,7 @@ func TestAdoptStoppedThenKeepChanged(t *testing.T) {
 			adopted(t, home, volume, 5-keep)
 			points := *seen
 			for i, point := range points {
-				if point == "adopt sign" {
+				if slices.Contains(offTheVolume, point) {
 					continue // it was adopted
 				}
 				t.Run(fmt.Sprint(kind, "/", 5-keep, "/", i, " ", point), func(t *testing.T) {
@@ -964,4 +972,108 @@ func TestAdoptNeedsKeep(t *testing.T) {
 	keep := 5
 	_, err := Run(openHome(t, home), Request{Op: OpAdopt, Domain: "fresh.example", Keep: &keep}, nil, time.Now())
 	require.Error(t, err, "only with the volume")
+}
+
+// The version before is in two places until its adoption ends, and none of
+// them may be lost to a publish of another site on a full quota.
+func TestFreeingLeavesAStoppedAdoption(t *testing.T) {
+	unsynced(t)
+	full := func(t *testing.T, home string, req Request, archive *os.File) {
+		t.Helper()
+		t.Run(req.Op, func(t *testing.T) {
+			onEveryWrite(t, func(bool) error { return syscall.EDQUOT })
+			req.Domain = otherDomain
+			resp, err := Run(openHome(t, home), req, archive, at(20))
+			require.NoError(t, err)
+			require.NotNil(t, resp.Error)
+			assert.Equal(t, CodeQuotaExceeded, resp.Error.Code)
+			assert.NotEmpty(t, resp.Removed)
+		})
+	}
+	ways := map[string]func(t *testing.T, home, volume string, keep int){
+		"extract": func(t *testing.T, home, _ string, keep int) {
+			full(t, home, Request{Op: OpExtract, ReleaseID: rid(15), Keep: &keep}, archiveFile(t, zipOf(t, withIndex(big(15))...)))
+		},
+		"restore": func(t *testing.T, home, _ string, keep int) {
+			full(t, home, Request{Op: OpRestore, ReleaseID: rid(13), Keep: &keep}, nil)
+		},
+		"make room": func(t *testing.T, home, volume string, keep int) {
+			dir := filepath.Join(volume, "sites", thirdDomain, "releases", rid(21))
+			require.NoError(t, os.MkdirAll(dir, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "index.html"), []byte("x"), 0o644))
+			free := uint64(manifestRoom + 2*diskBlock - 1) // one byte short
+			for range 20 {
+				resp, err := RunManaged(openHome(t, home), openHome(t, volume),
+					Request{Op: OpMakeRoom, Domain: thirdDomain, ReleaseID: rid(21), Keep: &keep, QuotaFree: &free}, nil, at(20))
+				require.NoError(t, err)
+				if resp.Error != nil {
+					assert.Equal(t, CodeQuotaExceeded, resp.Error.Code)
+					return
+				}
+			}
+			t.Fatal("there is always more to free")
+		},
+	}
+	for kind, one := range kindsOfSite {
+		for _, keep := range []int{1, 5} {
+			home, volume := managedPairOf(t, one)
+			seen := stopAt(t, -1)
+			adopted(t, home, volume, keep)
+			for i, point := range *seen {
+				for way, free := range ways {
+					t.Run(fmt.Sprint(kind, "/", keep, "/", i, " ", point, "/", way), func(t *testing.T) {
+						home, volume := managedPairOf(t, one)
+						asOther(t, home, func() { versions(t, home, 11, 14) })
+						stopAt(t, i)
+						_, err := tryAdopt(t, home, volume, keep)
+						require.ErrorIs(t, err, errStopped)
+						settleStep = func(string) error { return nil }
+						site := snapshot(t, siteDir(home))
+
+						free(t, home, volume, keep)
+						assert.Equal(t, site, snapshot(t, siteDir(home)))
+						left := 0
+						asOther(t, home, func() { left = len(revisionIDs(t, home)) })
+						if way == "restore" {
+							assert.Equal(t, 1, left, "only the one brought back")
+						} else {
+							assert.Zero(t, left)
+						}
+
+						onVolume(t, home, volume, Request{Op: OpPrune, Keep: &keep})
+						adopted(t, home, volume, keep)
+						assert.Equal(t, "a2", bodyOf(t, filepath.Join(siteDir(home), "current", "a.css")))
+						require.Equal(t, []string{rid(1)}, revisionIDs(t, home))
+						assert.False(t, revisionOf(t, home, 1).Incomplete)
+						backToAdopted(t, home, one)
+					})
+				}
+			}
+		}
+	}
+}
+
+// With the version gone from the volume the site is in the home for good, so
+// a link that cannot be removed then is only noted and goes the next time.
+func TestAdoptWithoutRemovingTheLink(t *testing.T) {
+	home, volume := managedPair(t)
+	was := flush
+	t.Cleanup(func() { flush = was })
+	settleStep = func(name string) error {
+		if name == "adopt managed link" {
+			flush = func(*os.File) error { return syscall.EACCES }
+		}
+		return nil
+	}
+	t.Cleanup(func() { settleStep = func(string) error { return nil } })
+	resp := adoptResponse(t, home, volume, 5)
+	flush = was
+	settleStep = func(string) error { return nil }
+	assert.False(t, resp.Managed)
+	assert.NotEmpty(t, resp.Unfinished)
+	assert.NoDirExists(t, siteDir(volume))
+	assert.NotEmpty(t, linkOf(t, home, managedLink))
+	assert.Equal(t, []string{rid(1)}, revisionIDs(t, home))
+	adopted(t, home, volume, 5)
+	adoptedOneAgain(t, home)
 }

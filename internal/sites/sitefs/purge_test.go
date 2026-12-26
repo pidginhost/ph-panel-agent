@@ -135,7 +135,7 @@ func TestPurgeLeavesAStoppedAdoption(t *testing.T) {
 					require.ErrorIs(t, err, errStopped)
 					settleStep = func(string) error { return nil }
 					if _, err := os.Stat(inVersion(volume, 1, "")); err != nil {
-						require.Equal(t, "adopt sign", point)
+						require.Contains(t, offTheVolume, point)
 						assert.Empty(t, purgeBoth(t, home, volume).Unfinished)
 						return
 					}
