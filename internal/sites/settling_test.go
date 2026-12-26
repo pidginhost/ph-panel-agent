@@ -756,15 +756,34 @@ func TestACandidateOnTheVolumeThatIsAskedFor(t *testing.T) {
 // The worker sees only the home, so the agent tells it when the account has
 // nothing on the volume, and only when it knows.
 func TestWorkerKnowsThatNothingIsOnTheVolume(t *testing.T) {
+	noFolder := func(t *testing.T, n *node) {
+		require.NoError(t, os.RemoveAll(filepath.Join(n.managedRoot, alice)))
+	}
+	unread := func(which func(n *node) string) func(t *testing.T, n *node) {
+		return func(t *testing.T, n *node) {
+			noFolder(t, n)
+			other := n.device
+			n.device = func(dir string) (uint64, error) {
+				if dir == which(n) {
+					return 0, errors.New("no device here")
+				}
+				return other(dir)
+			}
+		}
+	}
 	for name, tc := range map[string]struct {
 		change func(t *testing.T, n *node)
 		want   bool
 	}{
 		"no release root": {func(_ *testing.T, n *node) { n.managedRoot = "" }, true},
-		"no folder there": {func(t *testing.T, n *node) {
-			require.NoError(t, os.RemoveAll(filepath.Join(n.managedRoot, alice)))
-		}, true},
-		"a folder there": {func(*testing.T, *node) {}, false},
+		"no folder there": {noFolder, true},
+		"not mounted": {func(t *testing.T, n *node) {
+			noFolder(t, n)
+			n.device = nil // all of the test is on one
+		}, false},
+		"no device of the root": {unread(func(n *node) string { return n.managedRoot }), false},
+		"no device of the home": {unread(func(n *node) string { return n.home("alice") }), false},
+		"a folder there":        {func(*testing.T, *node) {}, false},
 		"the volume is gone": {func(t *testing.T, n *node) {
 			require.NoError(t, os.RemoveAll(n.managedRoot))
 		}, false},
@@ -779,6 +798,7 @@ func TestWorkerKnowsThatNothingIsOnTheVolume(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n := managedNode(t, 1<<30)
 			n.keep(5)
+			n.device = ownDevice(n)
 			tc.change(t, n)
 			n.restart()
 			n.deploy(releaseOne, site(t, "one"))
@@ -794,5 +814,62 @@ func TestWorkerKnowsThatNothingIsOnTheVolume(t *testing.T) {
 	n.deploy(releaseOne, site(t, "one"))
 	for _, r := range n.worker.reqs {
 		assert.False(t, r.NoVolume, "without the setting")
+	}
+}
+
+// ownDevice has the release volume on a device of its own.
+func ownDevice(n *node) func(string) (uint64, error) {
+	return func(dir string) (uint64, error) {
+		if _, err := deviceOf(dir); err != nil {
+			return 0, err
+		}
+		if dir == n.managedRoot {
+			return 2, nil
+		}
+		return 1, nil
+	}
+}
+
+// A volume that is not mounted looks like one without the account. Then the
+// link counts, and the history of its site makes no room.
+func TestFreeingBesideALeftoverLink(t *testing.T) {
+	for _, mounted := range []bool{false, true} {
+		t.Run(fmt.Sprint("mounted ", mounted), func(t *testing.T) {
+			n := managedNode(t, 1<<30)
+			require.NoError(t, os.Remove(filepath.Join(n.managedRoot, alice)))
+			n.keep(5)
+			for i, id := range []string{releaseTwo, releaseThree, releaseFour} {
+				n.deployTo(second, id, large(t, string(rune('b'+i)), 1))
+			}
+			require.NoError(t, os.Symlink(n.onVolume(second, ""), n.path(second, "managed")))
+			if mounted {
+				n.device = ownDevice(n)
+			}
+			n.quotaFree = func(context.Context, string) (uint64, bool, error) { return 0, true, nil }
+			n.restart()
+			before := tree(t, n.path(second))
+			resp, err := n.client.Deploy(ctxOf(t), n.request(releaseOne, site(t, "one")))
+			require.NoError(t, err)
+			if mounted {
+				require.Nil(t, resp.GetError(), "%v", resp.GetError())
+				assert.Less(t, len(n.list(second)), 3)
+				return
+			}
+			assert.Equal(t, string(sitefs.CodeQuotaExceeded), resp.GetError().GetCode())
+			assert.Equal(t, before, tree(t, n.path(second)))
+		})
+	}
+}
+
+func TestDeviceOf(t *testing.T) {
+	dir := t.TempDir()
+	link, file := filepath.Join(dir, "link"), filepath.Join(dir, "file")
+	require.NoError(t, os.Symlink(dir, link))
+	require.NoError(t, os.WriteFile(file, nil, 0o644))
+	_, err := deviceOf(dir)
+	require.NoError(t, err)
+	for _, name := range []string{link, file, filepath.Join(dir, "gone")} {
+		_, err := deviceOf(name)
+		require.Error(t, err, name)
 	}
 }

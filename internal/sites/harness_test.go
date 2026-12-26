@@ -288,9 +288,11 @@ type node struct {
 	ids     map[string]int
 	// quotaFree is Deps.QuotaFree of the next start.
 	quotaFree func(context.Context, string) (uint64, bool, error)
-	svc       *Service
-	client    agentv1.SiteServiceClient
-	stop      func()
+	// device is Service.device of the next start, the real one when nil.
+	device func(dir string) (uint64, error)
+	svc    *Service
+	client agentv1.SiteServiceClient
+	stop   func()
 
 	mu     sync.Mutex
 	passes []string
@@ -361,6 +363,9 @@ func (n *node) start() {
 	})
 	// The disk of a test machine is not the test's subject.
 	n.svc.spare = func(string) (uint64, error) { return 1 << 40, nil }
+	if n.device != nil {
+		n.svc.device = n.device
+	}
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer()
 	agentv1.RegisterSiteServiceServer(srv, n.svc)

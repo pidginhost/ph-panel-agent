@@ -153,6 +153,8 @@ type Service struct {
 	// spare reports how many bytes the disk of a folder can take with the
 	// node's reserve kept free.
 	spare func(dir string) (uint64, error)
+	// device tells the file system a folder is on.
+	device func(dir string) (uint64, error)
 }
 
 // NewService returns a service that still needs Run for its background work.
@@ -178,6 +180,7 @@ func NewService(d Deps) *Service {
 		extractWait:  extractWait,
 		extractLimit: extractTimeout,
 		spare:        staging.SpareBytes,
+		device:       deviceOf,
 	}
 }
 

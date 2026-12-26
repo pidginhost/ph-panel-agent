@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -73,16 +74,34 @@ func (s *Service) hasVolume(home *tenantHome) (bool, error) {
 
 // nothingOnVolume reports whether the agent knows that the account has nothing on
 // a release volume. With a volume that is not there or cannot be read it does
-// not know.
+// not know, and neither with a root on the device of the home: then the volume
+// is not mounted, or each account has its own below the root.
 func (s *Service) nothingOnVolume(home *tenantHome) bool {
 	if s.releaseRoot == "" {
 		return true
 	}
-	if _, err := os.Stat(s.releaseRoot); err != nil {
+	volume, err := s.device(s.releaseRoot)
+	if err != nil {
+		return false
+	}
+	if disk, err := s.device(home.HomeDir); err != nil || disk == volume {
 		return false
 	}
 	has, err := s.hasVolume(home)
 	return err == nil && !has
+}
+
+// deviceOf reads the device of a folder and follows no link in its place.
+func deviceOf(dir string) (uint64, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() {
+		return 0, fmt.Errorf("%s is not a folder with a device", dir)
+	}
+	return uint64(st.Dev), nil // #nosec G115 -- only compared, never used as a number
 }
 
 // onVolume reports whether the volume still has a folder of the site. When it
