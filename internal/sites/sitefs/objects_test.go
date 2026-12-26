@@ -4,6 +4,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ func openTestSite(t *testing.T, home string) *site {
 	s, err := openSite(openHome(t, home), testDomain)
 	require.NoError(t, err)
 	t.Cleanup(s.close)
+	require.NoError(t, s.openRevisions())
 	return s
 }
 
@@ -234,8 +237,65 @@ func TestRevisionFoldersReplaced(t *testing.T) {
 				require.NoError(t, os.WriteFile(p, []byte("mine"), 0o644))
 			}
 
-			_, err := openSite(openHome(t, home), testDomain)
+			s, err := openSite(openHome(t, home), testDomain)
+			require.NoError(t, err)
+			defer s.close()
+			requireCode(t, s.openRevisions(), CodePathConflict)
+			requireCode(t, s.ensureRevisions(), CodePathConflict)
+			_, err = s.readRevisions()
 			requireCode(t, err, CodePathConflict)
+			_, _, err = s.collectObjects()
+			requireCode(t, err, CodePathConflict)
+			assert.Equal(t, before, snapshot(t, outside))
+		})
+	}
+}
+
+// An account without revisions may have anything under their names: what it
+// does today must not change.
+func TestOperationsIgnoreRevisionFolders(t *testing.T) {
+	// operations runs each on a site with two versions and what put adds, and
+	// returns what they answered and left.
+	operations := func(t *testing.T, put func(t *testing.T, home string)) []any {
+		t.Helper()
+		home := t.TempDir()
+		root := openHome(t, home)
+		addVersion(t, home, rid(1), deployTime.Add(-2*time.Hour), "")
+		addVersion(t, home, rid(2), deployTime.Add(-time.Hour), "")
+		put(t, home)
+
+		extracted, err := extractInto(t, home, archiveFile(t, zipOf(t, file("index.html", "new"))), Limits{})
+		require.NoError(t, err)
+		before, err := Activate(root, testDomain, testRelease)
+		require.NoError(t, err)
+		list, err := List(root, testDomain)
+		require.NoError(t, err)
+		pruned, err := Prune(root, testDomain, 0)
+		require.NoError(t, err)
+		kept := versionsIn(t, home)
+		require.NoError(t, Remove(root, testDomain))
+		left := entries(t, siteDir(home))
+		left = slices.DeleteFunc(left, func(n string) bool { return n == "revisions" })
+		return []any{extracted, before, list, pruned, kept, strings.Join(left, " ")}
+	}
+	want := operations(t, func(*testing.T, string) {})
+
+	for name, put := range map[string]func(p, outside string) error{
+		"a file": func(p, _ string) error { return os.WriteFile(p, []byte("mine"), 0o644) },
+		"a link": func(p, outside string) error { return os.Symlink(outside, p) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			outside := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(outside, "mine"), []byte("x"), 0o644))
+			before := snapshot(t, outside)
+			var at string
+			got := operations(t, func(t *testing.T, home string) {
+				at = revisionsDir(home)
+				require.NoError(t, put(at, outside))
+			})
+			assert.Equal(t, want, got)
+			_, err := os.Lstat(at)
+			assert.NoError(t, err, "the customer's entry stays")
 			assert.Equal(t, before, snapshot(t, outside))
 		})
 	}

@@ -45,11 +45,31 @@ func validKey(key string) bool {
 	return true
 }
 
+// openRevisions opens revisions/ and revisions/objects, nil when absent.
+// Only what deals with revisions calls it: an account without them may keep
+// anything under these names, and nothing else may trip over it.
+func (s *site) openRevisions() error {
+	var err error
+	shown := s.path + "/" + revisionsFolder
+	if s.revisions == nil {
+		if s.revisions, err = openFolder(s.dir, revisionsFolder, shown); err != nil {
+			return err
+		}
+	}
+	if s.objects == nil {
+		s.objects, err = openFolder(s.revisions, objectsFolder, shown+"/"+objectsFolder)
+	}
+	return err
+}
+
 // ensureRevisions makes revisions/ and revisions/objects in the folder of a
 // site that exists.
 func (s *site) ensureRevisions() error {
 	if s.dir == nil {
 		return fmt.Errorf("%s does not exist", s.path)
+	}
+	if err := s.openRevisions(); err != nil {
+		return err
 	}
 	var err error
 	shown := s.path + "/" + revisionsFolder
@@ -131,6 +151,9 @@ func (s *site) objectSizes() (map[string]uint64, error) {
 // readRevisions lists the revisions, newest first, up to maxListed. Damaged
 // ones have no time and come last.
 func (s *site) readRevisions() ([]revision, error) {
+	if err := s.openRevisions(); err != nil {
+		return nil, err
+	}
 	sizes, err := s.objectSizes()
 	if err != nil {
 		return nil, err
@@ -176,6 +199,9 @@ func (s *site) readRevisions() ([]revision, error) {
 // collectObjects removes the objects no manifest names. While a manifest is
 // damaged it removes none, as that one may name any of them.
 func (s *site) collectObjects() (removed int, freed uint64, err error) {
+	if err := s.openRevisions(); err != nil {
+		return 0, 0, err
+	}
 	unnamed, err := s.objectSizes()
 	if err != nil {
 		return 0, 0, err

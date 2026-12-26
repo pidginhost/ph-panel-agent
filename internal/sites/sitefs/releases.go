@@ -48,7 +48,8 @@ type site struct {
 	top      *os.Root // sites
 	dir      *os.Root // sites/<domain>
 	releases *os.Root // sites/<domain>/releases
-	// revisions and objects hold the earlier versions, see objects.go.
+	// revisions and objects hold the earlier versions. openRevisions opens
+	// them, not openSite.
 	revisions *os.Root // sites/<domain>/revisions
 	objects   *os.Root // sites/<domain>/revisions/objects
 	path      string   // sites/<domain>, as messages show it
@@ -85,12 +86,6 @@ func (s *site) open(home *os.Root, domain string) error {
 		return err
 	}
 	if s.releases, err = openFolder(s.dir, "releases", s.path+"/releases"); err != nil {
-		return err
-	}
-	if s.revisions, err = openFolder(s.dir, revisionsFolder, s.path+"/"+revisionsFolder); err != nil {
-		return err
-	}
-	if s.objects, err = openFolder(s.revisions, objectsFolder, s.path+"/"+revisionsFolder+"/"+objectsFolder); err != nil {
 		return err
 	}
 	if s.current, err = s.readLink(linkCurrent); err != nil {
