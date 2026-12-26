@@ -737,6 +737,13 @@ func TestSiteResponseChecks(t *testing.T) {
 		{"revisions", sitefs.OpList, list(version(other, live), version(siteTestRelease, func(r *sitefs.Release) {
 			r.Previous, r.Incomplete, r.Stored = true, true, 7
 		})), "", "revision"},
+		{"an old version of a small site", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Revision = true })), "", "revision"},
+		{"live revision", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Live, r.Revision = true, true })), "live", "revision"},
+		{"HTML files of a restore", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: &sitefs.Extracted{Files: 3, HTMLFiles: 2}}, "", ""},
+		{"too many HTML files", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: &sitefs.Extracted{Files: 3, HTMLFiles: 3}}, "HTML", "HTML"},
+		{"HTML files of a publish", sitefs.OpExtract, sitefs.Response{Done: true, Extracted: &sitefs.Extracted{Files: 3, HTMLFiles: 1}}, "HTML", "HTML"},
+		{"still on the volume", sitefs.OpList, sitefs.Response{Done: true, Managed: true}, "", "volume"},
+		{"on the volume with a list", sitefs.OpList, sitefs.Response{Done: true, Managed: true, Releases: []sitefs.Release{one}}, "volume", "volume"},
 		{"stored of the live version", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Live, r.Stored = true, 1 })), "live", "revision"},
 		{"incomplete live version", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Live, r.Incomplete = true, true })), "live", "revision"},
 		{"live and previous", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Live, r.Previous = true, true })), "live", ""},
@@ -847,7 +854,7 @@ func TestSiteAdoptResponse(t *testing.T) {
 	}
 	for _, req := range []sitefs.Request{
 		{Op: sitefs.OpPrune, Domain: siteTestDomain},
-		{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: &keep},
+		{Op: sitefs.OpUsage, Keep: &keep},
 		{Op: sitefs.OpPrune, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: &keep},
 	} {
 		require.ErrorContains(t, checkSiteResponse(req, &sitefs.Response{Done: true, Managed: true}), "volume")

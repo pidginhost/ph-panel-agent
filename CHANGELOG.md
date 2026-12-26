@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Agent contract for keeping earlier versions of static sites in the customer's space: the per-account setting `Tenant.static_revisions`, the `static_revisions_v1` capability and the `GetRevisions` and `ApplyRevisions` calls.
+- Static sites can keep up to 5 earlier versions in the customer's space, storing only files that changed: the per-account setting `Tenant.static_revisions`, the `static_revisions_v1` capability, the `GetRevisions` and `ApplyRevisions` calls and `accept_incomplete` on `Activate`. Sites with a version on the separate release volume move into the home as they are used. Accounts without the setting work as before. Do not downgrade the agent once an account has the setting.
 
 ## [1.10.0] - 2026-12-26
 

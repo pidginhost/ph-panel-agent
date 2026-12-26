@@ -6,7 +6,9 @@
 // Locks are taken in one order: the account's (state.TenantLocks), the
 // site's, the node's nginx config lock. A deploy holds its site's lock for
 // minutes, so it never waits for the account's while it does; a caller that
-// holds the account's lock waits only briefly for a site's.
+// holds the account's lock waits only briefly for a site's. On a node with a
+// release volume, and for an account with revisions, a deploy holds the
+// account's lock too: making room can touch the account's other sites.
 package sites
 
 import (
@@ -15,7 +17,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -90,10 +91,13 @@ type Tenants interface {
 // Deps is what a Service works with.
 type Deps struct {
 	DiskLimitMB func(context.Context, string) (uint64, error)
-	Store       *state.Store
-	Tenants     Tenants
-	Worker      Worker
-	Web         WebServer
+	// QuotaFree returns how many bytes a system user may still write, and
+	// false when it has no limit. It is nil when the node cannot tell.
+	QuotaFree func(context.Context, string) (uint64, bool, error)
+	Store     *state.Store
+	Tenants   Tenants
+	Worker    Worker
+	Web       WebServer
 	// StagingRoot is the agent-owned directory of the upload slots.
 	StagingRoot string
 	// ReleaseRoot is the optional parent of independently limited tenant storage.
@@ -108,6 +112,7 @@ type Service struct {
 	agentv1.UnimplementedSiteServiceServer
 
 	diskLimitMB  func(context.Context, string) (uint64, error)
+	quotaFree    func(context.Context, string) (uint64, bool, error)
 	store        *state.Store
 	tenants      Tenants
 	worker       Worker
@@ -144,6 +149,7 @@ type Service struct {
 func NewService(d Deps) *Service {
 	return &Service{
 		diskLimitMB: d.DiskLimitMB,
+		quotaFree:   d.QuotaFree,
 		store:       d.Store,
 		tenants:     d.Tenants,
 		worker:      d.Worker,
@@ -204,6 +210,9 @@ type target struct {
 	static       *agentv1.StaticSite
 	// served are the sites the account's domains are served from.
 	served map[string]bool
+	// revisions is how many revisions the account keeps, nil without the
+	// setting.
+	revisions *int
 }
 
 // follows returns the site a parked domain is served from, or "".
@@ -225,6 +234,29 @@ func (t *target) mode() siteconfig.Mode {
 
 // lookup finds a domain of an account in the stored desired state.
 func (s *Service) lookup(tenantID, domain string) (*target, error) {
+	t, err := s.account(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	var found *target
+	served := map[string]bool{}
+	for _, d := range t.GetDomains() {
+		if d.GetStaticSite() != nil {
+			served[strings.ToLower(d.GetStaticSite().GetSite())] = true
+		}
+		if found == nil && strings.EqualFold(d.GetName(), domain) {
+			found = targetOf(t, d)
+		}
+	}
+	if found == nil {
+		return nil, status.Errorf(codes.NotFound, "the account has no domain %q on this node", domain)
+	}
+	found.served = served
+	return found, nil
+}
+
+// account finds an account in the stored desired state.
+func (s *Service) account(tenantID string) (*agentv1.Tenant, error) {
 	if tenantID == "" {
 		return nil, status.Error(codes.InvalidArgument, "no tenant id")
 	}
@@ -239,21 +271,7 @@ func (s *Service) lookup(tenantID, domain string) (*target, error) {
 		if t.GetStatus() == orchestrator.Removing {
 			return nil, status.Error(codes.FailedPrecondition, "account removal underway")
 		}
-		var found *target
-		served := map[string]bool{}
-		for _, d := range t.GetDomains() {
-			if d.GetStaticSite() != nil {
-				served[strings.ToLower(d.GetStaticSite().GetSite())] = true
-			}
-			if found == nil && strings.EqualFold(d.GetName(), domain) {
-				found = targetOf(t, d)
-			}
-		}
-		if found == nil {
-			return nil, status.Errorf(codes.NotFound, "the account has no domain %q on this node", domain)
-		}
-		found.served = served
-		return found, nil
+		return t, nil
 	}
 	return nil, status.Errorf(codes.NotFound, "no account %q on this node", tenantID)
 }
@@ -263,14 +281,31 @@ func targetOf(t *agentv1.Tenant, d *agentv1.Domain) *target {
 	return &target{
 		tenantID: t.GetId(), username: t.GetUsername(), suspended: t.GetStatus() == "suspended",
 		domain: d.GetName(), site: strings.ToLower(d.GetName()), static: d.GetStaticSite(),
+		revisions: orchestrator.StaticRevisions(t),
 	}
 }
 
+// errNeedsAccount says that the account's lock has to be taken first.
+var errNeedsAccount = errors.New("the account has revisions")
+
 // lockSite waits for the domain's site and returns the domain as it stands
-// once the lock is held: the wait can outlast the account.
+// once the lock is held: the wait can outlast the account. On a node with a
+// release volume and for an account with revisions it takes the account's lock
+// first.
 func (s *Service) lockSite(ctx context.Context, tenantID, domain string) (*target, func(), error) {
+	t, unlock, err := s.lockSiteWith(ctx, tenantID, domain, s.releaseRoot != "")
+	if errors.Is(err, errNeedsAccount) {
+		return s.lockSiteWith(ctx, tenantID, domain, true)
+	}
+	return t, unlock, err
+}
+
+// lockSiteWith is lockSite with the account's lock or without. Without it, it
+// ends with errNeedsAccount for an account with revisions, also when that
+// setting came while it waited for the site.
+func (s *Service) lockSiteWith(ctx context.Context, tenantID, domain string, withAccount bool) (*target, func(), error) {
 	var account func()
-	if s.releaseRoot != "" {
+	if withAccount {
 		var err error
 		account, err = s.store.TenantLocks().Lock(ctx, tenantID)
 		if err != nil {
@@ -283,6 +318,9 @@ func (s *Service) lockSite(ctx context.Context, tenantID, domain string) (*targe
 		}()
 	}
 	t, err := s.lookup(tenantID, domain)
+	if err == nil && !withAccount && t.revisions != nil {
+		err = errNeedsAccount
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -290,7 +328,11 @@ func (s *Service) lockSite(ctx context.Context, tenantID, domain string) (*targe
 	if err != nil {
 		return nil, nil, err
 	}
-	if t, err = s.lookup(tenantID, t.domain); err != nil {
+	t, err = s.lookup(tenantID, t.domain)
+	if err == nil && !withAccount && t.revisions != nil {
+		err = errNeedsAccount
+	}
+	if err != nil {
 		unlock()
 		return nil, nil, err
 	}
@@ -322,22 +364,26 @@ func (t *target) publishable() error {
 	return nil
 }
 
-func (s *Service) home(t *target) (*files.TenantInfo, error) {
+func (s *Service) home(t *target) (*tenantHome, error) {
 	home, err := s.tenants.Resolve(t.tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("resolve the account's home: %w", err)
 	}
-	return home, nil
+	// The setting the locks were chosen by, not one that came since.
+	home.Revisions = t.revisions
+	return s.homeOf(home), nil
 }
 
 // run gives the worker one operation. A customer mistake comes back as a
 // *sitefs.Error, anything else is a failure worth a retry.
-func (s *Service) run(ctx context.Context, home *files.TenantInfo, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
-	if s.releaseRoot != "" {
-		if !filepath.IsLocal(home.TenantID) || home.TenantID == "." || filepath.Base(home.TenantID) != home.TenantID {
-			return nil, errors.New("invalid managed account identity")
+func (s *Service) run(ctx context.Context, home *tenantHome, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
+	req.Keep = home.Revisions
+	if home.managed {
+		volume, err := s.volumeOf(home)
+		if err != nil {
+			return nil, err
 		}
-		req.ManagedRoot = filepath.Join(s.releaseRoot, home.TenantID)
+		req.ManagedRoot = volume
 		req.LiveLimit = home.DiskQuotaBytes
 		if req.Op == sitefs.OpPrepare || req.Op == sitefs.OpExtract {
 			// Serialize volume admission with the actual write so concurrent
@@ -354,7 +400,10 @@ func (s *Service) run(ctx context.Context, home *files.TenantInfo, req sitefs.Re
 			req.Spare = &spare
 		}
 	}
-	resp, err := s.worker.Site(ctx, home, req, archive)
+	if home.keeps() && (req.Op == sitefs.OpExtract || req.Op == sitefs.OpRestore) {
+		req.QuotaFree = s.freeQuota(ctx, home)
+	}
+	resp, err := s.worker.Site(ctx, home.TenantInfo, req, archive)
 	switch {
 	case err != nil:
 		return nil, err
@@ -374,14 +423,42 @@ func (s *Service) run(ctx context.Context, home *files.TenantInfo, req sitefs.Re
 		return nil, fmt.Errorf("site operation %s: %w", req.Op, errNodeFull)
 	case !resp.Done:
 		return nil, fmt.Errorf("site operation %s did not finish", req.Op)
+	case resp.Managed && req.Op != sitefs.OpAdopt:
+		return nil, fmt.Errorf("site operation %s: %w", req.Op, errOnVolume)
+	}
+	if home.Revisions != nil && req.Op != sitefs.OpPrune {
+		s.logNotes(home, req, resp)
 	}
 	return resp, nil
 }
 
-func (s *Service) inspect(ctx context.Context, home *files.TenantInfo, site, releaseID string) (*sitefs.Release, error) {
-	resp, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpInspect, Domain: site, ReleaseID: releaseID}, nil)
+// errOnVolume says that the site of an account with revisions is still on the
+// release volume, so the worker did nothing.
+var errOnVolume = errors.New("the site is on the release volume")
+
+// read is run for an operation that changes nothing. Such a call does not move
+// a site off the release volume, so it reads it where it is.
+func (s *Service) read(ctx context.Context, home *tenantHome, req sitefs.Request) (*sitefs.Response, error) {
+	resp, err := s.run(ctx, home, req, nil)
+	if errors.Is(err, errOnVolume) && s.releaseRoot != "" {
+		home.managed = true
+		return s.run(ctx, home, req, nil)
+	}
+	return resp, err
+}
+
+// errRetired says that a version was live before and is no longer kept.
+var errRetired = errors.New("the version was live before and is no longer kept")
+
+// inspect describes a version, or the live one without a release id, which may
+// be nil. It fails with errRetired for one that was replaced and is gone.
+func (s *Service) inspect(ctx context.Context, home *tenantHome, site, releaseID string) (*sitefs.Release, error) {
+	resp, err := s.read(ctx, home, sitefs.Request{Op: sitefs.OpInspect, Domain: site, ReleaseID: releaseID})
 	if err != nil {
 		return nil, err
+	}
+	if resp.Retired {
+		return nil, errRetired
 	}
 	return resp.Release, nil
 }
@@ -437,7 +514,7 @@ func (s *Service) ListReleases(ctx context.Context, req *agentv1.ListSiteRelease
 			return nil, s.failure(ctx, "read inventory", err)
 		}
 		defer release()
-		resp, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpInventory, Domain: site}, nil)
+		resp, err := s.read(ctx, home, sitefs.Request{Op: sitefs.OpInventory, Domain: site})
 		if err != nil {
 			return nil, s.failure(ctx, "read inventory", err)
 		}
@@ -446,7 +523,7 @@ func (s *Service) ListReleases(ctx context.Context, req *agentv1.ListSiteRelease
 		}
 		return &agentv1.ListSiteReleasesResponse{InventoryFormat: "phd1", InventoryBase: resp.Inventory.Base, InventoryHashes: resp.Inventory.Hashes, InventoryComplete: resp.Inventory.Complete}, nil
 	}
-	got, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpList, Domain: site}, nil)
+	got, err := s.read(ctx, home, sitefs.Request{Op: sitefs.OpList, Domain: site})
 	if err != nil {
 		return nil, s.failure(ctx, "list the versions", err)
 	}
@@ -459,7 +536,7 @@ func (s *Service) ListReleases(ctx context.Context, req *agentv1.ListSiteRelease
 
 // readable finds what a call that only reads needs. Those take no lock: a
 // worker sees the links before or after a switch.
-func (s *Service) readable(tenantID, domain string) (*target, *files.TenantInfo, string, error) {
+func (s *Service) readable(tenantID, domain string) (*target, *tenantHome, string, error) {
 	t, err := s.lookup(tenantID, domain)
 	if err != nil {
 		return nil, nil, "", err
@@ -504,6 +581,7 @@ func (s *Service) deleteRelease(ctx context.Context, req *agentv1.DeleteSiteRele
 	if err != nil {
 		return err
 	}
+	s.beginNoted(ctx, home, t)
 	_, err = s.run(ctx, home, sitefs.Request{Op: sitefs.OpDeleteRelease, Domain: t.site, ReleaseID: req.GetReleaseId()}, nil)
 	return err
 }
@@ -557,6 +635,13 @@ func (s *Service) removeSite(ctx context.Context, req *agentv1.RemoveSiteRequest
 	if err != nil {
 		return err
 	}
+	if home.Revisions != nil {
+		// The site is not moved off the volume first: that would copy files
+		// only to remove them. The volume's worker removes both parts.
+		if home.managed, err = s.hasVolume(home); err != nil {
+			return err
+		}
+	}
 	// The tenant decides how much there is to remove, and nobody else gets
 	// the account's lock meanwhile.
 	runCtx, cancel := context.WithTimeout(ctx, s.removeLimit)
@@ -588,8 +673,9 @@ var errNodeFull = errors.New("the node has no disk space left")
 // errSiteBusy says that another call works on the site.
 var errSiteBusy = errors.New("another call is at work on the site")
 
-// pruneAll prunes every static site of the desired state: a worker killed in
-// the middle leaves files that only a later prune removes.
+// pruneAll prunes every static site of the desired state, or settles it for an
+// account with revisions: a worker killed in the middle leaves files that only
+// a later prune removes.
 func (s *Service) pruneAll(ctx context.Context) {
 	ds, err := orchestrator.LoadDesiredState(s.store)
 	if err != nil {
@@ -598,11 +684,20 @@ func (s *Service) pruneAll(ctx context.Context) {
 	}
 	for _, t := range ds.GetTenants() {
 		for _, d := range t.GetDomains() {
-			if d.GetStaticSite() == nil || !strings.EqualFold(d.GetStaticSite().GetSite(), d.GetName()) {
+			if d.GetStaticSite() == nil {
 				continue
 			}
 			if ctx.Err() != nil {
 				return
+			}
+			if orchestrator.StaticRevisions(t) != nil {
+				// Also a parked one: assets kept for its open pages from before
+				// that take the customer's space.
+				s.settleIdle(ctx, t, d.GetName())
+				continue
+			}
+			if !strings.EqualFold(d.GetStaticSite().GetSite(), d.GetName()) {
+				continue
 			}
 			s.pruneIdle(ctx, t, d)
 		}
@@ -629,18 +724,18 @@ func (s *Service) pruneIdle(ctx context.Context, account *agentv1.Tenant, domain
 		return
 	}
 	defer unlock()
-	home, err := s.tenants.Info(account)
+	info, err := s.tenants.Info(account)
 	if err != nil {
 		s.log.Warn("static sites: hourly prune skipped a site", "tenant", t.tenantID, "site", t.site, "error", err)
 		return
 	}
-	s.prune(ctx, home, t)
+	s.prune(ctx, s.homeOf(info), t)
 }
 
 // prune removes the versions past the ones a site keeps, and leftovers. What
 // it cannot do now, the next one does, so a failure is only logged. The
 // caller holds the site's lock.
-func (s *Service) prune(ctx context.Context, home *files.TenantInfo, t *target) {
+func (s *Service) prune(ctx context.Context, home *tenantHome, t *target) {
 	ctx, cancel := context.WithTimeout(ctx, pruneTimeout)
 	defer cancel()
 	log := s.log.With("tenant", t.tenantID, "site", t.site)
@@ -701,13 +796,18 @@ func checkReleaseID(id string) error {
 }
 
 func siteError(e *sitefs.Error) *agentv1.SiteError {
-	return &agentv1.SiteError{Code: string(e.Code), Message: e.Message, Line: count(e.Line)}
+	return &agentv1.SiteError{Code: string(e.Code), Message: e.Message, Line: count(e.Line), Paths: e.Paths, Count: count(e.Count)}
 }
 
 func release(r *sitefs.Release) *agentv1.SiteRelease {
+	var created *timestamppb.Timestamp
+	if !r.CreatedAt.IsZero() {
+		// Not known of a version that is gone, or whose list is damaged.
+		created = timestamppb.New(r.CreatedAt)
+	}
 	return &agentv1.SiteRelease{
-		Id: r.ID, CreatedAt: timestamppb.New(r.CreatedAt), Files: count(r.Files), Bytes: r.Bytes,
-		Live: r.Live, Previous: r.Previous,
+		Id: r.ID, CreatedAt: created, Files: count(r.Files), Bytes: r.Bytes,
+		Live: r.Live, Previous: r.Previous, StoredBytes: r.Stored, Incomplete: r.Incomplete,
 	}
 }
 

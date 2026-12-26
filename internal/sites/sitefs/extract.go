@@ -102,8 +102,9 @@ type Response struct {
 	Unfinished string `json:"unfinished,omitempty"`
 	// Retired answers an inspect: the version was live before and is gone.
 	Retired bool `json:"retired,omitempty"`
-	// Managed answers an adopt: the site still needs the release volume, and
-	// Unfinished says why.
+	// Managed says that the site is on the release volume. It answers an adopt
+	// that could not move it, with the reason in Unfinished, and any operation
+	// with Request.Keep that was asked for without the volume and did nothing.
 	Managed bool   `json:"managed,omitempty"`
 	Usage   *Usage `json:"usage,omitempty"`
 }
@@ -132,6 +133,8 @@ type Release struct {
 	HTMLFiles int    `json:"html_files,omitempty"`
 	Live      bool   `json:"live,omitempty"`
 	Previous  bool   `json:"previous,omitempty"`
+	// Revision says that the version was live before and is kept as a revision.
+	Revision bool `json:"revision,omitempty"`
 	// Stored is how many bytes a revision alone holds.
 	Stored uint64 `json:"stored,omitempty"`
 	// Incomplete says that a revision may not come back exactly.
@@ -162,6 +165,8 @@ type Extracted struct {
 	Bytes   uint64   `json:"bytes"`
 	Skipped int      `json:"skipped,omitempty"`
 	Notices []string `json:"notices,omitempty"`
+	// HTMLFiles counts the HTML files of a restored version, up to 2.
+	HTMLFiles int `json:"html_files,omitempty"`
 }
 
 // copyBody writes one file. Tests replace it to run out of space.
@@ -262,6 +267,10 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 		for _, link := range []string{linkCurrent, linkPrevious} {
 			target, err := home.Readlink("sites/" + req.Domain + "/" + link)
 			if err == nil && strings.HasPrefix(target, "managed/") {
+				if req.Keep != nil {
+					// Such an account moves off the volume site by site.
+					return &Response{Done: true, Managed: true}, nil
+				}
 				return nil, errors.New("managed release storage is required for this site")
 			}
 		}
@@ -448,16 +457,24 @@ func versionExists(home *os.Root, releasesDir, id string) (bool, error) {
 
 // countVersion counts a version already in place, up to the entry limit.
 func countVersion(home *os.Root, dir string) (*Extracted, error) {
+	t, err := countFolder(home, dir)
+	if err != nil {
+		return nil, err
+	}
+	return &Extracted{Files: t.files, Bytes: t.bytes}, nil
+}
+
+func countFolder(home *os.Root, dir string) (tally, error) {
 	v, err := home.OpenRoot(dir)
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", dir, err)
+		return tally{}, fmt.Errorf("open %s: %w", dir, err)
 	}
 	defer v.Close() //nolint:errcheck // read-only
 	t, err := countTree(v)
 	if err != nil {
-		return nil, fmt.Errorf("count %s: %w", dir, err)
+		return tally{}, fmt.Errorf("count %s: %w", dir, err)
 	}
-	return &Extracted{Files: t.files, Bytes: t.bytes}, nil
+	return t, nil
 }
 
 // implicitDir marks a folder the archive holds only as part of other paths.

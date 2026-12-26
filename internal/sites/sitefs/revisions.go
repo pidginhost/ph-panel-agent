@@ -467,7 +467,7 @@ func (r *revisionRun) revision(s *site, id string) (*Release, error) {
 func describeRevision(v revision) Release {
 	return Release{
 		ID: v.ID, CreatedAt: v.Created, Files: v.Files, Bytes: v.Bytes, HTMLFiles: v.HTMLFiles,
-		Stored: min(v.stored, MaxUsageBytes), Incomplete: v.Incomplete || v.damaged,
+		Revision: true, Stored: min(v.stored, MaxUsageBytes), Incomplete: v.Incomplete || v.damaged,
 	}
 }
 

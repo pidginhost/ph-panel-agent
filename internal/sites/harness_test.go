@@ -261,7 +261,8 @@ func (h homes) Resolve(tenantID string) (*files.TenantInfo, error) {
 
 func (h homes) Info(t *agentv1.Tenant) (*files.TenantInfo, error) {
 	id := h.ids[t.GetUsername()]
-	return &files.TenantInfo{TenantID: t.GetId(), DiskQuotaBytes: t.GetLimits().GetDiskQuotaBytes(), HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: id, GID: id}, nil
+	return &files.TenantInfo{TenantID: t.GetId(), DiskQuotaBytes: t.GetLimits().GetDiskQuotaBytes(), HomeDir: filepath.Join(h.base, t.GetUsername()), Username: t.GetUsername(), UID: id, GID: id,
+		Revisions: orchestrator.StaticRevisions(t)}, nil
 }
 
 // node is an agent with two accounts, reached over gRPC.
@@ -279,9 +280,11 @@ type node struct {
 	// users of the accounts, each with a group of the same number.
 	process Worker
 	ids     map[string]int
-	svc     *Service
-	client  agentv1.SiteServiceClient
-	stop    func()
+	// quotaFree is Deps.QuotaFree of the next start.
+	quotaFree func(context.Context, string) (uint64, bool, error)
+	svc       *Service
+	client    agentv1.SiteServiceClient
+	stop      func()
 
 	mu     sync.Mutex
 	passes []string
@@ -338,6 +341,7 @@ func (n *node) start() {
 		Worker:      worker,
 		Web:         web,
 		StagingRoot: filepath.Join(n.root, "staging"),
+		QuotaFree:   n.quotaFree,
 		Reapply: func(tenantID string) {
 			n.mu.Lock()
 			n.passes = append(n.passes, tenantID)
@@ -369,6 +373,19 @@ func (n *node) start() {
 		cancel()
 		wg.Wait()
 	})
+}
+
+// logged returns what a new node logs while do runs.
+func logged(t *testing.T, do func(n *node)) string {
+	t.Helper()
+	n := newNode(t)
+	var out bytes.Buffer
+	n.stop()
+	n.logs = slog.NewTextHandler(&out, nil)
+	n.start()
+	do(n)
+	n.stop() // nothing writes to the log any more
+	return out.String()
 }
 
 // restart replaces the agent's process: files and desired state stay, what

@@ -86,7 +86,7 @@ func TestRestoreExact(t *testing.T) {
 
 	before := withoutVersion(t, home, 1)
 	x := restored(t, home, 1, false, at(3))
-	assert.Equal(t, &Extracted{Files: 5, Bytes: 11}, x)
+	assert.Equal(t, &Extracted{Files: 5, Bytes: 11, HTMLFiles: 1}, x)
 	assert.Equal(t, before, withoutVersion(t, home, 1), "nothing else changes")
 	assert.Equal(t, want, snapshot(t, inVersion(home, 1, "")))
 	assert.Equal(t, config, bodyOf(t, inVersion(home, 1, "")+".toml"))
@@ -186,7 +186,7 @@ func TestRestoreAccepted(t *testing.T) {
 	e := refusedRestore(t, home, 1, false, CodeRevisionIncomplete)
 	assert.Equal(t, []string{"a.css", "d/gone.css", "dir.css"}, e.Paths)
 
-	assert.Equal(t, &Extracted{Files: 3, Bytes: 15}, restored(t, home, 1, true, at(3)))
+	assert.Equal(t, &Extracted{Files: 3, Bytes: 15, HTMLFiles: 1}, restored(t, home, 1, true, at(3)))
 	assert.Equal(t, map[string]string{"a.css": "a by hand", "b.css": "b", "index.html": "index", "d": "/"}, snapshotFiles(t, home, 1))
 	m := manifestOf(t, home, 1)
 	assert.Equal(t, []ManifestEntry{
@@ -385,7 +385,7 @@ func TestRestoreExistingVersion(t *testing.T) {
 	t.Run("live", func(t *testing.T) {
 		home := twoVersions(t)
 		before := snapshot(t, siteDir(home))
-		assert.Equal(t, &Extracted{Files: 4, Bytes: 9}, restored(t, home, 2, false, at(3)))
+		assert.Equal(t, &Extracted{Files: 4, Bytes: 9, HTMLFiles: 1}, restored(t, home, 2, false, at(3)))
 		assert.Equal(t, before, snapshot(t, siteDir(home)))
 	})
 	// A stopped settling has written its manifest already.
@@ -402,7 +402,7 @@ func TestRestoreExistingVersion(t *testing.T) {
 		home := twoVersions(t)
 		candidate(t, home, 3, map[string]string{"a.css": "a3"})
 		before := snapshot(t, siteDir(home))
-		assert.Equal(t, &Extracted{Files: 2, Bytes: 7}, restored(t, home, 3, false, at(3)))
+		assert.Equal(t, &Extracted{Files: 2, Bytes: 7, HTMLFiles: 1}, restored(t, home, 3, false, at(3)))
 		assert.Equal(t, before, snapshot(t, siteDir(home)))
 	})
 	t.Run("missing", func(t *testing.T) {
@@ -546,7 +546,7 @@ func TestRestoreIsBounded(t *testing.T) {
 	published(t, home, 5, 1, map[string]string{"a.css": "a", "b.css": "b1", "c.css": "c"})
 	published(t, home, 5, 2, map[string]string{"a.css": "a", "b.css": "b2", "c.css": "c"})
 	maxRestoredBytes = 9
-	assert.Equal(t, &Extracted{Files: 4, Bytes: 9}, restored(t, home, 1, false, at(3)))
+	assert.Equal(t, &Extracted{Files: 4, Bytes: 9, HTMLFiles: 1}, restored(t, home, 1, false, at(3)))
 	maxRestoredBytes = 8
 	refusedRestore(t, home, 1, false, CodeLimitExceeded)
 
@@ -559,7 +559,7 @@ func TestRestoreIsBounded(t *testing.T) {
 		refusedRestore(t, home, 1, true, CodeLimitExceeded)
 	}
 	maxRestoredBytes = 56
-	assert.Equal(t, &Extracted{Files: 4, Bytes: 56}, restored(t, home, 1, true, at(3)))
+	assert.Equal(t, &Extracted{Files: 4, Bytes: 56, HTMLFiles: 1}, restored(t, home, 1, true, at(3)))
 }
 
 // A broken object and the live file in its place are one file of the version.
@@ -570,7 +570,7 @@ func TestRestoreCountsAFileOnce(t *testing.T) {
 	require.NoError(t, os.WriteFile(objectPath(home, "a.css", "a1"), []byte("XX"), 0o644))
 	edit(t, home, 2, "a.css", "a1")
 	maxRestoredBytes = 9
-	assert.Equal(t, &Extracted{Files: 4, Bytes: 9}, restored(t, home, 1, false, at(3)))
+	assert.Equal(t, &Extracted{Files: 4, Bytes: 9, HTMLFiles: 1}, restored(t, home, 1, false, at(3)))
 }
 
 // No manifest can hold a pipe, so what is listed is not all the site had.

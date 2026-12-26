@@ -219,7 +219,10 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		return errors.New("its answer holds neither a mistake nor a finished operation")
 	}
 	if resp.Managed && req.Op != sitefs.OpAdopt {
-		return errors.New("its answer has a site on the release volume that nobody moves")
+		if !revisions || req.Domain == "" || !reflect.DeepEqual(resp, &sitefs.Response{Done: true, Managed: true}) {
+			return errors.New("its answer has a site on the release volume that nobody moves")
+		}
+		return nil
 	}
 	if resp.Unfinished != "" && !mayBeUnfinished(req) {
 		return errors.New("its answer says the operation is unfinished")
@@ -252,6 +255,9 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	case sitefs.OpExtract, sitefs.OpRestore:
 		if resp.Extracted == nil {
 			return errors.New("its answer has no extracted version")
+		}
+		if n := resp.Extracted.HTMLFiles; n != 0 && (req.Op != sitefs.OpRestore || n < 0 || n > 2) {
+			return fmt.Errorf("its answer has %d HTML files in the version it made", n)
 		}
 	case sitefs.OpInspect:
 		if resp.Retired {
@@ -388,7 +394,7 @@ func checkInspected(req sitefs.Request, r *sitefs.Release) error {
 }
 
 func checkRelease(req sitefs.Request, r *sitefs.Release) error {
-	revision := r.Stored != 0 || r.Incomplete
+	revision := r.Revision || r.Stored != 0 || r.Incomplete
 	switch {
 	case !sitefs.ValidReleaseID(r.ID):
 		return fmt.Errorf("its answer has the version %q", r.ID)

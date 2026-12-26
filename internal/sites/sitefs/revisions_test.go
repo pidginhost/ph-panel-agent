@@ -145,7 +145,7 @@ func TestInspectWithRevisions(t *testing.T) {
 	require.NotNil(t, one)
 	assert.True(t, at(1).Equal(one.CreatedAt))
 	one.CreatedAt = time.Time{}
-	assert.Equal(t, &Release{ID: rid(1), Files: 3, Bytes: 8, Config: []byte(config), HTMLFiles: 2, Stored: 3}, one)
+	assert.Equal(t, &Release{ID: rid(1), Files: 3, Bytes: 8, Config: []byte(config), HTMLFiles: 2, Revision: true, Stored: 3}, one)
 	assert.True(t, finished(t, home, 5, at(4), Request{Op: OpInspect, ReleaseID: rid(2)}).Release.Previous)
 
 	// One restored and not switched to yet is still the revision.
@@ -403,9 +403,9 @@ func TestDamagedRevisionDoesNotBlockPublish(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(2)+manifestSuffix), []byte("junk"), 0o644))
 	list := finished(t, home, 5, at(4), Request{Op: OpList})
 	assert.Equal(t, "3 live, 1 previous, 2 incomplete", listed(t, list))
-	assert.Equal(t, Release{ID: rid(2), Incomplete: true}, list.Releases[2])
+	assert.Equal(t, Release{ID: rid(2), Revision: true, Incomplete: true}, list.Releases[2])
 	resp := finished(t, home, 5, at(4), Request{Op: OpInspect, ReleaseID: rid(2)})
-	assert.Equal(t, &Release{ID: rid(2), Incomplete: true}, resp.Release)
+	assert.Equal(t, &Release{ID: rid(2), Revision: true, Incomplete: true}, resp.Release)
 	assert.Contains(t, resp.Unfinished, errManifestDamaged.Error())
 
 	require.Nil(t, publishing(t, home, 5, 4, at(4), numbered(4)).Error)
@@ -1073,8 +1073,11 @@ func TestRunRevisionsLeavesManagedSites(t *testing.T) {
 	require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
 	setLink(t, home, "current", "managed/"+rid(1))
 	keep := 5
-	_, err := Run(openHome(t, home), Request{Op: OpSettle, Domain: testDomain, Keep: &keep}, nil, at(2))
-	requireFailure(t, err)
+	before := snapshot(t, home)
+	resp, err := Run(openHome(t, home), Request{Op: OpSettle, Domain: testDomain, Keep: &keep}, nil, at(2))
+	require.NoError(t, err)
+	assert.Equal(t, &Response{Done: true, Managed: true}, resp)
+	assert.Equal(t, before, snapshot(t, home))
 }
 
 func TestRevisionsOnAFullNode(t *testing.T) {
@@ -1147,4 +1150,47 @@ func TestRunWithoutKeepIsUnchanged(t *testing.T) {
 	}
 	slices.Sort(names)
 	assert.Equal(t, []string{".", "current", "previous", "releases", "releases/" + rid(2), "releases/" + rid(3)}, names)
+}
+
+// The service has to tell a revision from a version that never went live.
+func TestAnswersNameRevisions(t *testing.T) {
+	home := t.TempDir()
+	publish(t, home, 5, 1, big(1))
+	publish(t, home, 5, 2, big(2))
+	publishing(t, home, 5, 3, at(3), big(3))
+	want := map[string]bool{rid(1): true, rid(2): false, rid(3): false}
+	for id, revision := range want {
+		assert.Equal(t, revision, finished(t, home, 5, at(4), Request{Op: OpInspect, ReleaseID: id}).Release.Revision, id)
+	}
+	got := map[string]bool{}
+	for _, r := range finished(t, home, 5, at(4), Request{Op: OpList}).Releases {
+		got[r.ID] = r.Revision
+	}
+	assert.Equal(t, want, got)
+}
+
+// Links to the release volume are a site that this worker must not touch.
+func TestSiteStillOnTheVolume(t *testing.T) {
+	home, _ := managedPair(t)
+	before := snapshot(t, home)
+	for _, req := range []Request{{Op: OpList}, {Op: OpInspect}, {Op: OpSettle}, {Op: OpActivate, ReleaseID: rid(1)}} {
+		assert.Equal(t, &Response{Done: true, Managed: true}, answered(t, home, 5, at(4), req, nil), req.Op)
+	}
+	assert.Equal(t, before, snapshot(t, home))
+	_, err := Run(openHome(t, home), Request{Op: OpList, Domain: testDomain}, nil, at(4))
+	require.ErrorContains(t, err, "managed release storage")
+}
+
+// What nginx is told of a restored version is counted in that version.
+func TestRestoreCountsHTMLFiles(t *testing.T) {
+	home := t.TempDir()
+	publish(t, home, 5, 1, map[string]string{"b.html": "b", "c.html": "c"})
+	publish(t, home, 5, 2, map[string]string{"a.css": "a"})
+	require.NoError(t, os.Remove(objectPath(home, "b.html", "b")))
+	require.NoError(t, os.Remove(objectPath(home, "c.html", "c")))
+	resp := finished(t, home, 5, at(3), Request{Op: OpRestore, ReleaseID: rid(1), Accept: true})
+	assert.Equal(t, 1, resp.Extracted.HTMLFiles, "only index.html is left")
+	finished(t, home, 5, at(3), Request{Op: OpActivate, ReleaseID: rid(1)})
+	// The folder of the live version is taken as it is.
+	assert.Equal(t, 1, finished(t, home, 5, at(3), Request{Op: OpRestore, ReleaseID: rid(1)}).Extracted.HTMLFiles)
 }

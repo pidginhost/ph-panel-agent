@@ -89,14 +89,14 @@ func restore(home *os.Root, domain, id string, accept bool, now time.Time, note 
 	}
 	folder := s.path + "/releases/" + id
 	if l := s.links(); exists && (id == l.Current || id == l.Previous) {
-		return countVersion(home, folder)
+		return countRestored(home, folder)
 	}
 	m, err := s.revisionToRestore(id)
 	switch {
 	case err != nil:
 		return nil, err
 	case m == nil && exists:
-		return countVersion(home, folder)
+		return countRestored(home, folder)
 	case m == nil:
 		return nil, releaseMissing(id)
 	}
@@ -114,6 +114,15 @@ func restore(home *os.Root, domain, id string, accept bool, now time.Time, note 
 		return nil, err
 	}
 	return &r.x, nil
+}
+
+// countRestored counts a version that is taken as it is.
+func countRestored(home *os.Root, folder string) (*Extracted, error) {
+	t, err := countFolder(home, folder)
+	if err != nil {
+		return nil, err
+	}
+	return &Extracted{Files: t.files, Bytes: t.bytes, HTMLFiles: t.html}, nil
 }
 
 // revisionToRestore reads the manifest of revision id, nil without one.
@@ -237,6 +246,9 @@ func (r *restoring) verify(m *Manifest) error {
 		r.manifest.Entries = append(r.manifest.Entries, f.entry)
 		r.x.Files++
 		r.x.Bytes += uint64(f.entry.Size) // #nosec G115 -- a file size is never negative
+		if r.x.HTMLFiles < 2 && isHTML(e.Path) {
+			r.x.HTMLFiles++
+		}
 	}
 	switch {
 	case refusal.Count == 0 && (r.accept || !m.Incomplete):
