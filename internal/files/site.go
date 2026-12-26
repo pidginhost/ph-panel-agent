@@ -106,7 +106,20 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 			return fmt.Errorf("site operation %s has %d bytes of free quota", req.Op, *req.QuotaFree)
 		}
 	}
-	if req.Op == sitefs.OpUsage && hasRevisions(req) {
+	revisions := hasRevisions(req)
+	if req.QuotaFree != nil && req.Keep == nil {
+		return fmt.Errorf("site operation %s has a free quota without revisions", req.Op)
+	}
+	if req.Accept && (!revisions || req.Op != sitefs.OpRestore) {
+		return fmt.Errorf("site operation %s has nothing to accept", req.Op)
+	}
+	switch req.Op {
+	case sitefs.OpSettle, sitefs.OpRestore, sitefs.OpDiscard, sitefs.OpUsage:
+		if !revisions {
+			return fmt.Errorf("site operation %s is for accounts with revisions", req.Op)
+		}
+	}
+	if req.Op == sitefs.OpUsage {
 		if req.Domain != "" {
 			return errors.New("site operation usage is for the whole account")
 		}
@@ -184,10 +197,18 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		return checkRemoved(req, resp.Removed)
 	}
 	if resp.NodeFull {
-		if !reflect.DeepEqual(resp, &sitefs.Response{NodeFull: true}) {
+		rest := *resp
+		if revisions {
+			// The log needs what the operation went on without.
+			rest.Unfinished, rest.Removed = "", nil
+		}
+		if !reflect.DeepEqual(rest, sitefs.Response{NodeFull: true}) {
 			return errors.New("its answer holds both a full node and a result")
 		}
-		return nil
+		if err := checkUnfinished(resp.Unfinished); err != nil {
+			return err
+		}
+		return checkRemoved(req, resp.Removed)
 	}
 	if !resp.Done {
 		return errors.New("its answer holds neither a mistake nor a finished operation")
@@ -263,7 +284,8 @@ func mayBeUnfinished(req sitefs.Request) bool {
 		return req.Op == sitefs.OpPrune
 	}
 	switch req.Op {
-	case sitefs.OpExtract, sitefs.OpSettle, sitefs.OpPrune, sitefs.OpInspect, sitefs.OpList, sitefs.OpDeleteRelease:
+	case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpActivate, sitefs.OpSetLinks, sitefs.OpSettle, sitefs.OpPrune,
+		sitefs.OpInspect, sitefs.OpList, sitefs.OpDeleteRelease:
 		return true
 	}
 	return false

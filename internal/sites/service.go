@@ -366,6 +366,11 @@ func (s *Service) run(ctx context.Context, home *files.TenantInfo, req sitefs.Re
 		}
 		return nil, resp.Error
 	case resp.NodeFull:
+		if resp.Unfinished != "" || len(resp.Removed) > 0 {
+			// The caller gets only that the node is full.
+			s.log.Warn("static sites: operation found the node full", "operation", req.Op, "tenant", home.TenantID, "site", req.Domain,
+				"release", req.ReleaseID, "reason", resp.Unfinished, "removed", resp.Removed)
+		}
 		return nil, fmt.Errorf("site operation %s: %w", req.Op, errNodeFull)
 	case !resp.Done:
 		return nil, fmt.Errorf("site operation %s did not finish", req.Op)

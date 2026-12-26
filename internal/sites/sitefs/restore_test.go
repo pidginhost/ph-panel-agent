@@ -22,7 +22,7 @@ import (
 
 func restored(t *testing.T, home string, n int, accept bool, now time.Time) *Extracted {
 	t.Helper()
-	x, err := restore(openHome(t, home), testDomain, rid(n), accept, now)
+	x, err := restore(openHome(t, home), testDomain, rid(n), accept, now, nil)
 	require.NoError(t, err)
 	require.NotNil(t, x)
 	return x
@@ -42,7 +42,7 @@ func switched(t *testing.T, home string, n int, now time.Time) {
 func refusedRestore(t *testing.T, home string, n int, accept bool, code Code) Error {
 	t.Helper()
 	before := snapshot(t, siteDir(home))
-	_, err := restore(openHome(t, home), testDomain, rid(n), accept, at(9))
+	_, err := restore(openHome(t, home), testDomain, rid(n), accept, at(9), nil)
 	requireCode(t, err, code)
 	assert.Equal(t, before, snapshot(t, siteDir(home)))
 	var e *Error
@@ -207,9 +207,9 @@ func TestRestoreAcceptedOfAnUnreadableFile(t *testing.T) {
 	}
 	home := twoVersions(t)
 	require.NoError(t, os.Chmod(inVersion(home, 2, "b.css"), 0))
-	_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3))
+	_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3), nil)
 	requireCode(t, err, CodeRevisionIncomplete)
-	_, err = restore(openHome(t, home), testDomain, rid(1), true, at(3))
+	_, err = restore(openHome(t, home), testDomain, rid(1), true, at(3), nil)
 	requireCode(t, err, CodePathConflict)
 	assert.Equal(t, []string{rid(2), rid(2) + manifestSuffix}, entries(t, releasesDir(home)))
 }
@@ -228,7 +228,7 @@ func TestRestoreVerifiesObjects(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			home := twoVersions(t)
 			change(t, objectPath(home, "a.css", "a1"))
-			_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3))
+			_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3), nil)
 			var e *Error
 			require.ErrorAs(t, err, &e)
 			assert.Equal(t, CodeRevisionIncomplete, e.Code)
@@ -322,7 +322,7 @@ func TestRestoreFailureKeepsRevision(t *testing.T) {
 				before := snapshot(t, siteDir(home))
 				link := hardLink
 				tc.stop(t, home)
-				_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3))
+				_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3), nil)
 				hardLink, copyBody = link, io.Copy
 				tc.want(t, err)
 				assert.Equal(t, before, snapshot(t, siteDir(home)))
@@ -367,7 +367,7 @@ func TestRestoreOfAFileThatChanges(t *testing.T) {
 					}
 					return nil
 				})
-				_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3))
+				_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3), nil)
 				if copied && (name == "replaced" || name == "removed") {
 					// The file that was checked is still open.
 					require.NoError(t, err)
@@ -407,7 +407,7 @@ func TestRestoreExistingVersion(t *testing.T) {
 	})
 	t.Run("missing", func(t *testing.T) {
 		refusedRestore(t, twoVersions(t), 7, true, CodeReleaseMissing)
-		_, err := restore(openHome(t, t.TempDir()), testDomain, rid(1), false, at(1))
+		_, err := restore(openHome(t, t.TempDir()), testDomain, rid(1), false, at(1), nil)
 		requireCode(t, err, CodeReleaseMissing)
 	})
 }
@@ -429,17 +429,36 @@ func TestRestoreReplacesALeftover(t *testing.T) {
 	edit(t, home, 2, "b.css", "edited")
 	require.Equal(t, "edited", bodyOf(t, inVersion(home, 1, "b.css")))
 	before := snapshot(t, siteDir(home))
-	_, err := restore(openHome(t, home), testDomain, rid(1), false, at(5))
+	_, err := restore(openHome(t, home), testDomain, rid(1), false, at(5), nil)
 	requireCode(t, err, CodeRevisionIncomplete)
 	assert.Equal(t, before, snapshot(t, siteDir(home)), "a refusal leaves the leftover")
 	restored(t, home, 1, true, at(5))
 	switched(t, home, 1, at(5))
 }
 
+// closeFolder sets the mode of a folder, and opens it again after the test.
+func closeFolder(t *testing.T, name string, mode fs.FileMode) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root may use any folder")
+	}
+	require.NoError(t, os.Chmod(name, mode))
+	t.Cleanup(func() {
+		if _, err := os.Lstat(name); err == nil {
+			require.NoError(t, os.Chmod(name, 0o755))
+		}
+	})
+}
+
 // The customer can take the right to list a folder. A leftover with one is
 // replaced all the same, and the files of kept assets are copied.
 func TestRestoreBesideFoldersThatCannotBeListed(t *testing.T) {
-	for _, closed := range []string{"releases/" + rid(1), "releases/" + rid(1) + "/d", "releases/" + rid(1) + "/d/e", "assets/" + rid(1), "assets/" + rid(1) + "/assets"} {
+	old, assets := "releases/"+rid(1), "assets/"+rid(1)
+	for closed, mode := range map[string]fs.FileMode{
+		old: 0, old + "/d": 0, old + "/d/e": 0, assets: 0, assets + "/assets": 0,
+		// These can be listed and not emptied.
+		old + "/.": 0o555, old + "/d/.": 0o555, assets + "/assets/.": 0o555,
+	} {
 		t.Run(closed, func(t *testing.T) {
 			home := t.TempDir()
 			published(t, home, 5, 1, map[string]string{hashedJS: "js", "d/e/f.css": "f", "a.css": "a1"})
@@ -447,17 +466,11 @@ func TestRestoreBesideFoldersThatCannotBeListed(t *testing.T) {
 			want := snapshotOfRevision(t, home, 1)
 			restored(t, home, 1, false, at(3))
 			p := filepath.Join(siteDir(home), closed)
-			require.NoError(t, os.Chmod(p, 0))
-			t.Cleanup(func() {
-				if _, err := os.Lstat(p); err == nil {
-					require.NoError(t, os.Chmod(p, 0o755))
-				}
-			})
-			restored(t, home, 1, false, at(4))
+			closeFolder(t, p, mode)
+			resp := finished(t, home, 5, at(4), Request{Op: OpRestore, ReleaseID: rid(1)})
+			assert.Equal(t, mode == 0, strings.Contains(resp.Unfinished, "permission denied"), "%q", resp.Unfinished)
 			assert.Equal(t, want, filesOf(t, home, 1))
-			if strings.HasPrefix(closed, "releases/") {
-				switched(t, home, 1, at(4))
-			}
+			switched(t, home, 1, at(4))
 		})
 	}
 }
@@ -613,7 +626,7 @@ func TestRestoreRefusesACraftedManifest(t *testing.T) {
 		candidate(t, home, 1, nil)
 		require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(1)+manifestSuffix), []byte("junk"), 0o644))
 		refusedRestore(t, home, 1, true, CodeReleaseMissing)
-		_, err := restore(openHome(t, home), testDomain, rid(1), true, at(3))
+		_, err := restore(openHome(t, home), testDomain, rid(1), true, at(3), nil)
 		require.ErrorIs(t, err, errManifestDamaged, "for the log")
 	})
 }
@@ -648,7 +661,7 @@ func TestRestoreFailsAtTheEnd(t *testing.T) {
 		}
 		require.NoError(t, os.MkdirAll(filepath.Join(inVersion(home, 1, "")+manifestSuffix, "mine"), 0o755))
 		before := snapshot(t, siteDir(home))
-		_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3))
+		_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3), nil)
 		requireFailure(t, err)
 		assert.NotContains(t, err.Error(), "extraction")
 		assert.Equal(t, before, snapshot(t, siteDir(home)))

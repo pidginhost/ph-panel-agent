@@ -25,7 +25,7 @@ type build struct {
 // sharing right after the switch. The list of files is kept as
 // releases/<releaseID>.manifest.
 func extractLinked(home *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
-	s, err := openSite(home, domain)
+	s, err := openSiteOf(home, domain, true)
 	if err != nil {
 		return nil, err
 	}

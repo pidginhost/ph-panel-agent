@@ -3,6 +3,7 @@ package sitefs
 import (
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -533,13 +534,15 @@ func TestRestoreSettlesFirst(t *testing.T) {
 	assert.Equal(t, want, filesOf(t, home, 1), "making 6 a revision did not cost the oldest")
 	assert.Equal(t, "1 live, 7 previous, 6, 5, 4, 3", listed(t, finished(t, home, 5, at(8), Request{Op: OpList})))
 
-	// Without revisions the version replaced can come back until it is
-	// settled.
+	// Without revisions there is nothing to go back to, also before the
+	// version replaced is settled.
 	home = t.TempDir()
 	publish(t, home, 0, 1, numbered(1))
 	deployed(t, home, 2, numbered(2))
-	goBackTo(t, home, 0, 1, at(3))
-	assert.Equal(t, "a1", bodyOf(t, inVersion(home, 1, "a.css")))
+	resp := answered(t, home, 0, at(3), Request{Op: OpRestore, ReleaseID: rid(1)}, nil)
+	require.NotNil(t, resp.Error)
+	assert.Equal(t, CodeReleaseMissing, resp.Error.Code)
+	checkSite(t, home, 0)
 
 	home = twoVersions(t)
 	deployed(t, home, 3, numbered(3))
@@ -641,13 +644,67 @@ func TestDeleteReleaseWithRevisions(t *testing.T) {
 			assert.FileExists(t, objectPath(home, "same.css", "same"))
 		}
 	})
-	t.Run("the version that stops settling", func(t *testing.T) {
-		home := twoVersions(t)
-		deployed(t, home, 3, numbered(3))
-		require.NoError(t, os.Chmod(inVersion(home, 2, "b.css"), 0))
-		assert.Equal(t, &Response{Done: true}, remove(t, home, 5, 2))
+	// Older revisions may need files of the version replaced, so it goes only
+	// once it is settled.
+	t.Run("not settled and settling fails once", func(t *testing.T) {
+		for _, step := range []string{"begin", "manifest", "link"} {
+			home := t.TempDir()
+			publish(t, home, 5, 1, numbered(1))
+			publish(t, home, 5, 2, numbered(2))
+			deployed(t, home, 3, map[string]string{"a.css": "a3"})
+			stopEverySettling(t, step)
+			keep := 5
+			_, err := Run(openHome(t, home), Request{Op: OpDeleteRelease, Domain: testDomain, ReleaseID: rid(2), Keep: &keep}, nil, at(9))
+			require.ErrorIs(t, err, errStopped)
+			settleStep = func(string) error { return nil }
+			assert.Contains(t, listed(t, finished(t, home, 5, at(9), Request{Op: OpList})), "2 previous", "nothing is deleted")
+			assert.Equal(t, &Response{Done: true}, remove(t, home, 5, 2))
+			checkSite(t, home, 5)
+			assert.False(t, revisionOf(t, home, 1).Incomplete)
+		}
+	})
+	t.Run("another while settling fails", func(t *testing.T) {
+		home := t.TempDir()
+		for n := 1; n <= 3; n++ {
+			publish(t, home, 5, n, numbered(n))
+		}
+		deployed(t, home, 4, map[string]string{"a.css": "a4"})
+		closeFolder(t, inVersion(home, 3, "same.css"), 0)
+		resp := remove(t, home, 5, 1)
+		require.Nil(t, resp.Error)
+		assert.Contains(t, resp.Unfinished, "permission denied")
+		assert.Equal(t, []string{rid(2), rid(3)}, revisionIDsAnd(t, home, 3))
+		require.NoError(t, os.Chmod(inVersion(home, 3, "same.css"), 0o644))
+		finished(t, home, 5, at(9), Request{Op: OpSettle})
 		checkSite(t, home, 5)
-		assert.True(t, revisionOf(t, home, 1).Incomplete, "it needed b.css")
+		assert.False(t, revisionOf(t, home, 2).Incomplete)
+	})
+	t.Run("another while settling fails once", func(t *testing.T) {
+		home := twoVersions(t)
+		failed := false
+		settleStep = func(step string) error {
+			if step == "trim" && !failed {
+				failed = true
+				return errStopped
+			}
+			return nil
+		}
+		t.Cleanup(func() { settleStep = func(string) error { return nil } })
+		assert.Contains(t, remove(t, home, 5, 1).Unfinished, errStopped.Error())
+	})
+	// What the customer reads is why the version is still there.
+	t.Run("refused by the disk", func(t *testing.T) {
+		home := twoVersions(t)
+		addVersion(t, home, rid(4), at(9), "")
+		for n := range maxManifests {
+			require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(100+n)+manifestSuffix), nil, 0o644))
+		}
+		closeFolder(t, releasesDir(home), 0o555)
+		keep := 5
+		_, err := Run(openHome(t, home), Request{Op: OpDeleteRelease, Domain: testDomain, ReleaseID: rid(4), Keep: &keep}, nil, at(9))
+		requireFailure(t, err)
+		require.ErrorIs(t, err, fs.ErrPermission)
+		assert.Contains(t, err.Error(), "manifests of earlier versions", "the log has both")
 	})
 	t.Run("without a live version", func(t *testing.T) {
 		home := twoVersions(t)
@@ -655,6 +712,17 @@ func TestDeleteReleaseWithRevisions(t *testing.T) {
 		remove(t, home, 5, 1)
 		assert.Empty(t, revisionIDs(t, home))
 		assert.Empty(t, objectNames(t, home))
+	})
+	// Nothing is settled then, so older revisions still need its files.
+	t.Run("not settled without a live version", func(t *testing.T) {
+		home := twoVersions(t)
+		deployed(t, home, 3, map[string]string{"a.css": "a3"})
+		require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
+		keep := 5
+		_, err := Run(openHome(t, home), Request{Op: OpDeleteRelease, Domain: testDomain, ReleaseID: rid(2), Keep: &keep}, nil, at(9))
+		requireFailure(t, err)
+		assert.DirExists(t, inVersion(home, 2, ""))
+		assert.Equal(t, "releases/"+rid(2), linkOf(t, home, "previous"))
 	})
 	t.Run("a folder in place of the manifest", func(t *testing.T) {
 		home := twoVersions(t)
@@ -664,6 +732,281 @@ func TestDeleteReleaseWithRevisions(t *testing.T) {
 		require.NotNil(t, resp.Error)
 		assert.Equal(t, CodePathConflict, resp.Error.Code)
 		assert.DirExists(t, mine)
+	})
+}
+
+// revisionIDsAnd is revisionIDs with version n, which is not settled and has a
+// manifest only if settling got that far.
+func revisionIDsAnd(t *testing.T, home string, n int) []string {
+	t.Helper()
+	ids := append(revisionIDs(t, home), rid(n))
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+// Assets kept for open pages must not stop a publish when the customer makes
+// their folder useless.
+func TestUnusableAssetsStopNoPublish(t *testing.T) {
+	for name, c := range map[string]struct {
+		breakIt, mend func(t *testing.T, assets string)
+	}{
+		"closed": {
+			func(t *testing.T, assets string) { closeFolder(t, assets, 0) },
+			func(t *testing.T, assets string) { require.NoError(t, os.Chmod(assets, 0o755)) },
+		},
+		"a file": {
+			func(t *testing.T, assets string) {
+				require.NoError(t, os.RemoveAll(assets))
+				require.NoError(t, os.WriteFile(assets, []byte("mine"), 0o644))
+			},
+			func(t *testing.T, assets string) { require.NoError(t, os.Remove(assets)) },
+		},
+		"a link": {
+			func(t *testing.T, assets string) {
+				require.NoError(t, os.Rename(assets, assets+"-mine"))
+				require.NoError(t, os.Symlink("assets-mine", assets))
+			},
+			func(t *testing.T, assets string) { require.NoError(t, os.Remove(assets)) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			publish(t, home, 5, 1, map[string]string{hashedJS: "js"})
+			publish(t, home, 5, 2, numbered(2))
+			links := func() []string { return []string{linkOf(t, home, "current"), linkOf(t, home, "previous")} }
+			was := links()
+			require.Equal(t, "assets/"+rid(1), was[1])
+			assets := filepath.Join(siteDir(home), "assets")
+			c.breakIt(t, assets)
+
+			list := finished(t, home, 5, at(3), Request{Op: OpList})
+			assert.Equal(t, "2 live, 1 previous", listed(t, list))
+			assert.Contains(t, list.Unfinished, "assets")
+			live := finished(t, home, 5, at(3), Request{Op: OpInspect})
+			assert.Equal(t, rid(2), live.Release.ID)
+			assert.Contains(t, live.Unfinished, "assets")
+			assert.True(t, finished(t, home, 5, at(3), Request{Op: OpInspect, ReleaseID: rid(1)}).Release.Previous)
+			assert.Equal(t, rid(2), finished(t, home, 5, at(3), Request{Op: OpInventory}).Inventory.Base)
+			keep := 5
+			resp, err := Run(openHome(t, home), Request{Op: OpSettle, Domain: testDomain, Keep: &keep}, nil, at(3))
+			assert.True(t, err != nil || resp.Error != nil, "settling may refuse")
+
+			// A refused switch is undone exactly, also one stopped halfway.
+			for _, n := range []int{3, 4} {
+				archive := archiveFile(t, zipOf(t, withIndex(numbered(n))...))
+				if n == 4 {
+					archive = deltaOf(t, rid(2), map[string]string{"index.html": "4"}, map[string]string{"same.css": "same"})
+				}
+				resp := answered(t, home, 5, at(3), Request{Op: OpExtract, ReleaseID: rid(n)}, archive)
+				require.Nil(t, resp.Error)
+				require.NotNil(t, resp.Extracted)
+				assert.Contains(t, resp.Unfinished, "assets")
+				moved := finished(t, home, 5, at(3), Request{Op: OpActivate, ReleaseID: rid(n)})
+				assert.Equal(t, &Links{Current: rid(2), PreviousAssets: rid(1)}, moved.Links)
+				assert.Contains(t, moved.Unfinished, "assets")
+				assert.Equal(t, []string{"releases/" + rid(n), "releases/" + rid(2)}, links())
+				finished(t, home, 5, at(3), Request{Op: OpSetLinks, Links: moved.Links})
+				assert.Equal(t, was, links())
+				finished(t, home, 5, at(3), Request{Op: OpSetLinks, Links: moved.Links})
+				assert.Equal(t, was, links(), "nothing was switched")
+			}
+			finished(t, home, 5, at(3), Request{Op: OpDiscard, ReleaseID: rid(3)})
+			assert.NoDirExists(t, inVersion(home, 3, ""))
+			assert.Contains(t, finished(t, home, 5, at(3), Request{Op: OpDeleteRelease, ReleaseID: rid(4)}).Unfinished, "assets")
+			assert.NoDirExists(t, inVersion(home, 4, ""))
+
+			require.Nil(t, publishing(t, home, 5, 5, at(4), numbered(5)).Error)
+			finished(t, home, 5, at(4), Request{Op: OpActivate, ReleaseID: rid(5)})
+			c.mend(t, assets)
+			finished(t, home, 5, at(5), Request{Op: OpSettle})
+			checkSite(t, home, 5)
+			assert.False(t, revisionOf(t, home, 2).Incomplete)
+		})
+	}
+	t.Run("without revisions", func(t *testing.T) {
+		home := t.TempDir()
+		publish(t, home, 5, 1, map[string]string{hashedJS: "js"})
+		publish(t, home, 5, 2, numbered(2))
+		closeFolder(t, filepath.Join(siteDir(home), "assets"), 0)
+		_, err := Run(openHome(t, home), Request{Op: OpList, Domain: testDomain}, nil, at(3))
+		requireFailure(t, err)
+	})
+}
+
+// A folder of the live version that nobody may read hides its files, not the
+// version.
+func TestLiveVersionWithAClosedFolder(t *testing.T) {
+	for closed, want := range map[string]Release{
+		"d":   {Files: 3, Bytes: 11, HTMLFiles: 1},
+		"d/e": {Files: 4, Bytes: 12, HTMLFiles: 1},
+		"":    {},
+	} {
+		t.Run(closed, func(t *testing.T) {
+			home := t.TempDir()
+			publish(t, home, 5, 1, numbered(1))
+			files := numbered(2)
+			files["d/x.css"], files["d/e/y.html"] = "x", "y"
+			publish(t, home, 5, 2, files)
+			closeFolder(t, inVersion(home, 2, closed), 0)
+			live := finished(t, home, 5, at(3), Request{Op: OpInspect})
+			assert.Contains(t, live.Unfinished, "permission denied")
+			list := finished(t, home, 5, at(3), Request{Op: OpList})
+			assert.Contains(t, list.Unfinished, "permission denied")
+			assert.Equal(t, "2 live, 1 previous", listed(t, list))
+			for _, got := range []Release{*live.Release, *finished(t, home, 5, at(3), Request{Op: OpInspect, ReleaseID: rid(2)}).Release, list.Releases[0]} {
+				assert.Equal(t, want.Files, got.Files)
+				assert.Equal(t, want.Bytes, got.Bytes)
+				assert.False(t, got.CreatedAt.IsZero())
+			}
+			assert.Equal(t, want.HTMLFiles, live.Release.HTMLFiles)
+
+			_, err := Run(openHome(t, home), Request{Op: OpList, Domain: testDomain}, nil, at(3))
+			requireFailure(t, err)
+		})
+	}
+}
+
+// Whether a version that was live is still kept is not known then.
+func TestInspectWithoutReadableRevisions(t *testing.T) {
+	for name, breakIt := range map[string]func(t *testing.T, home string){
+		"closed":      func(t *testing.T, home string) { closeFolder(t, revisionsDir(home), 0) },
+		"not entered": func(t *testing.T, home string) { closeFolder(t, revisionsDir(home), 0o444) },
+		"a link": func(t *testing.T, home string) {
+			require.NoError(t, os.Rename(revisionsDir(home), revisionsDir(home)+"-mine"))
+			require.NoError(t, os.Symlink("revisions-mine", revisionsDir(home)))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := twoVersions(t)
+			breakIt(t, home)
+			keep := 5
+			resp, err := Run(openHome(t, home), Request{Op: OpInspect, Domain: testDomain, ReleaseID: rid(1), Keep: &keep}, nil, at(3))
+			if name == "a link" {
+				require.NoError(t, err)
+				require.NotNil(t, resp.Error)
+				assert.Equal(t, CodePathConflict, resp.Error.Code)
+				assert.False(t, resp.Retired)
+			} else {
+				require.ErrorIs(t, err, fs.ErrPermission)
+			}
+			for _, id := range []string{"", rid(2)} {
+				assert.True(t, finished(t, home, 5, at(3), Request{Op: OpInspect, ReleaseID: id}).Release.Live)
+			}
+			again := publishing(t, home, 5, 1, at(3), numbered(1))
+			require.NotNil(t, again.Error)
+			assert.Equal(t, CodeReleaseMissing, again.Error.Code)
+
+			// One that was never live is none of them, and a publish asks
+			// before and after it is built.
+			missing := answered(t, home, 5, at(3), Request{Op: OpInspect, ReleaseID: rid(3)}, nil)
+			require.NotNil(t, missing.Error)
+			assert.Equal(t, CodeReleaseMissing, missing.Error.Code)
+			assert.Contains(t, missing.Unfinished, "revisions")
+			require.Nil(t, publishing(t, home, 5, 3, at(3), numbered(3)).Error)
+			assert.Equal(t, 3, finished(t, home, 5, at(3), Request{Op: OpInspect, ReleaseID: rid(3)}).Release.Files)
+		})
+	}
+	t.Run("nor a readable history", func(t *testing.T) {
+		home := twoVersions(t)
+		closeFolder(t, revisionsDir(home), 0)
+		require.NoError(t, os.Chmod(filepath.Join(siteDir(home), historyName), 0))
+		keep := 5
+		_, err := Run(openHome(t, home), Request{Op: OpInspect, Domain: testDomain, ReleaseID: rid(1), Keep: &keep}, nil, at(3))
+		require.ErrorIs(t, err, fs.ErrPermission)
+	})
+}
+
+// What an operation went on without reaches the log however it ends.
+func TestNotesOfFailedOperations(t *testing.T) {
+	build := func(t *testing.T) string {
+		home := t.TempDir()
+		for n := 1; n <= 3; n++ {
+			publish(t, home, 5, n, numbered(n))
+		}
+		stopEverySettling(t, "trim objects")
+		return home
+	}
+	t.Run("failure", func(t *testing.T) {
+		home := build(t)
+		copyBodyFails(t, syscall.EIO)
+		keep := 1
+		_, err := Run(openHome(t, home), Request{Op: OpExtract, Domain: testDomain, ReleaseID: rid(4), Keep: &keep}, archiveFile(t, zipOf(t, withIndex(numbered(4))...)), at(4))
+		require.ErrorIs(t, err, syscall.EIO)
+		assert.Contains(t, err.Error(), errStopped.Error())
+		assert.Contains(t, err.Error(), rid(1))
+		assert.Less(t, len(err.Error()), 2*MaxUnfinishedBytes)
+	})
+	t.Run("full node", func(t *testing.T) {
+		home := build(t)
+		copyBodyFails(t, syscall.ENOSPC)
+		resp := publishing(t, home, 1, 4, at(4), numbered(4))
+		assert.Contains(t, resp.Unfinished, errStopped.Error())
+		assert.Equal(t, &Response{NodeFull: true, Removed: []string{rid(1)}, Unfinished: resp.Unfinished}, resp)
+	})
+}
+
+// The customer can make a folder of ours read-only, which must not keep it
+// for ever.
+func TestReadOnlyFoldersAreRemoved(t *testing.T) {
+	for _, mode := range []fs.FileMode{0o555, 0} {
+		for name, c := range map[string]struct {
+			mode  fs.FileMode
+			build func(t *testing.T, home string) string
+			req   Request
+		}{
+			"temporary version": {0, func(t *testing.T, home string) string {
+				p := filepath.Join(releasesDir(home), tmpPrefix+rid(8), "d")
+				require.NoError(t, os.MkdirAll(p, 0o755))
+				return p
+			}, Request{Op: OpSettle}},
+			"version replaced": {0o555, func(t *testing.T, home string) string {
+				deployed(t, home, 3, numbered(3))
+				return inVersion(home, 2, "")
+			}, Request{Op: OpSettle}},
+			"assets": {0, func(t *testing.T, home string) string {
+				deployed(t, home, 3, numbered(3))
+				return filepath.Join(siteDir(home), "assets", rid(1), "assets")
+			}, Request{Op: OpSettle}},
+			"old candidate": {0, func(t *testing.T, home string) string {
+				addVersion(t, home, rid(7), at(0), "")
+				p := inVersion(home, 7, "d")
+				require.NoError(t, os.Mkdir(p, 0o755))
+				require.NoError(t, os.Chtimes(inVersion(home, 7, ""), at(0), at(0)))
+				return p
+			}, Request{Op: OpSettle}},
+			"discarded": {0, func(t *testing.T, home string) string {
+				addVersion(t, home, rid(7), at(3), "")
+				return inVersion(home, 7, "")
+			}, Request{Op: OpDiscard, ReleaseID: rid(7)}},
+			"deleted": {0, func(t *testing.T, home string) string {
+				addVersion(t, home, rid(7), at(3), "")
+				return inVersion(home, 7, "")
+			}, Request{Op: OpDeleteRelease, ReleaseID: rid(7)}},
+		} {
+			if mode < c.mode {
+				continue // its files cannot be read, so it is not settled
+			}
+			t.Run(fmt.Sprintf("%s/%o", name, mode), func(t *testing.T) {
+				home := t.TempDir()
+				publish(t, home, 5, 1, map[string]string{hashedJS: "js"})
+				publish(t, home, 5, 2, numbered(2))
+				p := c.build(t, home)
+				require.NoError(t, os.WriteFile(filepath.Join(p, "x"), nil, 0o644))
+				closeFolder(t, p, mode)
+				assert.Equal(t, &Response{Done: true}, answered(t, home, 5, at(3), c.req, nil))
+				assert.NoDirExists(t, p)
+				checkSite(t, home, 5)
+			})
+		}
+	}
+	t.Run("not without revisions", func(t *testing.T) {
+		home := t.TempDir()
+		addVersion(t, home, rid(1), at(1), "")
+		addVersion(t, home, rid(2), at(2), "")
+		closeFolder(t, inVersion(home, 1, ""), 0o555)
+		_, err := Run(openHome(t, home), Request{Op: OpDeleteRelease, Domain: testDomain, ReleaseID: rid(1)}, nil, at(3))
+		require.ErrorIs(t, err, fs.ErrPermission)
+		require.NoError(t, os.Chmod(filepath.Join(releasesDir(home), tmpPrefix+rid(1)), 0o755))
 	})
 }
 

@@ -37,6 +37,10 @@ func inventory(home *os.Root, domain string) (*Inventory, error) {
 		return nil, err
 	}
 	defer s.close()
+	return s.inventory()
+}
+
+func (s *site) inventory() (*Inventory, error) {
 	inv := &Inventory{Base: s.links().Current}
 	if inv.Base == "" {
 		return inv, nil
@@ -166,7 +170,7 @@ type incrementalSource struct {
 
 // PHD1 is deliberately outside the ZIP. A legacy extractor must reject
 // the whole upload rather than publish an empty file for every reference.
-func openIncremental(home *os.Root, domain string, archive *os.File, lim Limits) (*incrementalSource, error) {
+func openIncremental(home *os.Root, domain string, archive *os.File, lim Limits, keeps bool) (*incrementalSource, error) {
 	var header [40]byte
 	if _, err := archive.ReadAt(header[:], 0); err != nil {
 		return nil, damagedZip()
@@ -175,7 +179,7 @@ func openIncremental(home *os.Root, domain string, archive *os.File, lim Limits)
 	if !ValidReleaseID(base) {
 		return nil, damagedZip()
 	}
-	s, err := openSite(home, domain)
+	s, err := openSiteOf(home, domain, keeps)
 	if err != nil {
 		return nil, err
 	}

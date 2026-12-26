@@ -95,7 +95,7 @@ func (r *settling) buildAssets() error {
 	}
 	defer assets.Close() //nolint:errcheck // every write through it is checked
 	// Nothing leads here yet, so what a stopped run made is made anew.
-	if err := assets.RemoveAll(r.old); err != nil {
+	if err := removeTree(assets, r.old); err != nil {
 		return fmt.Errorf("remove unfinished assets: %w", err)
 	}
 	if len(wanted) == 0 {

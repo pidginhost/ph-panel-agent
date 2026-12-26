@@ -58,6 +58,11 @@ type site struct {
 	// keptAssets is where previous leads once the version before is settled.
 	// It is no version, so previous is then empty.
 	keptAssets link
+	// keeps says that the account has revisions, badAssets why the assets
+	// previous leads to cannot be used then. Without revisions the site is
+	// not opened at all.
+	keeps     bool
+	badAssets error
 }
 
 // link is what current or previous names.
@@ -70,10 +75,17 @@ type link struct {
 }
 
 func openSite(home *os.Root, domain string) (*site, error) {
+	return openSiteOf(home, domain, false)
+}
+
+// openSiteOf is openSite for an account with revisions if keeps is set. The
+// assets kept for open pages must not stop its publishes, so there the caller
+// decides about badAssets.
+func openSiteOf(home *os.Root, domain string, keeps bool) (*site, error) {
 	if !ValidDomain(domain) {
 		return nil, fmt.Errorf("site %q is not a domain name", domain)
 	}
-	s := &site{path: "sites/" + domain}
+	s := &site{path: "sites/" + domain, keeps: keeps}
 	if err := s.open(home, domain); err != nil {
 		s.close()
 		return nil, err
@@ -177,7 +189,10 @@ func (s *site) readLink(name string) (link, error) {
 	if id, ok := strings.CutPrefix(target, assetsFolder+"/"); ok && name == linkPrevious && ValidReleaseID(id) {
 		exists, err := s.hasAssets(id)
 		if err != nil {
-			return link{}, err
+			if !s.keeps {
+				return link{}, err
+			}
+			s.badAssets = err
 		}
 		return link{id: id, present: true, assets: true, exists: exists}, nil
 	}
@@ -266,7 +281,8 @@ func (s *site) links() Links {
 	if s.previous.exists {
 		l.Previous = s.previous.id
 	}
-	if s.keptAssets.exists {
+	if s.keptAssets.exists || s.badAssets != nil {
+		// Also when they cannot be used, so that an undo puts the link back.
 		l.PreviousAssets = s.keptAssets.id
 	}
 	return l
@@ -341,6 +357,10 @@ func Activate(home *os.Root, domain, releaseID string) (before Links, err error)
 		return Links{}, err
 	}
 	defer s.close()
+	return s.activate(releaseID)
+}
+
+func (s *site) activate(releaseID string) (before Links, err error) {
 	before = s.links()
 	exists, err := s.version(releaseID)
 	if err != nil {
@@ -370,6 +390,18 @@ func Activate(home *os.Root, domain, releaseID string) (before Links, err error)
 // It undoes an activation. Every version it names must exist, or nothing
 // changes.
 func SetLinks(home *os.Root, domain string, l Links) error {
+	if err := l.check(); err != nil {
+		return err
+	}
+	s, err := openSite(home, domain)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	return s.setLinks(l)
+}
+
+func (l Links) check() error {
 	for _, id := range []string{l.Current, l.Previous, l.PreviousAssets} {
 		if id != "" && !ValidReleaseID(id) {
 			return fmt.Errorf("release id %q is not a lower-case UUID", id)
@@ -378,11 +410,10 @@ func SetLinks(home *os.Root, domain string, l Links) error {
 	if l.Previous != "" && l.PreviousAssets != "" {
 		return errors.New("previous cannot lead to a version and to assets")
 	}
-	s, err := openSite(home, domain)
-	if err != nil {
-		return err
-	}
-	defer s.close()
+	return nil
+}
+
+func (s *site) setLinks(l Links) error {
 	for _, id := range []string{l.Current, l.Previous} {
 		if id == "" {
 			continue
@@ -408,10 +439,13 @@ func SetLinks(home *os.Root, domain string, l Links) error {
 	}
 	if l.PreviousAssets != "" {
 		exists, err := s.hasAssets(l.PreviousAssets)
-		if err != nil {
+		if err != nil && !s.keeps {
 			return err
 		}
-		if exists {
+		s.badAssets = err
+		if exists || err != nil {
+			// Assets that cannot be used may be mended, so their link
+			// comes back too.
 			return s.pointTo(linkPrevious, assetsFolder+"/"+l.PreviousAssets)
 		}
 		// Assets that are gone must not keep the served version from
@@ -469,22 +503,35 @@ func Inspect(home *os.Root, domain, releaseID string) (*Release, error) {
 // release describes version id; full adds the settings file and the count
 // of HTML files.
 func (s *site) release(id string, full bool) (*Release, error) {
+	return s.releaseNoting(id, full, nil)
+}
+
+// releaseNoting is release that, with note, leaves out what the customer lets
+// nobody read and notes the first such failure.
+func (s *site) releaseNoting(id string, full bool, note func(error)) (*Release, error) {
 	shown := s.path + "/releases/" + id
 	info, err := s.releases.Lstat(id)
 	if err != nil {
 		return nil, fmt.Errorf("inspect %s: %w", shown, err)
 	}
+	var t tally
 	v, err := openFolder(s.releases, id, shown)
-	if err != nil {
+	switch {
+	case err != nil && note != nil && errors.Is(err, fs.ErrPermission):
+		note(err)
+	case err != nil:
 		return nil, err
-	}
-	if v == nil {
+	case v == nil:
 		return nil, fmt.Errorf("%s was removed meanwhile", shown)
-	}
-	defer v.Close() //nolint:errcheck // read-only
-	t, err := countTree(v)
-	if err != nil {
-		return nil, fmt.Errorf("count %s: %w", shown, err)
+	default:
+		defer v.Close() //nolint:errcheck // read-only
+		t.lenient = note != nil
+		if err := t.walk(v, ""); err != nil {
+			return nil, fmt.Errorf("count %s: %w", shown, err)
+		}
+		if t.unread != nil {
+			note(fmt.Errorf("count %s: %w", shown, t.unread))
+		}
 	}
 	r := &Release{
 		ID:        id,
@@ -548,6 +595,21 @@ type tally struct {
 	inventory            *Inventory
 	entries, files, html int
 	bytes                uint64
+	// lenient goes on past what cannot be read. unread is the first such
+	// failure: one says enough, and there may be one for every file.
+	lenient bool
+	unread  error
+}
+
+// failed returns err, or keeps it when the count goes on.
+func (t *tally) failed(err error) error {
+	if !t.lenient {
+		return err
+	}
+	if t.unread == nil {
+		t.unread = err
+	}
+	return nil
 }
 
 func countTree(v *os.Root) (tally, error) {
@@ -578,7 +640,7 @@ func (t *tally) walk(v *os.Root, dir string) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("open %s: %w", name, err)
+		return t.failed(fmt.Errorf("open %s: %w", name, err))
 	}
 	var subdirs []string
 	for !t.full() {
@@ -592,8 +654,11 @@ func (t *tally) walk(v *os.Root, dir string) error {
 			case e.Type().IsRegular():
 				info, err := e.Info()
 				if err != nil {
-					_ = f.Close() // read-only
-					return fmt.Errorf("inspect %s: %w", join(dir, e.Name()), err)
+					if err := t.failed(fmt.Errorf("inspect %s: %w", join(dir, e.Name()), err)); err != nil {
+						_ = f.Close() // read-only
+						return err
+					}
+					continue
 				}
 				if t.inventory != nil {
 					if !fitsBytes(info.Size(), MaxExtractedBytes-t.bytes) {
@@ -626,8 +691,11 @@ func (t *tally) walk(v *os.Root, dir string) error {
 			break
 		}
 		if err != nil {
-			_ = f.Close() // read-only
-			return fmt.Errorf("read %s: %w", name, err)
+			if err := t.failed(fmt.Errorf("read %s: %w", name, err)); err != nil {
+				_ = f.Close() // read-only
+				return err
+			}
+			break
 		}
 	}
 	if err := f.Close(); err != nil {
@@ -874,7 +942,7 @@ func (s *site) removeVersion(id string) error {
 		return err
 	}
 	tmp := tmpPrefix + id
-	if err := s.releases.RemoveAll(tmp); err != nil {
+	if err := s.removeFolder(tmp); err != nil {
 		return fmt.Errorf("remove leftover %s: %w", tmp, err)
 	}
 	if err := s.releases.Rename(id, tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -883,10 +951,19 @@ func (s *site) removeVersion(id string) error {
 	if err := s.removeSettings(id); err != nil {
 		return err
 	}
-	if err := s.releases.RemoveAll(tmp); err != nil {
+	if err := s.removeFolder(tmp); err != nil {
 		return fmt.Errorf("remove version %s: %w", id, err)
 	}
 	return nil
+}
+
+// removeFolder removes a temporary folder of the versions. Without revisions
+// one that cannot be emptied stays, as ever.
+func (s *site) removeFolder(name string) error {
+	if s.keeps {
+		return removeTree(s.releases, name)
+	}
+	return s.releases.RemoveAll(name)
 }
 
 // removable lists the versions an extraction short of space may remove,
@@ -935,6 +1012,10 @@ func DeleteRelease(home *os.Root, domain, releaseID string) error {
 		return err
 	}
 	defer s.close()
+	return s.deleteRelease(releaseID)
+}
+
+func (s *site) deleteRelease(releaseID string) error {
 	if s.current.exists && s.current.id == releaseID {
 		return releaseLive(releaseID)
 	}
@@ -973,6 +1054,10 @@ func Remove(home *os.Root, domain string) error {
 		return err
 	}
 	defer s.close()
+	return s.remove()
+}
+
+func (s *site) remove() error {
 	if s.dir == nil {
 		return nil
 	}
@@ -1032,7 +1117,7 @@ func (s *site) emptyReleases() error {
 			}
 		}
 		for _, k := range c.leftovers {
-			if err := s.releases.RemoveAll(k.name); err != nil {
+			if err := s.removeFolder(k.name); err != nil {
 				return fmt.Errorf("remove %s: %w", k.name, err)
 			}
 		}

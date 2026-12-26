@@ -21,11 +21,10 @@ type restoring struct {
 	id     string
 	accept bool
 	now    time.Time
+	note   func(error) // takes what the restore goes on without
 	// leftover says that the folder of the version is there and is to be
 	// replaced.
 	leftover bool
-	// closed says that the customer took the right to list a folder of it.
-	closed bool
 	// live are the files of the live version by path, and from its folder.
 	live map[string]fs.FileInfo
 	from string
@@ -68,17 +67,22 @@ type verified struct {
 // share files with the live version that were edited since, so it is
 // replaced.
 //
+// note takes what the restore went on without.
+//
 // The caller holds the lock of the account: every temporary name of the
 // version is taken for a leftover.
-func restore(home *os.Root, domain, id string, accept bool, now time.Time) (*Extracted, error) {
+func restore(home *os.Root, domain, id string, accept bool, now time.Time, note func(error)) (*Extracted, error) {
 	if err := CheckSite(domain, id); err != nil {
 		return nil, err
 	}
-	s, err := openSite(home, domain)
+	s, err := openSiteOf(home, domain, true)
 	if err != nil {
 		return nil, err
 	}
 	defer s.close()
+	if s.badAssets != nil {
+		return nil, s.badAssets
+	}
 	exists, err := s.version(id)
 	if err != nil {
 		return nil, err
@@ -96,7 +100,7 @@ func restore(home *os.Root, domain, id string, accept bool, now time.Time) (*Ext
 	case m == nil:
 		return nil, releaseMissing(id)
 	}
-	r := &restoring{s: s, id: id, accept: accept, now: now, leftover: exists, left: maxRestoredBytes}
+	r := &restoring{s: s, id: id, accept: accept, now: now, note: note, leftover: exists, left: maxRestoredBytes}
 	if err := r.clear(); err != nil {
 		return nil, err
 	}
@@ -143,7 +147,7 @@ func (r *restoring) clear() error {
 		return nil
 	}
 	for _, suffix := range []string{"", ".toml", manifestSuffix} {
-		if err := r.s.releases.RemoveAll(tmpPrefix + r.id + suffix); err != nil {
+		if err := r.s.removeFolder(tmpPrefix + r.id + suffix); err != nil {
 			return fmt.Errorf("remove leftover of version %s: %w", r.id, err)
 		}
 	}
@@ -154,7 +158,7 @@ func (r *restoring) clear() error {
 func (r *restoring) readFolders() error {
 	s := r.s
 	if r.leftover {
-		r.closed = r.pass(s.releases, r.id, s.path+"/releases/"+r.id)
+		r.pass(s.releases, r.id, s.path+"/releases/"+r.id)
 	}
 	if !s.current.exists {
 		// The assets go only when a version is replaced.
@@ -180,38 +184,14 @@ func (r *restoring) readFolders() error {
 
 // pass notes the files of a folder in passing. One that cannot be listed counts
 // as having no names of ours: a file with a name there is then copied instead
-// of linked, which is always right. closed says that the right to list it is
-// missing.
-func (r *restoring) pass(parent *os.Root, name, shown string) (closed bool) {
+// of linked, which is always right.
+func (r *restoring) pass(parent *os.Root, name, shown string) {
 	files, err := filesIn(parent, name, shown)
 	if err != nil {
-		return errors.Is(err, fs.ErrPermission)
+		r.note(fmt.Errorf("list %s: %w", shown, err))
+		return
 	}
 	r.passing = append(r.passing, files)
-	return false
-}
-
-// openFolders gives the owner back the right to use folder name of dir and
-// those in it, without which they cannot be removed.
-func openFolders(dir *os.Root, name string) error {
-	folders := []string{name}
-	left := MaxEntries
-	for i := 0; i < len(folders); i++ {
-		if err := dir.Chmod(folders[i], 0o755); err != nil {
-			return fmt.Errorf("open folder %s: %w", folders[i], err)
-		}
-		err := visitFolder(dir, folders[i], left, func(e fs.DirEntry) error {
-			left--
-			if e.IsDir() {
-				folders = append(folders, folders[i]+"/"+e.Name())
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // filesIn lists the files of folder parent/name by path. It follows no links,
@@ -521,11 +501,6 @@ func (r *restoring) place() error {
 		return err
 	}
 	if r.leftover {
-		if r.closed {
-			if err := openFolders(releases, r.id); err != nil {
-				return err
-			}
-		}
 		// Set aside first, so a run killed here leaves no version with
 		// files missing. Settling removes this name.
 		aside := tmp + manifestSuffix
@@ -533,7 +508,7 @@ func (r *restoring) place() error {
 			return fmt.Errorf("set version %s aside: %w", r.id, err)
 		}
 		r.leftover = false
-		if err := releases.RemoveAll(aside); err != nil {
+		if err := r.s.removeFolder(aside); err != nil {
 			return fmt.Errorf("remove leftover of version %s: %w", r.id, err)
 		}
 	}

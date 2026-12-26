@@ -707,12 +707,17 @@ func TestSiteResponseChecks(t *testing.T) {
 
 		{"unfinished publish", sitefs.OpExtract, sitefs.Response{Done: true, Extracted: extracted, Unfinished: "x"}, "", "unfinished"},
 		{"unfinished list", sitefs.OpList, sitefs.Response{Done: true, Unfinished: "x"}, "", "unfinished"},
-		{"unfinished switch", sitefs.OpActivate, sitefs.Response{Done: true, Links: &sitefs.Links{}, Unfinished: "x"}, "unfinished", "unfinished"},
-		{"unfinished restore", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: extracted, Unfinished: "x"}, "unfinished", "unfinished"},
+		{"unfinished switch", sitefs.OpActivate, sitefs.Response{Done: true, Links: &sitefs.Links{}, Unfinished: "x"}, "", "unfinished"},
+		{"unfinished discard", sitefs.OpDiscard, sitefs.Response{Done: true, Unfinished: "x"}, "unfinished", "unfinished"},
+		{"unfinished restore", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: extracted, Unfinished: "x"}, "", "unfinished"},
 		{"long unfinished publish", sitefs.OpExtract, sitefs.Response{Done: true, Extracted: extracted, Unfinished: long}, "unfinished note", "unfinished"},
 		{"mistake and its cause", sitefs.OpRestore, sitefs.Response{Error: mistake, Unfinished: "x"}, "", "both"},
 		{"mistake and a long cause", sitefs.OpRestore, sitefs.Response{Error: mistake, Unfinished: long}, "unfinished note", "both"},
-		{"full node and its cause", sitefs.OpRestore, sitefs.Response{NodeFull: true, Unfinished: "x"}, "both", "both"},
+		{"full node with a note", sitefs.OpExtract, sitefs.Response{NodeFull: true, Unfinished: "x", Removed: []string{other}}, "", "both"},
+		{"full node with a long note", sitefs.OpExtract, sitefs.Response{NodeFull: true, Unfinished: long}, "unfinished note", "both"},
+		{"full node with a bad id", sitefs.OpExtract, sitefs.Response{NodeFull: true, Removed: []string{"x"}}, `"x"`, "both"},
+		{"full node and removed on a list", sitefs.OpList, sitefs.Response{NodeFull: true, Removed: []string{other}}, "removed", "both"},
+		{"full node and a result", sitefs.OpExtract, sitefs.Response{NodeFull: true, Unfinished: "x", Extracted: extracted}, "both", "both"},
 
 		{"restored", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: extracted}, "", ""},
 		{"restored nothing", sitefs.OpRestore, sitefs.Response{Done: true}, "extracted", "extracted"},
@@ -768,7 +773,16 @@ func TestSiteRequestChecks(t *testing.T) {
 		{"negative", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, Keep: keep(-1)}, false},
 		{"six on a managed volume", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(6)}, false},
 		{"huge quota", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(5), QuotaFree: &huge}, false},
-		{"huge quota without revisions", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, QuotaFree: &huge}, true},
+		{"quota without revisions", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, QuotaFree: &free}, false},
+		{"accept on a list", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, Keep: keep(5), Accept: true}, false},
+		{"accept without revisions", sitefs.Request{Op: sitefs.OpActivate, Domain: siteTestDomain, ReleaseID: siteTestRelease, Accept: true}, false},
+		{"accept on a managed volume", sitefs.Request{Op: sitefs.OpActivate, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: keep(5), Accept: true}, false},
+		{"settle without revisions", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain}, false},
+		{"settle of a managed volume", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
+		{"restore without revisions", sitefs.Request{Op: sitefs.OpRestore, Domain: siteTestDomain, ReleaseID: siteTestRelease}, false},
+		{"discard without revisions", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: siteTestRelease}, false},
+		{"usage of a site without revisions", sitefs.Request{Op: sitefs.OpUsage, Domain: siteTestDomain}, false},
+		{"list of a managed volume", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5)}, true},
 		{"usage", sitefs.Request{Op: sitefs.OpUsage, Keep: keep(5)}, true},
 		{"usage of a site", sitefs.Request{Op: sitefs.OpUsage, Domain: siteTestDomain, Keep: keep(5)}, false},
 		{"usage without revisions", sitefs.Request{Op: sitefs.OpUsage}, false},
@@ -797,7 +811,7 @@ func TestWorkerClientSiteRevisions(t *testing.T) {
 	keep, free := 5, uint64(1<<30)
 	site := func(op, id string, archive *os.File) *sitefs.Response {
 		t.Helper()
-		req := sitefs.Request{Op: op, Domain: siteTestDomain, ReleaseID: id, Keep: &keep, QuotaFree: &free, Accept: true}
+		req := sitefs.Request{Op: op, Domain: siteTestDomain, ReleaseID: id, Keep: &keep, QuotaFree: &free, Accept: op == sitefs.OpRestore}
 		if op == sitefs.OpUsage {
 			req.Domain = ""
 		}

@@ -65,10 +65,12 @@ func RunRevisions(home *os.Root, req Request, archive *os.File, now time.Time) (
 	r := &revisionRun{home: home, req: req, keep: *req.Keep, now: now}
 	var err error
 	switch req.Op {
-	case OpInventory, OpActivate, OpSetLinks:
-		// Revisions change nothing here.
-		req.Keep = nil
-		return Run(home, req, nil, now)
+	case OpInventory:
+		err = r.inventory()
+	case OpActivate:
+		err = r.activate()
+	case OpSetLinks:
+		err = r.setLinks()
 	case OpExtract:
 		err = r.extract(archive)
 	case OpRestore:
@@ -93,8 +95,9 @@ func RunRevisions(home *os.Root, req Request, archive *os.File, now time.Time) (
 	return r.finish(err)
 }
 
-// finish is finishOperation that keeps, beside a mistake of the customer, what
-// caused it and which revisions are gone all the same.
+// finish is finishOperation that keeps, however the operation ends, what it
+// noted and which revisions are gone all the same. Beside a mistake of the
+// customer goes what caused it.
 func (r *revisionRun) finish(err error) (*Response, error) {
 	var mistake *Error
 	if errors.As(err, &mistake) {
@@ -104,11 +107,76 @@ func (r *revisionRun) finish(err error) (*Response, error) {
 		return &Response{Error: mistake, Removed: r.resp.Removed, Unfinished: r.resp.Unfinished}, nil
 	}
 	resp, err := finishOperation(&r.resp, err)
-	if err != nil && len(r.resp.Removed) > 0 {
-		// A failure has no answer to carry them.
+	if err == nil {
+		resp.Removed, resp.Unfinished = r.resp.Removed, r.resp.Unfinished
+		return resp, nil
+	}
+	// A failure has no answer to carry them.
+	if r.resp.Unfinished != "" {
+		err = fmt.Errorf("%w (noted before that: %s)", err, r.resp.Unfinished)
+	}
+	if len(r.resp.Removed) > 0 {
 		err = fmt.Errorf("%w (revisions removed before that: %s)", err, strings.Join(r.resp.Removed, ", "))
 	}
-	return resp, err
+	return nil, err
+}
+
+// open opens the site of the request and notes assets that cannot be used.
+func (r *revisionRun) open() (*site, error) {
+	s, err := openSiteOf(r.home, r.req.Domain, true)
+	if err != nil {
+		return nil, err
+	}
+	if s.badAssets != nil {
+		r.note(s.badAssets)
+	}
+	return s, nil
+}
+
+// inventory has no note of its own, as the answer stands alone. The publish
+// it is for says what is wrong.
+func (r *revisionRun) inventory() error {
+	s, err := openSiteOf(r.home, r.req.Domain, true)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	r.resp.Inventory, err = s.inventory()
+	return err
+}
+
+func (r *revisionRun) activate() error {
+	if err := CheckSite(r.req.Domain, r.req.ReleaseID); err != nil {
+		return err
+	}
+	s, err := r.open()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	before, err := s.activate(r.req.ReleaseID)
+	r.resp.Links = &before
+	return err
+}
+
+func (r *revisionRun) setLinks() error {
+	if r.req.Links == nil {
+		return errors.New("set-links needs the links")
+	}
+	if err := r.req.Links.check(); err != nil {
+		return err
+	}
+	s, err := openSiteOf(r.home, r.req.Domain, true)
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	err = s.setLinks(*r.req.Links)
+	// Also found out when the link is put back.
+	if s.badAssets != nil {
+		r.note(s.badAssets)
+	}
+	return err
 }
 
 // note tells the log what the operation goes on without.
@@ -140,7 +208,7 @@ func (r *revisionRun) extract(archive *os.File) error {
 	if failed != nil {
 		r.note(failed)
 	}
-	s, err := openSite(r.home, domain)
+	s, err := openSiteOf(r.home, domain, true) // settling told of bad assets
 	if err != nil {
 		return err
 	}
@@ -152,9 +220,12 @@ func (r *revisionRun) extract(archive *os.File) error {
 			r.note(err)
 		}
 	}
-	at, err := r.standing(s, id)
+	at, unsure, err := r.standing(s, id)
 	if err != nil {
 		return err
+	}
+	if unsure != nil {
+		r.note(unsure)
 	}
 	if at.replaced() {
 		// A repeat of a deploy whose answer was lost. Switching to it would put
@@ -171,14 +242,22 @@ func (r *revisionRun) restore() error {
 	if err := CheckSite(r.req.Domain, r.req.ReleaseID); err != nil {
 		return err
 	}
-	// One more, so that a version that becomes a revision now does not push
-	// out the one asked for. The settling after the switch trims.
-	if err := r.settle(r.keep + 1); err != nil {
+	if err := r.settle(r.keepOneMore()); err != nil {
 		return err
 	}
 	var err error
-	r.resp.Extracted, err = restore(r.home, r.req.Domain, r.req.ReleaseID, r.req.Accept, r.now)
+	r.resp.Extracted, err = restore(r.home, r.req.Domain, r.req.ReleaseID, r.req.Accept, r.now, r.note)
 	return err
+}
+
+// keepOneMore is what to keep before a revision goes: brought back or deleted,
+// it makes the place that one made now takes. The settling after it trims.
+// Without revisions there is no such place.
+func (r *revisionRun) keepOneMore() int {
+	if r.keep == 0 {
+		return 0
+	}
+	return r.keep + 1
 }
 
 // standing is what a release id is to a site.
@@ -207,64 +286,79 @@ func (s *site) pending() string {
 }
 
 // standing finds out what version id is. Revisions or a history that cannot be
-// read are noted and count as none.
-func (r *revisionRun) standing(s *site, id string) (standing, error) {
+// read count as none and are noted. unsure is why the version may be a
+// revision all the same: the revisions cannot be read, and the history does
+// not say that it was never live.
+func (r *revisionRun) standing(s *site, id string) (at standing, unsure, err error) {
 	switch {
 	case s.current.exists && id == s.current.id:
-		return standsLive, nil
+		return standsLive, nil, nil
 	case id == s.pending():
-		return standsPending, nil
+		return standsPending, nil, nil
 	}
-	if err := s.openRevisions(); err != nil {
-		r.note(err)
-	}
+	unread := s.openRevisions()
 	if s.revisions != nil {
 		_, err := s.revisions.Lstat(id + manifestSuffix)
 		if err == nil {
-			return standsRevision, nil
+			return standsRevision, nil, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
-			r.note(fmt.Errorf("inspect revision %s: %w", id, err))
+			unread = fmt.Errorf("inspect revision %s: %w", id, err)
 		}
 	}
 	was, err := s.wasLive(id)
-	if err != nil {
+	switch {
+	case unread != nil && (was || err != nil):
+		unsure = errors.Join(unread, err)
+	case unread != nil:
+		r.note(unread)
+	case err != nil:
 		r.note(err)
 	}
 	if was {
-		return standsRetired, nil
+		return standsRetired, unsure, nil
 	}
 	exists, err := s.version(id)
 	if err != nil || !exists {
-		return standsUnknown, err
+		return standsUnknown, unsure, err
 	}
-	return standsCandidate, nil
+	return standsCandidate, unsure, nil
 }
 
 func (r *revisionRun) inspect() error {
 	id := r.req.ReleaseID
-	if id == "" {
-		live, err := Inspect(r.home, r.req.Domain, "")
-		if live != nil {
-			// A switch stopped halfway leaves both links on it.
-			live.Previous = false
+	if id != "" {
+		if err := CheckSite(r.req.Domain, id); err != nil {
+			return err
 		}
-		r.resp.Release = live
-		return err
 	}
-	if err := CheckSite(r.req.Domain, id); err != nil {
-		return err
-	}
-	s, err := openSite(r.home, r.req.Domain)
+	s, err := r.open()
 	if err != nil {
 		return err
 	}
 	defer s.close()
-	at, err := r.standing(s, id)
+	if id == "" {
+		if !s.current.exists {
+			return nil
+		}
+		id = s.current.id
+	}
+	at, unsure, err := r.standing(s, id)
 	if err != nil {
 		return err
 	}
+	if unsure != nil {
+		// Calling a kept revision retired would give it up.
+		return unsure
+	}
 	switch at {
+	case standsLive:
+		if r.resp.Release, err = s.releaseNoting(id, true, r.note); err != nil {
+			return err
+		}
+		// A switch stopped halfway leaves both links on it.
+		r.resp.Release.Previous = false
+		return nil
 	case standsUnknown:
 		return releaseMissing(id)
 	case standsRetired:
@@ -333,7 +427,7 @@ func (s *site) newestRevision(all []revision) string {
 // the versions that never went live, newest first. What cannot be read is
 // noted, and the rest is listed all the same.
 func (r *revisionRun) list() error {
-	s, err := openSite(r.home, r.req.Domain)
+	s, err := r.open()
 	if err != nil {
 		return err
 	}
@@ -377,9 +471,14 @@ func (r *revisionRun) list() error {
 			}
 			room--
 		}
-		rel, err := s.release(v.name, false)
+		live := s.current.exists && v.name == s.current.id
+		var left func(error)
+		if live {
+			left = r.note
+		}
+		rel, err := s.releaseNoting(v.name, false, left)
 		if err != nil {
-			if s.current.exists && v.name == s.current.id {
+			if live {
 				return err
 			}
 			r.note(err)
@@ -398,13 +497,14 @@ func (r *revisionRun) list() error {
 }
 
 // discard removes the folder of a version. One not settled yet stays, as it
-// has files that nothing else holds.
+// has files that nothing else holds. The assets kept have no part in it, so
+// it does not tell when they cannot be used.
 func (r *revisionRun) discard() error {
 	id := r.req.ReleaseID
 	if err := CheckSite(r.req.Domain, id); err != nil {
 		return err
 	}
-	s, err := openSite(r.home, r.req.Domain)
+	s, err := openSiteOf(r.home, r.req.Domain, true)
 	if err != nil {
 		return err
 	}
@@ -441,48 +541,54 @@ func removeOurFile(dir *os.Root, name string) error {
 }
 
 // delete removes a version whatever it is, a folder, a revision or both. It
-// settles first, as the version replaced last may hold files that older
-// revisions need, and then again, which ends what depended on the version.
+// settles first and then again, which ends what depended on the version. The
+// version replaced last may hold files that older revisions need, so it goes
+// only once it is settled.
 func (r *revisionRun) delete() error {
 	domain, id := r.req.Domain, r.req.ReleaseID
 	if err := CheckSite(domain, id); err != nil {
 		return err
 	}
-	s, err := openSite(r.home, domain)
+	s, err := openSiteOf(r.home, domain, true)
 	if err != nil {
 		return err
 	}
-	live := s.current.exists && id == s.current.id
+	live, pending := s.current.exists && id == s.current.id, id == s.pending()
 	s.close()
 	if live {
 		return releaseLive(id)
 	}
-	keep := r.keep
-	if keep > 0 {
-		// The version deleted makes the place that one becoming a revision
-		// takes.
-		keep++
+	before := r.settle(r.keepOneMore())
+	if before != nil {
+		if pending {
+			return before
+		}
+		r.note(before)
 	}
-	// The version may be the very reason why settling fails.
-	before := r.settle(keep)
-	if err := DeleteRelease(r.home, domain, id); err != nil {
-		return errors.Join(err, before)
+	if err := r.deleteVersion(domain, id, pending); err != nil {
+		return err
 	}
-	if err := r.deleteRevision(domain, id); err != nil {
-		return errors.Join(err, before)
-	}
-	if after := r.settle(r.keep); after != nil {
-		r.note(errors.Join(before, after))
+	if after := r.settle(r.keep); after != nil && (before == nil || after.Error() != before.Error()) {
+		r.note(after)
 	}
 	return nil
 }
 
-func (r *revisionRun) deleteRevision(domain, id string) error {
-	s, err := openSite(r.home, domain)
+// deleteVersion removes the folder of version id and its revision. One that
+// had to be settled is refused if it is not: without a live version settling
+// does nothing.
+func (r *revisionRun) deleteVersion(domain, id string, settled bool) error {
+	s, err := openSiteOf(r.home, domain, true)
 	if err != nil {
 		return err
 	}
 	defer s.close()
+	if settled && id == s.pending() {
+		return fmt.Errorf("version %s of %s is not settled, as no version is live", id, s.path)
+	}
+	if err := s.deleteRelease(id); err != nil {
+		return err
+	}
 	name := id + manifestSuffix
 	if s.releases != nil {
 		if err := removeOurFile(s.releases, name); err != nil {
@@ -518,11 +624,20 @@ func (r *revisionRun) deleteRevision(domain, id string) error {
 // remove removes the site with its revisions. The versions go first, as that
 // is where a removal is refused with nothing removed.
 func (r *revisionRun) remove() error {
-	if err := Remove(r.home, r.req.Domain); err != nil {
+	s, err := openSiteOf(r.home, r.req.Domain, true)
+	if err != nil {
 		return err
 	}
-	s, err := openSite(r.home, r.req.Domain)
+	err = s.badAssets
+	if err == nil {
+		err = s.remove()
+	}
+	s.close()
 	if err != nil {
+		return err
+	}
+	// Opened again, as nothing is live now.
+	if s, err = openSiteOf(r.home, r.req.Domain, true); err != nil {
 		return err
 	}
 	defer s.close()

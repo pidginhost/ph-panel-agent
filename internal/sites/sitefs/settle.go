@@ -84,11 +84,14 @@ func settle(home *os.Root, domain string, keep int, now time.Time) (*Settled, er
 	if keep < 0 {
 		return nil, fmt.Errorf("cannot keep %d revisions", keep)
 	}
-	s, err := openSite(home, domain)
+	s, err := openSiteOf(home, domain, true)
 	if err != nil {
 		return nil, err
 	}
 	defer s.close()
+	if s.badAssets != nil {
+		return nil, s.badAssets
+	}
 	if !s.current.exists {
 		return &Settled{}, nil
 	}
@@ -199,8 +202,49 @@ func removeNames(dir *os.Root, doomed func(fs.DirEntry) bool) error {
 		return err
 	}
 	for _, name := range names {
-		if err := dir.RemoveAll(name); err != nil {
+		if err := removeTree(dir, name); err != nil {
 			return fmt.Errorf("remove %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// removeTree is RemoveAll for a folder of ours. The customer can take the
+// right to list or to change folders in it, which must not keep it for ever.
+func removeTree(dir *os.Root, name string) error {
+	err := dir.RemoveAll(name)
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	if opened := openFolders(dir, name); opened != nil {
+		return errors.Join(err, opened)
+	}
+	return dir.RemoveAll(name)
+}
+
+// openFolders gives the owner back the right to use folder name of dir and
+// those in it, without which they cannot be removed.
+func openFolders(dir *os.Root, name string) error {
+	info, err := dir.Lstat(name)
+	if err != nil || !info.IsDir() {
+		// Only a folder can be opened; the removal says what is wrong.
+		return nil //nolint:nilerr // see above
+	}
+	folders := []string{name}
+	left := MaxEntries
+	for i := 0; i < len(folders); i++ {
+		if err := dir.Chmod(folders[i], 0o755); err != nil {
+			return fmt.Errorf("open folder %s: %w", folders[i], err)
+		}
+		err := visitFolder(dir, folders[i], left, func(e fs.DirEntry) error {
+			left--
+			if e.IsDir() {
+				folders = append(folders, folders[i]+"/"+e.Name())
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -402,7 +446,7 @@ func (r *settling) store(e ManifestEntry, info fs.FileInfo) error {
 			}
 		}
 	default:
-		if err := s.objects.RemoveAll(e.Key); err != nil {
+		if err := removeTree(s.objects, e.Key); err != nil {
 			return fmt.Errorf("remove broken object %s: %w", e.Key, err)
 		}
 	}
@@ -522,7 +566,7 @@ func (r *settling) aside() error {
 		return nil
 	}
 	tmp := tmpPrefix + r.old
-	if err := r.s.releases.RemoveAll(tmp); err != nil {
+	if err := r.s.removeFolder(tmp); err != nil {
 		return fmt.Errorf("remove leftover %s: %w", tmp, err)
 	}
 	if err := r.s.releases.Rename(r.old, tmp); err != nil {

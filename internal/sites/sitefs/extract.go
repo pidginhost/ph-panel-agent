@@ -205,7 +205,7 @@ func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string
 	var src source
 	var members []member
 	if isIncremental(archive) {
-		delta, openErr := openIncremental(base, domain, archive, lim)
+		delta, openErr := openIncremental(base, domain, archive, lim, how.link)
 		if openErr != nil {
 			return nil, openErr
 		}

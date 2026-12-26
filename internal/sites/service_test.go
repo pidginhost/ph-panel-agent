@@ -725,6 +725,20 @@ func TestFailuresAreLogged(t *testing.T) {
 	})
 	assert.Contains(t, out, "damaged revision manifest")
 	assert.Contains(t, out, releaseOne)
+
+	out = logged(t, func(n *node) {
+		n.svc.worker = answeringWorker{sitefs.Response{NodeFull: true, Unfinished: "settling stopped", Removed: []string{releaseTwo}}}
+		_, err := n.svc.run(t.Context(), &files.TenantInfo{TenantID: alice}, sitefs.Request{Op: sitefs.OpExtract, Domain: "alice.example"}, nil)
+		require.ErrorIs(t, err, errNodeFull)
+	})
+	assert.Contains(t, out, "settling stopped")
+	assert.Contains(t, out, releaseTwo)
+}
+
+type answeringWorker struct{ resp sitefs.Response }
+
+func (w answeringWorker) Site(context.Context, *files.TenantInfo, sitefs.Request, *os.File) (*sitefs.Response, error) {
+	return &w.resp, nil
 }
 
 func TestUploadLimits(t *testing.T) {
