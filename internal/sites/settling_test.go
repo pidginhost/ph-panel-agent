@@ -937,7 +937,6 @@ func TestWorkerKnowsThatNothingIsOnTheVolume(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			n := managedNode(t, 1<<30)
 			n.keep(5)
-			n.device = ownDevice(n)
 			tc.change(t, n)
 			n.restart()
 			n.deploy(releaseOne, site(t, "one"))
@@ -981,8 +980,8 @@ func TestFreeingBesideALeftoverLink(t *testing.T) {
 				n.deployTo(second, id, large(t, string(rune('b'+i)), 1))
 			}
 			require.NoError(t, os.Symlink(n.onVolume(second, ""), n.path(second, "managed")))
-			if mounted {
-				n.device = ownDevice(n)
+			if !mounted {
+				n.device = nil // all of the test is on one
 			}
 			n.quotaFree = func(context.Context, string) (uint64, bool, error) { return 0, true, nil }
 			n.restart()

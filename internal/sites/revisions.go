@@ -75,23 +75,67 @@ func (s *Service) hasVolume(home *tenantHome) (bool, error) {
 	return true, nil
 }
 
+// errNotMounted says that the release volume is not there, so what is missing on
+// it says nothing.
+var errNotMounted = errors.New("the release volume is not mounted")
+
+// checkMounted returns nil when the release root is a mount of its own. A root on
+// the device of the home or of the folder it is in is none.
+func (s *Service) checkMounted(home *tenantHome) error {
+	volume, err := s.device(s.releaseRoot)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errNotMounted, err)
+	}
+	for _, dir := range []string{filepath.Dir(s.releaseRoot), home.HomeDir} {
+		other, err := s.device(dir)
+		if err != nil {
+			return fmt.Errorf("%w for all the agent knows: %w", errNotMounted, err)
+		}
+		if other == volume {
+			return fmt.Errorf("%w: %s and %s are on one device", errNotMounted, s.releaseRoot, dir)
+		}
+	}
+	return nil
+}
+
+// checkVolume returns nil when the agent can tell what the account has on the
+// release volume. That is so without a volume, with the root mounted, and with
+// the account's folder a mount of its own below a root that is none. Below a
+// root that is one, such a mount that is missing cannot be told from the folder
+// the agent makes for an account.
+func (s *Service) checkVolume(home *tenantHome) error {
+	if s.releaseRoot == "" {
+		return nil
+	}
+	err := s.checkMounted(home)
+	if err == nil {
+		return nil
+	}
+	dir, failed := s.volumeOf(home)
+	if failed != nil {
+		return failed
+	}
+	own, failed := s.device(dir)
+	if failed != nil {
+		return err
+	}
+	for _, other := range []string{s.releaseRoot, home.HomeDir} {
+		if device, failed := s.device(other); failed != nil || device == own {
+			return err
+		}
+	}
+	return nil
+}
+
 // nothingOnVolume reports whether the agent knows that the account has nothing on
 // a release volume. With a volume that is not there or cannot be read it does
-// not know, and neither with a root on the device of the home or of the folder
-// it is in: then the volume is not mounted, or each account has its own below
-// the root.
+// not know, and neither with a root that is no mount.
 func (s *Service) nothingOnVolume(home *tenantHome) bool {
 	if s.releaseRoot == "" {
 		return true
 	}
-	volume, err := s.device(s.releaseRoot)
-	if err != nil {
+	if s.checkMounted(home) != nil {
 		return false
-	}
-	for _, dir := range []string{filepath.Dir(s.releaseRoot), home.HomeDir} {
-		if other, err := s.device(dir); err != nil || other == volume {
-			return false
-		}
 	}
 	has, err := s.hasVolume(home)
 	return err == nil && !has
@@ -366,6 +410,10 @@ func (s *Service) GetRevisions(ctx context.Context, req *agentv1.GetRevisionsReq
 // ApplyRevisions implements SiteService. One site that fails or is busy does
 // not stop the others. A call that ends before it got to all of them leaves its
 // place to the next one, so an account with many has them all done in the end.
+//
+// While the release volume is not mounted it changes nothing, as a stopped move
+// leaves in the home what tells which version there is still needed, and never
+// answers settled.
 func (s *Service) ApplyRevisions(ctx context.Context, req *agentv1.ApplyRevisionsRequest) (*agentv1.RevisionsState, error) {
 	account, err := s.account(req.GetTenantId())
 	if err != nil {
@@ -375,9 +423,15 @@ func (s *Service) ApplyRevisions(ctx context.Context, req *agentv1.ApplyRevision
 	if keep == nil {
 		return &agentv1.RevisionsState{}, nil
 	}
+	info, err := s.tenants.Info(account)
+	if err != nil {
+		return nil, s.failure(ctx, "apply the setting for earlier versions", fmt.Errorf("resolve the account's home: %w", err))
+	}
+	home := s.homeOf(info)
+	unknown := s.checkVolume(home)
 	settled, busy, wait := true, false, s.linkWait
 	for _, d := range s.applied.from(account) {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || unknown != nil {
 			break
 		}
 		// Also when it takes all the time: the others have their turn then.
@@ -396,11 +450,12 @@ func (s *Service) ApplyRevisions(ctx context.Context, req *agentv1.ApplyRevision
 			busy, wait = true, min(wait, s.idleWait)
 		}
 		settled = settled && done
+		unknown = s.checkVolume(home) // it can go meanwhile
 	}
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && unknown == nil {
 		s.applied.finished(account.GetId())
 	}
-	if *keep == 0 && ctx.Err() == nil {
+	if *keep == 0 && ctx.Err() == nil && unknown == nil {
 		done := false
 		// A deploy from before the setting has only its site's lock.
 		if !busy {
@@ -410,6 +465,11 @@ func (s *Service) ApplyRevisions(ctx context.Context, req *agentv1.ApplyRevision
 			s.log.Warn("static sites: not every earlier version of an account could be removed", "tenant", account.GetId(), "error", err)
 		}
 		settled = settled && done
+		unknown = s.checkVolume(home)
+	}
+	if unknown != nil {
+		s.log.Warn("static sites: the setting for earlier versions waits for the release volume", "tenant", account.GetId(), "error", unknown)
+		settled = false
 	}
 	if account, err = s.account(req.GetTenantId()); err != nil {
 		return nil, s.failure(ctx, "apply the setting for earlier versions", err)

@@ -131,10 +131,10 @@ func TestPreviousOnAVolumeThatIsNotMounted(t *testing.T) {
 		"no root folder": func(t *testing.T, n *node) { require.NoError(t, os.RemoveAll(n.managedRoot)) },
 		"empty mount point": func(t *testing.T, n *node) {
 			require.NoError(t, os.RemoveAll(filepath.Join(n.managedRoot, alice)))
+			n.device = nil // all of the test is on one
 		},
 		"mounted and without the account": func(t *testing.T, n *node) {
 			require.NoError(t, os.RemoveAll(filepath.Join(n.managedRoot, alice)))
-			n.device = ownDevice(n)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
