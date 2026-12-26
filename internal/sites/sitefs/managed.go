@@ -49,7 +49,7 @@ func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time
 	var err error
 	switch q.Op {
 	case OpExtract:
-		r.Extracted, err = extractFrom(m.store, m.home, archive, d, id, q.Limits, q.Spare, now)
+		r.Extracted, err = extractFrom(m.store, m.home, archive, d, id, q.Limits, q.Spare, build{}, now)
 		var problem *Error
 		if quotaFull(err) || errors.As(err, &problem) && problem.Code == CodeQuotaExceeded {
 			return syscall.ENOSPC

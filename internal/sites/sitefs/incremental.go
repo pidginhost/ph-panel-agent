@@ -137,6 +137,14 @@ type referenceReader struct {
 	file    *os.File
 	limited *io.LimitedReader
 	size    int64
+	hash    hash.Hash // of what was read
+	sum     []byte    // what it has to be
+}
+
+// verified reports whether all of the file was read and is what the upload
+// names.
+func (r *referenceReader) verified() bool {
+	return r.limited.N == 1 && bytes.Equal(r.sum, r.hash.Sum(nil))
 }
 
 // A successful clone still needs a digest check. Hash the destination,
@@ -213,6 +221,16 @@ func openIncremental(home *os.Root, domain string, archive *os.File, lim Limits)
 	return z, nil
 }
 
+// links reports whether member i, published as rel, will be a link. Only a
+// file at the same path is one: a key belongs to a path.
+func (z *incrementalSource) links(i int, rel string) bool {
+	if z.refs[i] == nil || z.members[i].path != rel {
+		return false
+	}
+	info, err := z.root.Lstat(rel)
+	return err == nil && linkable(info)
+}
+
 func (z *incrementalSource) each(want func(int) bool, fn func(int, io.Reader) error) error {
 	for i, m := range z.members {
 		sum, reuse := z.refs[i]
@@ -235,11 +253,11 @@ func (z *incrementalSource) reuse(i int, m member, sum []byte, fn func(int, io.R
 	defer f.Close() //nolint:errcheck // read-only
 	h := fileHash(m.path)
 	r := &io.LimitedReader{R: f, N: size + 1}
-	body := &referenceReader{Reader: io.TeeReader(r, h), file: f, limited: r, size: size}
+	body := &referenceReader{Reader: io.TeeReader(r, h), file: f, limited: r, size: size, hash: h, sum: sum}
 	if err = fn(i, body); err != nil {
 		return err
 	}
-	if r.N != 1 || !bytes.Equal(sum, h.Sum(nil)) {
+	if !body.verified() {
 		return baseChanged()
 	}
 	return nil

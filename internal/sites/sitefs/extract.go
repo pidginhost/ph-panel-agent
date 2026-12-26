@@ -1,6 +1,7 @@
 package sitefs
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -160,10 +161,10 @@ func Extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 // extract is Extract that writes nothing when the version needs more than
 // spare bytes, and fails as on a full disk.
 func extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
-	return extractFrom(home, home, archive, domain, releaseID, lim, spare, now)
+	return extractFrom(home, home, archive, domain, releaseID, lim, spare, build{}, now)
 }
 
-func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
+func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, how build, now time.Time) (*Extracted, error) {
 	if home == nil || archive == nil {
 		return nil, errors.New("extract needs a home and an archive")
 	}
@@ -198,6 +199,7 @@ func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string
 	if err != nil {
 		return nil, err
 	}
+	p.how = how
 	if need := p.diskBytes(); spare != nil && need > *spare {
 		return nil, fmt.Errorf("the version needs %d bytes of disk and %d are to spare: %w", need, *spare, syscall.ENOSPC)
 	}
@@ -428,6 +430,7 @@ type plan struct {
 	settings []byte
 	skipped  int
 	notices  []string
+	how      build
 }
 
 // diskBlock is the unit most file systems store files in.
@@ -435,10 +438,16 @@ const diskBlock = 4 << 10
 
 // diskBytes is about what the version takes on disk: whole blocks for each
 // file, folder and link. newPlan bounds the sizes, so the sum does not wrap.
+// Files that will be links to the live version take nothing. In a full
+// archive they are known only once written, so they count.
 func (p *plan) diskBytes() uint64 {
+	delta, _ := p.src.(*incrementalSource)
 	blocks := uint64(len(p.dirs) + len(p.links))
 	for i, m := range p.members {
 		if p.rel[i] != "" && m.kind == kindFile {
+			if p.how.link && delta != nil && delta.links(i, p.rel[i]) {
+				continue
+			}
 			blocks += (m.size + diskBlock - 1) / diskBlock
 		}
 	}
@@ -708,30 +717,44 @@ func escapingLink(name string) error {
 // write carries out the plan in a temporary folder beside the versions and
 // renames it into place.
 func (p *plan) write(home *os.Root, releasesDir, id string, now time.Time) (*Extracted, error) {
+	// A manifest under this name without the version is a leftover.
+	kept := keptFiles{manifest: p.how.link}
 	created, err := ensureFolders(home, releasesDir)
 	if err != nil {
-		return nil, discard(home, nil, created, id, false, err)
+		return nil, discard(home, nil, created, id, kept, err)
 	}
 	releases, err := home.OpenRoot(releasesDir)
 	if err != nil {
-		return nil, discard(home, nil, created, id, false, fmt.Errorf("open %s: %w", releasesDir, err))
+		return nil, discard(home, nil, created, id, kept, fmt.Errorf("open %s: %w", releasesDir, err))
 	}
 	defer releases.Close() //nolint:errcheck // nothing written through it is pending
 	tmp := ".tmp-" + id
 	// What an extraction that was killed left behind.
 	if err := removeTemporary(releases, id); err != nil {
-		return nil, discard(home, releases, created, id, false, err)
+		return nil, discard(home, releases, created, id, kept, err)
 	}
-	x, err := p.fill(releases, tmp, now)
-	if err != nil {
-		return nil, discard(home, releases, created, id, false, err)
+	var links *linking
+	if p.how.link {
+		if links, err = p.openLinking(home, releasesDir, tmp); err != nil {
+			return nil, discard(home, releases, created, id, kept, err)
+		}
+		defer links.close()
 	}
-	keptConfig, err := p.keepSettings(releases, id, now)
+	x, err := p.fill(releases, tmp, links, now)
 	if err != nil {
-		return nil, discard(home, releases, created, id, keptConfig, err)
+		return nil, discard(home, releases, created, id, kept, err)
+	}
+	kept.settings, err = p.keepSettings(releases, id, now)
+	if err != nil {
+		return nil, discard(home, releases, created, id, kept, err)
+	}
+	if links != nil {
+		if err := p.keepManifest(releases, links, id, now); err != nil {
+			return nil, discard(home, releases, created, id, kept, err)
+		}
 	}
 	if err := releases.Rename(tmp, id); err != nil {
-		return nil, discard(home, releases, created, id, keptConfig, fmt.Errorf("move version into place: %w", err))
+		return nil, discard(home, releases, created, id, kept, fmt.Errorf("move version into place: %w", err))
 	}
 	return x, nil
 }
@@ -781,8 +804,9 @@ func removeTemporary(releases *os.Root, id string) error {
 }
 
 // fill writes the version into releases/tmp: folders, then files in archive
-// order, then links, then the times of the folders.
-func (p *plan) fill(releases *os.Root, tmp string, now time.Time) (*Extracted, error) {
+// order, then links, then the times of the folders. With links, unchanged
+// files are shared with the live version.
+func (p *plan) fill(releases *os.Root, tmp string, links *linking, now time.Time) (*Extracted, error) {
 	if err := releases.Mkdir(tmp, 0o755); err != nil {
 		return nil, fmt.Errorf("create temporary version: %w", err)
 	}
@@ -793,7 +817,11 @@ func (p *plan) fill(releases *os.Root, tmp string, now time.Time) (*Extracted, e
 	if err != nil {
 		return nil, fmt.Errorf("open temporary version: %w", err)
 	}
-	defer v.Close() //nolint:errcheck // every file written through it is closed and checked
+	if links != nil {
+		links.version = v // closed with links, as the manifest is made from it
+	} else {
+		defer v.Close() //nolint:errcheck // every file written through it is closed and checked
+	}
 	for _, d := range p.dirs {
 		if err := v.Mkdir(d, 0o755); err != nil {
 			return nil, fmt.Errorf("create %s: %w", d, err)
@@ -805,7 +833,7 @@ func (p *plan) fill(releases *os.Root, tmp string, now time.Time) (*Extracted, e
 	x := &Extracted{Skipped: p.skipped, Notices: p.notices}
 	wanted := func(i int) bool { return p.rel[i] != "" && p.members[i].kind == kindFile }
 	err = p.src.each(wanted, func(i int, body io.Reader) error {
-		n, err := p.writeFile(v, i, body, p.lim.ExtractedBytes-x.Bytes, now)
+		n, err := p.writeFile(v, i, body, p.lim.ExtractedBytes-x.Bytes, links, now)
 		x.Bytes += n
 		x.Files++
 		return err
@@ -849,10 +877,17 @@ func (s *sourceReader) Read(b []byte) (int, error) {
 
 // writeFile writes member i with at most left bytes and returns how many it
 // wrote. The bytes are counted as written, whatever the header claims.
-func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, now time.Time) (uint64, error) {
+func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, links *linking, now time.Time) (uint64, error) {
 	rel := p.rel[i]
 	flags := os.O_WRONLY
 	ref, reuse := body.(*referenceReader)
+	if links != nil && reuse && rel == p.members[i].path {
+		size := uint64(ref.size) // #nosec G115 -- the size of a member is never negative
+		if size > left {
+			return 0, tooLarge(p.lim)
+		}
+		return size, links.reference(ref, rel, now)
+	}
 	if reuse {
 		flags = os.O_RDWR
 	}
@@ -861,6 +896,10 @@ func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, now tim
 		return 0, fmt.Errorf("create %s: %w", rel, err)
 	}
 	src := &sourceReader{r: io.LimitReader(body, int64(left)+1)} // #nosec G115 -- left is at most MaxExtractedBytes
+	h := fileHash(rel)
+	if links != nil {
+		src.r = io.TeeReader(src.r, h)
+	}
 	var n int64
 	if reuse && ref.size <= int64(left) && ref.clone(f) { // #nosec G115 -- left is bounded by MaxExtractedBytes
 		n, err = io.Copy(io.Discard, src)
@@ -888,6 +927,9 @@ func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, now tim
 	// constant time: the deploy time tells browsers the file changed.
 	if err := v.Chtimes(rel, now, now); err != nil {
 		return written, fmt.Errorf("set time of %s: %w", rel, err)
+	}
+	if links != nil {
+		return written, links.share(rel, n, hex.EncodeToString(h.Sum(nil)))
 	}
 	return written, nil
 }
@@ -944,16 +986,24 @@ func (p *plan) keepSettings(releases *os.Root, id string, now time.Time) (bool, 
 	return true, nil
 }
 
+// keptFiles says which files beside a version discard removes.
+type keptFiles struct{ settings, manifest bool }
+
 // discard removes what this extraction wrote and returns why it stopped.
 // A full quota is the customer's quota_exceeded. If the removal
 // fails too, the result is a failure, so a retry cleans up.
-func discard(home, releases *os.Root, created []string, id string, keptConfig bool, cause error) error {
+func discard(home, releases *os.Root, created []string, id string, kept keptFiles, cause error) error {
 	var errs []error
 	if releases != nil {
 		errs = append(errs, removeTemporary(releases, id))
-		if keptConfig {
+		if kept.settings {
 			if err := releases.Remove(id + ".toml"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				errs = append(errs, fmt.Errorf("remove settings file: %w", err))
+			}
+		}
+		if kept.manifest {
+			if err := releases.Remove(id + manifestSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove manifest: %w", err))
 			}
 		}
 	}

@@ -1,0 +1,274 @@
+package sitefs
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"syscall"
+	"time"
+)
+
+// build says how an extraction makes files. The zero value is what Extract
+// does: every file is written and shares nothing.
+type build struct {
+	link bool   // link unchanged files to the live version, keep a manifest
+	base string // live release id, "" without one
+}
+
+// extractLinked is extract that saves disk: a file whose content the live
+// version has at the same path becomes a hard link to it, with its time. An
+// edit in place then shows in both versions, so the caller must end the
+// sharing right after the switch. The list of files is kept as
+// releases/<releaseID>.manifest.
+func extractLinked(home *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
+	s, err := openSite(home, domain)
+	if err != nil {
+		return nil, err
+	}
+	how := build{link: true, base: s.links().Current}
+	s.close()
+	return extractFrom(home, home, archive, domain, releaseID, lim, spare, how, now)
+}
+
+// linkName is where a link waits before it replaces a written file. No
+// version has such a name: leftOut drops names that start with a dot.
+const linkName = tmpPrefix + "link"
+
+// linking is what one extraction shares with the live version.
+type linking struct {
+	site    *os.Root // sites/<domain>
+	version *os.Root // the version being made
+	live    *os.Root // the live version, nil without one
+	// from and to are the folders of live and version in site.
+	from, to string
+	// keys are the keys of the files made so far, by path.
+	keys map[string]string
+}
+
+// openLinking opens what the version in releases/tmp is linked from.
+func (p *plan) openLinking(home *os.Root, releasesDir, tmp string) (*linking, error) {
+	siteDir, releases := path.Split(releasesDir)
+	site, err := home.OpenRoot(path.Clean(siteDir))
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", siteDir, err)
+	}
+	l := &linking{site: site, to: releases + "/" + tmp, keys: map[string]string{}}
+	if p.how.base != "" {
+		l.from = releases + "/" + p.how.base
+		if l.live, err = openFolder(site, l.from, siteDir+l.from); err != nil {
+			l.close()
+			return nil, err
+		}
+	}
+	return l, nil
+}
+
+func (l *linking) close() {
+	for _, r := range []*os.Root{l.version, l.live, l.site} {
+		if r != nil {
+			_ = r.Close() // every write through them is checked
+		}
+	}
+}
+
+// reference makes rel from the live file an incremental upload names.
+func (l *linking) reference(ref *referenceReader, rel string, now time.Time) error {
+	before, err := ref.file.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect live %s: %w", rel, err)
+	}
+	if _, err := io.Copy(io.Discard, ref); err != nil {
+		return fmt.Errorf("read live %s: %w", rel, err)
+	}
+	if !ref.verified() {
+		return baseChanged()
+	}
+	linked, err := linkOrCopy(l.site, l.from+"/"+rel, l.to+"/"+rel, ref.file, now)
+	if err != nil {
+		return err
+	}
+	key := hex.EncodeToString(ref.sum)
+	if linked {
+		same, err := unchanged(ref.file, before)
+		if err != nil {
+			return err
+		}
+		if !same {
+			return baseChanged()
+		}
+	} else {
+		// The copy read the file once more, so the check of the first
+		// reading says nothing about it.
+		info, err := l.version.Lstat(rel)
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", rel, err)
+		}
+		copied, err := fileKey(l.version, rel, info)
+		if err != nil {
+			return err
+		}
+		if copied != key {
+			return baseChanged()
+		}
+	}
+	l.keys[rel] = key
+	return nil
+}
+
+// share replaces the written file rel by a link when the live file at that
+// path holds the same. The written file is right whatever the tenant does to
+// the live one meanwhile, so in doubt it stays.
+func (l *linking) share(rel string, size int64, key string) error {
+	l.keys[rel] = key
+	if l.live == nil {
+		return nil
+	}
+	f, err := referenceFile(l.live, rel, size)
+	if err != nil {
+		return nil //nolint:nilerr // no such live file: the version keeps its own
+	}
+	defer f.Close() //nolint:errcheck // read-only
+	before, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect live %s: %w", rel, err)
+	}
+	if !linkable(before) {
+		return nil
+	}
+	h := fileHash(rel)
+	n, err := io.Copy(h, io.LimitReader(f, size+1))
+	if err != nil || n != size || hex.EncodeToString(h.Sum(nil)) != key {
+		return nil //nolint:nilerr // publishing again also repairs a live file that cannot be read
+	}
+	tmp := l.to + "/" + linkName
+	linked, err := tryLink(l.site, l.from+"/"+rel, tmp, f)
+	var changed *Error
+	if errors.As(err, &changed) {
+		return nil
+	}
+	if err != nil || !linked {
+		return err
+	}
+	same, err := unchanged(f, before)
+	if err != nil || !same {
+		return errors.Join(err, l.site.Remove(tmp))
+	}
+	if err := l.site.Rename(tmp, l.to+"/"+rel); err != nil {
+		return fmt.Errorf("replace %s by a link: %w", rel, err)
+	}
+	return nil
+}
+
+// keepManifest stores the list of files of the version as
+// releases/<id>.manifest.
+func (p *plan) keepManifest(releases *os.Root, l *linking, id string, now time.Time) error {
+	m, err := scanManifest(l.version, l.keys)
+	if err != nil {
+		return err
+	}
+	m.ID, m.Created, m.Config = id, now.UTC(), p.settings
+	return writeManifest(releases, id+manifestSuffix, m)
+}
+
+// linkable reports whether a file may get a second name: a plain file of the
+// tenant, readable by nginx, that has no other name. The customer may write
+// to another name of it at any time.
+func linkable(info fs.FileInfo) bool {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && info.Mode() == 0o644 && st.Nlink == 1 && int64(st.Uid) == int64(os.Geteuid())
+}
+
+// unchanged reports whether f still is as before says. The time shows an
+// edit that kept the size.
+func unchanged(f *os.File, before fs.FileInfo) (bool, error) {
+	now, err := f.Stat()
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", f.Name(), err)
+	}
+	return now.Size() == before.Size() && now.ModTime().Equal(before.ModTime()), nil
+}
+
+// hardLink makes one hard link. Tests replace it to change files meanwhile.
+var hardLink = (*os.Root).Link
+
+// linkOrCopy makes to from the verified file at from, which src has open.
+// Both are paths in site, the folder of the site. When the file may not have
+// a second name, to is a copy with mode 0644 and time now. A copy reads src
+// again: the caller checks its content. After an error to is not there.
+func linkOrCopy(site *os.Root, from, to string, src *os.File, now time.Time) (linked bool, err error) {
+	linked, err = tryLink(site, from, to, src)
+	if err != nil || linked {
+		return linked, err
+	}
+	info, err := src.Stat()
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", from, err)
+	}
+	f, err := site.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return false, fmt.Errorf("create %s: %w", to, err)
+	}
+	n, err := copyBody(f, io.NewSectionReader(src, 0, info.Size()+1))
+	if err == nil {
+		// Whatever the umask of the worker.
+		err = f.Chmod(0o644)
+	}
+	if err = errors.Join(err, f.Close()); err == nil {
+		err = site.Chtimes(to, now, now)
+	}
+	switch {
+	case err != nil:
+		err = fmt.Errorf("copy %s to %s: %w", from, to, err)
+	case n != info.Size():
+		err = baseChanged()
+	default:
+		return false, nil
+	}
+	return false, removeMade(site, to, err)
+}
+
+// tryLink makes to a second name of the file at from, which src has open. It
+// reports false when that file may not have one.
+func tryLink(site *os.Root, from, to string, src *os.File) (bool, error) {
+	info, err := src.Stat()
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", from, err)
+	}
+	if !linkable(info) {
+		return false, nil
+	}
+	err = hardLink(site, from, to)
+	switch {
+	case errors.Is(err, syscall.EPERM), errors.Is(err, syscall.EMLINK), errors.Is(err, syscall.EXDEV):
+		return false, nil
+	case errors.Is(err, fs.ErrNotExist):
+		return false, baseChanged()
+	case err != nil:
+		return false, fmt.Errorf("link %s to %s: %w", to, from, err)
+	}
+	// The name may lead to another file by now: only the open one was
+	// checked.
+	made, err := site.Lstat(to)
+	switch {
+	case err != nil:
+		err = fmt.Errorf("inspect %s: %w", to, err)
+	case !os.SameFile(info, made) || made.Size() != info.Size() || made.Mode() != info.Mode():
+		err = baseChanged()
+	default:
+		return true, nil
+	}
+	return false, removeMade(site, to, err)
+}
+
+// removeMade removes the file a failed step made and returns why it failed.
+// When that fails too, it is a failure and not the customer's mistake.
+func removeMade(site *os.Root, name string, cause error) error {
+	if err := site.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove %s after %v: %w", name, cause, err)
+	}
+	return cause
+}
