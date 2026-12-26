@@ -871,6 +871,21 @@ func (l *lab) versions(site string) []int {
 	return got
 }
 
+// requireSettled asserts that version v, which the live one replaced, is a
+// revision by now. The list shows one that still waits for that all the same.
+func (l *lab) requireSettled(site string, v int) {
+	l.t.Helper()
+	require.NoDirExists(l.t, l.path(site, "releases/"+releaseID(v)), "version %d is not settled", v)
+	target, err := os.Readlink(l.path(site, "previous"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	require.NoError(l.t, err)
+	for _, unsettled := range []string{"releases/", "./assets/"} {
+		require.False(l.t, strings.HasPrefix(target, unsettled), "previous leads to %s", target)
+	}
+}
+
 // fills makes sure that alice cannot write size bytes, by trying: the kernel
 // has to refuse it for the quota.
 func (l *lab) fills(size uint64) {
@@ -1086,6 +1101,7 @@ func TestGoingBackTimeLive(t *testing.T) {
 				to   int
 				want *bigSite
 			}{{1, c.one}, {2, c.two}} {
+				l.requireSettled(host, back.to)
 				l.homes.cool()
 				l.worker.watch(nil)
 				start := time.Now()
