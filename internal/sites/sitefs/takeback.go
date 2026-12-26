@@ -200,7 +200,7 @@ func (m managedSite) takeBack(s *site, was before) error {
 	if err := s.endTakeBack(id, was); err != nil {
 		return err
 	}
-	return s.leaveHistory(id, was)
+	return m.leaveHistory(s, id, was)
 }
 
 // forget is takeBack of a version that is about to be deleted. Nothing has to
@@ -220,13 +220,7 @@ func (m managedSite) forget(s *site, id string) error {
 	if err := s.endTakeBack(id, before{}); err != nil {
 		return err
 	}
-	err = s.leaveHistory(id, before{})
-	if err == nil || m.note == nil {
-		return err
-	}
-	// An entry too many only says that the version was live, which is true.
-	m.note(fmt.Errorf("the history of %s still names version %s: %w", s.path, id, err))
-	return nil
+	return m.leaveHistory(s, id, before{})
 }
 
 // dropAdopted removes the revision of version id that an adoption finished and
@@ -329,13 +323,18 @@ func (s *site) endTakeBack(id string, was before) error {
 }
 
 // leaveHistory makes the history what it was without the adoption of version
-// id.
-func (s *site) leaveHistory(id string, was before) error {
+// id. All else is done by then and nothing repeats it, so a failure is only
+// noted: an entry too many only says that the version was live, which is true.
+func (m managedSite) leaveHistory(s *site, id string, was before) error {
 	ids, err := s.historyWithout(id, was)
-	if err != nil {
+	if err == nil {
+		err = s.setHistory(ids)
+	}
+	if err == nil || m.note == nil {
 		return err
 	}
-	return s.setHistory(ids)
+	m.note(fmt.Errorf("the history of %s still names version %s: %w", s.path, id, err))
+	return nil
 }
 
 // dropManifests removes the manifests of version id and the folders that leaves

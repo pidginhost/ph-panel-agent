@@ -929,14 +929,19 @@ func TestSitePurgeAndRoomResponses(t *testing.T) {
 	}
 }
 
-// Deleting the version of a stopped adoption goes on without the history.
-func TestSiteManagedDeleteNotes(t *testing.T) {
+// What takes a stopped adoption back goes on without the history.
+func TestSiteManagedNotes(t *testing.T) {
 	keep := 5
-	noted := sitefs.Response{Done: true, Unfinished: "no history"}
-	req := sitefs.Request{Op: sitefs.OpDeleteRelease, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: &keep}
-	require.NoError(t, CheckSiteResponse(req, &noted))
-	req.Keep = nil
-	require.ErrorContains(t, CheckSiteResponse(req, &noted), "unfinished")
+	for op, noted := range map[string]sitefs.Response{
+		sitefs.OpDeleteRelease: {Done: true, Unfinished: "no history"},
+		sitefs.OpRecover:       {Done: true, Unfinished: "no history"},
+		sitefs.OpPrepare:       {Done: true, Links: &sitefs.Links{}, Unfinished: "no history"},
+	} {
+		req := sitefs.Request{Op: op, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: &keep}
+		require.NoError(t, CheckSiteResponse(req, &noted), op)
+		req.Keep = nil
+		require.ErrorContains(t, CheckSiteResponse(req, &noted), "unfinished", op)
+	}
 }
 
 // The new fields cross to the real worker and back.

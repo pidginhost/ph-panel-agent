@@ -1363,3 +1363,39 @@ func TestManagedDeleteOfAnAdoptedVersion(t *testing.T) {
 		})
 	}
 }
+
+// The history the site had comes back with the take-back of a stopped adoption.
+func TestTakeBackRestoresTheHistory(t *testing.T) {
+	keep := 5
+	home, volume := managedPair(t)
+	require.NoError(t, openTestSite(t, home).writeHistory([]string{rid(8)}))
+	before := snapshot(t, home)
+	stopAdoptAt(t, home, volume, "adopt sync")
+	require.Contains(t, bodyOf(t, filepath.Join(siteDir(home), historyName)), rid(1))
+	resp := onVolume(t, home, volume, Request{Op: OpRecover, Keep: &keep})
+	assert.Empty(t, resp.Unfinished)
+	assert.Equal(t, before, snapshot(t, home))
+}
+
+// By the time it is written all else is done, so a full account is recovered.
+func TestTakeBackWithoutRoomForTheHistory(t *testing.T) {
+	keep := 5
+	home, volume := managedPair(t)
+	require.NoError(t, openTestSite(t, home).writeHistory([]string{rid(8)}))
+	before := snapshot(t, home)
+	stopAdoptAt(t, home, volume, "adopt sync")
+	was := writeBody
+	writeBody = func(*os.File, []byte) (int, error) { return 0, syscall.EDQUOT }
+	t.Cleanup(func() { writeBody = was })
+	resp := onVolume(t, home, volume, Request{Op: OpRecover, Keep: &keep})
+	assert.Contains(t, resp.Unfinished, historyName)
+	after, name := snapshot(t, home), "sites/"+testDomain+"/"+historyName
+	assert.Contains(t, after[name], rid(1), "it was live, so that is true")
+	after[name] = before[name]
+	assert.Equal(t, before, after)
+
+	writeBody = was
+	adopted(t, home, volume, keep)
+	assert.Equal(t, []string{rid(1)}, revisionIDs(t, home))
+	assert.Equal(t, []string{rid(8), rid(1)}, func() []string { ids, err := openTestSite(t, home).readHistory(); require.NoError(t, err); return ids }())
+}
