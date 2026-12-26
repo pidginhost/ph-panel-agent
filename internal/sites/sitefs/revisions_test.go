@@ -465,6 +465,9 @@ func TestPublishWhileSettlingFails(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if name == "a file nobody may read" && os.Geteuid() == 0 {
+				t.Skip("root reads every file")
+			}
 			home := t.TempDir()
 			publish(t, home, 5, 1, numbered(1))
 			publish(t, home, 5, 2, numbered(2))

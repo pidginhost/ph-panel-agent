@@ -443,6 +443,9 @@ func TestAdoptHoldsWhatItCannotTell(t *testing.T) {
 			home, volume := managedPair(t)
 			tc.change(t, home, volume)
 			if name == "unreadable file" {
+				if os.Geteuid() == 0 {
+					t.Skip("root reads every file")
+				}
 				// snapshot reads every file.
 				resp := adoptResponse(t, home, volume, 5)
 				assert.True(t, resp.Managed)
