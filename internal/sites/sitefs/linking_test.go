@@ -494,17 +494,36 @@ func TestLinkOrCopyFromAnObject(t *testing.T) {
 	defer src.Close() //nolint:errcheck // read-only
 	from := "revisions/objects/" + keyOf("a.css", "css")
 
-	linked, err := linkOrCopy(s.dir, from, "releases/"+rid(1)+"/a.css", src, nil, deployTime)
+	linked, err := linkOrCopy(s.dir, from, "releases/"+rid(1)+"/a.css", src, 3, nil, deployTime)
 	require.NoError(t, err)
 	assert.True(t, linked)
 	assert.True(t, os.SameFile(statOf(t, object), statOf(t, inVersion(home, 1, "a.css"))))
 
 	// It has two names now.
-	linked, err = linkOrCopy(s.dir, from, "releases/"+rid(1)+"/b.css", src, nil, deployTime)
+	linked, err = linkOrCopy(s.dir, from, "releases/"+rid(1)+"/b.css", src, 3, nil, deployTime)
 	require.NoError(t, err)
 	assert.False(t, linked)
 	assert.Equal(t, "css", bodyOf(t, inVersion(home, 1, "b.css")))
 	assert.EqualValues(t, 1, linksOf(t, inVersion(home, 1, "b.css")))
+}
+
+// A file enlarged after it was hashed is not copied at its new size: the disk
+// was checked for the old one.
+func TestCopyOfAFileThatGrew(t *testing.T) {
+	copyBody = func(io.Writer, io.Reader) (int64, error) { return 0, errors.New("nothing is copied") }
+	t.Cleanup(func() { copyBody = io.Copy })
+	home := liveSite(t, map[string]string{"a.css": "css"})
+	live := inVersion(home, 1, "a.css")
+	require.NoError(t, os.Chmod(live, 0o600)) // may not be linked
+	src, err := os.Open(live)
+	require.NoError(t, err)
+	defer src.Close() //nolint:errcheck // read-only
+	for _, size := range []int64{4, 1 << 40} {
+		require.NoError(t, os.Truncate(live, size))
+		_, err = linkOrCopy(openTestSite(t, home).dir, "releases/"+rid(1)+"/a.css", "copy", src, 3, nil, deployTime)
+		requireCode(t, err, CodeChecksumMismatch)
+		assert.NoFileExists(t, filepath.Join(siteDir(home), "copy"))
+	}
 }
 
 func TestExtractWithoutLinksIsUnchanged(t *testing.T) {

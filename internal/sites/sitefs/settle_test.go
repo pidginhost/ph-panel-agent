@@ -614,6 +614,44 @@ func TestSettleRepairsAnEditedObject(t *testing.T) {
 	}
 }
 
+// Version 1 went back live and its settling fails from the first step on, so
+// the manifest of its earlier life is still there when it is replaced again.
+func TestSettleReplacesAStaleManifest(t *testing.T) {
+	home := t.TempDir()
+	published(t, home, 5, 1, map[string]string{"a.css": "a1"})
+	published(t, home, 5, 2, map[string]string{"a.css": "a2"})
+	goBack(t, home, 1, at(3))
+	stopBefore(t, home, 5, at(3), "begin")
+	// Editors that write a new file and rename it leave the object alone.
+	require.NoError(t, os.Remove(inVersion(home, 1, "a.css")))
+	edit(t, home, 1, "a.css", "by hand")
+	require.NoError(t, os.Chtimes(inVersion(home, 1, "a.css"), at(3).Add(time.Minute), at(3).Add(time.Minute)))
+	deployed(t, home, 4, map[string]string{"a.css": "a4"})
+	stopBefore(t, home, 5, at(4), "begin")
+	settled(t, home, 5, at(4))
+	checkSite(t, home, 5)
+	m := revisionOf(t, home, 1)
+	assert.Equal(t, keyOf("a.css", "by hand"), m.Entries[0].Key)
+	assert.True(t, at(3).Equal(m.Created), m.Created)
+	assert.True(t, at(4).Equal(m.Replaced), m.Replaced)
+	assert.False(t, m.Incomplete)
+}
+
+// The objects a stopped run made are second names of the files of the version
+// replaced, so an edit there changes both and the first manifest is wrong.
+func TestSettleSeesAnEditBeforeItsRepeat(t *testing.T) {
+	home := resumeSite(t)
+	stopBefore(t, home, 5, at(3), "assets")
+	require.True(t, os.SameFile(statOf(t, objectPath(home, "a.css", "a2")), statOf(t, inVersion(home, 2, "a.css"))))
+	edit(t, home, 2, "a.css", "A2")
+	settled(t, home, 5, at(3))
+	checkSite(t, home, 5)
+	assert.Equal(t, keyOf("a.css", "A2"), revisionOf(t, home, 2).Entries[0].Key)
+	assert.Equal(t, "A2", bodyOf(t, objectPath(home, "a.css", "A2")))
+	assert.NoFileExists(t, objectPath(home, "a.css", "a2"))
+	assert.False(t, revisionOf(t, home, 2).Incomplete)
+}
+
 // Case A: nothing but previous says which folder was replaced, and without
 // assets that link goes. Settling must have set the folder aside by then.
 func TestSettleStoppedAfterLink(t *testing.T) {
@@ -778,6 +816,32 @@ func TestSettleReplacesABrokenObject(t *testing.T) {
 	published(t, home, 5, 3, map[string]string{"a.css": "a3", "b.css": "b3"})
 	assert.Equal(t, "a2", bodyOf(t, objectPath(home, "a.css", "a2")))
 	assert.Equal(t, "b2", bodyOf(t, objectPath(home, "b.css", "b2")))
+}
+
+// Reading an object the customer enlarged would take longer than the request.
+func TestSettleReplacesAnEnlargedObjectUnread(t *testing.T) {
+	home := t.TempDir()
+	published(t, home, 5, 1, map[string]string{"a.css": "a1"})
+	published(t, home, 5, 2, map[string]string{"a.css": "a2"})
+	published(t, home, 5, 3, map[string]string{"a.css": "a1"})
+	object := objectPath(home, "a.css", "a1")
+	require.NoError(t, os.WriteFile(object, []byte("a1"), 0o644))
+	require.NoError(t, os.Truncate(object, 1<<40)) // a hole
+	deployed(t, home, 4, map[string]string{"a.css": "a4"})
+	root := openHome(t, home)
+	done := make(chan error, 1)
+	go func() {
+		_, err := settle(root, testDomain, 5, at(4))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the object is being read")
+	}
+	checkSite(t, home, 5)
+	assert.Equal(t, "a1", bodyOf(t, object))
 }
 
 // The version replaced is whole until it is set aside, so a manifest the

@@ -97,7 +97,7 @@ func (l *linking) reference(ref *referenceReader, rel string, room *uint64, now 
 	if !ref.verified() {
 		return baseChanged()
 	}
-	linked, err := linkOrCopy(l.site, l.from+"/"+rel, l.to+"/"+rel, ref.file, room, now)
+	linked, err := linkOrCopy(l.site, l.from+"/"+rel, l.to+"/"+rel, ref.file, ref.size, room, now)
 	if err != nil {
 		return err
 	}
@@ -205,13 +205,13 @@ func unchanged(f *os.File, before fs.FileInfo) (bool, error) {
 // hardLink makes one hard link. Tests replace it to change files meanwhile.
 var hardLink = (*os.Root).Link
 
-// linkOrCopy makes to from the verified file at from, which src has open.
-// Both are paths in site, the folder of the site. When the file may not have
-// a second name, to is a copy with mode 0644 and time now. A copy takes its
-// blocks from room, nil for no bound, and is refused as on a full disk when
-// they do not fit. It reads src again: the caller checks its content. After
-// an error to is not there.
-func linkOrCopy(site *os.Root, from, to string, src *os.File, room *uint64, now time.Time) (linked bool, err error) {
+// linkOrCopy makes to from the verified file at from, which src has open and
+// which had size bytes when it was verified. Both are paths in site, the
+// folder of the site. When the file may not have a second name, to is a copy
+// with mode 0644 and time now. A copy takes its blocks from room, nil for no
+// bound, and is refused as on a full disk when they do not fit. It reads src
+// again: the caller checks its content. After an error to is not there.
+func linkOrCopy(site *os.Root, from, to string, src *os.File, size int64, room *uint64, now time.Time) (linked bool, err error) {
 	linked, err = tryLink(site, from, to, src)
 	if err != nil || linked {
 		return linked, err
@@ -220,8 +220,12 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, room *uint64, now 
 	if err != nil {
 		return false, fmt.Errorf("inspect %s: %w", from, err)
 	}
+	// Room was found for the file as it was verified.
+	if info.Size() != size {
+		return false, baseChanged()
+	}
 	if room != nil {
-		need := diskBlocks(uint64(info.Size())) * diskBlock // #nosec G115 -- a file size is never negative
+		need := diskBlocks(uint64(size)) * diskBlock // #nosec G115 -- a file size is never negative
 		if need > *room {
 			return false, fmt.Errorf("a copy of %s needs %d bytes of disk and %d are to spare: %w", from, need, *room, syscall.ENOSPC)
 		}
@@ -231,7 +235,7 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, room *uint64, now 
 	if err != nil {
 		return false, fmt.Errorf("create %s: %w", to, err)
 	}
-	n := info.Size()
+	n := size
 	if !cloneRange(f, src, n) {
 		n, err = copyBody(f, io.NewSectionReader(src, 0, n+1))
 	}
@@ -245,7 +249,7 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, room *uint64, now 
 	switch {
 	case err != nil:
 		err = fmt.Errorf("copy %s to %s: %w", from, to, err)
-	case n != info.Size():
+	case n != size:
 		err = baseChanged()
 	default:
 		return false, nil

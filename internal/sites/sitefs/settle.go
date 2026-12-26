@@ -250,9 +250,10 @@ func lstatFile(dir *os.Root, name string) (fs.FileInfo, error) {
 }
 
 // writeRevision lists the version replaced as a revision, as it stands now:
-// changes the customer made since it was published are in it. A manifest a
-// stopped run left stays. One that is gone or damaged is made again, as the
-// version is still whole.
+// changes the customer made since it was published are in it. The version is
+// whole until it is set aside, so its manifest is always written anew: one
+// that is there may be of an earlier life of the version, or from before an
+// edit.
 func (r *settling) writeRevision() error {
 	if r.folder == nil || r.keep == 0 {
 		return nil
@@ -265,11 +266,6 @@ func (r *settling) writeRevision() error {
 		return err
 	}
 	name := r.old + manifestSuffix
-	m, err := readManifest(s.revisions, name, r.old)
-	if err == nil {
-		r.manifest = m
-		return nil
-	}
 	known := map[string]string{}
 	for p, key := range r.live.keys {
 		info, err := lstatFile(r.folder, p)
@@ -280,7 +276,8 @@ func (r *settling) writeRevision() error {
 			known[p] = key
 		}
 	}
-	if m, err = scanManifest(r.folder, known); err != nil {
+	m, err := scanManifest(r.folder, known)
+	if err != nil {
 		return err
 	}
 	if err := s.describe(m, r.old); err != nil {
@@ -396,10 +393,13 @@ func (r *settling) store(e ManifestEntry, info fs.FileInfo) error {
 		return nil
 	case there.Mode().IsRegular():
 		// The customer may have changed it, also through a kept asset. The
-		// version replaced has the last good copy then.
-		key, err := keyAs(s.objects, e.Key, e.Path, there)
-		if err == nil && key == e.Key {
-			return nil
+		// version replaced has the last good copy then. One of another
+		// size is not read, as it may be huge.
+		if there.Size() == info.Size() {
+			key, err := keyAs(s.objects, e.Key, e.Path, there)
+			if err == nil && key == e.Key {
+				return nil
+			}
 		}
 	default:
 		if err := s.objects.RemoveAll(e.Key); err != nil {
@@ -455,7 +455,7 @@ func (r *settling) copyFile(from, to string, size int64) error {
 	}
 	defer src.Close() //nolint:errcheck // read-only
 	// A file that lost its other names meanwhile may be linked after all.
-	_, err = linkOrCopy(r.s.dir, from, to, src, nil, r.now)
+	_, err = linkOrCopy(r.s.dir, from, to, src, size, nil, r.now)
 	return err
 }
 
