@@ -250,7 +250,7 @@ func (s *site) freeAdopted(id string, was before) error {
 		}
 	}
 	if s.objects != nil {
-		if err := removeOurFile(s.objects, copyName); err != nil {
+		if err := removeOurCopies(s.objects); err != nil {
 			return err
 		}
 		if _, _, err := s.collectObjects(id); err != nil {
@@ -271,7 +271,7 @@ func (s *site) freeAdopted(id string, was before) error {
 		defer assets.Close() //nolint:errcheck // the removals through it are checked
 		removed, err := removeNames(assets, func(e fs.DirEntry) bool { return e.IsDir() && e.Name() == id })
 		if err == nil && removed > 0 {
-			err = removeOurFile(assets, copyName)
+			err = removeOurCopies(assets)
 		}
 		if err != nil {
 			return err

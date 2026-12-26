@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -432,11 +433,15 @@ func everyWrite(t *testing.T, home string, n int) (failed func() bool) {
 }
 
 // onEveryWrite calls ask before anything is written and tells it whether that
-// makes a new file.
+// makes a new file. Files are put on disk several at a time, but ask is called
+// once at a time.
 func onEveryWrite(t *testing.T, ask func(creates bool) error) {
 	t.Helper()
+	var mu sync.Mutex
 	changed := false
 	full := func(creates bool) error {
+		mu.Lock()
+		defer mu.Unlock()
 		err := ask(creates)
 		changed = changed || err == nil
 		return err
@@ -456,8 +461,13 @@ func onEveryWrite(t *testing.T, ask func(creates bool) error) {
 	closeFile = func(f *os.File) error { return errors.Join(wasClose(f), full(false)) }
 	flush = func(f *os.File) error {
 		info, err := f.Stat()
-		require.NoError(t, err)
-		if info.IsDir() && !changed {
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		waits := changed || !info.IsDir()
+		mu.Unlock()
+		if !waits {
 			return wasFlush(f) // nothing in it waits for blocks
 		}
 		if err := full(false); err != nil {
@@ -935,8 +945,14 @@ func TestSettlingTellsThatItRemoved(t *testing.T) {
 		"live manifest": func(t *testing.T, home string) { leftover(t, home, "revisions/"+rid(2)+manifestSuffix, 9) },
 		"object copy":   func(t *testing.T, home string) { leftover(t, home, "revisions/objects/"+copyName, 9) },
 		"asset copy":    func(t *testing.T, home string) { leftover(t, home, "assets/"+copyName, 9) },
-		"old assets":    func(t *testing.T, home string) { leftover(t, home, "assets/"+rid(9)+"/x", 9) },
-		"orphan":        func(t *testing.T, home string) { leftover(t, home, "releases/"+rid(9)+".toml", 9) },
+		"copies made together": func(t *testing.T, home string) {
+			for _, name := range copyNames {
+				leftover(t, home, "revisions/objects/"+name, 9)
+				leftover(t, home, "assets/"+name, 9)
+			}
+		},
+		"old assets": func(t *testing.T, home string) { leftover(t, home, "assets/"+rid(9)+"/x", 9) },
+		"orphan":     func(t *testing.T, home string) { leftover(t, home, "releases/"+rid(9)+".toml", 9) },
 		"live object": func(t *testing.T, home string) {
 			require.NoError(t, os.Link(inVersion(home, 2, "a.css"), objectPath(home, "a.css", big(2)["a.css"])))
 		},

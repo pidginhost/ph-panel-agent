@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"regexp"
@@ -148,25 +149,30 @@ func (r *settling) buildAssets() error {
 		return nil
 	}
 	made := map[string]bool{}
-	for _, e := range wanted {
-		if err := settleStep("assets file"); err != nil {
-			return err
+	err = r.together(func() error {
+		for _, e := range wanted {
+			if err := settleStep("assets file"); err != nil {
+				return err
+			}
+			if err := makeFolders(assets, path.Dir(r.old+"/"+e.Path), made); err != nil {
+				return err
+			}
+			if err := r.keepAsset(e); err != nil {
+				return fmt.Errorf("keep asset %s: %w", e.Path, err)
+			}
 		}
-		if err := makeFolders(assets, path.Dir(r.old+"/"+e.Path), made); err != nil {
-			return err
-		}
-		if err := r.keepAsset(e); err != nil {
-			return fmt.Errorf("keep asset %s: %w", e.Path, err)
-		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	// The age of the folder says when open pages have had their time.
 	if err := assets.Chtimes(r.old, r.now, r.now); err != nil {
 		return fmt.Errorf("set time of kept assets: %w", err)
 	}
-	for d := range made {
-		if err := syncDirectory(assets, d); err != nil {
-			return fmt.Errorf("sync kept assets: %w", err)
-		}
+	err = atOnce(slices.Collect(maps.Keys(made)), func(d string) error { return syncDirectory(assets, d) })
+	if err != nil {
+		return fmt.Errorf("sync kept assets: %w", err)
 	}
 	return syncDirectory(assets, ".")
 }

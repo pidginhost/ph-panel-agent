@@ -18,7 +18,8 @@ const (
 	// candidateAge is how long a version that never went live waits for a
 	// repeat of its deploy.
 	candidateAge = 2 * time.Hour
-	// copyName is where a copy waits before it gets its name.
+	// copyName is where a copy waits before it gets its name. copyNames has
+	// the others.
 	copyName = tmpPrefix + "copy"
 )
 
@@ -75,6 +76,9 @@ type settling struct {
 	// fetch copies a file of a version replaced that is not in the home. It
 	// takes the place of linkFile, nil when the version is there.
 	fetch func(e ManifestEntry, dir, to string, info fs.FileInfo) error
+	// waiting are the files linkFile made that have no name yet, at most
+	// maxWaiting.
+	waiting []waitingFile
 }
 
 // settleSteps is the order that lets a run be stopped anywhere and repeated.
@@ -253,15 +257,29 @@ func (s *site) clearLeftovers(but ...string) (int, error) {
 		}))
 	}
 	if s.objects != nil {
-		count(removeLeftover(s.objects, copyName))
+		count(removeCopies(s.objects))
 	}
 	assets, err := openFolder(s.dir, assetsFolder, s.path+"/"+assetsFolder)
 	count(0, err)
 	if assets != nil {
 		defer assets.Close() //nolint:errcheck // the removal through it is checked
-		count(removeLeftover(assets, copyName))
+		count(removeCopies(assets))
 	}
 	return removed, errors.Join(errs...)
+}
+
+// removeCopies removes the copies in dir that wait for a name, and returns how
+// many went.
+func removeCopies(dir *os.Root) (int, error) {
+	removed := 0
+	for _, name := range copyNames {
+		n, err := removeLeftover(dir, name)
+		if err != nil {
+			return removed, err
+		}
+		removed += n
+	}
+	return removed, nil
 }
 
 // removeLeftover is removeFile that counts.
@@ -522,6 +540,10 @@ func (r *settling) move() error {
 	if r.manifest == nil {
 		return nil
 	}
+	return r.together(r.storeAll)
+}
+
+func (r *settling) storeAll() error {
 	for _, e := range r.manifest.Entries {
 		if e.Key == "" {
 			continue
@@ -597,11 +619,17 @@ func (r *settling) store(e ManifestEntry, info fs.FileInfo) error {
 
 // linkFile makes to a second name of file from, which info describes, or a
 // copy when it may not have one or is a live file. Both are paths in the
-// folder of the site. The new file waits in dir, so to is replaced whole or
-// not at all.
+// folder of the site. The new file waits in dir until it is on disk, so to is
+// replaced whole or not at all. That can be after linkFile returned: it must
+// be called within together.
 func (r *settling) linkFile(from, dir, to string, info fs.FileInfo) error {
+	if len(r.waiting) == maxWaiting {
+		if err := r.nameWaiting(); err != nil {
+			return fmt.Errorf("finish the files before it: %w", err)
+		}
+	}
 	site := r.s.dir
-	tmp := dir + "/" + copyName
+	tmp := dir + "/" + copyNames[1+len(r.waiting)]
 	if err := removeFile(site, tmp); err != nil {
 		return err
 	}
@@ -622,12 +650,7 @@ func (r *settling) linkFile(from, dir, to string, info fs.FileInfo) error {
 			return err
 		}
 	}
-	if err := syncFile(site, tmp); err != nil {
-		return errors.Join(err, removeFile(site, tmp))
-	}
-	if err := rename(site, tmp, to); err != nil {
-		return errors.Join(err, removeFile(site, tmp))
-	}
+	r.waiting = append(r.waiting, waitingFile{tmp: tmp, to: to})
 	return nil
 }
 
@@ -668,25 +691,36 @@ func (r *settling) sync() error {
 			return err
 		}
 	}
+	var written []string
 	for p, info := range r.live.files {
 		old, err := lstatFile(r.folder, p)
 		if err != nil {
 			return err
 		}
-		if old != nil && os.SameFile(old, info) {
-			continue
-		}
-		err = syncFile(r.live.folder, p)
-		// The customer removed it or took the right to read it meanwhile,
-		// which is no reason to keep the old version.
-		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
-			return err
+		if old == nil || !os.SameFile(old, info) {
+			written = append(written, p)
 		}
 	}
-	for _, d := range slices.Backward(r.live.dirs) {
+	err := atOnce(written, func(p string) error {
+		err := syncFile(r.live.folder, p)
+		// The customer removed it or took the right to read it meanwhile,
+		// which is no reason to keep the old version.
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	err = atOnce(r.live.dirs, func(d string) error {
 		if err := syncDirectory(r.live.folder, d); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("sync live folder %s: %w", d, err)
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	for _, dir := range []*os.Root{r.s.objects, r.s.revisions, r.s.releases, r.s.dir} {
 		if dir == nil {

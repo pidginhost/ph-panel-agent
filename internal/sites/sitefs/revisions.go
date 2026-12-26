@@ -629,6 +629,16 @@ func removeOurFile(dir *os.Root, name string) error {
 	return removeFile(dir, name)
 }
 
+// removeOurCopies is removeCopies with removeOurFile.
+func removeOurCopies(dir *os.Root) error {
+	for _, name := range copyNames {
+		if err := removeOurFile(dir, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // delete removes a version whatever it is, a folder, a revision or both. It
 // settles first and then again, which ends what depended on the version. The
 // version replaced last may hold files that older revisions need, so it goes
@@ -804,7 +814,7 @@ func (s *site) removeRevisions() error {
 				return err
 			}
 		}
-		if err := removeOurFile(s.objects, copyName); err != nil {
+		if err := removeOurCopies(s.objects); err != nil {
 			return err
 		}
 		if err := removeIfEmpty(s.revisions, objectsFolder); err != nil {
@@ -823,7 +833,7 @@ func (s *site) removeKeptAssets() error {
 		return err
 	}
 	defer assets.Close() //nolint:errcheck // the removal through it is checked
-	if err := removeOurFile(assets, copyName); err != nil {
+	if err := removeOurCopies(assets); err != nil {
 		return err
 	}
 	_, err = s.removeAssets()
