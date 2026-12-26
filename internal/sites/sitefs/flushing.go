@@ -36,14 +36,15 @@ var copyNames = func() []string {
 type waitingFile struct{ tmp, to string }
 
 // atOnce calls do with each of names, a few at a time and in no order, and
-// returns when all calls have. After a failure it starts no more, and returns
-// the first.
+// returns when all calls have. After a failure it starts no more. It returns the
+// first, but any other before a full quota: that one is mended and the step
+// repeated, and the system reports a write it lost only once.
 func atOnce(names []string, do func(name string) error) error {
 	var (
 		next   atomic.Int64
 		failed atomic.Bool
+		mu     sync.Mutex
 		first  error
-		once   sync.Once
 		wg     sync.WaitGroup
 	)
 	for range min(len(names), maxFlushes) {
@@ -54,8 +55,12 @@ func atOnce(names []string, do func(name string) error) error {
 					return
 				}
 				if err := do(names[i]); err != nil {
-					once.Do(func() { first = err })
 					failed.Store(true)
+					mu.Lock()
+					if first == nil || outOfQuota(first) && !outOfQuota(err) {
+						first = err
+					}
+					mu.Unlock()
 				}
 			}
 		})

@@ -438,3 +438,33 @@ func TestPurgeWithoutRoomForALink(t *testing.T) {
 		assert.NoDirExists(t, filepath.Join(siteDir(home), assetsFolder))
 	}
 }
+
+// A take-back without room removed the assets and could not lead the link back.
+// With no more room the next adoption must not take them for finished.
+func TestAdoptAfterATakeBackWithoutRoom(t *testing.T) {
+	for _, keep := range []int{0, 5} {
+		home, volume := readyOnVolume(t, keep, "aside")
+		t.Run(fmt.Sprint(keep), func(t *testing.T) {
+			noNewFiles(t, home, true, syscall.EDQUOT)
+			require.True(t, outOfQuota(managedAnswer(t, home, volume, Request{Op: OpRecover})))
+			require.NoDirExists(t, filepath.Join(siteDir(home), assetsFolder))
+			resp, err := tryAdopt(t, home, volume, keep)
+			assert.True(t, err != nil || resp.Managed && resp.Unfinished != "", "it says that it is done")
+			assert.DirExists(t, inVersion(home, 1, ""))
+			assert.Equal(t, readyAssets+rid(1), linkOf(t, home, "previous"))
+		})
+		adopted(t, home, volume, keep)
+		assert.Equal(t, "js1", readable(filepath.Join(siteDir(home), "previous", onlyJS)))
+	}
+}
+
+// A settling goes on without the assets, and says so.
+func TestSettleWithoutRoomForLostAssets(t *testing.T) {
+	home := readySite(t, "aside")
+	require.NoError(t, os.RemoveAll(filepath.Join(siteDir(home), assetsFolder)))
+	noNewFiles(t, home, true, syscall.EDQUOT)
+	done, err := settle(openHome(t, home), testDomain, 0, at(5))
+	require.NoError(t, err)
+	assert.Contains(t, done.Unfinished, "no assets are kept for open pages")
+	assert.Empty(t, linkOf(t, home, "previous"))
+}

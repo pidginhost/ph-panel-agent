@@ -91,13 +91,26 @@ func (s *site) removeAssets(keep ...string) (int, error) {
 // is worth more than the assets of open pages, so only older assets make room
 // for these: nothing leads to those any more.
 func (r *settling) keepAssets() error {
-	if err := r.s.leadToVersion(); outOfQuota(err) {
-		// Those a stopped run finished are still good.
+	err := r.s.leadToVersion()
+	if outOfQuota(err) {
+		finished, lookErr := r.s.hasAssets(r.old)
+		switch {
+		case lookErr != nil:
+			return lookErr
+		case finished:
+			// Those a stopped run made are still good.
+			return nil
+		case r.sparing:
+			return err
+		}
+		// Undoing an adoption or a purge removed them.
+		r.note(fmt.Errorf("no assets are kept for open pages: %w", err))
 		return nil
-	} else if err != nil {
+	}
+	if err != nil {
 		return err
 	}
-	err := r.buildAssets()
+	err = r.buildAssets()
 	if r.sparing || !outOfQuota(err) {
 		return err
 	}

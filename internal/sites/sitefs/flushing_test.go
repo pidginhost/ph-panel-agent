@@ -1,6 +1,7 @@
 package sitefs
 
 import (
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -382,6 +383,8 @@ func TestUndoneAdoptionRemovesWaitingFiles(t *testing.T) {
 		leftover(t, home, "revisions/objects/"+name, 9)
 		leftover(t, home, "assets/"+name, 9)
 	}
+	// Also when a run killed before had removed the assets themselves.
+	require.NoError(t, os.RemoveAll(filepath.Join(siteDir(home), assetsFolder, rid(1))))
 	s, err := openSiteOf(openHome(t, home), testDomain, true)
 	require.NoError(t, err)
 	defer s.close()
@@ -420,4 +423,63 @@ func TestAtOnce(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.Less(t, calls, 3+maxFlushes, "each that was under way ends, and no more start")
+}
+
+// A full quota is met by freeing history and doing the step again, which would
+// not show a lost write a second time.
+func TestAtOnceReportsWhatNoRoomMends(t *testing.T) {
+	full := fmt.Errorf("sync a: %w", syscall.EDQUOT)
+	broken := fmt.Errorf("sync b: %w", syscall.EIO)
+	for _, order := range [][]error{{full, broken}, {broken, full}, {full, full}} {
+		var under sync.WaitGroup
+		under.Add(2)
+		firstEnds := make(chan struct{})
+		err := atOnce([]string{"0", "1"}, func(name string) error {
+			under.Done()
+			under.Wait()
+			if name == "0" {
+				defer close(firstEnds)
+				return order[0]
+			}
+			<-firstEnds
+			time.Sleep(5 * time.Millisecond)
+			return order[1]
+		})
+		if errors.Is(errors.Join(order...), syscall.EIO) {
+			require.ErrorIs(t, err, syscall.EIO)
+			assert.False(t, outOfQuota(err))
+		} else {
+			assert.True(t, outOfQuota(err))
+		}
+	}
+}
+
+// One name that cannot be removed keeps no other, and a folder is not ours.
+func TestRemoveCopiesGoesOn(t *testing.T) {
+	home := t.TempDir()
+	versions(t, home, 1, 2)
+	mine := filepath.Join(objectsDir(home), copyNames[3])
+	for _, name := range copyNames {
+		if name != copyNames[3] {
+			leftover(t, home, "revisions/objects/"+name, 9)
+		}
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(mine, "x"), 0o755))
+	s := openTestSite(t, home)
+	removed, err := removeCopies(s.objects)
+	require.NoError(t, err)
+	assert.Equal(t, len(copyNames)-1, removed)
+	assert.Equal(t, []string{mine}, copiesIn(t, home))
+	assert.DirExists(t, filepath.Join(mine, "x"))
+
+	if os.Geteuid() == 0 {
+		t.Skip("root removes every file")
+	}
+	leftover(t, home, "revisions/objects/"+copyNames[0], 9)
+	leftover(t, home, "revisions/objects/"+copyNames[5], 9)
+	require.NoError(t, os.Chmod(objectsDir(home), 0o555))
+	t.Cleanup(func() { assert.NoError(t, os.Chmod(objectsDir(home), 0o755)) })
+	_, err = removeCopies(s.objects)
+	require.ErrorContains(t, err, "remove "+copyNames[0]+":")
+	require.ErrorContains(t, err, "remove "+copyNames[5]+":")
 }

@@ -269,17 +269,21 @@ func (s *site) clearLeftovers(but ...string) (int, error) {
 }
 
 // removeCopies removes the copies in dir that wait for a name, and returns how
-// many went.
+// many went. One it cannot remove does not keep the others, and anything but a
+// file of such a name is the customer's.
 func removeCopies(dir *os.Root) (int, error) {
 	removed := 0
+	var errs []error
 	for _, name := range copyNames {
-		n, err := removeLeftover(dir, name)
-		if err != nil {
-			return removed, err
+		info, err := lstatFile(dir, name)
+		if err == nil && info != nil {
+			var n int
+			n, err = removeLeftover(dir, name)
+			removed += n
 		}
-		removed += n
+		errs = append(errs, err)
 	}
-	return removed, nil
+	return removed, errors.Join(errs...)
 }
 
 // removeLeftover is removeFile that counts.

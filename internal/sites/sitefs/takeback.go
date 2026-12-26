@@ -262,7 +262,7 @@ func (s *site) freeAdopted(id string, was before) error {
 		}
 	}
 	if s.objects != nil {
-		if err := removeOurCopies(s.objects); err != nil {
+		if _, err := removeCopies(s.objects); err != nil {
 			return err
 		}
 		if _, _, err := s.collectObjects(id); err != nil {
@@ -281,11 +281,11 @@ func (s *site) freeAdopted(id string, was before) error {
 	}
 	if assets != nil {
 		defer assets.Close() //nolint:errcheck // the removals through it are checked
-		removed, err := removeNames(assets, func(e fs.DirEntry) bool { return e.IsDir() && e.Name() == id })
-		if err == nil && removed > 0 {
-			err = removeOurCopies(assets)
+		// The copies first: without the assets a repeat may not get here.
+		if _, err := removeCopies(assets); err != nil {
+			return err
 		}
-		if err != nil {
+		if _, err := removeNames(assets, func(e fs.DirEntry) bool { return e.IsDir() && e.Name() == id }); err != nil {
 			return err
 		}
 	}
