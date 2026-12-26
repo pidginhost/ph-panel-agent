@@ -17,6 +17,11 @@ import (
 // constant here lets the render path stay free of host imports.
 const DefaultModsecDir = "/etc/nginx/modsec/phpanel"
 
+// wafMaxBodyMiB is the largest request body a site with a blocking WAF takes.
+// ModSecurity needs about six times the body in memory: 400 MB were measured
+// for one upload of 60 MB.
+const wafMaxBodyMiB = 64
+
 // wafReadyMarker is atomically published by host bootstrap after package
 // artifacts and all managed WAF files have converged.
 const (
@@ -87,10 +92,11 @@ func renderWAFRulesFile(mode, modsecDir, fqdn string) (string, error) {
 	if err := validateWAFDomainName(fqdn); err != nil {
 		return "", err
 	}
-	var engine string
+	var engine, bodyLimit string
 	switch mode {
 	case provisioner.WAFModeOn:
 		engine = "On"
+		bodyLimit = fmt.Sprintf("SecRequestBodyLimit %d\n", wafMaxBodyMiB<<20)
 	case provisioner.WAFModeDetect:
 		engine = "DetectionOnly"
 	default:
@@ -99,11 +105,12 @@ func renderWAFRulesFile(mode, modsecDir, fqdn string) (string, error) {
 	return fmt.Sprintf(`# Managed by phpanel-agent — do not edit manually
 Include %s
 SecRuleEngine %s
-SecWebAppId %q
+%sSecWebAppId %q
 Include %s
 Include %s
 `, filepath.Join(modsecDir, "modsecurity.conf"),
 		engine,
+		bodyLimit,
 		fqdn,
 		filepath.Join(modsecDir, "crs.conf"),
 		filepath.Join(modsecDir, "csm-pack.conf"),

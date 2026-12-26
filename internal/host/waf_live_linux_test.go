@@ -21,6 +21,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 )
 
 // Request fixtures follow CSM's scripts/test-litespeed-modsec.py, which proves
@@ -221,7 +224,11 @@ func liveUploadProgressCases() []liveWAFCase {
 func liveFullStackCases() []liveWAFCase {
 	contentType := [2]string{"Content-Type", "multipart/form-data; boundary=" + liveBoundary}
 	field, ordinary := liveMultipart("PHP_SESSION_UPLOAD_PROGRESS"), liveMultipart("ordinary_field")
+	// Larger than the Debian baseline. Only the file part should be large.
+	upload := "--" + liveBoundary + "\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"probe.txt\"\r\n" +
+		"Content-Type: text/plain\r\n\r\n" + strings.Repeat("a", 13<<20) + "\r\n--" + liveBoundary + "--\r\n"
 	return []liveWAFCase{
+		{name: "large multipart upload", method: "POST", target: "/", headers: [][2]string{contentType}, body: upload},
 		{name: "PHP2Shell tool POST", method: "POST", target: "/", headers: [][2]string{contentType}, body: field, want: "1900133", audited: true},
 		{name: "PHP2Shell browser POST with Origin", method: "POST", target: "/", headers: [][2]string{contentType, {"Origin", "https://third-party.example"}}, body: field, want: "1900134"},
 		{name: "PHP2Shell browser POST with Sec-Fetch-Site", method: "POST", target: "/", headers: [][2]string{contentType, {"Sec-Fetch-Site", "cross-site"}}, body: field, want: "1900134"},
@@ -258,6 +265,34 @@ func liveDetectionCases() []liveWAFCase {
 		}
 	}
 	return cases
+}
+
+// Use the provisioned upload limit and rule chain with the test proxy backend.
+func liveWAFDirectives(t *testing.T, modsecDir, mode string) string {
+	t.Helper()
+	configDir := t.TempDir()
+	web := nginx.NewProvisioner(configDir, "/run/phpanel", t.TempDir(), nil).
+		WithModsecDir(modsecDir).WithDomlogsDir(t.TempDir()).
+		WithLogrotateDir(t.TempDir()).WithPageCacheDir(t.TempDir())
+	name := mode + ".example"
+	tenant := &provisioner.TenantInfo{
+		ID: "t1", Username: "alice", HomeDir: t.TempDir(),
+		Runtime: provisioner.RuntimeInfo{Runtime: "php", Version: "8.4", Settings: map[string]string{"post_max_size": "128M"}},
+		Domains: []provisioner.DomainInfo{{Name: name, WAFMode: mode}},
+	}
+	_, err := web.Provision(t.Context(), tenant)
+	require.NoError(t, err)
+	vhost, err := os.ReadFile(filepath.Join(configDir, name+".conf"))
+	require.NoError(t, err)
+	var directives []string
+	for line := range strings.Lines(string(vhost)) {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "client_max_body_size ") || line == "modsecurity on;" || strings.HasPrefix(line, "modsecurity_rules_file ") {
+			directives = append(directives, line)
+		}
+	}
+	require.Len(t, directives, 3)
+	return strings.Join(directives, "\n        ")
 }
 
 // TestCSMRulePackWithLiveNginx loads the managed WAF tree, as host bootstrap
@@ -304,12 +339,13 @@ func TestCSMRulePackWithLiveNginx(t *testing.T) {
 	var servers strings.Builder
 	addrs := make([]string, len(groups))
 	for i, group := range groups {
-		rules := filepath.Join(modsecDir, fmt.Sprintf("group-%d.conf", i))
-		var content string
+		var directives string
 		if group.enabled == nil {
-			// Same chain as the web provisioner's per-domain rules file.
-			content = fmt.Sprintf("Include %s\nSecRuleEngine %s\nSecWebAppId \"waf.example\"\nInclude %s\nInclude %s\n",
-				basePath, group.engine, filepath.Join(modsecDir, "crs.conf"), filepath.Join(modsecDir, "csm-pack.conf"))
+			mode := provisioner.WAFModeOn
+			if group.engine == "DetectionOnly" {
+				mode = provisioner.WAFModeDetect
+			}
+			directives = liveWAFDirectives(t, modsecDir, mode)
 		} else {
 			// Isolate the group so another pack rule cannot answer for it.
 			var removed []string
@@ -318,19 +354,20 @@ func TestCSMRulePackWithLiveNginx(t *testing.T) {
 					removed = append(removed, id[1])
 				}
 			}
-			content = fmt.Sprintf("Include %s\nSecRuleEngine %s\nInclude %s\nSecRuleRemoveById %s\n",
+			rules := filepath.Join(modsecDir, fmt.Sprintf("group-%d.conf", i))
+			content := fmt.Sprintf("Include %s\nSecRuleEngine %s\nInclude %s\nSecRuleRemoveById %s\n",
 				basePath, group.engine, filepath.Join(modsecDir, "csm-pack.conf"), strings.Join(removed, " "))
+			require.NoError(t, os.WriteFile(rules, []byte(content), 0o644))
+			directives = "modsecurity on;\n        modsecurity_rules_file " + rules + ";"
 		}
-		require.NoError(t, os.WriteFile(rules, []byte(content), 0o644))
 		addrs[i] = freeAddr()
 		fmt.Fprintf(&servers, `    server {
         listen %s;
         error_log %s/group-%d-error.log;
-        modsecurity on;
-        modsecurity_rules_file %s;
+        %s
         location / { proxy_pass http://%s; }
     }
-`, addrs[i], root, i, rules, backend)
+`, addrs[i], root, i, directives, backend)
 	}
 	conf := fmt.Sprintf(`load_module %s;
 daemon off;
@@ -347,6 +384,7 @@ http {
     scgi_temp_path %s/scgi;
     server {
         listen %s;
+        client_max_body_size 128m;
         location / { return 200 "ok\n"; }
         location = /status/500 { return 500; }
     }

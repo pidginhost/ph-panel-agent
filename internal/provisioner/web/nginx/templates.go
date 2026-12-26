@@ -1000,10 +1000,15 @@ func ownsStaticSite(tenant *provisioner.TenantInfo, site string) bool {
 
 // maxBodySize is the largest request body nginx passes on, in whole MiB: 10,
 // or the account's PHP post_max_size when that is more, up to the 512 the
-// panel allows. A smaller disk quota caps it at the exact byte count.
+// panel allows, or wafMaxBodyMiB where ModSecurity refuses longer ones.
+// A smaller disk quota caps it at the exact byte count.
 // It is never 0, which nginx reads as no limit.
-func maxBodySize(tenant *provisioner.TenantInfo) string {
-	const mib, floor, ceiling = 1 << 20, 10, 512
+func maxBodySize(tenant *provisioner.TenantInfo, wafMode string) string {
+	const mib, floor = 1 << 20, 10
+	ceiling := uint64(512)
+	if wafMode == provisioner.WAFModeOn {
+		ceiling = wafMaxBodyMiB
+	}
 	limit := uint64(floor)
 	value := tenant.Runtime.Settings["post_max_size"]
 	if classifyRuntime(tenant.Runtime.Runtime) == kindFastCGI && phpSize.MatchString(value) {
@@ -1032,8 +1037,6 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	aliases := strings.Join(domain.Aliases, " ")
 
 	kind := classifyRuntime(tenant.Runtime.Runtime)
-
-	maxBody := maxBodySize(tenant)
 
 	// Bandwidth cap: tenant.Limits.BandwidthKBps is sourced from
 	// the plan's bandwidth_mb (panel-side hook converts MB/month
@@ -1114,6 +1117,7 @@ func renderVHostFull(tenant *provisioner.TenantInfo, domain provisioner.DomainIn
 	if err != nil {
 		return "", fmt.Errorf("render vhost for %s: %w", domain.Name, err)
 	}
+	maxBody := maxBodySize(tenant, wafMode)
 	wafRulesFile := ""
 	if wafMode != provisioner.WAFModeOff {
 		wafRulesFile = wafRulesFilePath(dirs.ModsecDir, domain.Name)
