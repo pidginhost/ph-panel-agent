@@ -1,0 +1,252 @@
+package sitefs
+
+import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func revisionsDir(home string) string { return filepath.Join(siteDir(home), "revisions") }
+
+func objectsDir(home string) string { return filepath.Join(revisionsDir(home), "objects") }
+
+func openTestSite(t *testing.T, home string) *site {
+	t.Helper()
+	s, err := openSite(openHome(t, home), testDomain)
+	require.NoError(t, err)
+	t.Cleanup(s.close)
+	return s
+}
+
+// revisionSite is a site with revisions 1 to 3, the higher the newer. An
+// object is named after what it holds; "all" is in each, "ab" in 1 and 2,
+// and each has one of its own.
+func revisionSite(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(siteDir(home), 0o755))
+	s := openTestSite(t, home)
+	require.NoError(t, s.ensureRevisions())
+	names := map[int][]string{1: {"ab", "all", "one"}, 2: {"ab", "all", "two!"}, 3: {"all", "three"}}
+	for n, files := range names {
+		m := &Manifest{Format: 1, ID: rid(n), Replaced: deployTime.Add(time.Duration(n) * time.Hour)}
+		for _, name := range files {
+			m.Entries = append(m.Entries, ManifestEntry{Path: name, Size: int64(len(name)), Key: keyOf(name, name)})
+			require.NoError(t, os.WriteFile(filepath.Join(objectsDir(home), keyOf(name, name)), []byte(name), 0o644))
+		}
+		require.NoError(t, writeManifest(s.revisions, rid(n)+".manifest", m))
+	}
+	return home
+}
+
+func objectKeys(names ...string) []string {
+	keys := make([]string, 0, len(names))
+	for _, n := range names {
+		keys = append(keys, keyOf(n, n))
+	}
+	return keys
+}
+
+func TestEnsureRevisions(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(siteDir(home), 0o755))
+	s := openTestSite(t, home)
+	assert.Nil(t, s.revisions)
+	assert.Nil(t, s.objects)
+	for range 2 {
+		require.NoError(t, s.ensureRevisions())
+	}
+	assert.NotNil(t, s.revisions)
+	assert.NotNil(t, s.objects)
+	for _, dir := range []string{revisionsDir(home), objectsDir(home)} {
+		info, err := os.Stat(dir)
+		require.NoError(t, err)
+		assert.Equal(t, fs.FileMode(0o755), info.Mode().Perm())
+	}
+	again := openTestSite(t, home)
+	assert.NotNil(t, again.revisions)
+	assert.NotNil(t, again.objects)
+}
+
+func TestEnsureRevisionsWithoutSite(t *testing.T) {
+	home := t.TempDir()
+	require.Error(t, openTestSite(t, home).ensureRevisions())
+	assert.Empty(t, entries(t, home))
+}
+
+func TestReadRevisions(t *testing.T) {
+	home := revisionSite(t)
+	require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(4)+".manifest"), []byte("junk"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), "notes.manifest"), []byte("mine"), 0o644))
+
+	list, err := openTestSite(t, home).readRevisions()
+	require.NoError(t, err)
+	require.Len(t, list, 4)
+	for i, want := range []struct {
+		id      string
+		damaged bool
+		stored  uint64
+	}{
+		{id: rid(3), stored: uint64(len("three"))},
+		{id: rid(2), stored: uint64(len("two!"))},
+		{id: rid(1), stored: uint64(len("one"))},
+		{id: rid(4), damaged: true},
+	} {
+		assert.Equal(t, want.id, list[i].ID, i)
+		assert.Equal(t, want.damaged, list[i].damaged, i)
+		assert.Equal(t, want.stored, list[i].stored, i)
+	}
+}
+
+// The tenant can fill the folder; what is listed is bounded, and the objects
+// of those left off the list are still theirs.
+func TestReadRevisionsIsBounded(t *testing.T) {
+	home := revisionSite(t)
+	s := openTestSite(t, home)
+	for n := 10; n < 10+maxListed; n++ {
+		m := &Manifest{Format: 1, ID: rid(n), Replaced: deployTime.Add(time.Duration(n) * time.Hour)}
+		require.NoError(t, writeManifest(s.revisions, rid(n)+".manifest", m))
+	}
+	list, err := s.readRevisions()
+	require.NoError(t, err)
+	require.Len(t, list, maxListed)
+	assert.Equal(t, rid(10+maxListed-1), list[0].ID)
+	assert.Equal(t, rid(10), list[maxListed-1].ID)
+
+	removed, _, err := s.collectObjects()
+	require.NoError(t, err)
+	assert.Zero(t, removed)
+}
+
+func TestCollectObjects(t *testing.T) {
+	tests := []struct {
+		drop  int
+		freed []string
+		left  []string
+	}{
+		{drop: 0, left: []string{"ab", "all", "one", "two!", "three"}},
+		{drop: 1, freed: []string{"one"}, left: []string{"ab", "all", "two!", "three"}},
+		{drop: 2, freed: []string{"two!"}, left: []string{"ab", "all", "one", "three"}},
+		{drop: 3, freed: []string{"three"}, left: []string{"ab", "all", "one", "two!"}},
+	}
+	for _, tc := range tests {
+		t.Run(rid(tc.drop), func(t *testing.T) {
+			home := revisionSite(t)
+			// Names that are not ours are the customer's.
+			require.NoError(t, os.WriteFile(filepath.Join(objectsDir(home), "notes.txt"), []byte("mine"), 0o644))
+			require.NoError(t, os.Mkdir(filepath.Join(objectsDir(home), keyOf("dir", "")), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), "notes.txt"), []byte("mine"), 0o644))
+			if tc.drop != 0 {
+				require.NoError(t, os.Remove(filepath.Join(revisionsDir(home), rid(tc.drop)+".manifest")))
+			}
+			var bytes uint64
+			for _, name := range tc.freed {
+				bytes += uint64(len(name))
+			}
+
+			removed, freed, err := openTestSite(t, home).collectObjects()
+			require.NoError(t, err)
+			assert.Equal(t, len(tc.freed), removed)
+			assert.Equal(t, bytes, freed)
+			assert.ElementsMatch(t, append(objectKeys(tc.left...), "notes.txt", keyOf("dir", "")), entries(t, objectsDir(home)))
+		})
+	}
+}
+
+func TestCollectObjectsOfTheLastRevision(t *testing.T) {
+	home := revisionSite(t)
+	for n := 1; n <= 3; n++ {
+		require.NoError(t, os.Remove(filepath.Join(revisionsDir(home), rid(n)+".manifest")))
+	}
+	removed, _, err := openTestSite(t, home).collectObjects()
+	require.NoError(t, err)
+	assert.Equal(t, 5, removed)
+	assert.Empty(t, entries(t, objectsDir(home)))
+}
+
+func TestCollectObjectsWithoutRevisions(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(siteDir(home), 0o755))
+	s := openTestSite(t, home)
+	removed, freed, err := s.collectObjects()
+	require.NoError(t, err)
+	assert.Zero(t, removed)
+	assert.Zero(t, freed)
+	list, err := s.readRevisions()
+	require.NoError(t, err)
+	assert.Empty(t, list)
+}
+
+func TestDamagedManifestKeepsItsObjects(t *testing.T) {
+	home := revisionSite(t)
+	require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(1)+".manifest"), []byte("junk"), 0o644))
+	// An object that no manifest names at all stays too.
+	require.NoError(t, os.Remove(filepath.Join(revisionsDir(home), rid(3)+".manifest")))
+
+	removed, freed, err := openTestSite(t, home).collectObjects()
+	require.NoError(t, err)
+	assert.Zero(t, removed)
+	assert.Zero(t, freed)
+	assert.ElementsMatch(t, objectKeys("ab", "all", "one", "two!", "three"), entries(t, objectsDir(home)))
+}
+
+// A manifest past the names a scan reads may name any object.
+func TestPartlyReadFolderKeepsItsObjects(t *testing.T) {
+	home := revisionSite(t)
+	require.NoError(t, os.Remove(filepath.Join(revisionsDir(home), rid(1)+".manifest")))
+	s := openTestSite(t, home)
+	was := maxScanned
+	maxScanned = 2 // two manifests and objects/ are there
+	t.Cleanup(func() { maxScanned = was })
+
+	removed, _, err := s.collectObjects()
+	requireCode(t, err, CodeLimitExceeded)
+	assert.Zero(t, removed)
+	assert.Len(t, entries(t, objectsDir(home)), 5)
+}
+
+func TestRevisionFoldersReplaced(t *testing.T) {
+	tests := map[string]struct {
+		name string
+		link bool
+	}{
+		"revisions is a link": {name: "revisions", link: true},
+		"revisions is a file": {name: "revisions"},
+		"objects is a link":   {name: "revisions/objects", link: true},
+		"objects is a file":   {name: "revisions/objects"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			home, outside := t.TempDir(), t.TempDir()
+			require.NoError(t, os.MkdirAll(filepath.Join(outside, "objects"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(outside, "objects", keyOf("x", "x")), []byte("x"), 0o644))
+			before := snapshot(t, outside)
+			p := filepath.Join(siteDir(home), tc.name)
+			require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+			if tc.link {
+				require.NoError(t, os.Symlink(outside, p))
+			} else {
+				require.NoError(t, os.WriteFile(p, []byte("mine"), 0o644))
+			}
+
+			_, err := openSite(openHome(t, home), testDomain)
+			requireCode(t, err, CodePathConflict)
+			assert.Equal(t, before, snapshot(t, outside))
+		})
+	}
+}
+
+// The folders may be swapped after the site was opened.
+func TestEnsureRevisionsRefusesWhatAppeared(t *testing.T) {
+	home, outside := t.TempDir(), t.TempDir()
+	require.NoError(t, os.MkdirAll(siteDir(home), 0o755))
+	s := openTestSite(t, home)
+	require.NoError(t, os.Symlink(outside, revisionsDir(home)))
+	requireCode(t, s.ensureRevisions(), CodePathConflict)
+	assert.Empty(t, entries(t, outside))
+}

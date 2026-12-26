@@ -48,9 +48,12 @@ type site struct {
 	top      *os.Root // sites
 	dir      *os.Root // sites/<domain>
 	releases *os.Root // sites/<domain>/releases
-	path     string   // sites/<domain>, as messages show it
-	current  link
-	previous link
+	// revisions and objects hold the earlier versions, see objects.go.
+	revisions *os.Root // sites/<domain>/revisions
+	objects   *os.Root // sites/<domain>/revisions/objects
+	path      string   // sites/<domain>, as messages show it
+	current   link
+	previous  link
 }
 
 // link is what current or previous names.
@@ -84,6 +87,12 @@ func (s *site) open(home *os.Root, domain string) error {
 	if s.releases, err = openFolder(s.dir, "releases", s.path+"/releases"); err != nil {
 		return err
 	}
+	if s.revisions, err = openFolder(s.dir, revisionsFolder, s.path+"/"+revisionsFolder); err != nil {
+		return err
+	}
+	if s.objects, err = openFolder(s.revisions, objectsFolder, s.path+"/"+revisionsFolder+"/"+objectsFolder); err != nil {
+		return err
+	}
 	if s.current, err = s.readLink(linkCurrent); err != nil {
 		return err
 	}
@@ -92,7 +101,7 @@ func (s *site) open(home *os.Root, domain string) error {
 }
 
 func (s *site) close() {
-	for _, r := range []*os.Root{s.releases, s.dir, s.top} {
+	for _, r := range []*os.Root{s.objects, s.revisions, s.releases, s.dir, s.top} {
 		if r != nil {
 			_ = r.Close() // read-only handles; every write through them is checked
 		}
