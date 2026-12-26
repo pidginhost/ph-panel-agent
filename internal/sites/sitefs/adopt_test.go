@@ -23,14 +23,24 @@ const (
 var (
 	adoptedOne = map[string]string{"index.html": "one", "same.css": "same", "a.css": "a1", "gone.css": "g", onlyJS: "js1", "l": "-> a.css"}
 	adoptedTwo = map[string]string{"index.html": "two", "same.css": "same", "a.css": "a2"}
+	// adoptedPlain has no hashed asset, so no link leads to it once it is a
+	// revision.
+	adoptedPlain = map[string]string{"index.html": "one", "same.css": "same", "a.css": "a1", "gone.css": "g", "l": "-> a.css"}
+	// kindsOfSite are the versions before that differ in what previous does.
+	kindsOfSite = map[string]map[string]string{"assets": adoptedOne, "plain": adoptedPlain}
 )
 
 // managedPair is a site as the managed worker leaves it: version 2 live in the
 // home and version 1 on the volume.
 func managedPair(t *testing.T) (home, volume string) {
 	t.Helper()
+	return managedPairOf(t, adoptedOne)
+}
+
+func managedPairOf(t *testing.T, one map[string]string) (home, volume string) {
+	t.Helper()
 	home, volume = t.TempDir(), t.TempDir()
-	addVersionFiles(t, volume, rid(1), at(1), oneToml, adoptedOne)
+	addVersionFiles(t, volume, rid(1), at(1), oneToml, one)
 	onVolume(t, home, volume, Request{Op: OpActivate, ReleaseID: rid(1)})
 	addVersionFiles(t, volume, rid(2), at(2), "", adoptedTwo)
 	onVolume(t, home, volume, Request{Op: OpActivate, ReleaseID: rid(2)})
@@ -91,8 +101,13 @@ func heldBack(t *testing.T, home, volume string, keep int, why string) {
 // adoptedOneAgain goes back to version 1 of an adopted site and compares it.
 func adoptedOneAgain(t *testing.T, home string) {
 	t.Helper()
+	backToAdopted(t, home, adoptedOne)
+}
+
+func backToAdopted(t *testing.T, home string, one map[string]string) {
+	t.Helper()
 	goBackTo(t, home, 5, 1, at(6))
-	for name, body := range adoptedOne {
+	for name, body := range one {
 		if !strings.HasPrefix(body, "-> ") {
 			assert.Equal(t, body, bodyOf(t, inVersion(home, 1, name)), name)
 		}
@@ -234,6 +249,20 @@ func TestAdoptHoldsWhatItCannotTell(t *testing.T) {
 		"revisions is a file": {func(t *testing.T, home, _ string) {
 			require.NoError(t, os.WriteFile(revisionsDir(home), nil, 0o644))
 		}, "revisions"},
+		"previous is lost in the home": {func(t *testing.T, home, _ string) {
+			require.NoError(t, os.Remove(filepath.Join(siteDir(home), "previous")))
+			setLink(t, home, "previous", "releases/"+rid(1))
+		}, rid(1)},
+		"previous is in the home too": {func(t *testing.T, home, _ string) {
+			addVersion(t, home, rid(1), at(1), "")
+			require.NoError(t, os.Remove(filepath.Join(siteDir(home), "previous")))
+			setLink(t, home, "previous", "releases/"+rid(1))
+		}, rid(1)},
+		"a revision of another version": {func(t *testing.T, home, volume string) {
+			addVersionFiles(t, volume, rid(3), at(3), "", numbered(3))
+			require.NoError(t, os.MkdirAll(revisionsDir(home), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(3)+manifestSuffix), nil, 0o644))
+		}, rid(3)},
 		"unreadable file": {func(t *testing.T, _, volume string) {
 			require.NoError(t, os.Chmod(inVersion(volume, 1, "gone.css"), 0))
 		}, "gone.css"},
@@ -299,41 +328,71 @@ func TestAdoptWithoutRoom(t *testing.T) {
 	}
 }
 
+// fullFrom makes the account full at the n-th thing written, counted from 0.
+// Nothing can be written then until something is removed, and never more files
+// than there were at most by then, or than limit.
+func fullFrom(t *testing.T, home string, n, limit int, errno syscall.Errno) (failed func() bool) {
+	t.Helper()
+	calls, hit, freed := 0, false, false
+	onEveryWrite(t, func(creates bool) error {
+		calls++
+		files := filesUnder(t, home)
+		if !hit {
+			if creates && calls <= n {
+				files++
+			}
+			limit = max(limit, files)
+			hit = calls > n
+		}
+		if !hit {
+			return nil
+		}
+		freed = freed || files < limit
+		if !freed || creates && files >= limit {
+			return errno
+		}
+		return nil
+	})
+	return func() bool { return hit }
+}
+
 // Whichever write finds the quota full, the site is adopted or as it was.
 func TestAdoptWithoutRoomAnywhere(t *testing.T) {
 	unsynced(t)
-	for _, keep := range []int{0, 5} {
-		held := 0
-		for n := 0; ; n++ {
-			require.Less(t, n, 200)
-			home, volume := managedPair(t)
-			more := true
-			t.Run(fmt.Sprint(keep, "/", n), func(t *testing.T) {
-				before, onDisk := snapshot(t, home), snapshot(t, volume)
-				var resp *Response
-				t.Run("full", func(t *testing.T) {
-					failed := everyWrite(t, home, n)
-					resp = adoptResponse(t, home, volume, keep)
-					more = failed()
-				})
-				if resp.Managed {
-					held++
-					assert.NotEmpty(t, resp.Unfinished)
-					assert.Equal(t, onDisk, snapshot(t, volume))
-					if strings.HasPrefix(linkOf(t, home, "previous"), "managed/") {
-						assert.Equal(t, before, snapshot(t, home))
+	for kind, one := range kindsOfSite {
+		for _, keep := range []int{0, 5} {
+			for _, errno := range []syscall.Errno{syscall.EDQUOT, syscall.ENOSPC} {
+				held := 0
+				for n := 0; ; n++ {
+					require.Less(t, n, 200)
+					home, volume := managedPairOf(t, one)
+					more := true
+					t.Run(fmt.Sprint(kind, "/", keep, "/", errno, "/", n), func(t *testing.T) {
+						before, onDisk := snapshot(t, home), snapshot(t, volume)
+						var resp *Response
+						t.Run("full", func(t *testing.T) {
+							failed := fullFrom(t, home, n, 0, errno)
+							resp = adoptResponse(t, home, volume, keep)
+							more = failed()
+						})
+						if resp.Managed {
+							held++
+							assert.NotEmpty(t, resp.Unfinished)
+							assert.Equal(t, onDisk, snapshot(t, volume))
+							assert.Equal(t, before, snapshot(t, home), resp.Unfinished)
+						}
+						adopted(t, home, volume, keep)
+						if keep > 0 {
+							backToAdopted(t, home, one)
+						}
+					})
+					if !more {
+						break
 					}
 				}
-				adopted(t, home, volume, keep)
-				if keep > 0 {
-					adoptedOneAgain(t, home)
-				}
-			})
-			if !more {
-				break
+				assert.Greater(t, held, 5)
 			}
 		}
-		assert.Greater(t, held, 5)
 	}
 }
 
@@ -476,7 +535,7 @@ func managedUse(t *testing.T, home, volume string) {
 	change(3)
 	assert.Equal(t, "3 live, 1 previous", listed(t, onVolume(t, home, volume, Request{Op: OpList})))
 	change(1)
-	assert.Equal(t, "js1", bodyOf(t, filepath.Join(siteDir(home), "current", onlyJS)))
+	assert.Equal(t, "g", bodyOf(t, filepath.Join(siteDir(home), "current", "gone.css")))
 	assert.Equal(t, "managed/"+rid(3), linkOf(t, home, "previous"))
 }
 
@@ -484,6 +543,7 @@ func TestAdoptInterrupted(t *testing.T) {
 	unsynced(t)
 	builds := map[string]func(*testing.T) (string, string){
 		"volume": managedPair,
+		"plain":  func(t *testing.T) (string, string) { return managedPairOf(t, adoptedPlain) },
 		"home":   adoptLocal,
 		"pending": func(t *testing.T) (string, string) {
 			home, volume := managedPair(t)
@@ -493,6 +553,10 @@ func TestAdoptInterrupted(t *testing.T) {
 		},
 	}
 	for name, build := range builds {
+		one := adoptedOne
+		if name == "plain" {
+			one = adoptedPlain
+		}
 		for _, keep := range []int{0, 5} {
 			home, volume := build(t)
 			seen := stopAt(t, -1)
@@ -508,7 +572,7 @@ func TestAdoptInterrupted(t *testing.T) {
 					require.ErrorIs(t, err, errStopped)
 					settleStep = func(string) error { return nil }
 					assert.Equal(t, "a2", bodyOf(t, filepath.Join(siteDir(home), "current", "a.css")))
-					if name != "home" || point != "link" {
+					if name != "plain" && (name != "home" || point != "link") {
 						// Settling takes that one aside an instant before.
 						assert.Equal(t, "js1", readable(filepath.Join(siteDir(home), "previous", onlyJS)))
 					}
@@ -516,25 +580,19 @@ func TestAdoptInterrupted(t *testing.T) {
 				}
 				t.Run(fmt.Sprint(name, "/", keep, "/", i, " ", point), func(t *testing.T) {
 					home, volume := stopped(t)
-					if name != "home" {
-						_, err := os.Stat(inVersion(volume, 1, ""))
-						if err != nil {
-							require.Equal(t, "assets/"+rid(1), linkOf(t, home, "previous"), "the volume goes last")
-							checkSite(t, home, keep)
-						}
-					}
 					adopted(t, home, volume, keep)
 					assert.Equal(t, want, snapshot(t, siteDir(home)))
 					if keep > 0 && name != "home" {
-						adoptedOneAgain(t, home)
+						backToAdopted(t, home, one)
 					}
 
-					if name != "volume" {
+					if name != "volume" && name != "plain" {
 						return
 					}
 					home, volume = stopped(t)
 					if _, err := os.Stat(inVersion(volume, 1, "")); err != nil {
 						// All is in the home by now.
+						require.Equal(t, "adopt sign", point, "the volume goes last")
 						onVolume(t, home, volume, Request{Op: OpPrune})
 						adopted(t, home, volume, keep)
 						return
@@ -542,7 +600,15 @@ func TestAdoptInterrupted(t *testing.T) {
 					adoptsAfterManagedUse(t, home, volume, keep)
 
 					home, volume = stopped(t)
+					onVolume(t, home, volume, Request{Op: OpPrune})
+					assert.DirExists(t, inVersion(volume, 1, ""), "still the version before")
+					assert.Equal(t, "managed/"+rid(1), linkOf(t, home, "previous"))
+					assert.NoDirExists(t, revisionsDir(home))
+					assert.NoFileExists(t, filepath.Join(siteDir(home), historyName))
+
+					home, volume = stopped(t)
 					onVolume(t, home, volume, Request{Op: OpDeleteRelease, ReleaseID: rid(1)})
+					assert.Equal(t, "2 live", listed(t, onVolume(t, home, volume, Request{Op: OpList})))
 					adopted(t, home, volume, keep)
 					if keep > 0 {
 						assert.Empty(t, revisionIDs(t, home), "a deleted version does not come back")
@@ -551,6 +617,262 @@ func TestAdoptInterrupted(t *testing.T) {
 					home, volume = stopped(t)
 					onVolume(t, home, volume, Request{Op: OpRemove, Keep: &keep})
 					assert.Equal(t, []string{"managed"}, append(entries(t, siteDir(home)), missingManaged(t, home)...))
+				})
+			}
+		}
+	}
+}
+
+// The customer changes, at any moment, a live file that the revision has only
+// there. The volume has the last good copy then.
+func TestAdoptWhileTheCustomerEdits(t *testing.T) {
+	unsynced(t)
+	for kind, one := range kindsOfSite {
+		home, volume := managedPairOf(t, one)
+		seen := stopAt(t, -1)
+		adopted(t, home, volume, 5)
+		points := *seen
+		for i, point := range points {
+			for _, killed := range []bool{false, true} {
+				t.Run(fmt.Sprint(kind, "/", i, " ", point, "/", killed), func(t *testing.T) {
+					home, volume := managedPairOf(t, one)
+					edit := func() {
+						require.NoError(t, os.WriteFile(inVersion(home, 2, "same.css"), []byte("mine"), 0o644))
+					}
+					n := 0
+					settleStep = func(string) error {
+						if n++; n != i+1 {
+							return nil
+						}
+						if edit(); killed {
+							return errStopped
+						}
+						return nil
+					}
+					t.Cleanup(func() { settleStep = func(string) error { return nil } })
+					if killed {
+						_, err := tryAdopt(t, home, volume, 5)
+						require.ErrorIs(t, err, errStopped)
+					}
+					adopted(t, home, volume, 5)
+					assert.False(t, revisionOf(t, home, 1).Incomplete)
+					assert.Equal(t, "mine", bodyOf(t, inVersion(home, 2, "same.css")))
+					backToAdopted(t, home, one)
+				})
+			}
+		}
+	}
+}
+
+// What the edit takes from the revision does not fit any more.
+func TestAdoptWithoutRoomForAnEditedFile(t *testing.T) {
+	for kind, one := range kindsOfSite {
+		t.Run(kind, func(t *testing.T) {
+			home, volume := managedPairOf(t, one)
+			settleStep = func(name string) error {
+				if name == "adopt volume" {
+					copyBodyFails(t, syscall.ENOSPC)
+					return os.WriteFile(inVersion(home, 2, "same.css"), []byte("mine"), 0o644)
+				}
+				return nil
+			}
+			t.Cleanup(func() { settleStep = func(string) error { return nil } })
+			before, onDisk := snapshot(t, home), snapshot(t, volume)
+			resp := adoptResponse(t, home, volume, 5)
+			settleStep = func(string) error { return nil }
+			assert.True(t, resp.Managed)
+			assert.Contains(t, resp.Unfinished, "same.css")
+			before[filepath.Join("sites", testDomain, "releases", rid(2), "same.css")] = "mine"
+			assert.Equal(t, before, snapshot(t, home))
+			assert.Equal(t, onDisk, snapshot(t, volume))
+			adoptsAfterManagedUse(t, home, volume, 5)
+		})
+	}
+}
+
+// A second run that has to undo finds what the first one left.
+func TestAdoptUndoneAfterAStop(t *testing.T) {
+	unsynced(t)
+	for kind, one := range kindsOfSite {
+		for _, keep := range []int{0, 5} {
+			seen := stopAt(t, -1)
+			home, volume := managedPairOf(t, one)
+			adopted(t, home, volume, keep)
+			points := *seen
+			for i, point := range points {
+				if point == "adopt sign" {
+					continue // the volume has nothing any more
+				}
+				t.Run(fmt.Sprint(kind, "/", keep, "/", i, " ", point), func(t *testing.T) {
+					home, volume := managedPairOf(t, one)
+					before, onDisk := snapshot(t, home), snapshot(t, volume)
+					files := filesUnder(t, home)
+					stopAt(t, i)
+					_, err := tryAdopt(t, home, volume, keep)
+					require.ErrorIs(t, err, errStopped)
+					settleStep = func(string) error { return nil }
+					// The home is as full as the kill left it. It has room for
+					// the links and for the manifest and its folder that tell
+					// of the adoption, which that run needed too.
+					fullFrom(t, home, 0, files+2, syscall.EDQUOT)
+					resp := adoptResponse(t, home, volume, keep)
+					assert.True(t, resp.Managed)
+					assert.Equal(t, before, snapshot(t, home), resp.Unfinished)
+					assert.Equal(t, onDisk, snapshot(t, volume))
+				})
+			}
+		}
+	}
+}
+
+// The site has a history and a revision of its own, which an undo in a full
+// account leaves as they were.
+func TestAdoptUndoneInAFullAccount(t *testing.T) {
+	for kind, one := range kindsOfSite {
+		for _, keep := range []int{0, 5} {
+			for _, blocks := range []bool{false, true} {
+				t.Run(fmt.Sprint(kind, "/", keep, "/", blocks), func(t *testing.T) {
+					home, volume := managedPairOf(t, one)
+					s := openTestSite(t, home)
+					require.NoError(t, s.writeHistory([]string{rid(1), rid(8)}))
+					if keep > 0 {
+						require.NoError(t, s.ensureRevisions())
+						m := &Manifest{Format: manifestFormat, ID: rid(8), Replaced: at(1), Entries: []ManifestEntry{{Path: "gone.css", Size: 1, Key: keyOf("gone.css", "g")}}}
+						require.NoError(t, writeManifest(s.revisions, rid(8)+manifestSuffix, m))
+						require.NoError(t, os.WriteFile(objectPath(home, "gone.css", "g"), []byte("g"), 0o644))
+					}
+					before, onDisk := snapshot(t, home), snapshot(t, volume)
+					files, used := filesUnder(t, home), usedBy(t, home)
+					settleStep = func(name string) error {
+						if name != "adopt volume" {
+							return nil
+						}
+						if !blocks {
+							fullFrom(t, home, 0, files+2, syscall.EDQUOT)
+							return syscall.EDQUOT
+						}
+						// What the adoption needed to replace the history.
+						limit := max(usedBy(t, home), used+4096)
+						was := writeBody
+						t.Cleanup(func() { writeBody = was })
+						writeBody = func(f *os.File, b []byte) (int, error) {
+							if usedBy(t, home) >= limit {
+								return 0, syscall.EDQUOT
+							}
+							return was(f, b)
+						}
+						return syscall.EDQUOT
+					}
+					t.Cleanup(func() { settleStep = func(string) error { return nil } })
+					resp := adoptResponse(t, home, volume, keep)
+					assert.True(t, resp.Managed)
+					assert.Equal(t, before, snapshot(t, home), resp.Unfinished)
+					assert.Equal(t, onDisk, snapshot(t, volume))
+				})
+			}
+		}
+	}
+}
+
+// The number of revisions to keep can change between a stopped run and the
+// next.
+func TestAdoptStoppedThenKeepChanged(t *testing.T) {
+	unsynced(t)
+	for kind, one := range kindsOfSite {
+		for _, keep := range []int{0, 5} {
+			home, volume := managedPairOf(t, one)
+			adopted(t, home, volume, keep)
+			want := snapshot(t, siteDir(home))
+			home, volume = managedPairOf(t, one)
+			seen := stopAt(t, -1)
+			adopted(t, home, volume, 5-keep)
+			points := *seen
+			for i, point := range points {
+				if point == "adopt sign" {
+					continue // it was adopted
+				}
+				t.Run(fmt.Sprint(kind, "/", 5-keep, "/", i, " ", point), func(t *testing.T) {
+					home, volume := managedPairOf(t, one)
+					stopAt(t, i)
+					_, err := tryAdopt(t, home, volume, 5-keep)
+					require.ErrorIs(t, err, errStopped)
+					settleStep = func(string) error { return nil }
+					assert.Empty(t, adopted(t, home, volume, keep).Removed)
+					got := snapshot(t, siteDir(home))
+					if keep == 0 {
+						// The list of the live version is only not needed.
+						delete(got, filepath.Join("releases", rid(2)+manifestSuffix))
+					}
+					assert.Equal(t, want, got)
+				})
+			}
+		}
+	}
+}
+
+// Other revisions can be from after now when the clock went back.
+func TestAdoptKeepsTheVersionWhateverTheClock(t *testing.T) {
+	home, volume := managedPairOf(t, adoptedPlain)
+	s := openTestSite(t, home)
+	require.NoError(t, s.ensureRevisions())
+	m := &Manifest{Format: manifestFormat, ID: rid(8), Replaced: at(4).AddDate(1, 0, 0)}
+	require.NoError(t, writeManifest(s.revisions, rid(8)+manifestSuffix, m))
+	settleStep = func(name string) error {
+		if name == "adopt volume" {
+			assert.Contains(t, revisionIDs(t, home), rid(1), "it tells of the adoption")
+		}
+		return nil
+	}
+	t.Cleanup(func() { settleStep = func(string) error { return nil } })
+	resp := adoptResponse(t, home, volume, 1)
+	assert.False(t, resp.Managed)
+	assert.Contains(t, revisionIDs(t, home), rid(1))
+	assert.False(t, revisionOf(t, home, 1).Incomplete)
+}
+
+// A kill while adopting is undone leaves a site that the next run, of either
+// worker, puts right.
+func TestAdoptStoppedWhileUndoing(t *testing.T) {
+	unsynced(t)
+	for kind, one := range kindsOfSite {
+		for _, keep := range []int{0, 5} {
+			// Each round stops one step later, until none is left.
+			for n, more := 0, true; more; n++ {
+				require.Less(t, n, 50)
+				t.Run(fmt.Sprint(kind, "/", keep, "/", n), func(t *testing.T) {
+					for _, managed := range []bool{false, true} {
+						home, volume := managedPairOf(t, one)
+						before := snapshot(t, home)
+						undoing, steps := false, 0
+						settleStep = func(name string) error {
+							if name == "adopt volume" {
+								undoing = true
+								return syscall.ENOSPC
+							}
+							if !undoing {
+								return nil
+							}
+							if steps++; steps == n+1 {
+								return errStopped
+							}
+							if steps > n+1 {
+								return errStopped // dead is dead
+							}
+							return nil
+						}
+						resp := adoptResponse(t, home, volume, keep)
+						settleStep = func(string) error { return nil }
+						require.True(t, resp.Managed)
+						more = steps > n
+						assert.DirExists(t, inVersion(volume, 1, ""))
+						assert.Equal(t, "2 live, 1 previous", listed(t, onVolume(t, home, volume, Request{Op: OpList})))
+						if managed {
+							onVolume(t, home, volume, Request{Op: OpPrune})
+							assert.Equal(t, before, snapshot(t, home))
+							managedUse(t, home, volume)
+						}
+						adopted(t, home, volume, keep)
+					}
 				})
 			}
 		}

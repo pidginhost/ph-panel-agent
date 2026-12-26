@@ -418,15 +418,28 @@ func TestFullArchiveFreesWhileWriting(t *testing.T) {
 func everyWrite(t *testing.T, home string, n int) (failed func() bool) {
 	t.Helper()
 	revisions := len(revisionIDs(t, home))
-	calls, hit, changed := 0, false, false
+	calls, hit := 0, false
 	full := func() error {
 		calls++
 		if calls > n && len(revisionIDs(t, home)) >= revisions {
 			hit = true
 			return syscall.EDQUOT
 		}
-		changed = true
 		return nil
+	}
+	onEveryWrite(t, func(bool) error { return full() })
+	return func() bool { return hit }
+}
+
+// onEveryWrite calls ask before anything is written and tells it whether that
+// makes a new file.
+func onEveryWrite(t *testing.T, ask func(creates bool) error) {
+	t.Helper()
+	changed := false
+	full := func(creates bool) error {
+		err := ask(creates)
+		changed = changed || err == nil
+		return err
 	}
 	wasDir, wasBody, wasSmall, wasLink, wasSymlink := makeDir, copyBody, writeBody, hardLink, makeLink
 	wasCreate, wasClose, wasFlush, wasRename := createFile, closeFile, flush, rename
@@ -435,61 +448,60 @@ func everyWrite(t *testing.T, home string, n int) (failed func() bool) {
 		createFile, closeFile, flush, rename = wasCreate, wasClose, wasFlush, wasRename
 	})
 	createFile = func(d *os.Root, name string, flag int, mode os.FileMode) (*os.File, error) {
-		if err := full(); err != nil {
+		if err := full(true); err != nil {
 			return nil, err
 		}
 		return wasCreate(d, name, flag, mode)
 	}
-	closeFile = func(f *os.File) error { return errors.Join(wasClose(f), full()) }
+	closeFile = func(f *os.File) error { return errors.Join(wasClose(f), full(false)) }
 	flush = func(f *os.File) error {
 		info, err := f.Stat()
 		require.NoError(t, err)
 		if info.IsDir() && !changed {
 			return wasFlush(f) // nothing in it waits for blocks
 		}
-		if err := full(); err != nil {
+		if err := full(false); err != nil {
 			return err
 		}
 		return wasFlush(f)
 	}
 	rename = func(d *os.Root, from, to string) error {
-		if err := full(); err != nil {
+		if err := full(false); err != nil {
 			return err
 		}
 		return wasRename(d, from, to)
 	}
 	makeDir = func(d *os.Root, name string, mode os.FileMode) error {
-		if err := full(); err != nil {
+		if err := full(true); err != nil {
 			return err
 		}
 		return wasDir(d, name, mode)
 	}
 	copyBody = func(w io.Writer, r io.Reader) (int64, error) {
-		if err := full(); err != nil {
+		if err := full(false); err != nil {
 			return 0, err
 		}
 		return wasBody(w, r)
 	}
 	writeBody = func(f *os.File, b []byte) (int, error) {
-		if err := full(); err != nil {
+		if err := full(false); err != nil {
 			done, _ := wasSmall(f, b[:len(b)/2])
 			return done, err
 		}
 		return wasSmall(f, b)
 	}
 	hardLink = func(d *os.Root, from, to string) error {
-		if err := full(); err != nil {
+		if err := full(false); err != nil {
 			return err
 		}
 		return wasLink(d, from, to)
 	}
 	makeLink = func(d *os.Root, target, name string) error {
-		if err := full(); err != nil {
+		if err := full(true); err != nil {
 			return err
 		}
 		return wasSymlink(d, target, name)
 	}
-	return func() bool { return hit }
 }
 
 // Whatever a publish or a return was writing when the quota was full, it ends

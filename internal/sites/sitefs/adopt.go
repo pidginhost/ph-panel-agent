@@ -31,10 +31,19 @@ func held(format string, args ...any) error {
 // adoption is one run of OpAdopt. The volume has the only copy of the version
 // before, so nothing goes there until the home has all of it on disk. Until
 // then the managed worker can go on with the site: what a stopped run left in
-// the home is taken back by its next operation, or used by the next adoption.
+// the home is taken back by its next operation, or made anew by the next
+// adoption.
+//
+// A version that is whole on the volume and has a manifest in the home, also a
+// temporary one, is such an unfinished one. The links do not tell: previous
+// goes when the version has no assets for open pages.
 type adoption struct {
 	m   managedSite
 	run *revisionRun
+	// old is the version on the volume that is adopted, "" without one, and
+	// manifest its revision, nil when none is kept.
+	old      string
+	manifest *Manifest
 }
 
 func adopt(home, store *os.Root, req Request, now time.Time) (*Response, error) {
@@ -56,23 +65,22 @@ func (a *adoption) adopt() error {
 		return err
 	}
 	if err := a.m.recoverSwitch(true); err != nil {
-		return a.undo(err, nil)
+		return a.undo(err, before{})
 	}
 	// A recovered switch can show what it hid.
 	if err := a.m.adoptable(); err != nil {
-		return a.undo(err, nil)
+		return a.undo(err, before{})
 	}
 	was, err := a.look()
 	if err != nil {
-		return a.undo(err, nil)
+		return a.undo(err, before{})
 	}
-	if err := a.convert(); err != nil {
-		return a.undo(err, was)
+	for _, step := range []func() error{a.convert, a.settle, a.leave} {
+		if err := step(); err != nil {
+			return a.undo(err, was)
+		}
 	}
-	if err := a.settle(); err != nil {
-		return a.undo(err, was)
-	}
-	return a.hold(a.leave())
+	return nil
 }
 
 // holdable reports whether err leaves the site on the volume without being a
@@ -95,6 +103,9 @@ func (a *adoption) hold(err error) error {
 
 // before is what the site had of its own before the adoption.
 type before struct {
+	// known is false after a stopped run. All that is there counts as ours
+	// then.
+	known   bool
 	history []string
 	folders map[string]bool
 	listed  bool // the live version had its list of files
@@ -103,27 +114,30 @@ type before struct {
 // ourFolders are made for revisions and assets, the inner one first.
 var ourFolders = []string{revisionsFolder + "/" + objectsFolder, revisionsFolder, assetsFolder}
 
-func (a *adoption) look() (*before, error) {
-	s, err := openSite(a.m.home, a.m.domain)
+func (a *adoption) look() (before, error) {
+	s, err := a.m.open()
 	if err != nil {
-		return nil, err
+		return before{}, err
 	}
 	defer s.close()
-	was := &before{folders: map[string]bool{}}
 	if s.dir == nil {
-		return was, nil
+		return before{}, nil
 	}
+	if id, err := a.m.stopped(s); err != nil || id != "" {
+		return before{}, err
+	}
+	was := before{known: true, folders: map[string]bool{}}
 	for _, name := range ourFolders {
 		_, err := s.dir.Lstat(name)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
-			return nil, fmt.Errorf("inspect %s/%s: %w", s.path, name, err)
+			return before{}, fmt.Errorf("inspect %s/%s: %w", s.path, name, err)
 		}
 		was.folders[name] = err == nil
 	}
 	if s.releases != nil {
 		info, err := lstatFile(s.releases, s.current.id+manifestSuffix)
 		if err != nil {
-			return nil, err
+			return before{}, err
 		}
 		was.listed = info != nil
 	}
@@ -132,9 +146,8 @@ func (a *adoption) look() (*before, error) {
 }
 
 // undo is hold that also takes out of the home what adopting added to what the
-// site had, nil when that was not looked at yet. After a failure all stays for
-// the repeat.
-func (a *adoption) undo(cause error, was *before) error {
+// site had. After a failure all stays for the repeat.
+func (a *adoption) undo(cause error, was before) error {
 	if !holdable(cause) {
 		return cause
 	}
@@ -146,7 +159,7 @@ func (a *adoption) undo(cause error, was *before) error {
 	return err
 }
 
-func (a *adoption) takeBack(was *before) error {
+func (a *adoption) takeBack(was before) error {
 	s, err := a.m.open()
 	if err != nil {
 		return err
@@ -155,36 +168,52 @@ func (a *adoption) takeBack(was *before) error {
 	if s.dir == nil {
 		return nil
 	}
-	errs := []error{a.m.takeBack(s)}
-	if was == nil {
-		return errs[0]
-	}
-	for _, name := range ourFolders {
-		if !was.folders[name] {
-			errs = append(errs, removeIfEmpty(s.dir, name))
-		}
-	}
-	if !was.listed && s.releases != nil {
-		errs = append(errs, removeOurFile(s.releases, s.current.id+manifestSuffix))
-	}
+	errs := []error{a.m.takeBack(s, was)}
 	// What a step that failed could not remove itself.
 	_, err = s.clearTempLinks()
 	errs = append(errs, err, removeFile(s.dir, tmpPrefix+historyName))
-	if !s.previous.managed && !s.previous.exists {
-		// Settling got as far as setting the version before aside. It is a
-		// revision by now, and the history has to know it.
+	if !was.known {
 		return errors.Join(errs...)
 	}
-	now, err := s.readHistory()
-	errs = append(errs, err)
-	switch {
-	case err != nil, slices.Equal(now, was.history):
-	case len(was.history) == 0:
-		errs = append(errs, removeFile(s.dir, historyName))
-	default:
-		errs = append(errs, s.writeHistory(was.history))
+	// Also what was made before anything told that the adoption had begun.
+	errs = append(errs, s.removeEmpty(was))
+	if !was.listed && s.releases != nil {
+		errs = append(errs, removeOurFile(s.releases, s.current.id+manifestSuffix))
+	}
+	if !s.previous.managed && !s.previous.exists {
+		// The version before is a revision by now, as settling set it aside
+		// or it is gone from the volume. The history has to know it.
+		return errors.Join(errs...)
+	}
+	return errors.Join(append(errs, s.setHistory(was.history))...)
+}
+
+// removeEmpty removes the folders for revisions and assets that the site did
+// not have and that are empty.
+func (s *site) removeEmpty(was before) error {
+	var errs []error
+	for _, name := range ourFolders {
+		// A file or link of that name is the customer's.
+		if info, err := s.dir.Lstat(name); was.folders[name] || err != nil || !info.IsDir() {
+			continue
+		}
+		if err := removeIfEmpty(s.dir, name); err != nil {
+			errs = append(errs, fmt.Errorf("remove %s/%s: %w", s.path, name, err))
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// setHistory makes ids the history unless it is.
+func (s *site) setHistory(ids []string) error {
+	now, err := s.readHistory()
+	switch {
+	case err != nil || slices.Equal(now, ids):
+		return err
+	case len(ids) == 0:
+		return removeFile(s.dir, historyName)
+	}
+	return s.writeHistory(ids)
 }
 
 // adoptable finds out, without changing anything, whether the links say which
@@ -222,9 +251,26 @@ func (m managedSite) adoptable() error {
 			return err
 		}
 	}
-	// Assets are what a stopped adoption left; the link may be gone by then.
-	if !linked && (s.current.managed || s.previous.managed && !s.previous.assets) {
+	// A stopped adoption may have removed it.
+	if !linked && (s.current.managed || s.previous.managed && s.unfinished == "") {
 		return held("%s/%s is missing", s.path, managedLink)
+	}
+	if err := m.checkUnfinished(s, volume); err != nil {
+		return err
+	}
+	if s.previous.present && !s.previous.managed && s.previous.id != s.current.id {
+		// The home should have the only copy. If it has none, the one on the
+		// volume must stay, and with two a stopped run could not tell later
+		// which of them it was adopting.
+		stored, err := volume.version(s.previous.id)
+		switch {
+		case err != nil:
+			return err
+		case stored && s.previous.exists:
+			return held("the home and the volume both have version %s", s.previous.id)
+		case stored:
+			return held("previous leads to version %s, which only the volume has", s.previous.id)
+		}
 	}
 	if s.previous.managed {
 		local, err := s.version(s.previous.id)
@@ -261,6 +307,21 @@ func (m managedSite) adoptable() error {
 	return nil
 }
 
+// checkUnfinished refuses a revision in the home of a version on the volume
+// that is not the one before: no run of ours leaves that.
+func (m managedSite) checkUnfinished(s, volume *site) error {
+	ids, err := s.adopting(volume)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if id != s.unfinished {
+			return held("the home has a revision of version %s, which is on the volume", id)
+		}
+	}
+	return nil
+}
+
 // linked reports whether the site has the link to its versions on the volume.
 func (m managedSite) linked(s *site) (bool, error) {
 	info, err := s.dir.Lstat(managedLink)
@@ -286,6 +347,41 @@ func (m managedSite) linkTarget(s *site) string {
 	return filepath.Join(m.store.Name(), s.path, "releases")
 }
 
+// working is a settling of version old on the volume, for the steps that make
+// a revision of it. It keeps 0 also when one is made: these steps look at the
+// live version themselves, and write no list of it that would have to go again.
+func (a *adoption) working(old string) (r *settling, volume *site, done func(), err error) {
+	s, err := openSiteOf(a.m.home, a.m.domain, true)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if volume, err = openSite(a.m.store, a.m.domain); err != nil {
+		s.close()
+		return nil, nil, nil, err
+	}
+	r = &settling{s: s, now: a.run.now, old: old, adopting: old, manifest: a.manifest}
+	done = func() {
+		r.close()
+		volume.close()
+		s.close()
+	}
+	r.folder, err = openFolder(volume.releases, old, s.path+"/releases/"+old)
+	if err == nil && r.folder == nil {
+		err = held("the volume lacks version %s", old)
+	}
+	if err == nil && s.badAssets != nil {
+		err = s.badAssets
+	}
+	if err != nil {
+		done()
+		return nil, nil, nil, err
+	}
+	r.fetch = func(e ManifestEntry, dir, to string, info fs.FileInfo) error {
+		return fetch(r.folder, s.dir, e, dir, to, info)
+	}
+	return r, volume, done, nil
+}
+
 // convert makes the version on the volume that previous leads to a revision,
 // or with nothing to keep only its assets, and then leads previous there. One
 // that is in the home is left to settle.
@@ -295,51 +391,35 @@ func (a *adoption) convert() error {
 		return err
 	}
 	defer s.close()
-	if s.badAssets != nil {
+	if !s.previous.managed {
 		return s.badAssets
 	}
-	if !s.previous.managed {
-		return nil
-	}
-	id := s.previous.id
-	volume, err := openSite(a.m.store, a.m.domain)
+	a.old = s.previous.id
+	r, volume, done, err := a.working(a.old)
 	if err != nil {
 		return err
 	}
-	defer volume.close()
-	folder, err := openFolder(volume.releases, id, s.path+"/releases/"+id)
-	if err != nil {
-		return err
-	}
-	if folder == nil {
-		return held("the volume lacks version %s", id)
-	}
-	// It keeps 0 also when a revision is made: this one looks at the live
-	// version itself, and writes no list of it that would have to go again.
-	r := &settling{s: s, now: a.run.now, old: id, folder: folder}
-	defer r.close()
-	r.fetch = func(e ManifestEntry, dir, to string, info fs.FileInfo) error {
-		return fetch(folder, s.dir, e, dir, to, info)
-	}
+	defer done()
 	if a.run.keep > 0 {
 		// It refuses what the settling at the end would.
 		if _, err := s.readRevisions(); err != nil {
 			return err
 		}
-		if r.manifest, err = scanManifest(folder, nil); err != nil {
-			return held("read version %s: %w", id, err)
+		if a.manifest, err = scanManifest(r.folder, nil); err != nil {
+			return held("read version %s: %w", a.old, err)
 		}
-		if err := volume.describe(r.manifest, id); err != nil {
-			return held("read version %s: %w", id, err)
+		if err := volume.describe(a.manifest, a.old); err != nil {
+			return held("read version %s: %w", a.old, err)
 		}
-		r.manifest.Replaced = a.run.now.UTC()
+		a.manifest.Replaced = a.run.now.UTC()
+		r.manifest = a.manifest
 	}
 	for _, step := range []struct {
 		name string
 		run  func(*settling) error
 	}{
 		{"begin", (*settling).begin},
-		{"live", (*settling).readLive},
+		{"start", a.start},
 		{"files", a.keepFiles},
 		{"assets", (*settling).buildAssets},
 		{"manifest", a.keepManifest},
@@ -351,44 +431,127 @@ func (a *adoption) convert() error {
 			return err
 		}
 		if err := step.run(r); err != nil {
-			return fmt.Errorf("adopt version %s of %s, step %s: %w", id, s.path, step.name, err)
+			return fmt.Errorf("adopt version %s of %s, step %s: %w", a.old, s.path, step.name, err)
 		}
 	}
 	return nil
 }
 
-// keepFiles stores the files that the live version lacks at the same path. An
-// empty manifest under its temporary name goes first: it tells the managed
-// worker that the objects are ours to take back.
-func (a *adoption) keepFiles(r *settling) error {
-	if r.manifest == nil {
-		return nil
-	}
-	if err := r.s.ensureRevisions(); err != nil {
+// start makes the manifest that tells of an unfinished adoption, before there
+// is anything to take back. It lasts until the version is gone from the volume.
+// To keep a revision it has the name of that, so the real one replaces it
+// whole. Otherwise it is a temporary one, which any later settling removes.
+func (a *adoption) start(r *settling) error {
+	s := r.s
+	if err := s.ensureRevisions(); err != nil {
 		return err
 	}
-	if err := writeSynced(r.s.revisions, tmpPrefix+r.old+manifestSuffix, nil); err != nil {
-		return fmt.Errorf("start revision %s: %w", r.old, err)
+	name, other := a.old+manifestSuffix, tmpPrefix+a.old+manifestSuffix
+	if a.manifest == nil {
+		name, other = other, name
 	}
-	for _, e := range r.manifest.Entries {
-		if e.Key == "" || r.live.holds(e) {
+	info, err := s.revisions.Lstat(name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		if a.manifest == nil {
+			err = writeSynced(s.revisions, name, nil)
+		} else {
+			err = writeManifest(s.revisions, name, &Manifest{Format: manifestFormat, ID: a.old, Incomplete: true})
+		}
+		if err != nil {
+			// A temporary one that is only half made.
+			return errors.Join(fmt.Errorf("start revision %s: %w", a.old, err), removeFile(s.revisions, tmpPrefix+a.old+manifestSuffix))
+		}
+	case err != nil:
+		return fmt.Errorf("inspect revision %s: %w", a.old, err)
+	case !info.Mode().IsRegular():
+		return notAFile(s.path + "/" + revisionsFolder + "/" + name)
+	}
+	for _, dir := range []*os.Root{s.revisions, s.dir} {
+		if err := syncDirectory(dir, "."); err != nil {
+			return fmt.Errorf("sync folders of %s: %w", s.path, err)
+		}
+	}
+	// Of a run that was to keep something else.
+	return removeFile(s.revisions, other)
+}
+
+func (a *adoption) keepFiles(r *settling) error {
+	_, err := a.storeMissing(r)
+	return err
+}
+
+// storeMissing stores the files of the revision that are neither an object nor
+// in the live version at the same path, and returns how many. It reads them
+// all: the customer can change either at any time.
+func (a *adoption) storeMissing(r *settling) (int, error) {
+	if err := r.readLive(); err != nil || a.manifest == nil {
+		return 0, err
+	}
+	stored := 0
+	for _, e := range a.manifest.Entries {
+		if e.Key == "" || r.live.holds(e) || r.s.holdsObject(e) {
 			continue
 		}
 		info, err := lstatFile(r.folder, e.Path)
 		if err != nil {
-			return held("read %s: %w", e.Path, err)
+			return stored, held("read %s: %w", e.Path, err)
 		}
 		if info == nil || info.Size() != e.Size {
-			return held("%s changed on the volume", e.Path)
+			return stored, held("%s changed on the volume", e.Path)
 		}
 		if err := settleStep("adopt file"); err != nil {
-			return err
+			return stored, err
 		}
 		if err := r.store(e, info); err != nil {
-			return fmt.Errorf("store %s: %w", e.Path, err)
+			return stored, fmt.Errorf("store %s: %w", e.Path, err)
+		}
+		stored++
+	}
+	return stored, nil
+}
+
+// maxChecks bounds how often a customer who changes files meanwhile makes
+// check look again.
+const maxChecks = 10
+
+// check is the last look before the version goes from the volume: the revision
+// must be all there and on disk. The settling may have marked it incomplete
+// for a file the customer changed, which the volume still has.
+func (a *adoption) check() error {
+	if a.manifest == nil {
+		return nil
+	}
+	r, _, done, err := a.working(a.old)
+	if err != nil {
+		return err
+	}
+	defer done()
+	if err := r.s.ensureRevisions(); err != nil {
+		return err
+	}
+	name := a.old + manifestSuffix
+	for range maxChecks {
+		stored, err := a.storeMissing(r)
+		if err != nil {
+			return err
+		}
+		m, err := readManifest(r.s.revisions, name, a.old)
+		written := err == nil && m.Incomplete == a.manifest.Incomplete && len(m.Entries) == len(a.manifest.Entries)
+		if stored == 0 && written {
+			// Files that did not change were synced before.
+			return nil
+		}
+		if !written {
+			if err := a.keepManifest(r); err != nil {
+				return err
+			}
+		}
+		if err := r.sync(); err != nil {
+			return err
 		}
 	}
-	return nil
+	return held("the files of the live version keep changing")
 }
 
 // holds reads the live file at the path of e and reports whether it is e. One
@@ -402,11 +565,21 @@ func (l *liveVersion) holds(e ManifestEntry) bool {
 	return err == nil && key == e.Key
 }
 
+// holdsObject is holds for the object of e.
+func (s *site) holdsObject(e ManifestEntry) bool {
+	info, err := lstatFile(s.objects, e.Key)
+	if err != nil || info == nil || info.Size() != e.Size {
+		return false
+	}
+	key, err := keyAs(s.objects, e.Key, e.Path, info)
+	return err == nil && key == e.Key
+}
+
 func (a *adoption) keepManifest(r *settling) error {
-	if r.manifest == nil {
+	if a.manifest == nil {
 		return nil
 	}
-	return writeManifest(r.s.revisions, r.old+manifestSuffix, r.manifest)
+	return writeManifest(r.s.revisions, a.old+manifestSuffix, a.manifest)
 }
 
 // fetch copies file e of the version in volume, which info describes, to the
@@ -478,7 +651,7 @@ func copyChecked(volume, site *os.Root, e ManifestEntry, tmp string, info fs.Fil
 // settle ends in the state every settling leaves. No history goes for room,
 // and a version before that is still in the home is not given up either.
 func (a *adoption) settle() error {
-	done, err := settleKeeping(a.run.home, a.run.req.Domain, a.run.keep, a.run.now, true)
+	done, err := settleAs(a.run.home, a.run.req.Domain, &settling{keep: a.run.keep, now: a.run.now, sparing: true, adopting: a.old})
 	if done != nil {
 		a.run.resp.Removed = append(a.run.resp.Removed, done.Removed...)
 		for _, n := range done.notes {
@@ -488,8 +661,8 @@ func (a *adoption) settle() error {
 	return err
 }
 
-// leave removes the link to the volume and then the site from it. The home has
-// everything by now.
+// leave removes the link to the volume and then the site from it, once the home
+// has everything.
 func (a *adoption) leave() error {
 	s, err := openSiteOf(a.m.home, a.m.domain, true)
 	if err != nil {
@@ -516,50 +689,158 @@ func (a *adoption) leave() error {
 	if err := settleStep("adopt volume"); err != nil {
 		return err
 	}
-	return Remove(a.m.store, a.m.domain)
+	if err := a.check(); err != nil {
+		return err
+	}
+	if err := Remove(a.m.store, a.m.domain); err != nil {
+		return err
+	}
+	if a.old == "" || a.manifest != nil || s.dir == nil {
+		return nil
+	}
+	if err := settleStep("adopt sign"); err != nil {
+		return err
+	}
+	if err := s.openRevisions(); err != nil {
+		return err
+	}
+	return s.dropManifests(a.old, before{})
 }
 
-// open opens the site in the home. Once a stopped adoption has led previous to
-// the assets, the version on the volume is still the one before for as long as
-// it is whole there.
+// open opens the site in the home. After a stopped adoption the version on the
+// volume is still the one before, wherever previous leads by then.
 func (m managedSite) open() (*site, error) {
 	s, err := openSite(m.home, m.domain)
-	if err != nil || !s.keptAssets.present {
-		return s, err
-	}
-	stored, err := m.stored(s.keptAssets.id)
 	if err != nil {
-		s.close()
 		return nil, err
 	}
-	if stored {
-		s.previous = link{id: s.keptAssets.id, present: true, managed: true, assets: true}
-		s.keptAssets = link{}
+	if err := m.findUnfinished(s); err != nil {
+		s.close()
+		return nil, err
 	}
 	return s, nil
 }
 
-func (m managedSite) stored(id string) (bool, error) {
+func (m managedSite) findUnfinished(s *site) error {
+	if s.previous.present && !s.previous.managed {
+		return nil
+	}
 	volume, err := openSite(m.store, m.domain)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer volume.close()
-	return volume.version(id)
+	ids, err := s.adopting(volume)
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		if s.previous.present && s.previous.id != id || s.keptAssets.present && s.keptAssets.id != id {
+			continue
+		}
+		s.unfinished = id
+		s.previous = link{id: id, present: true, managed: true}
+		s.keptAssets = link{}
+		return nil
+	}
+	return nil
+}
+
+// adopting lists the versions whose adoption was stopped, newest first: they
+// are whole on the volume and have a manifest in the home. The live one is
+// none, as it never goes from the home by an adoption.
+func (s *site) adopting(volume *site) ([]string, error) {
+	// Folders that cannot be read are the customer's doing. They never kept
+	// a managed site from working.
+	if err := s.openOurRevisions(); err != nil && !errors.Is(err, fs.ErrPermission) {
+		return nil, err
+	}
+	if s.revisions == nil {
+		return nil, nil
+	}
+	c, err := volume.scan()
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, v := range c.versions {
+		if v.name == s.current.id {
+			continue
+		}
+		listed, err := s.hasManifest(v.name)
+		if err != nil {
+			return nil, err
+		}
+		if listed {
+			ids = append(ids, v.name)
+		}
+	}
+	return ids, nil
+}
+
+// hasManifest reports whether revisions/ has a manifest of version id, also a
+// temporary one.
+func (s *site) hasManifest(id string) (bool, error) {
+	if s.revisions == nil {
+		return false, nil
+	}
+	for _, name := range []string{id + manifestSuffix, tmpPrefix + id + manifestSuffix} {
+		info, err := lstatFile(s.revisions, name)
+		if err != nil && !errors.Is(err, fs.ErrPermission) {
+			return false, err
+		}
+		if info != nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// stopped returns the version before that a stopped adoption had begun to
+// convert, "" when there is none. It is on the volume, or still in the home.
+func (m managedSite) stopped(s *site) (string, error) {
+	id := s.previous.id
+	if s.unfinished != "" || !s.previous.exists || id == s.current.id {
+		return s.unfinished, nil
+	}
+	if err := s.openOurRevisions(); err != nil && !errors.Is(err, fs.ErrPermission) {
+		return "", err
+	}
+	listed, err := s.hasManifest(id)
+	if err != nil {
+		return "", err
+	}
+	if listed {
+		return id, nil
+	}
+	// Without a revision to keep only its assets tell.
+	info, err := s.dir.Lstat(assetsFolder + "/" + id)
+	switch {
+	case err == nil && info.IsDir():
+		return id, nil
+	case err == nil, errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR), errors.Is(err, fs.ErrPermission):
+		return "", nil
+	}
+	return "", fmt.Errorf("inspect kept assets of %s: %w", s.path, err)
 }
 
 // leadBack leads previous to the volume again after a stopped adoption.
 func (m managedSite) leadBack(s *site) error {
-	if !s.previous.managed || !s.previous.assets {
+	if s.unfinished == "" {
 		return nil
 	}
 	if err := m.prepareLinks(s); err != nil {
 		return err
 	}
-	if err := s.pointTo(linkPrevious, managedLink+"/"+s.previous.id); err != nil {
+	if err := settleStep("lead back"); err != nil {
 		return err
 	}
-	s.previous.assets = false
+	want := managedLink + "/" + s.unfinished
+	if target, err := s.dir.Readlink(linkPrevious); err != nil || target != want {
+		if err := s.pointTo(linkPrevious, want); err != nil {
+			return err
+		}
+	}
 	return syncDirectory(s.dir, ".")
 }
 
@@ -567,32 +848,57 @@ func (m managedSite) leadBack(s *site) error {
 // is still whole where it was. Left there, it would come back as a revision
 // after the version was deleted, or was live and changed. Without a trace of
 // one it changes nothing: what lies there is the customer's.
-func (m managedSite) takeBack(s *site) error {
-	id := s.previous.id
-	if !s.previous.managed && (!s.previous.exists || id == s.current.id) {
-		return nil
+//
+// It gives space back before it needs any for the links. The manifest goes
+// last: until then a run that is stopped here is repeated.
+func (m managedSite) takeBack(s *site, was before) error {
+	id, err := m.stopped(s)
+	if err != nil || id == "" {
+		return err
+	}
+	if err := s.freeAdopted(id, was); err != nil {
+		return err
 	}
 	if err := m.leadBack(s); err != nil {
 		return err
 	}
-	// Folders that cannot be read are the customer's doing. They never kept
-	// a managed site from working.
-	if s.revisions == nil {
-		if err := s.openOurRevisions(); err != nil && !errors.Is(err, fs.ErrPermission) {
+	return s.endTakeBack(id, was)
+}
+
+// forget is takeBack of a version that is about to be deleted. Nothing has to
+// lead to it any more, which also needs no room.
+func (m managedSite) forget(s *site, id string) error {
+	stopped, err := m.stopped(s)
+	if err != nil {
+		return err
+	}
+	if id != stopped {
+		return nil
+	}
+	if err := s.freeAdopted(id, before{}); err != nil {
+		return err
+	}
+	return s.endTakeBack(id, before{})
+}
+
+// freeAdopted removes the objects and assets that adopting version id made.
+func (s *site) freeAdopted(id string, was before) error {
+	target, err := s.dir.Readlink(linkPrevious)
+	if err == nil && target == assetsFolder+"/"+id {
+		if err := removeFile(s.dir, linkPrevious); err != nil {
 			return err
 		}
 	}
-	found := 0
-	if s.revisions != nil {
-		for _, name := range []string{id + manifestSuffix, tmpPrefix + id + manifestSuffix} {
-			info, err := lstatFile(s.revisions, name)
-			if err != nil {
-				return err
-			}
-			if info != nil {
-				found++
-			}
+	if s.objects != nil {
+		if err := removeOurFile(s.objects, copyName); err != nil {
+			return err
 		}
+		if _, _, err := s.collectObjects(id); err != nil {
+			return err
+		}
+	}
+	if err := settleStep("undo assets"); err != nil {
+		return err
 	}
 	assets, err := ourFolder(s.dir, assetsFolder, s.path+"/"+assetsFolder)
 	if err != nil && !errors.Is(err, fs.ErrPermission) {
@@ -601,60 +907,65 @@ func (m managedSite) takeBack(s *site) error {
 	if assets != nil {
 		defer assets.Close() //nolint:errcheck // the removals through it are checked
 		removed, err := removeNames(assets, func(e fs.DirEntry) bool { return e.IsDir() && e.Name() == id })
+		if err == nil && removed > 0 {
+			err = removeOurFile(assets, copyName)
+		}
 		if err != nil {
 			return err
 		}
-		if found += removed; removed > 0 {
-			if err := removeOurFile(assets, copyName); err != nil {
-				return err
-			}
-		}
 	}
-	if found == 0 {
-		return nil
-	}
-	if err := removeIfEmpty(s.dir, assetsFolder); err != nil {
-		return fmt.Errorf("remove %s/%s: %w", s.path, assetsFolder, err)
-	}
-	if s.releases != nil && s.current.id != "" {
+	if s.releases != nil && s.current.id != "" && !was.listed {
 		// The settling lists the live version.
 		if err := removeOurFile(s.releases, s.current.id+manifestSuffix); err != nil {
 			return err
 		}
 	}
-	return s.dropRevision(id)
+	// One that stays has to be written anew, which needs room.
+	if ids, err := s.historyWithout(id, was); err != nil || len(ids) > 0 {
+		return errors.Join(err, s.removeEmpty(was))
+	}
+	return errors.Join(s.setHistory(nil), s.removeEmpty(was))
 }
 
-// dropRevision removes the revision id, finished or not, with the objects only
-// it needs. Its temporary name goes last, as it says that they are ours.
-func (s *site) dropRevision(id string) error {
+// historyWithout is the history from before version id was adopted. When that
+// is not known the entry of id goes, as the next adoption makes it again.
+func (s *site) historyWithout(id string, was before) ([]string, error) {
+	if was.known {
+		return was.history, nil
+	}
+	ids, err := s.readHistory()
+	return slices.DeleteFunc(slices.Clone(ids), func(entry string) bool { return entry == id }), err
+}
+
+// endTakeBack removes the manifests of version id, after which nothing tells of
+// its adoption.
+func (s *site) endTakeBack(id string, was before) error {
+	if err := settleStep("undo sign"); err != nil {
+		return err
+	}
+	if err := s.dropManifests(id, was); err != nil {
+		return err
+	}
+	ids, err := s.historyWithout(id, was)
+	if err != nil {
+		return err
+	}
+	return s.setHistory(ids)
+}
+
+// dropManifests removes the manifests of version id and the folders that leaves
+// empty.
+func (s *site) dropManifests(id string, was before) error {
 	if s.revisions == nil {
 		return nil
 	}
-	if err := removeFile(s.revisions, id+manifestSuffix); err != nil {
-		return err
-	}
-	if s.objects != nil {
-		if err := removeOurFile(s.objects, copyName); err != nil {
-			return err
-		}
-		if _, _, err := s.collectObjects(); err != nil {
+	for _, name := range []string{id + manifestSuffix, tmpPrefix + id + manifestSuffix} {
+		if err := removeOurFile(s.revisions, name); err != nil {
 			return err
 		}
 	}
-	if err := removeFile(s.revisions, tmpPrefix+id+manifestSuffix); err != nil {
-		return err
-	}
-	// Only now: if the manifest comes back after a crash the version it lists
-	// is still where it was, and the next take-back finds it.
 	if err := syncDirectory(s.revisions, "."); err != nil {
 		return fmt.Errorf("sync revisions of %s: %w", s.path, err)
 	}
-	if err := removeIfEmpty(s.revisions, objectsFolder); err != nil {
-		return fmt.Errorf("remove %s/%s/%s: %w", s.path, revisionsFolder, objectsFolder, err)
-	}
-	if err := removeIfEmpty(s.dir, revisionsFolder); err != nil {
-		return fmt.Errorf("remove %s/%s: %w", s.path, revisionsFolder, err)
-	}
-	return nil
+	return s.removeEmpty(was)
 }

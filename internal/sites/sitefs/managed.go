@@ -178,8 +178,9 @@ func (m managedSite) prepare() (*site, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err = m.prepareLinks(s); err == nil {
-		err = m.takeBack(s)
+	// Taking back gives room for the links.
+	if err = m.takeBack(s, before{}); err == nil {
+		err = m.prepareLinks(s)
 	}
 	if err != nil {
 		s.close()
@@ -196,7 +197,7 @@ func (m managedSite) prepareLinks(s *site) error {
 	old, err := s.dir.Readlink("managed")
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return s.dir.Symlink(target, "managed")
+		return makeLink(s.dir, target, "managed")
 	case err != nil || old != target:
 		return pathConflict(s.path + "/managed")
 	}
@@ -425,10 +426,8 @@ func (m managedSite) delete(id string) error {
 	if s.current.id == id {
 		return refuse(CodeReleaseLive, "That release is live.")
 	}
-	if s.previous.id == id {
-		if err := m.takeBack(s); err != nil {
-			return err
-		}
+	if err := m.forget(s, id); err != nil {
+		return err
 	}
 	if err := DeleteRelease(m.home, m.domain, id); err != nil {
 		return err
@@ -621,7 +620,7 @@ func (m managedSite) recoverSwitch(adopting bool) error {
 	if adopting {
 		err = m.leadBack(s)
 	} else {
-		err = m.takeBack(s)
+		err = m.takeBack(s, before{})
 	}
 	if err != nil {
 		return err

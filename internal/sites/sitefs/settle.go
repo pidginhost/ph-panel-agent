@@ -62,6 +62,9 @@ type settling struct {
 	// sparing gives up nothing on a full quota: no history goes and the
 	// version replaced stays until all of it is kept.
 	sparing bool
+	// adopting is the version on the release volume that is being adopted, ""
+	// without one. What says so in revisions/ stays through the settling.
+	adopting string
 	// fetch copies a file of a version replaced that is not in the home. It
 	// takes the place of linkFile, nil when the version is there.
 	fetch func(e ManifestEntry, dir, to string, info fs.FileInfo) error
@@ -112,13 +115,13 @@ var settleSteps = []struct {
 // The caller holds the lock of the account: every temporary name of the site
 // is taken for a leftover.
 func settle(home *os.Root, domain string, keep int, now time.Time, protect ...string) (*Settled, error) {
-	return settleKeeping(home, domain, keep, now, false, protect...)
+	return settleAs(home, domain, &settling{keep: keep, now: now}, protect...)
 }
 
-// settleKeeping is settle, with sparing as in settling.
-func settleKeeping(home *os.Root, domain string, keep int, now time.Time, sparing bool, protect ...string) (*Settled, error) {
-	if keep < 0 {
-		return nil, fmt.Errorf("cannot keep %d revisions", keep)
+// settleAs is settle for r, which says how to go about it.
+func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Settled, error) {
+	if r.keep < 0 {
+		return nil, fmt.Errorf("cannot keep %d revisions", r.keep)
 	}
 	s, err := openSiteOf(home, domain, true)
 	if err != nil {
@@ -131,7 +134,7 @@ func settleKeeping(home *os.Root, domain string, keep int, now time.Time, sparin
 	if !s.current.exists {
 		return &Settled{}, nil
 	}
-	r := &settling{s: s, keep: keep, now: now, sparing: sparing}
+	r.s = s
 	defer r.close()
 	if s.previous.present && !s.previous.managed && s.previous.id != s.current.id {
 		r.old, r.cleared = s.previous.id, true
@@ -143,7 +146,7 @@ func settleKeeping(home *os.Root, domain string, keep int, now time.Time, sparin
 	}
 	for _, step := range settleSteps {
 		history := r.history
-		if step.cheap || sparing {
+		if step.cheap || r.sparing {
 			history = nil
 		}
 		err := history.retry(func() error {
@@ -200,7 +203,7 @@ func (r *settling) close() {
 // begin removes what a stopped run left under temporary names. The switch
 // itself must be on disk before anything is taken from the version replaced.
 func (r *settling) begin() error {
-	err := r.clearing(r.s.clearLeftovers())
+	err := r.clearing(r.s.clearLeftovers(r.adopting))
 	if err != nil {
 		return err
 	}
@@ -215,8 +218,9 @@ func (r *settling) clearing(removed int, err error) error {
 
 // clearLeftovers removes the temporary names a killed run left anywhere in the
 // site, which are dead under the lock of the account. One it cannot remove
-// does not keep the others. It returns how many went.
-func (s *site) clearLeftovers() (int, error) {
+// does not keep the others. It returns how many went. The manifest of version
+// but, if one is named, is in use.
+func (s *site) clearLeftovers(but ...string) (int, error) {
 	var removed int
 	var errs []error
 	count := func(n int, err error) {
@@ -236,7 +240,7 @@ func (s *site) clearLeftovers() (int, error) {
 		count(removeNames(s.revisions, func(e fs.DirEntry) bool {
 			id, ok := strings.CutPrefix(e.Name(), tmpPrefix)
 			id, manifest := strings.CutSuffix(id, manifestSuffix)
-			return ok && manifest && ValidReleaseID(id)
+			return ok && manifest && ValidReleaseID(id) && !slices.Contains(but, id)
 		}))
 	}
 	if s.objects != nil {
@@ -828,6 +832,10 @@ func (r *settling) trim() error {
 		return err
 	}
 	for i := len(list) - 1; i >= r.keep; i-- {
+		if r.keep > 0 && list[i].ID == r.adopting {
+			// The newest, unless the clock went back.
+			continue
+		}
 		if err := settleStep("trim revision"); err != nil {
 			return err
 		}

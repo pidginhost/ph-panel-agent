@@ -239,8 +239,8 @@ func (s *site) readRevisions() ([]revision, error) {
 // collectObjects removes the objects no manifest names. While a manifest is
 // damaged it removes none, as that one may name any of them. freed is what the
 // disk gets back: an object that is also a kept asset or in a version gives
-// nothing.
-func (s *site) collectObjects() (removed int, freed uint64, err error) {
+// nothing. The manifests of the versions but names count for nothing.
+func (s *site) collectObjects(but ...string) (removed int, freed uint64, err error) {
 	if err := s.openRevisions(); err != nil {
 		return 0, 0, err
 	}
@@ -249,7 +249,10 @@ func (s *site) collectObjects() (removed int, freed uint64, err error) {
 		return 0, 0, err
 	}
 	damaged := false
-	err = s.eachManifest(func(_ string, m *Manifest) {
+	err = s.eachManifest(func(id string, m *Manifest) {
+		if slices.Contains(but, id) {
+			return
+		}
 		if m == nil {
 			damaged = true
 			return

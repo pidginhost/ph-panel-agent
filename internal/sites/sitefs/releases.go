@@ -63,6 +63,9 @@ type site struct {
 	// not opened at all.
 	keeps     bool
 	badAssets error
+	// unfinished is the version on the release volume whose adoption was
+	// stopped. Only the managed worker looks for it.
+	unfinished string
 }
 
 // link is what current or previous names.
