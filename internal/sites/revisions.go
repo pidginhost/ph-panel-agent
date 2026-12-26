@@ -35,6 +35,9 @@ type tenantHome struct {
 	// unmoved says that moving the site off the volume failed halfway for all
 	// the agent knows, so nothing may be pruned there.
 	unmoved bool
+	// inHome says that moving the site failed, but that it has nothing on the
+	// volume: the call works on it in the home.
+	inHome bool
 }
 
 // keeps reports whether the worker keeps revisions of the site.
@@ -144,16 +147,37 @@ func (s *Service) move(ctx context.Context, home *tenantHome, t *target, asked s
 	return s.adopt(ctx, home, t, asked, limit)
 }
 
-// begin is move that also settles what an earlier operation left. It is not for
-// a call that names a kept version: such a one may be past the ones to keep
-// once the last publish is settled. The worker's operations for it settle too,
-// but leave that one.
+// moveAndSettle is move that also settles what an earlier operation left, in a
+// site that has its versions in the home. It does so too when the move failed
+// for a site with nothing on the volume: unlike a move this settling can free
+// history on a full quota.
+func (s *Service) moveAndSettle(ctx context.Context, home *tenantHome, t *target, asked string, limit time.Duration) (pending bool, err error) {
+	err = s.move(ctx, home, t, asked, limit)
+	if !home.keeps() || err != nil && !home.inHome {
+		return false, err
+	}
+	pending, failed := s.settle(ctx, home, t, asked)
+	return pending, errors.Join(err, failed)
+}
+
+// begin is moveAndSettle for a call that goes on whatever it says.
 func (s *Service) begin(ctx context.Context, home *tenantHome, t *target, asked string) error {
-	if err := s.move(ctx, home, t, asked, s.extractLimit); err != nil || !home.keeps() {
+	_, err := s.moveAndSettle(ctx, home, t, asked, s.extractLimit)
+	return err
+}
+
+// beginBack is move for going back to version asked. When the move failed and
+// the settling after it did not, it only logs that.
+func (s *Service) beginBack(ctx context.Context, home *tenantHome, t *target, asked string) error {
+	err := s.move(ctx, home, t, asked, s.extractLimit)
+	if err == nil || !home.inHome {
 		return err
 	}
-	_, err := s.settle(ctx, home, t, asked)
-	return err
+	if _, failed := s.settle(ctx, home, t, asked); failed != nil {
+		return errors.Join(err, failed)
+	}
+	s.noted(t, err)
+	return nil
 }
 
 // noted logs the error of a begin or move that must not stop the call: the
@@ -172,7 +196,7 @@ func (s *Service) adopt(ctx context.Context, home *tenantHome, t *target, asked 
 	if err != nil {
 		// The volume's worker can go on with a site that is half moved.
 		home.managed = s.onVolume(home, t.site)
-		home.unmoved = home.managed
+		home.unmoved, home.inHome = home.managed, !home.managed
 		return fmt.Errorf("move the site off the release volume: %w", err)
 	}
 	home.managed = resp.Managed
@@ -290,17 +314,17 @@ func (s *Service) settleSite(ctx context.Context, tenantID, domain string, wait,
 	if err != nil {
 		return false, err
 	}
-	if err := s.move(ctx, home, t, "", limit); err != nil {
+	pending, err := s.moveAndSettle(ctx, home, t, "", limit)
+	if err != nil {
 		return false, err
 	}
 	if !home.keeps() {
 		s.prune(ctx, home, t)
 		return false, nil
 	}
-	pending, err := s.settle(ctx, home, t, "")
 	// With nothing to keep, a site without a live version is done all the same:
 	// what waits is a complete version, and those stay.
-	return err == nil && (!pending || *home.Revisions == 0), err
+	return !pending || *home.Revisions == 0, nil
 }
 
 // skippedRounds is how many rounds in a row may find a site busy before the

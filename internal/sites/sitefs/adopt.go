@@ -676,9 +676,11 @@ func copyChecked(volume, site *os.Root, e ManifestEntry, tmp string, info fs.Fil
 }
 
 // settle ends in the state every settling leaves. No history goes for room,
-// and a version before that is still in the home is not given up either.
+// and a version before that is still in the home is not given up either. The
+// call that comes next can bring back or delete a revision, so none goes for
+// the place of that one: the settling after that call trims.
 func (a *adoption) settle() error {
-	done, err := settleAs(a.run.home, a.run.req.Domain, &settling{keep: a.run.keep, now: a.run.now, sparing: true, adopting: a.old}, a.run.asked()...)
+	done, err := settleAs(a.run.home, a.run.req.Domain, &settling{keep: a.run.keepOneMore(), now: a.run.now, sparing: true, adopting: a.old}, a.run.asked()...)
 	if done != nil {
 		a.run.resp.Removed = append(a.run.resp.Removed, done.Removed...)
 		for _, n := range done.notes {

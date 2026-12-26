@@ -59,8 +59,9 @@ type settling struct {
 	// history makes room on a full quota. Without a version to settle it is
 	// nil: nothing may go for small files of ours alone.
 	history *room
-	// protect are versions that stay whatever their age: one a customer asked
-	// for must not go before the switch to it.
+	// protect are versions that stay whatever their age, and as revisions
+	// unless none are kept: one a customer asked for must not go before the
+	// switch to it.
 	protect []string
 	// noVolume is Request.NoVolume.
 	noVolume bool
@@ -114,8 +115,9 @@ var settleSteps = []struct {
 // version is left as it is, as its other versions are all it has.
 //
 // On a full quota older history makes room, but for the revisions protect
-// names. A version it names stays too when it never was live and is old. If that is not enough the version replaced goes without a revision,
-// and Settled.Unfinished says so.
+// names. A version it names stays too when it never was live and is old, and
+// past the ones to keep. If that is not enough the version replaced goes
+// without a revision, and Settled.Unfinished says so.
 //
 // The caller holds the lock of the account: every temporary name of the site
 // is taken for a leftover.
@@ -837,8 +839,8 @@ func (r *settling) trim() error {
 		return err
 	}
 	for i := len(list) - 1; i >= r.keep; i-- {
-		if r.keep > 0 && list[i].ID == r.adopting {
-			// The newest, unless the clock went back.
+		if r.keep > 0 && (list[i].ID == r.adopting || slices.Contains(r.protect, list[i].ID)) {
+			// The adopted one is the newest, unless the clock went back.
 			continue
 		}
 		if err := settleStep("trim revision"); err != nil {

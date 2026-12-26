@@ -23,9 +23,13 @@ import (
 
 // unsettledNode has three live, two replaced and not settled, and one as a
 // revision.
-func unsettledNode(t *testing.T, keep uint32) *node {
+func unsettledNode(t *testing.T, keep uint32, volume bool) *node {
 	t.Helper()
-	n := keepNode(t, keep)
+	n := newNode(t)
+	if volume {
+		n = managedNode(t, 1<<20)
+	}
+	n.keep(keep)
 	n.deploy(releaseOne, site(t, "one"))
 	n.deploy(releaseTwo, site(t, "two"))
 	n.worker.set(failOp(sitefs.OpSettle), nil)
@@ -42,34 +46,159 @@ func TestActivateBeforeSettling(t *testing.T) {
 		1: {releaseOne: "live", releaseThree: "previous"},
 		5: {releaseOne: "live", releaseThree: "previous", releaseTwo: "kept"},
 	} {
-		t.Run(fmt.Sprint(keep), func(t *testing.T) {
-			n := unsettledNode(t, keep)
-			resp := n.activate("example.com", releaseOne, false)
-			require.Nil(t, resp.GetError(), "%v", resp.GetError())
-			assert.Equal(t, "one", n.live())
-			assertList(t, n, want)
-			checkSite(t, n, "example.com")
+		for _, volume := range []bool{false, true} {
+			t.Run(fmt.Sprint(keep, "/volume ", volume), func(t *testing.T) {
+				n := unsettledNode(t, keep, volume)
+				resp := n.activate("example.com", releaseOne, false)
+				require.Nil(t, resp.GetError(), "%v", resp.GetError())
+				assert.Equal(t, "one", n.live())
+				assertList(t, n, want)
+				checkSite(t, n, "example.com")
 
-			n = unsettledNode(t, keep)
-			require.Nil(t, n.activate("example.com", releaseTwo, false).GetError())
-			assert.Equal(t, "two", n.live())
-			checkSite(t, n, "example.com")
-		})
+				n = unsettledNode(t, keep, volume)
+				require.Nil(t, n.activate("example.com", releaseTwo, false).GetError())
+				assert.Equal(t, "two", n.live())
+				checkSite(t, n, "example.com")
+			})
+		}
 	}
 }
 
 func TestDeleteBeforeSettling(t *testing.T) {
 	for _, keep := range []uint32{1, 5} {
-		t.Run(fmt.Sprint(keep), func(t *testing.T) {
-			n := unsettledNode(t, keep)
-			resp, err := n.client.DeleteRelease(ctxOf(t), &agentv1.DeleteSiteReleaseRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseTwo})
-			require.NoError(t, err)
-			require.Nil(t, resp.GetError())
-			assertList(t, n, map[string]string{releaseThree: "live", releaseOne: "previous"})
-			require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
+		for _, volume := range []bool{false, true} {
+			t.Run(fmt.Sprint(keep, "/volume ", volume), func(t *testing.T) {
+				n := unsettledNode(t, keep, volume)
+				resp, err := n.client.DeleteRelease(ctxOf(t), &agentv1.DeleteSiteReleaseRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseTwo})
+				require.NoError(t, err)
+				require.Nil(t, resp.GetError())
+				assertList(t, n, map[string]string{releaseThree: "live", releaseOne: "previous"})
+				require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
+				checkSite(t, n, "example.com")
+			})
+		}
+	}
+}
+
+// hourly runs the hourly round for example.com.
+func hourly(n *node) {
+	n.change(alice, func(a *agentv1.Tenant) { a.Domains[0] = static("example.com", "example.com", "") })
+	n.svc.pruneAll(n.t.Context())
+}
+
+// Every call that moves a site is followed by a settling, which trims.
+func TestSettlingFollowsAMove(t *testing.T) {
+	for name, do := range map[string]func(n *node){
+		"publish":      func(n *node) { n.deploy(releaseFour, site(t, "four")) },
+		"hourly round": hourly,
+		"going back again": func(n *node) {
+			require.Nil(t, n.activate("example.com", releaseThree, false).GetError())
+		},
+		"ApplyRevisions": func(n *node) { assert.True(t, n.apply().GetSettled()) },
+		"turned off": func(n *node) {
+			n.keep(0)
+			state := n.apply()
+			assert.True(t, state.GetSettled())
+			assert.Zero(t, state.GetRevisions())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := unsettledNode(t, 1, true)
+			do(n)
+			require.NotEmpty(t, n.worker.requests(sitefs.OpAdopt))
+			want := 2
+			if name == "turned off" {
+				want = 1
+			}
+			assert.Len(t, n.list("example.com"), want)
 			checkSite(t, n, "example.com")
 		})
 	}
+}
+
+// A move that fails, as on a full quota, is followed by the settling of a site
+// in the home, which can free history. Going back goes on after that.
+func TestSettlingAfterAFailedMove(t *testing.T) {
+	back := func(n *node) (*agentv1.ActivateSiteResponse, error) {
+		return n.client.Activate(ctxOf(n.t), &agentv1.ActivateSiteRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseOne})
+	}
+	t.Run("going back", func(t *testing.T) {
+		n := unsettledNode(t, 1, true)
+		n.worker.set(func(_ context.Context, r sitefs.Request) error {
+			if r.Op == sitefs.OpAdopt || r.Op == sitefs.OpSettle {
+				return errors.New("no room")
+			}
+			return nil
+		}, nil)
+		_, err := back(n)
+		assert.Equal(t, codes.Internal, status.Code(err))
+		assert.Equal(t, "three", n.live())
+		n.worker.set(failOp(sitefs.OpAdopt), nil)
+		resp, err := back(n)
+		require.NoError(t, err)
+		require.Nil(t, resp.GetError())
+		assert.Equal(t, "one", n.live())
+		assertList(t, n, map[string]string{releaseOne: "live", releaseThree: "previous"})
+		checkSite(t, n, "example.com")
+	})
+	t.Run("a volume that cannot be read", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root may read anything")
+		}
+		n := unsettledNode(t, 1, true)
+		require.NoError(t, os.Chmod(n.managedRoot, 0))
+		t.Cleanup(func() { _ = os.Chmod(n.managedRoot, 0o755) })
+		_, err := back(n)
+		assert.Equal(t, codes.Internal, status.Code(err), "nobody knows what is there")
+		assert.Equal(t, "three", n.live())
+	})
+	t.Run("deleting", func(t *testing.T) {
+		n := unsettledNode(t, 1, true)
+		n.worker.set(failOp(sitefs.OpAdopt), nil)
+		resp, err := n.client.DeleteRelease(ctxOf(t), &agentv1.DeleteSiteReleaseRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseTwo})
+		require.NoError(t, err)
+		require.Nil(t, resp.GetError())
+		assertList(t, n, map[string]string{releaseThree: "live", releaseOne: "previous"})
+	})
+	t.Run("hourly round", func(t *testing.T) {
+		n := unsettledNode(t, 5, true)
+		n.worker.set(failOp(sitefs.OpAdopt), nil)
+		hourly(n)
+		checkSite(t, n, "example.com")
+	})
+	t.Run("repeated deploy", func(t *testing.T) {
+		n := unsettledNode(t, 5, true)
+		n.extracted(releaseFour, site(t, "four"))
+		extracted := len(n.worker.requests(sitefs.OpExtract))
+		n.worker.set(failOp(sitefs.OpAdopt), nil)
+		n.deploy(releaseFour, site(t, "four"))
+		assert.Equal(t, "four", n.live())
+		assert.Len(t, n.worker.requests(sitefs.OpExtract), extracted, "it was there already")
+		var revisions []string
+		for _, e := range []string{releaseOne, releaseTwo, releaseThree} {
+			if _, err := os.Stat(n.path("example.com", "revisions", e+".manifest")); err == nil {
+				revisions = append(revisions, e)
+			}
+		}
+		assert.Equal(t, []string{releaseOne, releaseTwo, releaseThree}, revisions)
+		checkSite(t, n, "example.com")
+	})
+}
+
+// The version is still there, so the answer must not be that it is gone.
+func TestActivateRevisionOfAHeldSite(t *testing.T) {
+	n := mixedNode(t)
+	n.deploy(releaseThree, site(t, "three"))
+	require.NoError(t, os.MkdirAll(filepath.Join(n.managedRoot, alice, "sites", "example.com", "releases"), 0o755))
+	require.NoError(t, os.Symlink("/elsewhere", n.path("example.com", "managed")))
+	_, err := n.client.Activate(ctxOf(t), &agentv1.ActivateSiteRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseOne})
+	assert.Equal(t, codes.Unavailable, status.Code(err), "%v", err)
+	assert.Contains(t, status.Convert(err).Message(), "try again later")
+	resp := n.activate("example.com", releaseFour, false)
+	assert.Equal(t, "release_missing", resp.GetError().GetCode())
+	require.NoError(t, os.Remove(n.path("example.com", "managed")))
+	require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
+	assert.Equal(t, "one", n.live())
 }
 
 // Only previous tells that a version replaced is not settled, and the switch to
@@ -498,7 +627,7 @@ func TestApplyRevisionsGoesOn(t *testing.T) {
 
 // Without a live version nothing settles the one replaced.
 func TestApplyRevisionsWithoutALiveVersion(t *testing.T) {
-	n := unsettledNode(t, 5)
+	n := unsettledNode(t, 5, false)
 	require.NoError(t, os.Remove(n.path("example.com", "current")))
 	state := n.apply()
 	assert.False(t, state.GetSettled())
@@ -515,7 +644,7 @@ func TestApplyRevisionsWithoutALiveVersion(t *testing.T) {
 // The round waits little for locks, but reading the state of a large node may
 // take its time.
 func TestHourlyRoundOnALargeNode(t *testing.T) {
-	n := unsettledNode(t, 5)
+	n := unsettledNode(t, 5, false)
 	n.change(alice, func(a *agentv1.Tenant) { a.Domains[0] = static("example.com", "example.com", "") })
 	ds, err := orchestrator.LoadDesiredState(n.store)
 	require.NoError(t, err)

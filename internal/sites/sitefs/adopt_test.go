@@ -246,6 +246,60 @@ func notHeld(t *testing.T, home, volume string, keep int) {
 	assert.False(t, resp.Done)
 }
 
+// The version replaced takes the place of one that a call may be about to bring
+// back or delete, so the adoption before that call trims one less. The settling
+// after it ends that.
+func TestAdoptTrimsNothingACallNeeds(t *testing.T) {
+	home, volume := t.TempDir(), t.TempDir()
+	publish(t, home, 1, 1, numbered(1))
+	publish(t, home, 1, 2, numbered(2))
+	deployed(t, home, 3, numbered(3))
+	for range 2 {
+		resp := adoptResponse(t, home, volume, 1)
+		assert.Empty(t, resp.Removed)
+		assert.Equal(t, []string{rid(1), rid(2)}, revisionIDs(t, home))
+	}
+	resp := finished(t, home, 1, at(4), Request{Op: OpSettle})
+	assert.Equal(t, []string{rid(1)}, resp.Removed)
+	checkSite(t, home, 1)
+	adoptResponse(t, home, volume, 0)
+	assert.Empty(t, revisionIDs(t, home), "with nothing to keep there is no such place")
+}
+
+// A version that is asked for is not trimmed either.
+func TestSettleTrimsNotWhatIsAskedFor(t *testing.T) {
+	home := t.TempDir()
+	publish(t, home, 1, 1, numbered(1))
+	publish(t, home, 1, 2, numbered(2))
+	deployed(t, home, 3, numbered(3))
+	finished(t, home, 1, at(4), Request{Op: OpSettle, ReleaseID: rid(1)})
+	assert.Equal(t, []string{rid(1), rid(2)}, revisionIDs(t, home))
+	goBackTo(t, home, 1, 1, at(5))
+	assert.Equal(t, []string{rid(3)}, revisionIDs(t, home))
+	finished(t, home, 0, at(6), Request{Op: OpSettle, ReleaseID: rid(3)})
+	assert.Empty(t, revisionIDs(t, home), "off is off")
+}
+
+// The adoption frees nothing, so a site in the home that is full of history
+// fails it. The settling that follows then makes the room, and leaves the
+// version somebody goes back to.
+func TestGoingBackOnAFullQuotaAfterAFailedAdoption(t *testing.T) {
+	home, volume := t.TempDir(), t.TempDir()
+	versions(t, home, 1, 4)
+	deployed(t, home, 5, big(5))
+	underQuota(t, home, usedBy(t, home))
+	notHeld(t, home, volume, 5)
+	settling := finished(t, home, 5, at(5), Request{Op: OpSettle, ReleaseID: rid(1)})
+	assert.Equal(t, []string{rid(2)}, settling.Removed, "the oldest that nobody asked for")
+	assert.Contains(t, revisionIDs(t, home), rid(1))
+	assert.Contains(t, revisionIDs(t, home), rid(4))
+	finished(t, home, 5, at(6), Request{Op: OpRestore, ReleaseID: rid(1)})
+	finished(t, home, 5, at(6), Request{Op: OpActivate, ReleaseID: rid(1)})
+	finished(t, home, 5, at(6), Request{Op: OpSettle})
+	assert.Equal(t, big(1)["a.css"], bodyOf(t, inVersion(home, 1, "a.css")))
+	checkSite(t, home, 5)
+}
+
 // Whatever ties a site to the volume holds it there, and nothing else does.
 func TestAdoptHoldsOnlyWhatNeedsTheVolume(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -1195,8 +1249,6 @@ func TestAdoptWithoutRemovingTheLink(t *testing.T) {
 	adoptedOneAgain(t, home)
 }
 
-// Killed inside the removal the version can be gone from the volume and the
-// site not yet, so the volume's worker is still the one to delete it.
 // A version that only the home has, as a revision, was live: a repeated deploy
 // must not build it on the volume, where it would look like one half adopted.
 func TestManagedInspectOfARevision(t *testing.T) {
@@ -1247,6 +1299,8 @@ func TestManagedDiscard(t *testing.T) {
 	require.Error(t, err, "only with the setting")
 }
 
+// Killed inside the removal the version can be gone from the volume and the
+// site not yet, so the volume's worker is still the one to delete it.
 func TestManagedDeleteOfAnAdoptedVersion(t *testing.T) {
 	for kind, one := range kindsOfSite {
 		t.Run(kind, func(t *testing.T) {

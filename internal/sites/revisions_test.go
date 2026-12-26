@@ -692,23 +692,21 @@ func TestAdoptFailure(t *testing.T) {
 }
 
 // A site that has nothing on the volume works in the home when settling it
-// fails, although the account has a folder there: a publish goes on, going back
-// stops, and nothing is pruned.
+// fails, although the account has a folder there: a publish and going back go
+// on, and nothing is pruned.
 func TestAdoptFailureOfASiteInTheHome(t *testing.T) {
 	n := mixedNode(t)
 	n.deploy(releaseThree, site(t, "three"))
 	require.NoDirExists(t, filepath.Join(n.managedRoot, alice, "sites", "example.com"))
 	pruned := len(n.worker.requests(sitefs.OpPrune))
 	n.worker.set(failOp(sitefs.OpAdopt), nil)
-	_, err := n.client.Activate(ctxOf(t), &agentv1.ActivateSiteRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseOne})
-	assert.Equal(t, codes.Internal, status.Code(err))
 	n.deploy(releaseFour, site(t, "four"))
 	assert.Equal(t, "four", n.live())
-	n.worker.set(nil, nil)
 	assert.Len(t, n.worker.requests(sitefs.OpPrune), pruned)
 	assertList(t, n, map[string]string{releaseFour: "live", releaseThree: "previous", releaseTwo: "kept", releaseOne: "kept"})
 	require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
 	assert.Equal(t, "one", n.live())
+	assert.Len(t, n.worker.requests(sitefs.OpPrune), pruned)
 	checkSite(t, n, "example.com")
 }
 

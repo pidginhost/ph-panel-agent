@@ -309,11 +309,15 @@ func (s *Service) goBack(ctx context.Context, req *agentv1.ActivateSiteRequest) 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.move(ctx, home, t, req.GetReleaseId(), s.extractLimit); err != nil {
+	if err := s.beginBack(ctx, home, t, req.GetReleaseId()); err != nil {
 		return nil, err
 	}
 	version, err := s.inspect(ctx, home, t.site, req.GetReleaseId())
 	if errors.Is(err, errRetired) {
+		if home.managed {
+			// The home still has it as a revision.
+			return nil, status.Error(codes.Unavailable, "the site is still being moved off the release volume; try again later")
+		}
 		return nil, &sitefs.Error{Code: sitefs.CodeReleaseMissing, Message: fmt.Sprintf("The version %q is not kept on the server.", req.GetReleaseId())}
 	}
 	if err != nil {
@@ -344,8 +348,9 @@ func (s *Service) goBack(ctx context.Context, req *agentv1.ActivateSiteRequest) 
 		version = s.refresh(ctx, home, t, version)
 	}
 	// A manual switch also leaves only the release we switched away from.
-	// Retrying an already completed switch does not initiate another prune.
-	if !wasLive && ctx.Err() == nil {
+	// Retrying an already completed switch does not initiate another prune, but
+	// a settling: the move off the volume left one revision more.
+	if (!wasLive || home.keeps()) && ctx.Err() == nil {
 		s.tidy(ctx, home, t)
 	}
 	return &agentv1.ActivateSiteResponse{Release: release(version), Notices: notices}, nil
