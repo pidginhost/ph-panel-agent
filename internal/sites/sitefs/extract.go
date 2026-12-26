@@ -64,6 +64,15 @@ type Request struct {
 	// sets it: what the disk reports below a home may be the account's
 	// share.
 	Spare *uint64 `json:"spare,omitempty"`
+	// Keep is how many revisions the account keeps of each site, 0 to
+	// MaxRevisions. Without it the site has no revisions and the fields below
+	// mean nothing.
+	Keep *int `json:"keep,omitempty"`
+	// Accept lets OpRestore bring back a version whose content is partly gone.
+	Accept bool `json:"accept,omitempty"`
+	// QuotaFree is how many bytes the account may still write, nil when that
+	// is not known.
+	QuotaFree *uint64 `json:"quota_free,omitempty"`
 }
 
 // Response is the worker's answer. A customer mistake is in Error; a
@@ -81,11 +90,17 @@ type Response struct {
 	Release   *Release   `json:"release,omitempty"`
 	Releases  []Release  `json:"releases,omitempty"`
 	Links     *Links     `json:"links,omitempty"`
-	// Removed are the versions a prune removed.
+	// Removed are the versions a prune removed. With Request.Keep they are the
+	// revisions a settling removed, also when the operation was refused.
 	Removed []string `json:"removed,omitempty"`
 	// Unfinished says what a prune could not remove, at most
-	// MaxUnfinishedBytes long; what it removed is in Removed all the same.
+	// MaxUnfinishedBytes long; what it removed is in Removed all the same. With
+	// Request.Keep it says what an operation went on without, or beside Error
+	// what caused that. It is for the log, never for the customer.
 	Unfinished string `json:"unfinished,omitempty"`
+	// Retired answers an inspect: the version was live before and is gone.
+	Retired bool   `json:"retired,omitempty"`
+	Usage   *Usage `json:"usage,omitempty"`
 }
 
 // MaxUnfinishedBytes bounds Response.Unfinished.
@@ -112,6 +127,10 @@ type Release struct {
 	HTMLFiles int    `json:"html_files,omitempty"`
 	Live      bool   `json:"live,omitempty"`
 	Previous  bool   `json:"previous,omitempty"`
+	// Stored is how many bytes a revision alone holds.
+	Stored uint64 `json:"stored,omitempty"`
+	// Incomplete says that a revision may not come back exactly.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // Limits of one extraction. Zero, or more than the upper bound, means the
@@ -227,6 +246,9 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 				return nil, errors.New("managed release storage is required for this site")
 			}
 		}
+	}
+	if req.Keep != nil {
+		return RunRevisions(home, req, archive, now)
 	}
 	resp := &Response{}
 	var err error

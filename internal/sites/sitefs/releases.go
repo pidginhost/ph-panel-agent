@@ -229,6 +229,10 @@ func (s *site) removeSettings(id string) error {
 	return nil
 }
 
+func releaseLive(id string) error {
+	return refuse(CodeReleaseLive, "The version %s is live; make another version live before deleting it.", quote(id))
+}
+
 func releaseMissing(id string) error {
 	return refuse(CodeReleaseMissing, "The version %s is not kept on the server.", quote(id))
 }
@@ -932,7 +936,7 @@ func DeleteRelease(home *os.Root, domain, releaseID string) error {
 	}
 	defer s.close()
 	if s.current.exists && s.current.id == releaseID {
-		return refuse(CodeReleaseLive, "The version %s is live; make another version live before deleting it.", quote(releaseID))
+		return releaseLive(releaseID)
 	}
 	exists, err := s.version(releaseID)
 	if err != nil {

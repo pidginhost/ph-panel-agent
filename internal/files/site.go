@@ -36,7 +36,8 @@ const siteWaitDelay = time.Second
 // Response.Error and a full disk of the node in Response.NodeFull, with a
 // nil error; an error is a failure worth a retry. A
 // prune that removed some versions but not all answers what it removed,
-// with what stopped the rest in Response.Unfinished, for the log.
+// with what stopped the rest in Response.Unfinished, for the log. For an
+// account with revisions that field can also come with a mistake, as its cause.
 func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
 	// The worker checks the names too; checking them here keeps a bad one
 	// from ever reaching a process that runs as the tenant.
@@ -91,9 +92,26 @@ func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Reque
 	return &resp, nil
 }
 
+// hasRevisions reports whether sitefs.RunRevisions serves the request.
+func hasRevisions(req sitefs.Request) bool { return req.Keep != nil && req.ManagedRoot == "" }
+
 // checkSiteRequest refuses names that are not a domain and release ids,
 // before any worker starts.
 func checkSiteRequest(req sitefs.Request, archive *os.File) error {
+	if req.Keep != nil {
+		if *req.Keep < 0 || *req.Keep > sitefs.MaxRevisions {
+			return fmt.Errorf("site operation %s keeps %d revisions, not from 0 to %d", req.Op, *req.Keep, sitefs.MaxRevisions)
+		}
+		if req.QuotaFree != nil && *req.QuotaFree > sitefs.MaxUsageBytes {
+			return fmt.Errorf("site operation %s has %d bytes of free quota", req.Op, *req.QuotaFree)
+		}
+	}
+	if req.Op == sitefs.OpUsage && hasRevisions(req) {
+		if req.Domain != "" {
+			return errors.New("site operation usage is for the whole account")
+		}
+		return nil
+	}
 	if !sitefs.ValidDomain(req.Domain) {
 		return fmt.Errorf("site %q is not a domain name", req.Domain)
 	}
@@ -106,7 +124,7 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 			return errors.New("site operation extract needs the archive")
 		}
 		ids = []string{req.ReleaseID}
-	case sitefs.OpActivate, sitefs.OpPrepare, sitefs.OpCommit, sitefs.OpDeleteRelease:
+	case sitefs.OpActivate, sitefs.OpPrepare, sitefs.OpCommit, sitefs.OpDeleteRelease, sitefs.OpRestore, sitefs.OpDiscard:
 		ids = []string{req.ReleaseID}
 	case sitefs.OpInspect:
 		// Without a release id it describes the live version.
@@ -144,10 +162,11 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 			return errors.New("invalid live site inventory")
 		}
 	}
+	revisions := hasRevisions(req)
 	if mistake := resp.Error; mistake != nil {
 		switch {
 		case resp.Done || resp.NodeFull || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil ||
-			resp.Removed != nil || resp.Unfinished != "":
+			resp.Retired || resp.Usage != nil || !revisions && (resp.Removed != nil || resp.Unfinished != ""):
 			return errors.New("its answer holds both a mistake and a result")
 		case !mistake.Code.Known():
 			return fmt.Errorf("its answer has the unknown code %q", mistake.Code)
@@ -159,7 +178,10 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		if err := mistake.CheckPaths(); err != nil {
 			return fmt.Errorf("its answer has a mistake with bad details: %w", err)
 		}
-		return nil
+		if err := checkUnfinished(resp.Unfinished); err != nil {
+			return err
+		}
+		return checkRemoved(req, resp.Removed)
 	}
 	if resp.NodeFull {
 		if !reflect.DeepEqual(resp, &sitefs.Response{NodeFull: true}) {
@@ -170,24 +192,35 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if !resp.Done {
 		return errors.New("its answer holds neither a mistake nor a finished operation")
 	}
-	// Only a prune reports what it could not do beside what it did.
-	switch {
-	case resp.Unfinished != "" && req.Op != sitefs.OpPrune:
+	if resp.Unfinished != "" && !mayBeUnfinished(req) {
 		return errors.New("its answer says the operation is unfinished")
-	case len(resp.Unfinished) > sitefs.MaxUnfinishedBytes:
-		return fmt.Errorf("its answer has an unfinished note of %d bytes", len(resp.Unfinished))
+	}
+	if err := checkUnfinished(resp.Unfinished); err != nil {
+		return err
+	}
+	if err := checkRemoved(req, resp.Removed); err != nil {
+		return err
+	}
+	if resp.Retired && (!revisions || req.Op != sitefs.OpInspect || req.ReleaseID == "" || resp.Release != nil) {
+		return errors.New("its answer has a retired version that nobody asked for")
+	}
+	if req.Op == sitefs.OpUsage || resp.Usage != nil {
+		return checkUsage(req, resp)
 	}
 	switch req.Op {
 	case sitefs.OpInventory:
 		if resp.Inventory == nil {
 			return errors.New("missing site inventory")
 		}
-	case sitefs.OpExtract:
+	case sitefs.OpExtract, sitefs.OpRestore:
 		if resp.Extracted == nil {
 			return errors.New("its answer has no extracted version")
 		}
 	case sitefs.OpInspect:
-		return checkInspected(req.ReleaseID, resp.Release)
+		if resp.Retired {
+			return nil
+		}
+		return checkInspected(req, resp.Release)
 	case sitefs.OpActivate, sitefs.OpPrepare, sitefs.OpCommit, sitefs.OpUndo:
 		if resp.Links == nil {
 			return errors.New("its answer has no links")
@@ -199,29 +232,100 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		}
 	case sitefs.OpList:
 		seen := make(map[string]bool, len(resp.Releases))
+		live, previous := 0, 0
 		for i := range resp.Releases {
 			r := &resp.Releases[i]
-			if err := checkRelease(r); err != nil {
+			if err := checkRelease(req, r); err != nil {
 				return err
 			}
 			if seen[r.ID] {
 				return fmt.Errorf("its answer lists version %q twice", r.ID)
 			}
 			seen[r.ID] = true
-		}
-	case sitefs.OpPrune:
-		for _, id := range resp.Removed {
-			if !sitefs.ValidReleaseID(id) {
-				return fmt.Errorf("its answer has removed %q", id)
+			if r.Live {
+				live++
+			}
+			if r.Previous {
+				previous++
 			}
 		}
+		if revisions && (live > 1 || previous > 1) {
+			return fmt.Errorf("its answer lists %d live and %d previous versions", live, previous)
+		}
+	}
+	return nil
+}
+
+// mayBeUnfinished reports whether the operation may say beside its result what
+// it could not do. Without revisions only a prune does.
+func mayBeUnfinished(req sitefs.Request) bool {
+	if !hasRevisions(req) {
+		return req.Op == sitefs.OpPrune
+	}
+	switch req.Op {
+	case sitefs.OpExtract, sitefs.OpSettle, sitefs.OpPrune, sitefs.OpInspect, sitefs.OpList, sitefs.OpDeleteRelease:
+		return true
+	}
+	return false
+}
+
+func checkUnfinished(note string) error {
+	if len(note) > sitefs.MaxUnfinishedBytes {
+		return fmt.Errorf("its answer has an unfinished note of %d bytes", len(note))
+	}
+	return nil
+}
+
+// checkRemoved checks the versions an operation says it removed. Without
+// revisions only a prune does; with them every operation that settles.
+func checkRemoved(req sitefs.Request, removed []string) error {
+	if len(removed) == 0 {
+		return nil
+	}
+	may := req.Op == sitefs.OpPrune
+	if hasRevisions(req) {
+		switch req.Op {
+		case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpSettle, sitefs.OpDeleteRelease:
+			may = true
+		}
+	}
+	if !may {
+		return fmt.Errorf("its answer has removed versions in operation %s", req.Op)
+	}
+	if len(removed) > sitefs.MaxEntries {
+		return fmt.Errorf("its answer has removed %d versions", len(removed))
+	}
+	seen := make(map[string]bool, len(removed))
+	for _, id := range removed {
+		if !sitefs.ValidReleaseID(id) {
+			return fmt.Errorf("its answer has removed %q", id)
+		}
+		if seen[id] {
+			return fmt.Errorf("its answer has removed %q twice", id)
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+// checkUsage checks an answer with a usage, which stands alone.
+func checkUsage(req sitefs.Request, resp *sitefs.Response) error {
+	u := resp.Usage
+	switch {
+	case u == nil:
+		return errors.New("its answer has no usage")
+	case req.Op != sitefs.OpUsage || !hasRevisions(req) || !reflect.DeepEqual(resp, &sitefs.Response{Done: true, Usage: u}):
+		return errors.New("its answer has a usage beside another result")
+	case u.Revisions < 0 || u.Revisions > sitefs.MaxUsageRevisions || u.Bytes > sitefs.MaxUsageBytes:
+		return fmt.Errorf("its answer has a usage of %d revisions and %d bytes", u.Revisions, u.Bytes)
 	}
 	return nil
 }
 
 // checkInspected checks the version an inspect answered: the one asked
 // for, or the live one, which may be none.
-func checkInspected(asked string, r *sitefs.Release) error {
+func checkInspected(req sitefs.Request, r *sitefs.Release) error {
+	asked := req.ReleaseID
 	switch {
 	case r == nil && asked != "":
 		return errors.New("its answer has no version")
@@ -232,10 +336,11 @@ func checkInspected(asked string, r *sitefs.Release) error {
 	case asked == "" && !r.Live:
 		return fmt.Errorf("its answer describes version %q, which is not live", r.ID)
 	}
-	return checkRelease(r)
+	return checkRelease(req, r)
 }
 
-func checkRelease(r *sitefs.Release) error {
+func checkRelease(req sitefs.Request, r *sitefs.Release) error {
+	revision := r.Stored != 0 || r.Incomplete
 	switch {
 	case !sitefs.ValidReleaseID(r.ID):
 		return fmt.Errorf("its answer has the version %q", r.ID)
@@ -244,6 +349,12 @@ func checkRelease(r *sitefs.Release) error {
 	case r.HTMLFiles < 0 || r.HTMLFiles > 2:
 		// The count stops at 2.
 		return fmt.Errorf("its answer has %d HTML files in version %q", r.HTMLFiles, r.ID)
+	case revision && !hasRevisions(req):
+		return fmt.Errorf("its answer has the revision %q of an account without any", r.ID)
+	case hasRevisions(req) && r.Live && (revision || r.Previous):
+		return fmt.Errorf("its answer has version %q both live and replaced", r.ID)
+	case r.Stored > sitefs.MaxUsageBytes:
+		return fmt.Errorf("its answer has %d bytes stored for version %q", r.Stored, r.ID)
 	}
 	return nil
 }

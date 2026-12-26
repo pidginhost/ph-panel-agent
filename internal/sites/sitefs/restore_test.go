@@ -436,6 +436,32 @@ func TestRestoreReplacesALeftover(t *testing.T) {
 	switched(t, home, 1, at(5))
 }
 
+// The customer can take the right to list a folder. A leftover with one is
+// replaced all the same, and the files of kept assets are copied.
+func TestRestoreBesideFoldersThatCannotBeListed(t *testing.T) {
+	for _, closed := range []string{"releases/" + rid(1), "releases/" + rid(1) + "/d", "releases/" + rid(1) + "/d/e", "assets/" + rid(1), "assets/" + rid(1) + "/assets"} {
+		t.Run(closed, func(t *testing.T) {
+			home := t.TempDir()
+			published(t, home, 5, 1, map[string]string{hashedJS: "js", "d/e/f.css": "f", "a.css": "a1"})
+			published(t, home, 5, 2, map[string]string{"a.css": "a2"})
+			want := snapshotOfRevision(t, home, 1)
+			restored(t, home, 1, false, at(3))
+			p := filepath.Join(siteDir(home), closed)
+			require.NoError(t, os.Chmod(p, 0))
+			t.Cleanup(func() {
+				if _, err := os.Lstat(p); err == nil {
+					require.NoError(t, os.Chmod(p, 0o755))
+				}
+			})
+			restored(t, home, 1, false, at(4))
+			assert.Equal(t, want, filesOf(t, home, 1))
+			if strings.HasPrefix(closed, "releases/") {
+				switched(t, home, 1, at(4))
+			}
+		})
+	}
+}
+
 func TestRestoreClearsTemporaryNames(t *testing.T) {
 	home := twoVersions(t)
 	for _, suffix := range []string{"", ".toml", manifestSuffix} {

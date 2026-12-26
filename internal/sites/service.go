@@ -359,6 +359,11 @@ func (s *Service) run(ctx context.Context, home *files.TenantInfo, req sitefs.Re
 	case err != nil:
 		return nil, err
 	case resp.Error != nil:
+		if resp.Unfinished != "" || len(resp.Removed) > 0 {
+			// The caller gets only the message meant for the customer.
+			s.log.Warn("static sites: operation refused", "operation", req.Op, "tenant", home.TenantID, "site", req.Domain,
+				"release", req.ReleaseID, "error", resp.Error, "reason", resp.Unfinished, "removed", resp.Removed)
+		}
 		return nil, resp.Error
 	case resp.NodeFull:
 		return nil, fmt.Errorf("site operation %s: %w", req.Op, errNodeFull)

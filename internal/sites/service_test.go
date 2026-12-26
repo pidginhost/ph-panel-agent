@@ -22,6 +22,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
@@ -708,6 +709,22 @@ func TestFailuresAreLogged(t *testing.T) {
 	})
 	assert.Contains(t, out, "no disk space left")
 	assert.Contains(t, out, "site operation activate")
+
+	// The customer reads what is wrong, the log why.
+	out = logged(t, func(n *node) {
+		keep := 5
+		home := n.home("alice")
+		revisions := filepath.Join(home, "sites", "alice.example", "revisions")
+		require.NoError(t, os.MkdirAll(revisions, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(revisions, releaseOne+".manifest"), []byte("junk"), 0o644))
+		_, err := n.svc.run(t.Context(), &files.TenantInfo{TenantID: alice, HomeDir: home},
+			sitefs.Request{Op: sitefs.OpRestore, Domain: "alice.example", ReleaseID: releaseOne, Keep: &keep}, nil)
+		var mistake *sitefs.Error
+		require.ErrorAs(t, err, &mistake)
+		assert.NotContains(t, err.Error(), "revision manifest")
+	})
+	assert.Contains(t, out, "damaged revision manifest")
+	assert.Contains(t, out, releaseOne)
 }
 
 func TestUploadLimits(t *testing.T) {

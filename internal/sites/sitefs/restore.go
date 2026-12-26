@@ -24,6 +24,8 @@ type restoring struct {
 	// leftover says that the folder of the version is there and is to be
 	// replaced.
 	leftover bool
+	// closed says that the customer took the right to list a folder of it.
+	closed bool
 	// live are the files of the live version by path, and from its folder.
 	live map[string]fs.FileInfo
 	from string
@@ -152,9 +154,7 @@ func (r *restoring) clear() error {
 func (r *restoring) readFolders() error {
 	s := r.s
 	if r.leftover {
-		if err := r.pass(s.releases, r.id, s.path+"/releases/"+r.id); err != nil {
-			return err
-		}
+		r.closed = r.pass(s.releases, r.id, s.path+"/releases/"+r.id)
 	}
 	if !s.current.exists {
 		// The assets go only when a version is replaced.
@@ -174,13 +174,44 @@ func (r *restoring) readFolders() error {
 		return err
 	}
 	defer assets.Close() //nolint:errcheck // read-only
-	return r.pass(assets, s.keptAssets.id, shown+"/"+s.keptAssets.id)
+	r.pass(assets, s.keptAssets.id, shown+"/"+s.keptAssets.id)
+	return nil
 }
 
-func (r *restoring) pass(parent *os.Root, name, shown string) error {
+// pass notes the files of a folder in passing. One that cannot be listed counts
+// as having no names of ours: a file with a name there is then copied instead
+// of linked, which is always right. closed says that the right to list it is
+// missing.
+func (r *restoring) pass(parent *os.Root, name, shown string) (closed bool) {
 	files, err := filesIn(parent, name, shown)
+	if err != nil {
+		return errors.Is(err, fs.ErrPermission)
+	}
 	r.passing = append(r.passing, files)
-	return err
+	return false
+}
+
+// openFolders gives the owner back the right to use folder name of dir and
+// those in it, without which they cannot be removed.
+func openFolders(dir *os.Root, name string) error {
+	folders := []string{name}
+	left := MaxEntries
+	for i := 0; i < len(folders); i++ {
+		if err := dir.Chmod(folders[i], 0o755); err != nil {
+			return fmt.Errorf("open folder %s: %w", folders[i], err)
+		}
+		err := visitFolder(dir, folders[i], left, func(e fs.DirEntry) error {
+			left--
+			if e.IsDir() {
+				folders = append(folders, folders[i]+"/"+e.Name())
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // filesIn lists the files of folder parent/name by path. It follows no links,
@@ -490,6 +521,11 @@ func (r *restoring) place() error {
 		return err
 	}
 	if r.leftover {
+		if r.closed {
+			if err := openFolders(releases, r.id); err != nil {
+				return err
+			}
+		}
 		// Set aside first, so a run killed here leaves no version with
 		// files missing. Settling removes this name.
 		aside := tmp + manifestSuffix
