@@ -54,9 +54,9 @@ type settling struct {
 }
 
 // settleSteps is the order that lets a run be stopped anywhere and repeated.
-// Until link, previous leads to the version replaced, and what the steps
-// before it made can be made or found again. From aside on nothing needs
-// that version any more.
+// Until aside the version replaced stays whole: it serves the assets of open
+// pages, may be made live again, and a repeat can make anew what the steps
+// before made of it. From aside on nothing needs it any more.
 var settleSteps = []struct {
 	name string
 	run  func(*settling) error
@@ -222,8 +222,8 @@ func removeFile(dir *os.Root, name string) error {
 // forget removes the manifest of an earlier life of the live version. It goes
 // before anything can fail: the next publish would take it for the list of
 // the version it replaces, and miss what the customer changed since. Nothing
-// is lost with it, as the live version is complete and objects go only in
-// trim.
+// is lost with it: the live version is whole, also one that a stopped
+// settling had begun to turn into a revision, and objects go only in trim.
 func (r *settling) forget() error {
 	if r.s.revisions == nil {
 		return nil
@@ -401,7 +401,8 @@ func (s *site) describe(m *Manifest, id string) error {
 
 // readKeys takes the keys from the manifest m. A file changed after the
 // version was made no longer is what m says and is read; one that cannot be
-// read gets no key, so nothing relies on it.
+// read gets no key, so nothing relies on it. An upload of the same size that
+// keeps an older time is not noticed until the next publish.
 func (l *liveVersion) readKeys(m *Manifest) {
 	known := make(map[string]ManifestEntry, len(m.Entries))
 	for _, e := range m.Entries {
@@ -470,8 +471,9 @@ func lstatFile(dir *os.Root, name string) (fs.FileInfo, error) {
 }
 
 // writeRevision lists the version replaced as a revision, as it stands now:
-// changes the customer made since it was published are in it. A manifest that
-// is there already stays, as files may have been moved on the strength of it.
+// changes the customer made since it was published are in it. A manifest a
+// stopped run left stays. One that is gone or damaged is made again, as the
+// version is still whole.
 func (r *settling) writeRevision() error {
 	if r.folder == nil || r.keep == 0 {
 		return nil
@@ -489,8 +491,6 @@ func (r *settling) writeRevision() error {
 		r.manifest = m
 		return nil
 	}
-	// Files a damaged manifest named may be gone from the folder.
-	damaged := !errors.Is(err, fs.ErrNotExist)
 	known := map[string]string{}
 	for p, key := range r.live.keys {
 		info, err := lstatFile(r.folder, p)
@@ -511,7 +511,6 @@ func (r *settling) writeRevision() error {
 		m.Created = published.Created
 	}
 	m.Replaced = r.now.UTC()
-	m.Incomplete = m.Incomplete || damaged
 	if err := writeManifest(s.revisions, name, m); err != nil {
 		return err
 	}
@@ -559,7 +558,8 @@ func (r *settling) promote() error {
 	return nil
 }
 
-// move stores the files of the version replaced that the live one lacks.
+// move stores the files of the version replaced that the live one lacks. They
+// leave its folder only when that is set aside.
 func (r *settling) move() error {
 	if r.manifest == nil {
 		return nil
@@ -572,8 +572,7 @@ func (r *settling) move() error {
 		if err != nil {
 			return err
 		}
-		// Moved already, or changed since the manifest was written: mark
-		// sees what is missing.
+		// Changed since the manifest was written: mark sees what is missing.
 		if info == nil || info.Size() != e.Size || r.liveHas(e, info) {
 			continue
 		}
@@ -605,52 +604,59 @@ func (r *settling) liveHas(e ManifestEntry, info fs.FileInfo) bool {
 	return err == nil && key == e.Key
 }
 
-// store moves file e of the version replaced, which info describes, to its
-// object. One that is there with the right size stays.
+// store makes the object of file e of the version replaced, which info
+// describes. The object is a second name of the file, which keeps its own:
+// that version may be made live again until it is set aside.
 func (r *settling) store(e ManifestEntry, info fs.FileInfo) error {
 	s := r.s
 	switch there, err := s.objects.Lstat(e.Key); {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
 		return fmt.Errorf("inspect object %s: %w", e.Key, err)
-	case there.Mode().IsRegular() && there.Size() == e.Size:
+	case os.SameFile(there, info):
 		return nil
+	case there.Mode().IsRegular():
+		// The customer may have changed it, also through a kept asset. The
+		// version replaced has the last good copy then.
+		key, err := keyAs(s.objects, e.Key, e.Path, there)
+		if err == nil && key == e.Key {
+			return nil
+		}
 	default:
 		if err := s.objects.RemoveAll(e.Key); err != nil {
 			return fmt.Errorf("remove broken object %s: %w", e.Key, err)
 		}
 	}
-	from := "releases/" + r.old + "/" + e.Path
-	to := revisionsFolder + "/" + objectsFolder + "/" + e.Key
-	n, err := nodeOf(info)
-	if err != nil {
-		return err
-	}
-	if r.live.nodes[n] {
-		return r.copyFile(from, revisionsFolder+"/"+objectsFolder, to, e.Size)
-	}
-	if err := syncFile(s.dir, from); err != nil {
-		return err
-	}
-	return s.dir.Rename(from, to)
+	dir := revisionsFolder + "/" + objectsFolder
+	return r.linkFile("releases/"+r.old+"/"+e.Path, dir, dir+"/"+e.Key, info)
 }
 
-// copyFile copies file from of size bytes to to, whole or not at all. Both
-// are paths in the folder of the site, and the copy waits in dir.
-func (r *settling) copyFile(from, dir, to string, size int64) error {
+// linkFile makes to a second name of file from, which info describes, or a
+// copy when it may not have one or is a live file. Both are paths in the
+// folder of the site. The new file waits in dir, so to is replaced whole or
+// not at all.
+func (r *settling) linkFile(from, dir, to string, info fs.FileInfo) error {
 	site := r.s.dir
-	src, err := referenceFile(site, from, size)
-	if err != nil {
-		return err
-	}
-	defer src.Close() //nolint:errcheck // read-only
 	tmp := dir + "/" + copyName
 	if err := removeFile(site, tmp); err != nil {
 		return err
 	}
-	// A file that lost its other names meanwhile may be linked after all.
-	if _, err := linkOrCopy(site, from, tmp, src, nil, r.now); err != nil {
+	n, err := nodeOf(info)
+	if err != nil {
 		return err
+	}
+	linked := false
+	if !r.live.nodes[n] {
+		err := hardLink(site, from, tmp)
+		linked = err == nil
+		if err != nil && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EMLINK) && !errors.Is(err, syscall.EXDEV) {
+			return fmt.Errorf("link %s: %w", from, err)
+		}
+	}
+	if !linked {
+		if err := r.copyFile(from, tmp, info.Size()); err != nil {
+			return err
+		}
 	}
 	if err := syncFile(site, tmp); err != nil {
 		return errors.Join(err, removeFile(site, tmp))
@@ -659,6 +665,19 @@ func (r *settling) copyFile(from, dir, to string, size int64) error {
 		return errors.Join(err, removeFile(site, tmp))
 	}
 	return nil
+}
+
+// copyFile copies file from of size bytes to to, which is not there. Both are
+// paths in the folder of the site.
+func (r *settling) copyFile(from, to string, size int64) error {
+	src, err := referenceFile(r.s.dir, from, size)
+	if err != nil {
+		return err
+	}
+	defer src.Close() //nolint:errcheck // read-only
+	// A file that lost its other names meanwhile may be linked after all.
+	_, err = linkOrCopy(r.s.dir, from, to, src, nil, r.now)
+	return err
 }
 
 func syncFile(dir *os.Root, name string) error {

@@ -64,10 +64,9 @@ func (s *site) removeAssets(keep string) error {
 	return nil
 }
 
-// buildAssets makes assets/<old>. The files are links to objects, or to the
-// version replaced, which stays whole: with another setting the repeat of a
-// stopped run may still have to make a revision of it. Without that version
-// the assets were finished before it was set aside.
+// buildAssets makes assets/<old>. The files are links to objects or to the
+// version replaced, which stays whole. Without that version the assets were
+// finished before it was set aside.
 func (r *settling) buildAssets() error {
 	if r.folder == nil {
 		return nil
@@ -127,76 +126,55 @@ func (r *settling) buildAssets() error {
 }
 
 // wantedAssets lists the hashed assets of the version replaced that the live
-// one lacks. Those an earlier run moved to objects are only in its manifest.
+// one lacks, with their keys when a revision is made of it.
 func (r *settling) wantedAssets() ([]ManifestEntry, error) {
-	m := r.manifest
-	if m == nil && r.s.revisions != nil {
-		if there, err := readManifest(r.s.revisions, r.old+manifestSuffix, r.old); err == nil {
-			m = there
-		}
+	files, _, err := regularFiles(r.folder)
+	if err != nil {
+		return nil, err
 	}
-	var entries []ManifestEntry
-	if m != nil {
-		entries = m.Entries
-	} else {
-		files, _, err := regularFiles(r.folder)
-		if err != nil {
-			return nil, err
-		}
-		for p, info := range files {
-			entries = append(entries, ManifestEntry{Path: p, Size: info.Size()})
+	keys := map[string]string{}
+	if r.manifest != nil {
+		for _, e := range r.manifest.Entries {
+			keys[e.Path] = e.Key
 		}
 	}
 	var wanted []ManifestEntry
-	for _, e := range entries {
-		if e.Dir || e.Target != "" || !HashedAsset(e.Path) {
+	for p, info := range files {
+		if !HashedAsset(p) {
 			continue
 		}
-		_, err := r.live.folder.Lstat(e.Path)
+		_, err := r.live.folder.Lstat(p)
 		switch {
 		case err == nil:
 		case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
-			wanted = append(wanted, e)
+			wanted = append(wanted, ManifestEntry{Path: p, Size: info.Size(), Key: keys[p]})
 		default:
-			return nil, fmt.Errorf("inspect live %s: %w", e.Path, err)
+			return nil, fmt.Errorf("inspect live %s: %w", p, err)
 		}
 	}
 	return wanted, nil
 }
 
-// keepAsset gives e its name in assets/<old>. Its content may be gone, when
-// the customer changed the old version meanwhile; then it is left out.
+// keepAsset gives e its name in assets/<old>. It is a link to the object if
+// there is one, so it takes no space of its own.
 func (r *settling) keepAsset(e ManifestEntry) error {
 	s := r.s
 	from := revisionsFolder + "/" + objectsFolder + "/" + e.Key
 	var info fs.FileInfo
 	var err error
-	if e.Key != "" && s.objects != nil {
+	if e.Key != "" {
 		if info, err = lstatFile(s.objects, e.Key); err != nil {
 			return err
 		}
 	}
 	if info == nil || info.Size() != e.Size {
 		from = "releases/" + r.old + "/" + e.Path
+		// The customer may have removed it meanwhile.
 		if info, err = lstatFile(r.folder, e.Path); err != nil || info == nil {
 			return err
 		}
 	}
-	to := assetsFolder + "/" + r.old + "/" + e.Path
-	n, err := nodeOf(info)
-	if err != nil {
-		return err
-	}
-	if !r.live.nodes[n] {
-		err := hardLink(s.dir, from, to)
-		if err == nil {
-			return syncFile(s.dir, to)
-		}
-		if !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EMLINK) && !errors.Is(err, syscall.EXDEV) {
-			return err
-		}
-	}
-	return r.copyFile(from, assetsFolder, to, info.Size())
+	return r.linkFile(from, assetsFolder, assetsFolder+"/"+r.old+"/"+e.Path, info)
 }
 
 // makeFolders creates folder name of dir with its parents, and notes in made

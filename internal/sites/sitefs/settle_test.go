@@ -496,6 +496,10 @@ func TestSettleResumes(t *testing.T) {
 						require.ErrorIs(t, err, errStopped)
 						assert.Equal(t, served, snapshot(t, filepath.Join(siteDir(home), linkOf(t, home, "current"))))
 						settleStep = func(string) error { return nil }
+						if name == "published" && i <= slices.Index(points[first], "aside") {
+							// Pages opened before the switch still load.
+							assert.Equal(t, "js2", readable(filepath.Join(siteDir(home), "previous", hashedJS)))
+						}
 
 						settled(t, home, second, at(4))
 						checkSite(t, home, second)
@@ -512,6 +516,101 @@ func TestSettleResumes(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// readable is the content of a file, or why there is none.
+func readable(name string) string {
+	body, err := os.ReadFile(name)
+	if err != nil {
+		return err.Error()
+	}
+	return string(body)
+}
+
+// Until it is set aside, the version replaced is listed and may be made live
+// again. It must still be whole, whatever a stopped settling did before.
+func TestSettleStoppedThenBack(t *testing.T) {
+	site := resumeSite(t)
+	want := snapshot(t, inVersion(site, 2, ""))
+	for _, keep := range []int{0, 5} {
+		seen := stopAt(t, -1)
+		settled(t, copyOfSite(t, site), keep, at(4))
+		points := *seen
+		for i, point := range points {
+			t.Run(point+"-"+string(rune('0'+keep)), func(t *testing.T) {
+				home := copyOfSite(t, site)
+				stopAt(t, i)
+				_, err := settle(openHome(t, home), testDomain, keep, at(4))
+				require.ErrorIs(t, err, errStopped)
+				settleStep = func(string) error { return nil }
+
+				_, err = Activate(openHome(t, home), testDomain, rid(2))
+				back := i <= slices.Index(points, "aside")
+				if back {
+					require.NoError(t, err)
+				} else {
+					requireCode(t, err, CodeReleaseMissing)
+				}
+				settled(t, home, keep, at(5))
+				checkSite(t, home, keep)
+				if !back {
+					return
+				}
+				assert.Equal(t, want, snapshot(t, inVersion(home, 2, "")))
+				if keep > 0 {
+					assert.Equal(t, []string{rid(1), rid(3)}, revisionIDs(t, home))
+					assert.False(t, revisionOf(t, home, 1).Incomplete)
+					assert.False(t, revisionOf(t, home, 3).Incomplete)
+				}
+			})
+		}
+	}
+}
+
+// The customer removes what a stopped run stored. The repeat makes it again
+// from the version replaced, and does not call the rest of it complete.
+func TestSettleStoredFilesDeletedByHand(t *testing.T) {
+	for _, name := range []string{"revisions", "revisions/" + rid(2) + manifestSuffix} {
+		home := resumeSite(t)
+		want := map[string]string{}
+		for p, body := range snapshot(t, inVersion(home, 2, "")) {
+			if body != "/" {
+				want[p] = keyOf(p, body)
+			}
+		}
+		stopBefore(t, home, 5, at(3), "assets")
+		require.NoError(t, os.RemoveAll(filepath.Join(siteDir(home), name)))
+		settled(t, home, 5, at(3))
+		checkSite(t, home, 5)
+		m := revisionOf(t, home, 2)
+		assert.False(t, m.Incomplete)
+		got := map[string]string{}
+		for _, e := range m.Entries {
+			if !e.Dir {
+				got[e.Path] = e.Key
+			}
+		}
+		assert.Equal(t, want, got, name)
+	}
+}
+
+// A kept asset is a second name of its object, so an edit under previous/
+// changes the object too. The next version that has the file repairs it.
+func TestSettleRepairsAnEditedObject(t *testing.T) {
+	home := t.TempDir()
+	published(t, home, 5, 1, map[string]string{hashedJS: "js", "a.css": "a"})
+	published(t, home, 5, 2, nil)
+	good := statOf(t, objectPath(home, "a.css", "a"))
+	require.NoError(t, os.WriteFile(filepath.Join(siteDir(home), "previous", hashedJS), []byte("XX"), 0o644))
+	require.Equal(t, "XX", bodyOf(t, objectPath(home, hashedJS, "js")))
+	published(t, home, 5, 3, map[string]string{hashedJS: "js", "a.css": "a"})
+	published(t, home, 5, 4, nil)
+	assert.Equal(t, "js", bodyOf(t, objectPath(home, hashedJS, "js")))
+	assert.Equal(t, "js", bodyOf(t, filepath.Join(siteDir(home), "previous", hashedJS)))
+	assert.True(t, os.SameFile(good, statOf(t, objectPath(home, "a.css", "a"))), "a good object stays")
+	for _, n := range []int{1, 3} {
+		assert.False(t, revisionOf(t, home, n).Incomplete, n)
 	}
 }
 
@@ -681,15 +780,17 @@ func TestSettleReplacesABrokenObject(t *testing.T) {
 	assert.Equal(t, "b2", bodyOf(t, objectPath(home, "b.css", "b2")))
 }
 
-// A manifest the customer damaged no longer says which files were moved, so
-// the revision is written again from what is left, and says so.
+// The version replaced is whole until it is set aside, so a manifest the
+// customer damaged is written again from it.
 func TestSettleDamagedManifest(t *testing.T) {
 	home := resumeSite(t)
 	stopBefore(t, home, 5, at(3), "assets")
 	require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(2)+manifestSuffix), []byte("junk"), 0o644))
 	settled(t, home, 5, at(3))
 	checkSite(t, home, 5)
-	assert.True(t, revisionOf(t, home, 2).Incomplete)
+	assert.False(t, revisionOf(t, home, 2).Incomplete)
+	assert.Equal(t, "a2", bodyOf(t, objectPath(home, "a.css", "a2")))
+	assert.Equal(t, "js2", bodyOf(t, objectPath(home, hashedJS, "js2")))
 }
 
 func TestSettleRefusesForeignFolders(t *testing.T) {
@@ -801,11 +902,14 @@ func TestWasLive(t *testing.T) {
 }
 
 // Linux refuses links to files the worker may not write.
-func TestAssetsThatMayNotBeLinked(t *testing.T) {
+func TestSettleWithoutLinks(t *testing.T) {
 	home := t.TempDir()
 	published(t, home, 5, 1, map[string]string{hashedJS: "js"})
 	deployed(t, home, 2, nil)
 	onLink(t, func(*os.Root, string, string) error { return syscall.EPERM })
+	stopBefore(t, home, 5, at(2), "aside")
+	assert.EqualValues(t, 1, linksOf(t, objectPath(home, hashedJS, "js")), "a copy")
+	assert.Equal(t, "js", readable(inVersion(home, 1, hashedJS)))
 	settled(t, home, 5, at(2))
 	checkSite(t, home, 5)
 	assert.Equal(t, "js", bodyOf(t, filepath.Join(siteDir(home), "previous", hashedJS)))

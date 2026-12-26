@@ -311,6 +311,12 @@ func scanManifest(v *os.Root, known map[string]string) (*Manifest, error) {
 // Only a file that is no longer that one counts as changed. Any other
 // failure would come again on the next deploy, so it keeps its cause.
 func fileKey(v *os.Root, name string, info fs.FileInfo) (string, error) {
+	return keyAs(v, name, name, info)
+}
+
+// keyAs is fileKey of a file that belongs at path p of a version, whatever
+// its name in v.
+func keyAs(v *os.Root, name, p string, info fs.FileInfo) (string, error) {
 	// Without blocking: a pipe swapped in meanwhile must not hang the
 	// worker.
 	f, err := v.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -325,7 +331,7 @@ func fileKey(v *os.Root, name string, info fs.FileInfo) (string, error) {
 	if !os.SameFile(info, opened) || opened.Size() != info.Size() {
 		return "", baseChanged()
 	}
-	h := fileHash(name)
+	h := fileHash(p)
 	n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
 	if err != nil {
 		return "", fmt.Errorf("read %s: %w", name, err)
