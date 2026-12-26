@@ -89,7 +89,7 @@ for has no caller).
 | AppInstallerService | InstallWordPress, WordPressInventory, UpdateWordPress, UninstallWordPress, InstallApp, InstallAppStatus, UninstallApp | SHIPPED |
 | GitService | CreateRepository, ListRepositories, PullRepository, DeployRepository, DeleteRepository | SHIPPED |
 | CacheService | PurgePageCache (whole account, domains, URLs) | SHIPPED |
-| SiteService | UploadArchive, GetUploadStatus, Deploy, GetSite, GetAccountState, ListReleases, Activate, DeleteRelease, RemoveSite (debian family, nginx 1.21.1 or newer) | SHIPPED |
+| SiteService | UploadArchive, GetUploadStatus, Deploy, GetSite, GetAccountState, ListReleases, Activate, DeleteRelease, RemoveSite, GetRevisions, ApplyRevisions (debian family, nginx 1.21.1 or newer) | SHIPPED |
 | DNSService | ManageZone, SyncZoneRecords, ListZones, ApplyDNSCluster, DNSClusterResult, ZoneHealth (paged), PromoteZone, DNSSEC status/set/rotate/confirm. Cluster-managed zones refuse manual promotion and writes to secondary copies. The panel does not send cluster snapshots yet | PARTIAL |
 | MailService | GetMailDNS, Export/Import mailbox, ManageMailQueue, LearnQueuedMessage, GetMailboxUsage, CleanupMailbox; mailbox opens verify both desired and published ownership | SHIPPED |
 | AgentDAVService | Snapshot (address book, contact, recipient-history, calendar, event and draft metadata streams that rebuild the webmail indexes; not a backup path) | SHIPPED |

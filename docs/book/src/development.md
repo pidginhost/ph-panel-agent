@@ -170,8 +170,8 @@ site is requested while fifty sites change their rules. Both listen on port 80,
 so use a disposable Debian or Ubuntu container or VM with nothing on that port.
 CI does not run them.
 
-The revisions of static sites are proven on ext4 disks in files of their own,
-which the tests make, mount and remove. Run them as root on a disposable Linux
+The tests for revisions of static sites use ext4 disks in files of their own,
+which they make, mount and remove. Run them as root on a disposable Linux
 machine with nginx, `quota` and `e2fsprogs`; they refuse to start where an agent,
 a user `alice` or `bob`, or something on port 80 is found:
 

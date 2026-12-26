@@ -138,6 +138,14 @@ against the paired snapshots before retrying. While the current link
 points to managed storage, home-only quota checks cannot verify live
 usage. Complete recovery before publishing again.
 
+Once an account is [off that volume](provisioners.md#move-off-the-release-volume),
+its home holds everything, also the
+[earlier versions](provisioners.md#earlier-versions) of its sites. A home backup from
+before the move can still have a `previous` link that leads to `managed/`. If you restore
+it after the release settings are gone from the configuration, calls for that site fail and
+the log says `the site is on the release volume`. Remove that `previous` link. The version
+it named comes back only from a backup of the volume.
+
 With the default backend, the releases of a static site, their settings and the links `current` and
 `previous` are part of the home (see
 [Static sites](provisioners.md#static-sites)). The links are relative, and a

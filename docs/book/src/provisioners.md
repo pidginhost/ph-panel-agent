@@ -272,6 +272,9 @@ whatever the account's runtime. The releases come from
   previous                  link to the one before it
 ```
 
+An account with the setting for earlier versions has more in this folder, see
+[Earlier versions](#earlier-versions).
+
 Before the first deployment, the site returns HTTP 404 with an
 unpublished page and `Cache-Control: no-store`. The page uses the effective
 owner or reseller identity in the tenant push. With no branding it shows
@@ -331,7 +334,7 @@ domain's `site_rules`, including denied paths. Domain redirects still apply.
   `.well-known`, and PHP files answer `404`. A missing script, style, image or
   font is a `404`, never a page in its place, and so is any other file whose name
   holds a content hash. Such a name that the live release does not have is looked
-  up in the previous release before the answer is `404`, so a page loaded just
+  up through `previous` before the answer is `404`, so a page loaded just
   before a deploy still gets its files, also while the deploy switches. A page
   that two deploys have overtaken gets a `404` for files only its release had.
   Every file below `_astro/`, `_next/static/`, `_nuxt/` and `_app/immutable/`
@@ -371,8 +374,10 @@ domain's `site_rules`, including denied paths. Domain redirects still apply.
   `/page.html`, `/page/` or `/page/index.html`. `for = "/page/*"` covers `/page`
   and everything below it. Header names may hold only letters, digits and `-`, so
   a name such as `X_Foo` is refused.
-- **Versions kept**: one live version and one rollback per site. The rollback is
-  the version that was live just before the switch, regardless of build date.
+- **Versions kept**, for an account without the setting for
+  [earlier versions](#earlier-versions): one live version and one rollback per
+  site. The rollback is the version that was live just before the switch,
+  regardless of build date.
   After a successful publish or rollback, the agent prunes surplus versions
   and their settings. The hourly pass retries incomplete cleanup. If the
   previous link is missing, the newest other version can occupy that slot.
@@ -393,7 +398,9 @@ domain's `site_rules`, including denied paths. Domain redirects still apply.
   headers and client-side routing are gone, PHP files of the release run if the
   account has PHP, and HTTP-01 issues and renews no certificate, as its challenge
   does not go through a link. The releases stay in the home. After the next
-  upgrade the sites can be turned on again.
+  upgrade the sites can be turned on again. Once an account has the setting for
+  earlier versions, do not downgrade to an agent that
+  [does not know it](#earlier-versions).
 
 A host certificate or MTA-STS change also runs `nginx -t` before its reload. A
 node whose nginx config is invalid for another reason reports that error there,
@@ -419,6 +426,125 @@ own challenge directory. Suspension vhosts write no per-tenant logs.
 On **deprovision**: removes the vhost, validates and reloads, then removes the tenant logrotate policy and domlogs directory without following symlinks.
 
 Error-page reconciliation also repairs an unexpected directory, symlink or FIFO at a managed page filename without following links or replacing unrelated current pages.
+
+#### Earlier versions
+
+`Tenant.static_revisions.keep` says how many earlier versions of each site an
+account keeps, from 0 (off) to 5. They live in the customer's home and count in
+the account's quota. They are not a backup: they sit on the same disk as the
+site. This section is about accounts that have the setting, also with 0. For the
+others, see **Versions kept** above.
+
+```text
+<home>/sites/<domain>/
+  releases/<id>/            the live version, complete
+  releases/<id>.toml        its settings, if it has any
+  releases/<id>.manifest    its list of files
+  current                   link to the live version
+  previous                  link to the assets kept for open pages
+  assets/<id>/              those assets
+  revisions/<id>.manifest   one for each earlier version
+  revisions/objects/<key>   a file the live version no longer has
+  .history                  the last 50 versions that were replaced
+```
+
+A key is the SHA-256 of a file's path and content together. A manifest lists the
+files of a version with their keys, and holds its settings. Two rules hold
+whenever a site is settled:
+
+1. Every file an earlier version needs is in `revisions/objects/`, or in the live
+   version at the same path. When a file is missing, the next settling marks the
+   version `incomplete`.
+2. A file of the live version shares its inode with nothing else. An edit over
+   SFTP changes only the live site, never a stored file. An earlier version that
+   needed the old content lacks it from then on.
+
+**Publishing.** The new version is built from hard links to the files of the live
+one that did not change, after their content was checked. Only the other files
+are written. After the switch the agent *settles* the version replaced: the files
+that the new version lacks get a second name in `revisions/objects/`, then the
+old folder goes. That also ends the sharing of files. The earlier version is the
+site as it stood when it was replaced, with what the customer changed over SFTP.
+It costs the files that changed or were deleted and a manifest.
+
+Settling can stop at any point and be repeated. It is part of the call that
+switched versions and may take up to 2 minutes there. What is left is done by the
+next call that changes the site, by `ApplyRevisions` and by the hourly round. A
+publish does not fail because of it. A version that never went live is no earlier
+version, and goes after two hours.
+
+**Going back.** `Activate` finds every file of the earlier version and checks its
+content, builds the version from links, switches to it and settles the one that was
+live. If files were edited or deleted since, it changes nothing and answers
+[`revision_incomplete`](grpc-services.md#siteservice). The caller can accept that:
+changed files stay as they are now, and files that are gone stay out.
+
+The panel allows 40 seconds for the call. The slowest measured took 17.7 seconds,
+for a site of 50,000 files that had all changed. Sites of 2 GiB took less. This was
+measured on the Linux kernel of Docker on a Mac, not on a server.
+
+**Pages that are open.** `previous` leads to the
+[hashed assets](#static-sites) that the live version no longer has. With earlier
+versions on they stay until the next switch, as links to `revisions/objects/` where
+that is possible. With `keep` 0 they stay for one hour, and the hourly round then
+removes them. While a version is being settled, `previous` still leads to its assets.
+
+**When the quota is full.** The agent removes history, one step at a time, until
+the call fits: first the assets this site keeps for open pages, then its earlier
+versions from the oldest, then the assets and at last the earlier versions of the
+account's other sites, those replaced first going first. The live versions and the
+version a call goes back to always stay. So does the history of a site without a live
+version, and of one that is still on the release volume. A full disk of the node
+removes nothing.
+
+- For an incremental upload the agent knows the space it needs beforehand. If all
+  history together would not be enough, it refuses with `quota_exceeded` and
+  removes nothing. If it cannot read how much the account may still write, history
+  goes while writing, as for a full archive.
+- A full archive shows only while it is written which files changed. A publish
+  that is refused in the end can cost earlier versions.
+- The limit on the number of files also shows only while writing, for every kind of
+  upload. History goes version by version, and the call can still end refused with
+  all history gone that may go.
+- The old and the new version must fit together, apart from the files they share.
+- If there is no room even for the manifest of the version replaced after all that,
+  the publish stands and that version is not kept.
+
+**Turning it off.** With `keep` 0 the agent removes all earlier versions.
+[`ApplyRevisions`](grpc-services.md#siteservice) does it at once.
+
+**What to expect.** These limits are accepted on purpose:
+
+- One version more than `keep` can stay until the next call that changes the site,
+  or the hourly round.
+- If settling fails for another reason than the quota, for example a file in the old
+  version that cannot be read, publishing goes on. If it still fails at the next
+  publish, the version replaced before is not kept: its folder goes after two hours,
+  and older versions that needed its files are marked `incomplete`. The agent's log
+  has the reason.
+- If a worker dies after a switch but before it answers, the agent puts the
+  old links back. A visitor who loaded a page of the new version in that moment can
+  get one `404` for each page.
+- When not even one link fits after all history that may go is gone, open
+  pages can miss their old scripts. Normally that lasts a moment, or until
+  the next settling if the worker stops just then. If there is still no room for
+  the link, those assets are given up.
+- A domain that left the account is no longer settled. Its folder in the home stays
+  as it is, with its earlier versions, which still make room on a full quota. With
+  `keep` 0 `ApplyRevisions` removes those too. The assets for open pages stay if the
+  site has a live version.
+- A site that is still on the release volume has limits of its own, see
+  [Move off the release volume](#move-off-the-release-volume).
+
+**Changes made by the customer.** The customer can change everything here over SFTP.
+A manifest that was damaged is listed as `incomplete`, and `Activate` answers
+`release_missing` for it. While there is one, no object of that site is removed;
+`DeleteRelease` removes it. A link or a file in place of one of the folders answers
+`path_conflict` or stops the settling, and does not touch the live site.
+
+**No downgrade.** Once an account has the setting, do not install an agent that does
+not report [`static_revisions_v1`](control-channel.md#node-capabilities). It does not
+know this layout.
 
 ## SSL
 
@@ -950,6 +1076,12 @@ When Cloudflare connects directly to this dedicated origin, review the IPv4 and 
 
 ## Managed release storage
 
+**Deprecated.** `tenants.static_release_root` and `tenants.static_release_quotas` are
+still accepted, but do not set them on a new node. Accounts with the setting for
+[earlier versions](#earlier-versions) keep everything in the home. See
+[Move off the release volume](#move-off-the-release-volume). The other parts of this
+section are about accounts without that setting.
+
 This optional backend is for dedicated static nodes. With the setting
 absent, the agent keeps releases in the home as before. With the backend
 enabled, the writable live tree stays in the home, so normal File Manager
@@ -978,6 +1110,65 @@ namespace with loopback, and a shell with `ulimit -Sn 65536`. Set
 It runs as root, creates and removes two temporary system accounts and
 serves 1,000 test sites plus one neighbour on port 80. Never run this on a
 customer node.
+
+### Move off the release volume
+
+An account with the [setting for earlier versions](#earlier-versions), also with
+`keep` 0, keeps nothing on the volume. If it has no directory there, the agent makes
+none and does not check the volume for room. Otherwise the agent moves its sites into
+the home one by one, each at the first `Deploy`, `Activate` or `DeleteRelease`, in
+`ApplyRevisions`, or in the hourly round, which gives each site 2 minutes. Accounts
+without the setting stay on the volume.
+
+The version before the live one becomes an earlier version in the home. Only files
+that differ are copied, and they are checked before the copy on the volume goes. With
+`keep` 0 only the assets for open pages are copied. Versions on the volume that never
+went live are removed, unless the call asks for one.
+
+A site that cannot be moved works as before, on the volume, and the next call tries
+again. The log says `the site stays on the release volume` with the reason, for
+example too little quota for the files that differ, a file that cannot be read, or
+links that do not say which version is live. Moving removes no history to make room.
+Until such a site is moved:
+
+- A publish leaves only one version before the live one, whatever `keep` says.
+- A call for a version that only the volume has, and that never was live, makes it
+  live there. It can remove the version before the previous one.
+- Two publishes there can leave earlier versions in the home that lack files. They
+  are listed as `incomplete`.
+- Its history makes no room for others, so a publish of another site of the
+  account can be refused with `quota_exceeded`.
+- Going back to an earlier version in the home answers `UNAVAILABLE` until the site
+  is moved.
+
+The first call for a site also moves it, so it can take longer. Moving copies one
+file at a time, and the time for a large site has not been measured. Run
+`ApplyRevisions` for the account first.
+
+To take a node off the volume:
+
+1. Back up the homes and the volume together, outside the node.
+2. Upgrade the agent. Have the panel send the setting for every account of the
+   node, also those that keep nothing.
+3. Repeat `ApplyRevisions` for each account until it answers `settled=true`. A site
+   whose move failed counts as not settled until a later call, even when the rest of the
+   work was done.
+4. Run `find <root> -type f` as root, with the path of the volume. It must print
+   nothing. An `aquota.user` file directly on the volume belongs to its quotas and does
+   not count. `settled` does not speak for every domain that left its account, so this
+   check is needed too.
+5. Make sure that the panel no longer asks for room on a release volume when it
+   checks the capacity of this node.
+6. Only then remove `static_release_root` and `static_release_quotas` from the
+   configuration and restart the agent.
+
+Do not remove the settings earlier. Without them the agent does not look at the
+volume: calls for a site whose links lead there fail, and history can go that tells
+which version on the volume is still needed.
+
+A domain that left the account while its move was stopped is moved by no later call.
+With `keep` 0 the account then stays at `settled=false`. Check what
+`<root>/<tenant-id>/sites/<domain>` holds, back it up, and remove that folder.
 
 ### Prepare a node
 

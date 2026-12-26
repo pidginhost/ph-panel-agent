@@ -7,7 +7,9 @@ import (
 )
 
 // A bounded reflink produces a different inode. Never hard-link mutable
-// tenant files, even if they are currently read-only.
+// tenant files, even if they are currently read-only. The one exception is
+// an account with revisions: a new version is linked to unchanged files of the
+// live one (linkOrCopy), and the settling after the switch ends the sharing.
 func tryCloneRange(dst, src *os.File, n int64) bool {
 	if n <= 0 {
 		return false

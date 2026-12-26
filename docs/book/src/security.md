@@ -323,6 +323,12 @@ that lead out of it. A link to a file or folder of the same release is kept, als
 when a release moves to the managed release volume, where it is checked again.
 The sizes an archive claims are not trusted; what is written is counted.
 
+[Earlier versions](provisioners.md#earlier-versions) lie in the home too, so nothing
+about them is trusted either. The worker reads them as the tenant, with a limit on the
+size and the entries of each manifest. A file goes into a version that is brought back
+only after its content was checked. A new version shares files with the one it
+replaces until the settling after the switch, so an edit in between shows in both.
+
 The tenant can change its releases and their links over SFTP at any time. nginx
 therefore serves them under the same
 [symbolic link check](#symbolic-links-in-document-roots) as any other site.

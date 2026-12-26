@@ -152,6 +152,10 @@ tenants:
   home_base: "/home"
   socket_dir: "/run/phpanel"            # root-owned; tenant sockets live in <socket_dir>/<username>/
   migration_staging_root: "/var/lib/phpanel-agent/migrations"    # staged account migration archives
+  # Deprecated, still accepted: static_release_root, static_release_quotas.
+  # Earlier versions of static sites live in the home now. Do not set these on
+  # a new node, and remove them only after every account answered settled (see
+  # "Move off the release volume" in the provisioners chapter).
   # Static only. Mount separate storage first. With automation disabled,
   # prepare each tenant directory and its quota manually.
   # static_release_root: "/srv/static-releases"
