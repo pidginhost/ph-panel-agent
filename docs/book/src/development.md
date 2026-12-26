@@ -170,6 +170,45 @@ site is requested while fifty sites change their rules. Both listen on port 80,
 so use a disposable Debian or Ubuntu container or VM with nothing on that port.
 CI does not run them.
 
+The revisions of static sites are proven on ext4 disks in files of their own,
+which the tests make, mount and remove. Run them as root on a disposable Linux
+machine with nginx, `quota` and `e2fsprogs`; they refuse to start where an agent,
+a user `alice` or `bob`, or something on port 80 is found:
+
+```bash
+PH_TEST_REVISIONS=1 go test -race -count=1 -timeout 90m -run 'Live$' ./internal/sites
+PH_TEST_REVISIONS=1 go test -count=1 -timeout 30m -run TestGoingBackTimeLive ./internal/sites
+```
+
+They need about 12 GB of disk. Only times without `-race` count. `-short` kills
+a worker at each different step only the last time that step is passed.
+Parts that need disk quotas are skipped, with the reason, where the kernel has
+none, as that of Docker Desktop (`CONFIG_QFMT_V2`). With
+`PH_TEST_REVISIONS_QUOTA=1` they fail instead, so use it wherever quotas are
+expected.
+
+Without such a machine, use an emulated Debian guest inside a container:
+
+1. In a container with `qemu-system-arm`, `mmdebstrap` and Go, make the root
+   file system of Debian with `linux-image-arm64` (the `cloud` kernel has no
+   `quota_v2`), `initramfs-tools`, `nginx-light`, `quota`, `e2fsprogs`,
+   `iproute2`, `kmod` and `util-linux`. Put it in an ext4 image with
+   `mkfs.ext4 -d`, and copy its kernel and initrd out.
+2. Add a script as `init=` that mounts `/proc`, `/sys`, `/dev`, `/run` and
+   `/tmp`, sets `lo` up, loads `loop`, `quota_v2` and `9pnet_virtio`, mounts a
+   9p share, runs a job from it and powers off.
+3. Build the test with `CGO_ENABLED=0 go test -c -o sites.test ./internal/sites`
+   and put it in the share.
+4. Start `qemu-system-aarch64 -machine virt -cpu max -m 3072 -smp 6` with that
+   kernel, the image as a snapshot, a second sparse disk of 9 GB and no network.
+   The job copies `sites.test` to the second disk, sets `TMPDIR` there and runs
+   it with `PH_TEST_REVISIONS=1 PH_TEST_REVISIONS_QUOTA=1
+   PH_TEST_REVISIONS_EMULATED=1`. The last one marks times as not counting.
+
+A privileged container shares the kernel of the host. Mount `/proc/sys`
+read-only in it before installing packages: `procps` applies its own sysctl
+settings to that kernel otherwise.
+
 **Testing conventions:**
 
 - Framework: `github.com/stretchr/testify` (`assert` + `require`).

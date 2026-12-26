@@ -46,7 +46,10 @@ func TestMain(m *testing.M) {
 	if err := flags.Parse(os.Args[1:]); err != nil {
 		os.Exit(2)
 	}
-	if err := files.RunWorker(os.Stdin, os.Stdout, *op, *base, "", "", "", 0, "", "", 0, 0, false); err != nil {
+	err := underOrders(os.Stdin, os.Stdout, func(in io.Reader, out io.Writer) error {
+		return files.RunWorker(in, out, *op, *base, "", "", "", 0, "", "", 0, 0, false)
+	})
+	if err != nil {
 		_, _ = io.WriteString(os.Stderr, err.Error()+"\n")
 		os.Exit(1)
 	}
