@@ -200,8 +200,13 @@ func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string
 		return nil, err
 	}
 	p.how = how
-	if need := p.diskBytes(); spare != nil && need > *spare {
-		return nil, fmt.Errorf("the version needs %d bytes of disk and %d are to spare: %w", need, *spare, syscall.ENOSPC)
+	need := p.diskBytes()
+	if spare != nil {
+		if need > *spare {
+			return nil, fmt.Errorf("the version needs %d bytes of disk and %d are to spare: %w", need, *spare, syscall.ENOSPC)
+		}
+		room := *spare - need
+		p.room = &room
 	}
 	return p.write(home, releasesDir, releaseID, now)
 }
@@ -431,27 +436,36 @@ type plan struct {
 	skipped  int
 	notices  []string
 	how      build
+	// uncounted are the files diskBytes left out, by path. One that has to
+	// be copied after all takes its disk from room, nil for no bound.
+	uncounted map[string]bool
+	room      *uint64
 }
 
 // diskBlock is the unit most file systems store files in.
 const diskBlock = 4 << 10
 
+func diskBlocks(size uint64) uint64 { return (size + diskBlock - 1) / diskBlock }
+
 // diskBytes is about what the version takes on disk: whole blocks for each
 // file, folder and link. newPlan bounds the sizes, so the sum does not wrap.
-// Files that will be links to the live version take nothing. In a full
-// archive they are known only once written, so they count.
+// Files that should become links to the live version take nothing and are
+// noted in uncounted. In a full archive they are known only once written, so
+// they count.
 func (p *plan) diskBytes() uint64 {
 	delta, _ := p.src.(*incrementalSource)
+	p.uncounted = map[string]bool{}
 	blocks := uint64(len(p.dirs) + len(p.links))
 	for i, m := range p.members {
 		if p.rel[i] != "" && m.kind == kindFile {
 			if p.how.link && delta != nil && delta.links(i, p.rel[i]) {
+				p.uncounted[p.rel[i]] = true
 				continue
 			}
-			blocks += (m.size + diskBlock - 1) / diskBlock
+			blocks += diskBlocks(m.size)
 		}
 	}
-	return (blocks + (uint64(len(p.settings))+diskBlock-1)/diskBlock) * diskBlock
+	return (blocks + diskBlocks(uint64(len(p.settings)))) * diskBlock
 }
 
 func newPlan(src source, members []member, lim Limits) (*plan, error) {
@@ -886,7 +900,7 @@ func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, links *
 		if size > left {
 			return 0, tooLarge(p.lim)
 		}
-		return size, links.reference(ref, rel, now)
+		return size, links.reference(ref, rel, p.roomFor(rel), now)
 	}
 	if reuse {
 		flags = os.O_RDWR

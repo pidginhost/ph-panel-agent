@@ -352,6 +352,102 @@ func TestCopyInsteadOfALinkIsVerified(t *testing.T) {
 	requireNothingLeft(t, home)
 }
 
+// What the check of the disk left out because it would be a link must not be
+// copied past the room there is.
+func TestCopyInsteadOfALinkNeedsRoom(t *testing.T) {
+	const block = 4096
+	big := strings.Repeat("x", 3*block+1) // four blocks, and one for index.html
+	refused := func(errno syscall.Errno) func(*testing.T, string) {
+		return func(t *testing.T, _ string) {
+			onLink(t, func(*os.Root, string, string) error { return errno })
+		}
+	}
+	// index.html is written after the references, so the change has to come
+	// while a.css is linked: b.css passed the check of the disk by then.
+	chmod := func(t *testing.T, home string) {
+		onLink(t, func(_ *os.Root, from, _ string) error {
+			require.True(t, strings.HasSuffix(from, "/a.css"))
+			return os.Chmod(inVersion(home, 1, "b.css"), 0o600)
+		})
+	}
+	both := map[string]string{"a.css": big, "b.css": big}
+	for _, tc := range []struct {
+		name   string
+		reused map[string]string
+		stop   func(t *testing.T, home string)
+		spare  uint64
+		fits   bool
+	}{
+		{"EXDEV", map[string]string{"a.css": big}, refused(syscall.EXDEV), 5*block - 1, false},
+		{"EPERM", map[string]string{"a.css": big}, refused(syscall.EPERM), 5*block - 1, false},
+		{"enough room", map[string]string{"a.css": big}, refused(syscall.EXDEV), 5 * block, true},
+		{"room for one of two", both, refused(syscall.EXDEV), 9*block - 1, false},
+		{"room for two", both, refused(syscall.EXDEV), 9 * block, true},
+		{"counted before", map[string]string{"a.css": big}, func(t *testing.T, home string) {
+			require.NoError(t, os.Chmod(inVersion(home, 1, "a.css"), 0o600))
+		}, 5 * block, true},
+		{"chmod after the check", both, chmod, 5*block - 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := liveSite(t, map[string]string{"a.css": big, "b.css": big, "index.html": "old"})
+			tc.stop(t, home)
+			copied := int64(0)
+			copyBody = func(dst io.Writer, src io.Reader) (int64, error) {
+				n, err := io.Copy(dst, src)
+				copied += n
+				return n, err
+			}
+			t.Cleanup(func() { copyBody = io.Copy })
+			archive := deltaOf(t, rid(1), map[string]string{"index.html": "next"}, tc.reused)
+			_, err := extractLinked(openHome(t, home), archive, testDomain, rid(2), Limits{}, &tc.spare, deployTime)
+			assert.LessOrEqual(t, copied, int64(tc.spare))
+			if !tc.fits {
+				require.ErrorIs(t, err, syscall.ENOSPC)
+				requireNothingLeft(t, home)
+				return
+			}
+			require.NoError(t, err)
+			for name, body := range tc.reused {
+				requireOwnFile(t, home, name, body)
+			}
+		})
+	}
+}
+
+// A clone takes the place of the copy, and is checked like one.
+func TestRefusedLinkIsAClone(t *testing.T) {
+	original := cloneRange
+	t.Cleanup(func() { cloneRange = original })
+	copyBody = func(dst io.Writer, src io.Reader) (int64, error) {
+		b, err := io.ReadAll(src)
+		require.NoError(t, err)
+		assert.NotEqual(t, "css", string(b), "cloned, not copied")
+		n, err := dst.Write(b)
+		return int64(n), err
+	}
+	t.Cleanup(func() { copyBody = io.Copy })
+	for _, body := range []string{"css", "bad"} {
+		t.Run(body, func(t *testing.T) {
+			home := liveSite(t, map[string]string{"a.css": "css", "index.html": "old"})
+			onLink(t, func(*os.Root, string, string) error { return syscall.EXDEV })
+			cloneRange = func(dst, _ *os.File, n int64) bool {
+				assert.EqualValues(t, 3, n)
+				_, err := dst.WriteAt([]byte(body), 0)
+				require.NoError(t, err)
+				return true
+			}
+			_, err := extract2(t, home, deltaFile(t, rid(1), "a.css", "css"))
+			if body == "css" {
+				require.NoError(t, err)
+				requireOwnFile(t, home, "a.css", "css")
+				return
+			}
+			requireCode(t, err, CodeChecksumMismatch)
+			requireNothingLeft(t, home)
+		})
+	}
+}
+
 func TestFailedLinkLeavesNothing(t *testing.T) {
 	broken := errors.New("broken disk")
 	for _, tc := range []struct {
@@ -398,13 +494,13 @@ func TestLinkOrCopyFromAnObject(t *testing.T) {
 	defer src.Close() //nolint:errcheck // read-only
 	from := "revisions/objects/" + keyOf("a.css", "css")
 
-	linked, err := linkOrCopy(s.dir, from, "releases/"+rid(1)+"/a.css", src, deployTime)
+	linked, err := linkOrCopy(s.dir, from, "releases/"+rid(1)+"/a.css", src, nil, deployTime)
 	require.NoError(t, err)
 	assert.True(t, linked)
 	assert.True(t, os.SameFile(statOf(t, object), statOf(t, inVersion(home, 1, "a.css"))))
 
 	// It has two names now.
-	linked, err = linkOrCopy(s.dir, from, "releases/"+rid(1)+"/b.css", src, deployTime)
+	linked, err = linkOrCopy(s.dir, from, "releases/"+rid(1)+"/b.css", src, nil, deployTime)
 	require.NoError(t, err)
 	assert.False(t, linked)
 	assert.Equal(t, "css", bodyOf(t, inVersion(home, 1, "b.css")))

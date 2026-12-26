@@ -221,7 +221,7 @@ func openIncremental(home *os.Root, domain string, archive *os.File, lim Limits)
 	return z, nil
 }
 
-// links reports whether member i, published as rel, will be a link. Only a
+// links reports whether member i, published as rel, should become a link. Only a
 // file at the same path is one: a key belongs to a path.
 func (z *incrementalSource) links(i int, rel string) bool {
 	if z.refs[i] == nil || z.members[i].path != rel {

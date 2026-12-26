@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -28,13 +30,14 @@ func deltaOf(t *testing.T, base string, written, reused map[string]string) *os.F
 	_, err = f.WriteString("PHD1" + base)
 	require.NoError(t, err)
 	z := zip.NewWriter(f)
-	for name, body := range written {
+	for _, name := range slices.Sorted(maps.Keys(written)) {
 		w, err := z.Create(name)
 		require.NoError(t, err)
-		_, err = w.Write([]byte(body))
+		_, err = w.Write([]byte(written[name]))
 		require.NoError(t, err)
 	}
-	for name, body := range reused {
+	for _, name := range slices.Sorted(maps.Keys(reused)) {
+		body := reused[name]
 		sum := sha256.Sum256([]byte(name + "\x00" + body))
 		_, err = z.CreateHeader(&zip.FileHeader{Name: name, Comment: fmt.Sprintf("%x:%d", sum, len(body))})
 		require.NoError(t, err)

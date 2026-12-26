@@ -49,6 +49,15 @@ type linking struct {
 	keys map[string]string
 }
 
+// roomFor is what a copy of rel may still take of the disk, nil for no bound
+// or when diskBytes counted the file already.
+func (p *plan) roomFor(rel string) *uint64 {
+	if !p.uncounted[rel] {
+		return nil
+	}
+	return p.room
+}
+
 // openLinking opens what the version in releases/tmp is linked from.
 func (p *plan) openLinking(home *os.Root, releasesDir, tmp string) (*linking, error) {
 	siteDir, releases := path.Split(releasesDir)
@@ -75,8 +84,9 @@ func (l *linking) close() {
 	}
 }
 
-// reference makes rel from the live file an incremental upload names.
-func (l *linking) reference(ref *referenceReader, rel string, now time.Time) error {
+// reference makes rel from the live file an incremental upload names. room is
+// as in linkOrCopy.
+func (l *linking) reference(ref *referenceReader, rel string, room *uint64, now time.Time) error {
 	before, err := ref.file.Stat()
 	if err != nil {
 		return fmt.Errorf("inspect live %s: %w", rel, err)
@@ -87,7 +97,7 @@ func (l *linking) reference(ref *referenceReader, rel string, now time.Time) err
 	if !ref.verified() {
 		return baseChanged()
 	}
-	linked, err := linkOrCopy(l.site, l.from+"/"+rel, l.to+"/"+rel, ref.file, now)
+	linked, err := linkOrCopy(l.site, l.from+"/"+rel, l.to+"/"+rel, ref.file, room, now)
 	if err != nil {
 		return err
 	}
@@ -197,9 +207,11 @@ var hardLink = (*os.Root).Link
 
 // linkOrCopy makes to from the verified file at from, which src has open.
 // Both are paths in site, the folder of the site. When the file may not have
-// a second name, to is a copy with mode 0644 and time now. A copy reads src
-// again: the caller checks its content. After an error to is not there.
-func linkOrCopy(site *os.Root, from, to string, src *os.File, now time.Time) (linked bool, err error) {
+// a second name, to is a copy with mode 0644 and time now. A copy takes its
+// blocks from room, nil for no bound, and is refused as on a full disk when
+// they do not fit. It reads src again: the caller checks its content. After
+// an error to is not there.
+func linkOrCopy(site *os.Root, from, to string, src *os.File, room *uint64, now time.Time) (linked bool, err error) {
 	linked, err = tryLink(site, from, to, src)
 	if err != nil || linked {
 		return linked, err
@@ -208,11 +220,21 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, now time.Time) (li
 	if err != nil {
 		return false, fmt.Errorf("inspect %s: %w", from, err)
 	}
+	if room != nil {
+		need := diskBlocks(uint64(info.Size())) * diskBlock // #nosec G115 -- a file size is never negative
+		if need > *room {
+			return false, fmt.Errorf("a copy of %s needs %d bytes of disk and %d are to spare: %w", from, need, *room, syscall.ENOSPC)
+		}
+		*room -= need
+	}
 	f, err := site.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return false, fmt.Errorf("create %s: %w", to, err)
 	}
-	n, err := copyBody(f, io.NewSectionReader(src, 0, info.Size()+1))
+	n := info.Size()
+	if !cloneRange(f, src, n) {
+		n, err = copyBody(f, io.NewSectionReader(src, 0, n+1))
+	}
 	if err == nil {
 		// Whatever the umask of the worker.
 		err = f.Chmod(0o644)
