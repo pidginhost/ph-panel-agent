@@ -15,7 +15,7 @@ func copyVersion(from, to *os.Root, domain, id string) (result error) {
 	if err := CheckSite(domain, id); err != nil {
 		return err
 	}
-	if _, err := siteBytes(from, domain, id, MaxEntries); err != nil {
+	if _, err := siteBytes(from, domain, id, MaxEntries, false); err != nil {
 		return err
 	}
 	s, err := openSite(from, domain)

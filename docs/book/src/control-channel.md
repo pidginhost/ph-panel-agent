@@ -45,10 +45,10 @@ Capabilities are host state, not configuration, so they ride the heartbeat
 rather than enrollment: bootstrap installing packages, an operator removing
 the ModSecurity tree, or a distro that has no connector packages all change
 the answer without the agent restarting. Each token is re-probed on every
-beat with a cheap read-only check. `static_sites_v1` is the exception: the agent
-reads the nginx version once, when it starts. Restart the agent after an nginx
-upgrade that brings a node to 1.21.1 or newer. An nginx version that cannot be
-read counts as too old.
+beat with a cheap read-only check. `static_sites_v1` and `static_revisions_v1`
+are the exceptions: the agent reads the nginx version once, when it starts.
+Restart the agent after an nginx upgrade that brings a node to 1.21.1 or
+newer. An nginx version that cannot be read counts as too old.
 
 Runtime tokens use the current loaded definitions, including versions the
 panel pushed with `SetRuntimes`. As in provisioning, the first definition for

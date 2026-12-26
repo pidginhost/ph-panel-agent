@@ -50,9 +50,10 @@ func adopt(home, store *os.Root, req Request, now time.Time) (*Response, error) 
 		return nil, fmt.Errorf("site operation %s needs from 0 to %d revisions to keep", req.Op, MaxRevisions)
 	}
 	a := &adoption{
-		m:   managedSite{home: home, store: store, domain: req.Domain},
+		m:   managedSite{home: home, store: store, domain: req.Domain, keeps: true},
 		run: &revisionRun{home: home, req: req, keep: *req.Keep, now: now},
 	}
+	a.m.note = a.run.note
 	return a.run.finish(a.adopt())
 }
 
@@ -215,6 +216,17 @@ func (m managedSite) adoptable() error {
 	}
 	if err := m.checkUnfinished(s, volume); err != nil {
 		return err
+	}
+	if s.keptAssets.present {
+		// Removing the volume copy is the last step of an adoption, so with
+		// its revision gone that copy is the only one.
+		stored, err := volume.version(s.keptAssets.id)
+		if err != nil {
+			return err
+		}
+		if stored {
+			return held("the home lost the revision of version %s, which only the volume has now", s.keptAssets.id)
+		}
 	}
 	if s.previous.present && !s.previous.managed && s.previous.id != s.current.id {
 		// The home should have the only copy. If it has none, the one on the

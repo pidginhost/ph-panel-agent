@@ -258,8 +258,8 @@ message Tenant {
   // Select a neutral pause page for a traffic-only suspension. This flag
   // travels with status and never authorizes or releases a suspension.
   bool traffic_paused = 16;
-  // Earlier versions of static sites. Absent: unknown to the panel. In an
-  // UPDATE it keeps the stored one.
+  // Earlier versions of static sites. Absent: unknown to the panel. An
+  // UPDATE or a full sync without it keeps the stored one.
   StaticRevisions static_revisions = 17;
 }
 

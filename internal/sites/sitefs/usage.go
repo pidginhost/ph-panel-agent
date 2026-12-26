@@ -12,10 +12,13 @@ import (
 // A candidate replaces its own site in the sum. Aliases share a single
 // site directory. Never trust a cached size or a truncated listing.
 func LiveBytes(home *os.Root, domain, candidate string) (uint64, error) {
-	return liveBytes(home, domain, candidate, MaxEntries)
+	return liveBytes(home, domain, candidate, MaxEntries, false)
 }
 
-func liveBytes(home *os.Root, domain, candidate string, limit int) (uint64, error) {
+// liveBytes is LiveBytes with a limit on the entries of a site. With keeps, for
+// an account with revisions, the assets a site keeps for open pages count for
+// nothing, also when they cannot be used.
+func liveBytes(home *os.Root, domain, candidate string, limit int, keeps bool) (uint64, error) {
 	if domain != "" || candidate != "" {
 		if err := CheckSite(domain, candidate); err != nil {
 			return 0, err
@@ -43,7 +46,7 @@ func liveBytes(home *os.Root, domain, candidate string, limit int) (uint64, erro
 			id = candidate
 			found = true
 		}
-		n, err := siteBytes(home, e.Name(), id, limit)
+		n, err := siteBytes(home, e.Name(), id, limit, keeps)
 		if err != nil {
 			return err
 		}
@@ -59,8 +62,8 @@ func liveBytes(home *os.Root, domain, candidate string, limit int) (uint64, erro
 	return total, nil
 }
 
-func siteBytes(home *os.Root, domain, id string, limit int) (uint64, error) {
-	s, err := openSite(home, domain)
+func siteBytes(home *os.Root, domain, id string, limit int, keeps bool) (uint64, error) {
+	s, err := openSiteOf(home, domain, keeps)
 	if err != nil {
 		return 0, err
 	}

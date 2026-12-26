@@ -52,9 +52,29 @@ func TestLiveBytesRejectsTruncation(t *testing.T) {
 	addVersionFiles(t, dir, rid(1), time.Now(), "", map[string]string{"index.html": "x", "nested/file": "y"})
 	_, err := Activate(home, testDomain, rid(1))
 	require.NoError(t, err)
-	_, err = liveBytes(home, "", "", 2)
+	_, err = liveBytes(home, "", "", 2, false)
 	require.Error(t, err)
-	got, err := liveBytes(home, "", "", 3)
+	got, err := liveBytes(home, "", "", 3, false)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), got)
+}
+
+// A site already moved into the home must not stop one still on the volume,
+// whatever the customer did to the assets it keeps for open pages.
+func TestManagedAccountingPassesBrokenAssets(t *testing.T) {
+	home, volume := managedPair(t)
+	asOther(t, home, func() { versions(t, home, 1, 2) })
+	other := filepath.Join(home, "sites", otherDomain)
+	require.NoError(t, os.RemoveAll(filepath.Join(other, assetsFolder)))
+	require.NoError(t, os.WriteFile(filepath.Join(other, assetsFolder), nil, 0o644))
+	require.NoError(t, os.RemoveAll(filepath.Join(other, linkPrevious)))
+	require.NoError(t, os.Symlink(assetsFolder+"/"+rid(1), filepath.Join(other, linkPrevious)))
+	req := Request{Op: OpPrepare, Domain: testDomain, ReleaseID: rid(1), LiveLimit: 1 << 20}
+	resp, err := RunManaged(openHome(t, home), openHome(t, volume), req, nil, at(5))
+	require.NoError(t, err)
+	require.NotNil(t, resp.Error, "as ever without the setting")
+	require.Equal(t, CodePathConflict, resp.Error.Code)
+	keep := 5
+	req.Keep = &keep
+	onVolume(t, home, volume, req)
 }

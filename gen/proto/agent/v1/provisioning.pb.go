@@ -393,8 +393,8 @@ type Tenant struct {
 	// Select a neutral pause page for a traffic-only suspension. This flag
 	// travels with status and never authorizes or releases a suspension.
 	TrafficPaused bool `protobuf:"varint,16,opt,name=traffic_paused,json=trafficPaused,proto3" json:"traffic_paused,omitempty"`
-	// Earlier versions of static sites. Absent: unknown to the panel. In an
-	// UPDATE it keeps the stored one.
+	// Earlier versions of static sites. Absent: unknown to the panel. An
+	// UPDATE or a full sync without it keeps the stored one.
 	StaticRevisions *StaticRevisions `protobuf:"bytes,17,opt,name=static_revisions,json=staticRevisions,proto3" json:"static_revisions,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache

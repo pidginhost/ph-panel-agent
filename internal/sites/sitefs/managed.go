@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -34,8 +35,11 @@ func RunManaged(home, store *os.Root, req Request, archive *os.File, now time.Ti
 	if req.Op == OpAdopt {
 		return adopt(home, store, req, now)
 	}
-	m := managedSite{home: home, store: store, domain: req.Domain}
 	r := &Response{}
+	m := managedSite{home: home, store: store, domain: req.Domain, keeps: req.Keep != nil}
+	if m.keeps {
+		m.note = func(err error) { r.Unfinished = cut(strings.ToValidUTF8(err.Error(), "?"), MaxUnfinishedBytes) }
+	}
 	err := m.run(req, r, archive, now)
 	return finishOperation(r, err)
 }
@@ -43,6 +47,20 @@ func RunManaged(home, store *os.Root, req Request, archive *os.File, now time.Ti
 type managedSite struct {
 	home, store *os.Root
 	domain      string
+	// keeps says that the account has revisions, so its other sites may be in
+	// the home already. note then takes what an operation goes on without.
+	keeps bool
+	note  func(error)
+}
+
+// isPrevious reports whether version id, which the volume has, is the one
+// before the live one. In an account with revisions it is so too when the link
+// to it was lost halfway through an adoption: the volume has the only copy.
+func (m managedSite) isPrevious(s *site, id string) bool {
+	if s.previous.managed || !m.keeps {
+		return s.previous.managed && s.previous.id == id
+	}
+	return s.previous.present && !s.previous.exists && s.previous.id == id || s.keptAssets.present && s.keptAssets.id == id
 }
 
 func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time) error {
@@ -64,7 +82,7 @@ func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time
 		r.Release, err = m.inspect(id)
 	case OpPrepare:
 		if q.Spare != nil {
-			used, e := siteBytes(m.home, d, "", MaxEntries)
+			used, e := siteBytes(m.home, d, "", MaxEntries, m.keeps)
 			if e != nil {
 				return e
 			}
@@ -133,7 +151,7 @@ func (m managedSite) list() ([]Release, error) {
 			continue
 		}
 		v.Live = s.current.managed && v.ID == s.current.id
-		v.Previous = s.previous.managed && v.ID == s.previous.id
+		v.Previous = m.isPrevious(s, v.ID)
 		local = append(local, v)
 	}
 	if len(local) > maxListed {
@@ -164,7 +182,7 @@ func (m managedSite) inspect(id string) (*Release, error) {
 		return nil, err
 	}
 	r.Live = s.current.managed && s.current.id == id
-	r.Previous = s.previous.managed && s.previous.id == id
+	r.Previous = m.isPrevious(s, id)
 	return r, nil
 }
 
@@ -319,18 +337,18 @@ func (m managedSite) checkCandidate(s *site, id string, limit uint64) error {
 	} else if local {
 		src = m.home
 	}
-	n, err := siteBytes(src, m.domain, id, MaxEntries)
+	n, err := siteBytes(src, m.domain, id, MaxEntries, m.keeps)
 	if err != nil {
 		return err
 	}
 	if limit == 0 {
 		return nil
 	}
-	used, err := LiveBytes(m.home, "", "")
+	used, err := liveBytes(m.home, "", "", MaxEntries, m.keeps)
 	if err != nil {
 		return err
 	}
-	current, err := siteBytes(m.home, m.domain, "", MaxEntries)
+	current, err := siteBytes(m.home, m.domain, "", MaxEntries, m.keeps)
 	if err != nil {
 		return err
 	}

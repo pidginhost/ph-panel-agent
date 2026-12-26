@@ -294,10 +294,11 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 }
 
 // mayBeUnfinished reports whether the operation may say beside its result what
-// it could not do. Without revisions only a prune and an adopt do.
+// it could not do. Without revisions only a prune and an adopt do, and on the
+// release volume the removal of a version whose adoption was stopped.
 func mayBeUnfinished(req sitefs.Request) bool {
 	if !hasRevisions(req) {
-		return req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt
+		return req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt || req.Op == sitefs.OpDeleteRelease && req.Keep != nil
 	}
 	switch req.Op {
 	case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpActivate, sitefs.OpSetLinks, sitefs.OpSettle, sitefs.OpPrune,

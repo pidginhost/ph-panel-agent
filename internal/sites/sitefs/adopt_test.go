@@ -263,6 +263,11 @@ func TestAdoptHoldsWhatItCannotTell(t *testing.T) {
 			require.NoError(t, os.MkdirAll(revisionsDir(home), 0o755))
 			require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(3)+manifestSuffix), nil, 0o644))
 		}, rid(3)},
+		"the revision is gone and its assets are not": {func(t *testing.T, home, volume string) {
+			stopAdoptAt(t, home, volume, "adopt volume")
+			require.NoError(t, os.RemoveAll(revisionsDir(home)))
+			require.Equal(t, "assets/"+rid(1), linkOf(t, home, "previous"))
+		}, rid(1)},
 		"unreadable file": {func(t *testing.T, _, volume string) {
 			require.NoError(t, os.Chmod(inVersion(volume, 1, "gone.css"), 0))
 		}, "gone.css"},
@@ -285,6 +290,67 @@ func TestAdoptHoldsWhatItCannotTell(t *testing.T) {
 			heldBack(t, home, volume, 5, tc.why)
 		})
 	}
+}
+
+// stopAdoptAt leaves the site as a run killed at that step does.
+func stopAdoptAt(t *testing.T, home, volume, step string) {
+	t.Helper()
+	settleStep = func(name string) error {
+		if name == step {
+			return errStopped
+		}
+		return nil
+	}
+	t.Cleanup(func() { settleStep = func(string) error { return nil } })
+	_, err := tryAdopt(t, home, volume, 5)
+	require.ErrorIs(t, err, errStopped)
+	settleStep = func(string) error { return nil }
+}
+
+// The volume has the only copy of the version before, whatever is left of the
+// link to it, so a prune must not take it for one that nobody needs.
+func TestManagedPruneKeepsTheOnlyCopy(t *testing.T) {
+	keep := 5
+	for name, lose := range map[string]func(t *testing.T, home, volume string){
+		"revision gone": func(t *testing.T, home, volume string) {
+			stopAdoptAt(t, home, volume, "adopt volume")
+			require.NoError(t, os.RemoveAll(revisionsDir(home)))
+		},
+		"dangling link": func(t *testing.T, home, _ string) {
+			require.NoError(t, os.Remove(filepath.Join(siteDir(home), "previous")))
+			setLink(t, home, "previous", "releases/"+rid(1))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, volume := managedPair(t)
+			lose(t, home, volume)
+			assert.Empty(t, onVolume(t, home, volume, Request{Op: OpPrune, Keep: &keep}).Removed)
+			assert.DirExists(t, inVersion(volume, 1, ""))
+			assert.Equal(t, "2 live, 1 previous", listed(t, onVolume(t, home, volume, Request{Op: OpList, Keep: &keep})))
+			assert.True(t, onVolume(t, home, volume, Request{Op: OpInspect, ReleaseID: rid(1), Keep: &keep}).Release.Previous)
+			onVolume(t, home, volume, Request{Op: OpPrepare, ReleaseID: rid(1), Keep: &keep})
+			onVolume(t, home, volume, Request{Op: OpCommit, ReleaseID: rid(1), Keep: &keep})
+			assert.Equal(t, "g", bodyOf(t, filepath.Join(siteDir(home), "current", "gone.css")))
+		})
+	}
+}
+
+// The history is only a help, and a full account cannot write it.
+func TestDeleteOfAStoppedAdoptionWithoutHistory(t *testing.T) {
+	keep := 5
+	home, volume := managedPair(t)
+	require.NoError(t, openTestSite(t, home).writeHistory([]string{rid(8)}))
+	stopAdoptAt(t, home, volume, "adopt managed link")
+	was := writeBody
+	writeBody = func(*os.File, []byte) (int, error) { return 0, syscall.EDQUOT }
+	t.Cleanup(func() { writeBody = was })
+	resp := onVolume(t, home, volume, Request{Op: OpDeleteRelease, ReleaseID: rid(1), Keep: &keep})
+	assert.Contains(t, resp.Unfinished, historyName)
+	assert.Equal(t, "2 live", listed(t, onVolume(t, home, volume, Request{Op: OpList, Keep: &keep})))
+	assert.NoDirExists(t, inVersion(volume, 1, ""))
+	writeBody = was
+	adopted(t, home, volume, 5)
+	assert.Empty(t, revisionIDs(t, home))
 }
 
 // What was read is not what arrived.

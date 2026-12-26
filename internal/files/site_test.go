@@ -854,6 +854,16 @@ func TestSiteAdoptResponse(t *testing.T) {
 	}
 }
 
+// Deleting the version of a stopped adoption goes on without the history.
+func TestSiteManagedDeleteNotes(t *testing.T) {
+	keep := 5
+	noted := sitefs.Response{Done: true, Unfinished: "no history"}
+	req := sitefs.Request{Op: sitefs.OpDeleteRelease, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: &keep}
+	require.NoError(t, checkSiteResponse(req, &noted))
+	req.Keep = nil
+	require.ErrorContains(t, checkSiteResponse(req, &noted), "unfinished")
+}
+
 // The new fields cross to the real worker and back.
 func TestWorkerClientSiteRevisions(t *testing.T) {
 	worker, base := siteWorker(t)

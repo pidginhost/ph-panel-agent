@@ -113,6 +113,7 @@ then keeps what it has stored, on an UPDATE and on a full sync; an account that
 never had the message behaves as without the feature. Offer the setting only on
 nodes that report the
 [`static_revisions_v1`](control-channel.md#node-capabilities) capability.
+
 `Tenant.database_users` carries standalone database credentials plus explicit
 per-database grants. A grants-only `DatabaseUser` update may omit `password`;
 the agent preserves the stored credential while reconciling the new grants.
@@ -339,8 +340,8 @@ the sites are served, see [Static sites](provisioners.md#static-sites).
 | `Activate` | Unary | Makes an existing release live |
 | `DeleteRelease` | Unary | Removes a release that is not live |
 | `RemoveSite` | Unary | Removes every release of the site |
-| `GetRevisions` | Unary | Reads what the earlier versions of the account's sites take. Answers `UNIMPLEMENTED` for now |
-| `ApplyRevisions` | Unary | Settles every site of the account with the stored setting; safe to repeat. Answers `UNIMPLEMENTED` for now |
+| `GetRevisions` | Unary | Reads what the earlier versions of the account's sites take |
+| `ApplyRevisions` | Unary | Settles every site of the account with the stored setting; safe to repeat |
 
 **Earlier versions.** `GetRevisions` and `ApplyRevisions` take a `tenant_id` and
 return `RevisionsState`: `set` (the panel has sent the setting), `keep`,

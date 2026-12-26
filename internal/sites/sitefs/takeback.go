@@ -173,10 +173,21 @@ func (m managedSite) takeBack(s *site, was before) error {
 	if err := s.freeAdopted(id, was); err != nil {
 		return err
 	}
+	// One that stays has to be written anew, which needs room.
+	ids, err := s.historyWithout(id, was)
+	if err == nil && len(ids) == 0 {
+		err = s.setHistory(nil)
+	}
+	if err != nil {
+		return err
+	}
 	if err := m.leadBack(s); err != nil {
 		return err
 	}
-	return s.endTakeBack(id, was)
+	if err := s.endTakeBack(id, was); err != nil {
+		return err
+	}
+	return s.leaveHistory(id, was)
 }
 
 // forget is takeBack of a version that is about to be deleted. Nothing has to
@@ -192,7 +203,16 @@ func (m managedSite) forget(s *site, id string) error {
 	if err := s.freeAdopted(id, before{}); err != nil {
 		return err
 	}
-	return s.endTakeBack(id, before{})
+	if err := s.endTakeBack(id, before{}); err != nil {
+		return err
+	}
+	err = s.leaveHistory(id, before{})
+	if err == nil || m.note == nil {
+		return err
+	}
+	// An entry too many only says that the version was live, which is true.
+	m.note(fmt.Errorf("the history of %s still names version %s: %w", s.path, id, err))
+	return nil
 }
 
 // freeAdopted removes the objects and assets that adopting version id made.
@@ -234,11 +254,7 @@ func (s *site) freeAdopted(id string, was before) error {
 			return err
 		}
 	}
-	// One that stays has to be written anew, which needs room.
-	if ids, err := s.historyWithout(id, was); err != nil || len(ids) > 0 {
-		return errors.Join(err, s.removeEmpty(was))
-	}
-	return errors.Join(s.setHistory(nil), s.removeEmpty(was))
+	return s.removeEmpty(was)
 }
 
 // historyWithout is the history from before version id was adopted. When that
@@ -257,9 +273,12 @@ func (s *site) endTakeBack(id string, was before) error {
 	if err := settleStep("undo sign"); err != nil {
 		return err
 	}
-	if err := s.dropManifests(id, was); err != nil {
-		return err
-	}
+	return s.dropManifests(id, was)
+}
+
+// leaveHistory makes the history what it was without the adoption of version
+// id.
+func (s *site) leaveHistory(id string, was before) error {
 	ids, err := s.historyWithout(id, was)
 	if err != nil {
 		return err

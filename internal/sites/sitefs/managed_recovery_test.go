@@ -11,7 +11,7 @@ import (
 func TestManagedLegacyRollbackInterrupted(t *testing.T) {
 	dir := t.TempDir()
 	home := openHome(t, dir)
-	m := managedSite{home, openHome(t, t.TempDir()), testDomain}
+	m := managedSite{home: home, store: openHome(t, t.TempDir()), domain: testDomain}
 	for _, id := range []string{rid(1), rid(2)} {
 		addVersion(t, dir, id, deployTime, "")
 		_, err := Activate(home, testDomain, id)
@@ -37,7 +37,7 @@ func TestManagedRestoreDuplicate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dir, external := t.TempDir(), t.TempDir()
 			home := openHome(t, dir)
-			m := managedSite{home, openHome(t, external), testDomain}
+			m := managedSite{home: home, store: openHome(t, external), domain: testDomain}
 			addVersion(t, dir, rid(1), deployTime, "")
 			_, err := Activate(home, testDomain, rid(1))
 			require.NoError(t, err)
