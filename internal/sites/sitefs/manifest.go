@@ -225,12 +225,15 @@ func writeManifest(dir *os.Root, name string, m *Manifest) error {
 	return nil
 }
 
+// writeBody writes a small file of ours. Tests replace it to run out of space.
+var writeBody = (*os.File).Write
+
 func writeSynced(dir *os.Root, name string, body []byte) error {
 	f, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(body)
+	_, err = writeBody(f, body)
 	if err == nil {
 		err = f.Chmod(0o644)
 	}

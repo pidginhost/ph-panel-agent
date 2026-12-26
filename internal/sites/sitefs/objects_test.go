@@ -221,8 +221,8 @@ func TestCollectObjects(t *testing.T) {
 				require.NoError(t, os.Remove(filepath.Join(revisionsDir(home), rid(tc.drop)+".manifest")))
 			}
 			var bytes uint64
-			for _, name := range tc.freed {
-				bytes += uint64(len(name))
+			for _, key := range objectKeys(tc.freed...) {
+				bytes += blocksOf(t, filepath.Join(objectsDir(home), key))
 			}
 
 			removed, freed, err := openTestSite(t, home).collectObjects()

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"strings"
 	"time"
 
 	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
@@ -299,7 +300,9 @@ func checkUnfinished(note string) error {
 }
 
 // checkRemoved checks the versions an operation says it removed. Without
-// revisions only a prune does; with them every operation that settles.
+// revisions only a prune does; with them every operation that settles or makes
+// room on a full quota, which can remove those of the account's other sites as
+// "<domain>/<id>".
 func checkRemoved(req sitefs.Request, removed []string) error {
 	if len(removed) == 0 {
 		return nil
@@ -307,7 +310,7 @@ func checkRemoved(req sitefs.Request, removed []string) error {
 	may := req.Op == sitefs.OpPrune
 	if hasRevisions(req) {
 		switch req.Op {
-		case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpSettle, sitefs.OpDeleteRelease:
+		case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpActivate, sitefs.OpSettle, sitefs.OpDeleteRelease:
 			may = true
 		}
 	}
@@ -318,14 +321,21 @@ func checkRemoved(req sitefs.Request, removed []string) error {
 		return fmt.Errorf("its answer has removed %d versions", len(removed))
 	}
 	seen := make(map[string]bool, len(removed))
-	for _, id := range removed {
+	for _, name := range removed {
+		id := name
+		if domain, rest, other := strings.Cut(name, "/"); other {
+			if !hasRevisions(req) || !sitefs.ValidDomain(domain) || domain == req.Domain {
+				return fmt.Errorf("its answer has removed %q", name)
+			}
+			id = rest
+		}
 		if !sitefs.ValidReleaseID(id) {
-			return fmt.Errorf("its answer has removed %q", id)
+			return fmt.Errorf("its answer has removed %q", name)
 		}
-		if seen[id] {
-			return fmt.Errorf("its answer has removed %q twice", id)
+		if seen[name] {
+			return fmt.Errorf("its answer has removed %q twice", name)
 		}
-		seen[id] = true
+		seen[name] = true
 	}
 	return nil
 }

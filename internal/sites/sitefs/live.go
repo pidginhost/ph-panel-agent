@@ -61,6 +61,12 @@ func (r *settling) readLive() error {
 		return nil
 	}
 	m, err := s.liveManifest(folder)
+	r.unlisted = nil
+	if m != nil && quotaFull(err) {
+		// The list only saves reading the files again next time, which is
+		// not worth a revision.
+		r.unlisted, err = err, nil
+	}
 	if err != nil {
 		return err
 	}

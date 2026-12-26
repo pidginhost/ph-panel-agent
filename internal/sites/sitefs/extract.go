@@ -91,7 +91,9 @@ type Response struct {
 	Releases  []Release  `json:"releases,omitempty"`
 	Links     *Links     `json:"links,omitempty"`
 	// Removed are the versions a prune removed. With Request.Keep they are the
-	// revisions a settling removed, also when the operation was refused.
+	// revisions that a settling removed or that made room on a full quota,
+	// also when the operation was refused; one of another site of the account
+	// is "<domain>/<id>".
 	Removed []string `json:"removed,omitempty"`
 	// Unfinished says what a prune could not remove, at most
 	// MaxUnfinishedBytes long; what it removed is in Removed all the same. With
@@ -162,6 +164,9 @@ type Extracted struct {
 // copyBody writes one file. Tests replace it to run out of space.
 var copyBody = io.Copy
 
+// makeDir makes one folder of a version. Tests replace it to run out of space.
+var makeDir = (*os.Root).Mkdir
+
 // Extract unpacks archive, a .zip or .tar.gz, into
 // sites/<domain>/releases/<releaseID> of home, and keeps the archive's
 // pidgin.toml byte for byte as releases/<releaseID>.toml. It makes nothing
@@ -229,6 +234,9 @@ func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string
 		}
 		room := *spare - need
 		p.room = &room
+	}
+	if err := p.makeRoom(need); err != nil {
+		return nil, err
 	}
 	return p.write(home, releasesDir, releaseID, now)
 }
@@ -465,6 +473,8 @@ type plan struct {
 	// be copied after all takes its disk from room, nil for no bound.
 	uncounted map[string]bool
 	room      *uint64
+	// unsized says that only the writing shows what the version needs.
+	unsized bool
 }
 
 // diskBlock is the unit most file systems store files in.
@@ -476,14 +486,15 @@ func diskBlocks(size uint64) uint64 { return (size + diskBlock - 1) / diskBlock 
 // file, folder and link. newPlan bounds the sizes, so the sum does not wrap.
 // Files that should become links to the live version take nothing and are
 // noted in uncounted. In a full archive they are known only once written, so
-// they count.
+// there each file takes its disk from room for as long as it is one of its own.
 func (p *plan) diskBytes() uint64 {
 	delta, _ := p.src.(*incrementalSource)
 	p.uncounted = map[string]bool{}
+	p.unsized = p.how.link && p.how.base != "" && delta == nil
 	blocks := uint64(len(p.dirs) + len(p.links))
 	for i, m := range p.members {
 		if p.rel[i] != "" && m.kind == kindFile {
-			if p.how.link && delta != nil && delta.links(i, p.rel[i]) {
+			if p.unsized || p.how.link && delta != nil && delta.links(i, p.rel[i]) {
 				p.uncounted[p.rel[i]] = true
 				continue
 			}
@@ -491,6 +502,38 @@ func (p *plan) diskBytes() uint64 {
 		}
 	}
 	return (blocks + diskBlocks(uint64(len(p.settings)))) * diskBlock
+}
+
+// manifestRoom is what the list of files of a version may take.
+const manifestRoom = 1 << 20
+
+// makeRoom removes history until the version, which needs that many bytes
+// beside its manifest, fits in what the account may still write. One that would
+// not fit without any history is refused and nothing removed. What is known
+// only while writing is left to the kernel, also when the numbers are old.
+func (p *plan) makeRoom(need uint64) error {
+	h := p.how.history
+	if h == nil || h.quotaFree == nil || p.unsized {
+		return nil
+	}
+	need += manifestRoom
+	if need <= *h.quotaFree {
+		return nil
+	}
+	short := need - *h.quotaFree
+	gain, err := h.reclaimable()
+	if err != nil {
+		return err
+	}
+	if gain < short {
+		return quotaShort(short - gain)
+	}
+	for h.freed < short {
+		if _, more, err := h.free(); err != nil || !more {
+			return err
+		}
+	}
+	return nil
 }
 
 func newPlan(src source, members []member, lim Limits) (*plan, error) {
@@ -758,7 +801,8 @@ func escapingLink(name string) error {
 func (p *plan) write(home *os.Root, releasesDir, id string, now time.Time) (*Extracted, error) {
 	// A manifest under this name without the version is a leftover.
 	kept := keptFiles{manifest: p.how.link}
-	created, err := ensureFolders(home, releasesDir)
+	history := p.how.history
+	created, err := ensureFolders(home, releasesDir, history)
 	if err != nil {
 		return nil, discard(home, nil, created, id, kept, err)
 	}
@@ -783,7 +827,14 @@ func (p *plan) write(home *os.Root, releasesDir, id string, now time.Time) (*Ext
 	if err != nil {
 		return nil, discard(home, releases, created, id, kept, err)
 	}
-	kept.settings, err = p.keepSettings(releases, id, now)
+	err = history.retry(func() error {
+		var err error
+		kept.settings, err = p.keepSettings(releases, id, now)
+		if quotaFull(err) {
+			err = errors.Join(err, removeFile(releases, tmp+".toml"))
+		}
+		return err
+	})
 	if err != nil {
 		return nil, discard(home, releases, created, id, kept, err)
 	}
@@ -792,15 +843,16 @@ func (p *plan) write(home *os.Root, releasesDir, id string, now time.Time) (*Ext
 			return nil, discard(home, releases, created, id, kept, err)
 		}
 	}
-	if err := releases.Rename(tmp, id); err != nil {
+	if err := history.retry(func() error { return releases.Rename(tmp, id) }); err != nil {
 		return nil, discard(home, releases, created, id, kept, fmt.Errorf("move version into place: %w", err))
 	}
 	return x, nil
 }
 
 // ensureFolders creates the folders above the versions that are missing,
-// with modes set exactly, and returns the ones it created.
-func ensureFolders(home *os.Root, releasesDir string) ([]string, error) {
+// with modes set exactly, and returns the ones it created. history is as in
+// build.
+func ensureFolders(home *os.Root, releasesDir string, history *room) ([]string, error) {
 	var created []string
 	for _, p := range siteFolders(releasesDir) {
 		info, err := home.Lstat(p)
@@ -812,7 +864,7 @@ func ensureFolders(home *os.Root, releasesDir string) ([]string, error) {
 		case !errors.Is(err, fs.ErrNotExist):
 			return created, fmt.Errorf("inspect %s: %w", p, err)
 		}
-		err = home.Mkdir(p, 0o755)
+		err = history.retry(func() error { return home.Mkdir(p, 0o755) })
 		if errors.Is(err, fs.ErrExist) {
 			// A deploy of another domain of the account made it meanwhile.
 			if info, err := home.Lstat(p); err == nil && info.IsDir() {
@@ -846,7 +898,11 @@ func removeTemporary(releases *os.Root, id string) error {
 // order, then links, then the times of the folders. With links, unchanged
 // files are shared with the live version.
 func (p *plan) fill(releases *os.Root, tmp string, links *linking, now time.Time) (*Extracted, error) {
-	if err := releases.Mkdir(tmp, 0o755); err != nil {
+	history := p.how.history
+	mkdir := func(dir *os.Root, name string) error {
+		return history.retry(func() error { return makeDir(dir, name, 0o755) })
+	}
+	if err := mkdir(releases, tmp); err != nil {
 		return nil, fmt.Errorf("create temporary version: %w", err)
 	}
 	if err := releases.Chmod(tmp, 0o755); err != nil {
@@ -862,7 +918,7 @@ func (p *plan) fill(releases *os.Root, tmp string, links *linking, now time.Time
 		defer v.Close() //nolint:errcheck // every file written through it is closed and checked
 	}
 	for _, d := range p.dirs {
-		if err := v.Mkdir(d, 0o755); err != nil {
+		if err := mkdir(v, d); err != nil {
 			return nil, fmt.Errorf("create %s: %w", d, err)
 		}
 		if err := v.Chmod(d, 0o755); err != nil {
@@ -870,18 +926,30 @@ func (p *plan) fill(releases *os.Root, tmp string, links *linking, now time.Time
 		}
 	}
 	x := &Extracted{Skipped: p.skipped, Notices: p.notices}
-	wanted := func(i int) bool { return p.rel[i] != "" && p.members[i].kind == kindFile }
-	err = p.src.each(wanted, func(i int, body io.Reader) error {
-		n, err := p.writeFile(v, i, body, p.lim.ExtractedBytes-x.Bytes, links, now)
-		x.Bytes += n
-		x.Files++
-		return err
+	done := make([]bool, len(p.members))
+	wanted := func(i int) bool { return p.rel[i] != "" && p.members[i].kind == kindFile && !done[i] }
+	// After a step of freeing the archive is read again for the files that
+	// are still missing, the one that failed from its start.
+	err = history.retry(func() error {
+		return p.src.each(wanted, func(i int, body io.Reader) error {
+			n, err := p.writeFile(v, i, body, p.lim.ExtractedBytes-x.Bytes, links, now)
+			if err != nil {
+				if history != nil && quotaFull(err) {
+					err = errors.Join(err, links.takeBack(p.rel[i]))
+				}
+				return err
+			}
+			done[i] = true
+			x.Bytes += n
+			x.Files++
+			return nil
+		})
 	})
 	if err != nil {
 		return nil, err
 	}
 	for _, i := range p.links {
-		if err := v.Symlink(p.members[i].target, p.rel[i]); err != nil {
+		if err := history.retry(func() error { return v.Symlink(p.members[i].target, p.rel[i]) }); err != nil {
 			return nil, fmt.Errorf("create link %s: %w", p.rel[i], err)
 		}
 	}
@@ -930,6 +998,19 @@ func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, links *
 	if reuse {
 		flags = os.O_RDWR
 	}
+	own := false // whether the file stays one of its own
+	if room := p.roomFor(rel); room != nil {
+		need := diskBlocks(p.members[i].size) * diskBlock
+		if need > *room {
+			return 0, fmt.Errorf("%s needs %d bytes of disk and %d are to spare: %w", rel, need, *room, syscall.ENOSPC)
+		}
+		*room -= need
+		defer func() {
+			if !own {
+				*room += need
+			}
+		}()
+	}
 	f, err := v.OpenFile(rel, flags|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return 0, fmt.Errorf("create %s: %w", rel, err)
@@ -968,7 +1049,9 @@ func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, links *
 		return written, fmt.Errorf("set time of %s: %w", rel, err)
 	}
 	if links != nil {
-		return written, links.share(rel, n, hex.EncodeToString(h.Sum(nil)))
+		shared, err := links.share(rel, n, hex.EncodeToString(h.Sum(nil)))
+		own = err == nil && !shared
+		return written, err
 	}
 	return written, nil
 }

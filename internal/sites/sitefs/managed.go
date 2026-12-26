@@ -162,7 +162,7 @@ func (m managedSite) inspect(id string) (*Release, error) {
 
 func (m managedSite) prepare() (*site, error) {
 	for _, root := range []*os.Root{m.home, m.store} {
-		if _, err := ensureFolders(root, "sites/"+m.domain+"/releases"); err != nil {
+		if _, err := ensureFolders(root, "sites/"+m.domain+"/releases", nil); err != nil {
 			return nil, err
 		}
 	}

@@ -361,7 +361,7 @@ func (r *restoring) write(home *os.Root) error {
 		created = append(created, s.path+"/releases")
 		var err error
 		if s.releases, err = makeFolder(s.dir, "releases", s.path+"/releases"); err != nil {
-			return err
+			return discard(home, nil, created, r.id, keptFiles{}, err)
 		}
 	}
 	if err := s.settingsConflict(r.id); err != nil {

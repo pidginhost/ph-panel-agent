@@ -44,16 +44,16 @@ func (s *site) hasAssets(id string) (bool, error) {
 	return true, nil
 }
 
-// removeAssets removes the assets of every version but keep. Other names in
-// the folder are the customer's.
-func (s *site) removeAssets(keep string) error {
+// removeAssets removes the assets of every version but the ones to keep. Other
+// names in the folder are the customer's.
+func (s *site) removeAssets(keep ...string) error {
 	assets, err := openFolder(s.dir, assetsFolder, s.path+"/"+assetsFolder)
 	if err != nil || assets == nil {
 		return err
 	}
 	defer assets.Close() //nolint:errcheck // the removals through it are checked
-	err = removeNames(assets, func(e fs.DirEntry) bool {
-		return e.IsDir() && ValidReleaseID(e.Name()) && e.Name() != keep
+	_, err = removeNames(assets, func(e fs.DirEntry) bool {
+		return e.IsDir() && ValidReleaseID(e.Name()) && !slices.Contains(keep, e.Name())
 	})
 	if err != nil {
 		return err
@@ -62,6 +62,24 @@ func (s *site) removeAssets(keep string) error {
 		return fmt.Errorf("remove %s/%s: %w", s.path, assetsFolder, err)
 	}
 	return nil
+}
+
+// keepAssets is buildAssets that goes without them on a full quota. A revision
+// is worth more than the assets of open pages, so only older assets make room
+// for these: nothing leads to those any more.
+func (r *settling) keepAssets() error {
+	err := r.buildAssets()
+	if !outOfQuota(err) {
+		return err
+	}
+	if err := r.s.removeAssets(); err != nil {
+		return err
+	}
+	if err = r.buildAssets(); !outOfQuota(err) {
+		return err
+	}
+	r.note(fmt.Errorf("no assets are kept for open pages: %w", err))
+	return r.s.removeAssets()
 }
 
 // buildAssets makes assets/<old>. The files are links to objects or to the

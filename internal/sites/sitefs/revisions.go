@@ -50,6 +50,9 @@ type revisionRun struct {
 	keep int
 	now  time.Time
 	resp Response
+	// settled says that a settling changed how much the account may still
+	// write, so Request.QuotaFree no longer holds.
+	settled bool
 }
 
 // RunRevisions is Run for an account with Request.Keep. A publish is
@@ -154,8 +157,25 @@ func (r *revisionRun) activate() error {
 		return err
 	}
 	defer s.close()
-	before, err := s.activate(r.req.ReleaseID)
-	r.resp.Links = &before
+	return r.withHistory(func(history *room) error {
+		return history.retry(func() error {
+			before, err := s.activate(r.req.ReleaseID)
+			r.resp.Links = &before
+			return err
+		})
+	}, r.req.ReleaseID)
+}
+
+// withHistory runs do with the history it may remove on a full quota, and
+// answers what it removed. The revisions protect names stay.
+func (r *revisionRun) withHistory(do func(history *room) error, protect ...string) error {
+	history := newRoom(r.home, r.req.Domain, protect...)
+	history.note = r.note
+	if !r.settled {
+		history.quotaFree = r.req.QuotaFree
+	}
+	err := do(history)
+	r.resp.Removed = append(r.resp.Removed, history.removed...)
 	return err
 }
 
@@ -183,16 +203,25 @@ func (r *revisionRun) setLinks() error {
 func (r *revisionRun) note(err error) {
 	// Invalid UTF-8 would grow on its way through JSON, past the bound.
 	text := strings.ToValidUTF8(err.Error(), "?")
+	if strings.Contains(r.resp.Unfinished, text) {
+		return // a second try met it again
+	}
 	if r.resp.Unfinished != "" {
 		text = r.resp.Unfinished + "\n" + text
 	}
 	r.resp.Unfinished = cut(text, MaxUnfinishedBytes)
 }
 
-func (r *revisionRun) settle(keep int) error {
-	done, err := settle(r.home, r.req.Domain, keep, r.now)
+// settle settles the site. The revisions protect names stay whatever the quota
+// says.
+func (r *revisionRun) settle(keep int, protect ...string) error {
+	done, err := settle(r.home, r.req.Domain, keep, r.now, protect...)
 	if done != nil {
 		r.resp.Removed = append(r.resp.Removed, done.Removed...)
+		r.settled = r.settled || done.cleared
+		for _, n := range done.notes {
+			r.note(n)
+		}
 	}
 	return err
 }
@@ -232,8 +261,11 @@ func (r *revisionRun) extract(archive *os.File) error {
 		// old content over what came after.
 		return refuse(CodeReleaseMissing, "The version %s was live before and a newer one replaced it; deploy again as a new version.", quote(id))
 	}
-	r.resp.Extracted, err = extractLinked(r.home, archive, domain, id, r.req.Limits, r.req.Spare, r.now)
-	return err
+	return r.withHistory(func(history *room) error {
+		var err error
+		r.resp.Extracted, err = extractLinked(r.home, archive, domain, id, r.req.Limits, r.req.Spare, history, r.now)
+		return err
+	})
 }
 
 // restore builds a version again. What is pending must be settled first: a
@@ -242,12 +274,19 @@ func (r *revisionRun) restore() error {
 	if err := CheckSite(r.req.Domain, r.req.ReleaseID); err != nil {
 		return err
 	}
-	if err := r.settle(r.keepOneMore()); err != nil {
+	id := r.req.ReleaseID
+	if err := r.settle(r.keepOneMore(), id); err != nil {
 		return err
 	}
-	var err error
-	r.resp.Extracted, err = restore(r.home, r.req.Domain, r.req.ReleaseID, r.req.Accept, r.now, r.note)
-	return err
+	// A step of freeing can take a name from the files that were checked,
+	// so each try starts anew.
+	return r.withHistory(func(history *room) error {
+		return history.retry(func() error {
+			var err error
+			r.resp.Extracted, err = restore(r.home, r.req.Domain, id, r.req.Accept, r.now, r.note)
+			return err
+		})
+	}, id)
 }
 
 // keepOneMore is what to keep before a revision goes: brought back or deleted,
@@ -299,11 +338,16 @@ func (r *revisionRun) standing(s *site, id string) (at standing, unsure, err err
 	unread := s.openRevisions()
 	if s.revisions != nil {
 		_, err := s.revisions.Lstat(id + manifestSuffix)
-		if err == nil {
+		switch {
+		case err == nil:
 			return standsRevision, nil, nil
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
+		case !errors.Is(err, fs.ErrNotExist):
 			unread = fmt.Errorf("inspect revision %s: %w", id, err)
+		case unread != nil:
+			// Only the objects cannot be read, and there is no revision
+			// that would need them.
+			r.note(unread)
+			unread = nil
 		}
 	}
 	was, err := s.wasLive(id)
@@ -645,7 +689,7 @@ func (r *revisionRun) remove() error {
 		return nil
 	}
 	if s.releases != nil {
-		if err := s.clearReleases(true); err != nil {
+		if _, err := s.clearReleases(true); err != nil {
 			return err
 		}
 		if err := removeIfEmpty(s.dir, "releases"); err != nil {
@@ -698,7 +742,7 @@ func (s *site) removeRevisions() error {
 	if err := s.openOurRevisions(); err != nil || s.revisions == nil {
 		return err
 	}
-	err := removeNames(s.revisions, func(e fs.DirEntry) bool {
+	_, err := removeNames(s.revisions, func(e fs.DirEntry) bool {
 		id, ok := strings.CutSuffix(strings.TrimPrefix(e.Name(), tmpPrefix), manifestSuffix)
 		return ok && ValidReleaseID(id) && e.Type().IsRegular()
 	})
@@ -737,7 +781,7 @@ func (s *site) removeKeptAssets() error {
 	if err := removeOurFile(assets, copyName); err != nil {
 		return err
 	}
-	return s.removeAssets("")
+	return s.removeAssets()
 }
 
 // usage reads no manifest, so it is quick for an account with many sites.

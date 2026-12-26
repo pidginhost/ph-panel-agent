@@ -91,6 +91,13 @@ func refuse(code Code, format string, args ...any) *Error {
 	return &Error{Code: code, Message: fmt.Sprintf(format, args...)}
 }
 
+// quotaShort refuses a version that would not fit without any history either.
+func quotaShort(missing uint64) error {
+	const mib = 1 << 20
+	return refuse(CodeQuotaExceeded, "The account needs %s MiB more disk space for this version, even without its earlier versions; delete something or get more space, and try again.",
+		formatCount((missing+mib-1)/mib))
+}
+
 // quoteLimit is how many characters of a name a message quotes.
 const quoteLimit = 64
 

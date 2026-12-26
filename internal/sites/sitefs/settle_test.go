@@ -43,7 +43,7 @@ func deployed(t *testing.T, home string, n int, files map[string]string) {
 
 func candidate(t *testing.T, home string, n int, files map[string]string) {
 	t.Helper()
-	_, err := extractLinked(openHome(t, home), archiveFile(t, zipOf(t, withIndex(files)...)), testDomain, rid(n), Limits{}, nil, at(n))
+	_, err := extractLinked(openHome(t, home), archiveFile(t, zipOf(t, withIndex(files)...)), testDomain, rid(n), Limits{}, nil, nil, at(n))
 	require.NoError(t, err)
 }
 
@@ -227,7 +227,7 @@ func TestSettleKeepsOnlyWhatChanged(t *testing.T) {
 
 func TestSettleKeepsSettings(t *testing.T) {
 	home := t.TempDir()
-	_, err := extractLinked(openHome(t, home), archiveFile(t, zipOf(t, file("index.html", "x"), file("pidgin.toml", "not_found = \"index.html\"\n"))), testDomain, rid(1), Limits{}, nil, at(1))
+	_, err := extractLinked(openHome(t, home), archiveFile(t, zipOf(t, file("index.html", "x"), file("pidgin.toml", "not_found = \"index.html\"\n"))), testDomain, rid(1), Limits{}, nil, nil, at(1))
 	require.NoError(t, err)
 	_, err = Activate(openHome(t, home), testDomain, rid(1))
 	require.NoError(t, err)

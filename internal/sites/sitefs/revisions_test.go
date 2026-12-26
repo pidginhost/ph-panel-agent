@@ -208,6 +208,18 @@ func TestInspectRetired(t *testing.T) {
 	publish(t, home, 0, 4, numbered(4))
 	assert.True(t, answered(t, home, 0, at(4), Request{Op: OpInspect, ReleaseID: rid(3)}, nil).Retired)
 
+	t.Run("objects closed", func(t *testing.T) {
+		home := t.TempDir()
+		for n := 1; n <= 3; n++ {
+			publish(t, home, 1, n, numbered(n))
+		}
+		closeFolder(t, objectsDir(home), 0)
+		resp := answered(t, home, 1, at(4), Request{Op: OpInspect, ReleaseID: rid(1)}, nil)
+		assert.True(t, resp.Retired, "revisions/ says that it is no revision")
+		assert.Contains(t, resp.Unfinished, objectsFolder)
+		assert.False(t, answered(t, home, 1, at(4), Request{Op: OpInspect, ReleaseID: rid(2)}, nil).Retired)
+	})
+
 	// A folder left of it is not offered, and neither is it new.
 	addVersion(t, home, rid(1), at(4), "")
 	assert.True(t, inspect(1).Retired)

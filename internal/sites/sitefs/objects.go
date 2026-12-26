@@ -164,13 +164,12 @@ func (s *site) eachManifest(visit func(id string, m *Manifest)) error {
 	return nil
 }
 
-// objectSizes maps the key of each object to its size.
-func (s *site) objectSizes() (map[string]uint64, error) {
-	sizes := map[string]uint64{}
+// eachObject calls visit for every object.
+func (s *site) eachObject(visit func(key string, info fs.FileInfo) error) error {
 	if s.objects == nil {
-		return sizes, nil
+		return nil
 	}
-	err := visitFolder(s.objects, ".", maxObjects, func(e fs.DirEntry) error {
+	return visitFolder(s.objects, ".", maxObjects, func(e fs.DirEntry) error {
 		if !validKey(e.Name()) || !e.Type().IsRegular() {
 			return nil
 		}
@@ -178,7 +177,15 @@ func (s *site) objectSizes() (map[string]uint64, error) {
 		if err != nil {
 			return fmt.Errorf("inspect object %s: %w", e.Name(), err)
 		}
-		sizes[e.Name()] = uint64(info.Size()) // #nosec G115 -- a file size is never negative
+		return visit(e.Name(), info)
+	})
+}
+
+// objectSizes maps the key of each object to its size.
+func (s *site) objectSizes() (map[string]uint64, error) {
+	sizes := map[string]uint64{}
+	err := s.eachObject(func(key string, info fs.FileInfo) error {
+		sizes[key] = uint64(info.Size()) // #nosec G115 -- a file size is never negative
 		return nil
 	})
 	return sizes, err
@@ -230,7 +237,9 @@ func (s *site) readRevisions() ([]revision, error) {
 }
 
 // collectObjects removes the objects no manifest names. While a manifest is
-// damaged it removes none, as that one may name any of them.
+// damaged it removes none, as that one may name any of them. freed is what the
+// disk gets back: an object that is also a kept asset or in a version gives
+// nothing.
 func (s *site) collectObjects() (removed int, freed uint64, err error) {
 	if err := s.openRevisions(); err != nil {
 		return 0, 0, err
@@ -252,7 +261,18 @@ func (s *site) collectObjects() (removed int, freed uint64, err error) {
 	if err != nil || damaged {
 		return 0, 0, err
 	}
-	for key, size := range unnamed {
+	for key := range unnamed {
+		info, err := lstatFile(s.objects, key)
+		if err != nil {
+			return removed, freed, err
+		}
+		if info == nil {
+			continue
+		}
+		object, err := fileNames(info)
+		if err != nil {
+			return removed, freed, err
+		}
 		if err := s.objects.Remove(key); err != nil {
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
@@ -260,7 +280,9 @@ func (s *site) collectObjects() (removed int, freed uint64, err error) {
 			return removed, freed, fmt.Errorf("remove object %s: %w", key, err)
 		}
 		removed++
-		freed += size
+		if object.names == 1 {
+			freed += object.blocks
+		}
 	}
 	return removed, freed, nil
 }

@@ -17,19 +17,21 @@ import (
 type build struct {
 	link bool   // link unchanged files to the live version, keep a manifest
 	base string // live release id, "" without one
+	// history makes room on a full quota, nil when nothing may go for it.
+	history *room
 }
 
 // extractLinked is extract that saves disk: a file whose content the live
 // version has at the same path becomes a hard link to it, with its time. An
 // edit in place then shows in both versions, so the caller must end the
 // sharing right after the switch. The list of files is kept as
-// releases/<releaseID>.manifest.
-func extractLinked(home *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
+// releases/<releaseID>.manifest. history is as in build.
+func extractLinked(home *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, history *room, now time.Time) (*Extracted, error) {
 	s, err := openSiteOf(home, domain, true)
 	if err != nil {
 		return nil, err
 	}
-	how := build{link: true, base: s.links().Current}
+	how := build{link: true, base: s.links().Current, history: history}
 	s.close()
 	return extractFrom(home, home, archive, domain, releaseID, lim, spare, how, now)
 }
@@ -130,47 +132,52 @@ func (l *linking) reference(ref *referenceReader, rel string, room *uint64, now 
 }
 
 // share replaces the written file rel by a link when the live file at that
-// path holds the same. The written file is right whatever the tenant does to
+// path holds the same, and reports whether it did. The written file is right whatever the tenant does to
 // the live one meanwhile, so in doubt it stays.
-func (l *linking) share(rel string, size int64, key string) error {
+func (l *linking) share(rel string, size int64, key string) (bool, error) {
 	l.keys[rel] = key
 	if l.live == nil {
-		return nil
+		return false, nil
 	}
 	f, err := referenceFile(l.live, rel, size)
 	if err != nil {
-		return nil //nolint:nilerr // no such live file: the version keeps its own
+		return false, nil //nolint:nilerr // no such live file: the version keeps its own
 	}
 	defer f.Close() //nolint:errcheck // read-only
 	before, err := f.Stat()
 	if err != nil {
-		return fmt.Errorf("inspect live %s: %w", rel, err)
+		return false, fmt.Errorf("inspect live %s: %w", rel, err)
 	}
 	if !linkable(before) {
-		return nil
+		return false, nil
 	}
 	h := fileHash(rel)
 	n, err := io.Copy(h, io.LimitReader(f, size+1))
 	if err != nil || n != size || hex.EncodeToString(h.Sum(nil)) != key {
-		return nil //nolint:nilerr // publishing again also repairs a live file that cannot be read
+		return false, nil //nolint:nilerr // publishing again also repairs a live file that cannot be read
 	}
 	tmp := l.to + "/" + linkName
 	linked, err := tryLink(l.site, l.from+"/"+rel, tmp, f, 1)
 	var changed *Error
 	if errors.As(err, &changed) {
-		return nil
+		return false, nil
 	}
 	if err != nil || !linked {
-		return err
+		return false, err
 	}
 	same, err := unchanged(f, before)
 	if err != nil || !same {
-		return errors.Join(err, l.site.Remove(tmp))
+		return false, errors.Join(err, l.site.Remove(tmp))
 	}
 	if err := l.site.Rename(tmp, l.to+"/"+rel); err != nil {
-		return fmt.Errorf("replace %s by a link: %w", rel, err)
+		return false, fmt.Errorf("replace %s by a link: %w", rel, err)
 	}
-	return nil
+	return true, nil
+}
+
+// takeBack removes what is there of file rel, so it can be made again.
+func (l *linking) takeBack(rel string) error {
+	return errors.Join(removeFile(l.version, rel), removeFile(l.version, linkName))
 }
 
 // keepManifest stores the list of files of the version as
@@ -181,7 +188,7 @@ func (p *plan) keepManifest(releases *os.Root, l *linking, id string, now time.T
 		return err
 	}
 	m.ID, m.Created, m.Config = id, now.UTC(), p.settings
-	return writeManifest(releases, id+manifestSuffix, m)
+	return p.how.history.retry(func() error { return writeManifest(releases, id+manifestSuffix, m) })
 }
 
 // linkable reports whether a file may get a second name: a plain file of the
@@ -229,8 +236,8 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, size int64, names 
 	if info.Size() != size {
 		return false, baseChanged()
 	}
+	need := diskBlocks(uint64(size)) * diskBlock // #nosec G115 -- a file size is never negative
 	if room != nil {
-		need := diskBlocks(uint64(size)) * diskBlock // #nosec G115 -- a file size is never negative
 		if need > *room {
 			return false, fmt.Errorf("a copy of %s needs %d bytes of disk and %d are to spare: %w", from, need, *room, syscall.ENOSPC)
 		}
@@ -238,6 +245,9 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, size int64, names 
 	}
 	f, err := site.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
+		if room != nil {
+			*room += need
+		}
 		return false, fmt.Errorf("create %s: %w", to, err)
 	}
 	n := size
@@ -258,6 +268,9 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, size int64, names 
 		err = baseChanged()
 	default:
 		return false, nil
+	}
+	if room != nil {
+		*room += need
 	}
 	return false, removeMade(site, to, err)
 }

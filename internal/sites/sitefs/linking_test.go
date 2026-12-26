@@ -83,7 +83,7 @@ func linksOf(t *testing.T, name string) uint64 {
 
 func extract2(t *testing.T, home string, archive *os.File) (*Extracted, error) {
 	t.Helper()
-	return extractLinked(openHome(t, home), archive, testDomain, rid(2), Limits{}, nil, deployTime)
+	return extractLinked(openHome(t, home), archive, testDomain, rid(2), Limits{}, nil, nil, deployTime)
 }
 
 func manifestOf(t *testing.T, home string, n int) *Manifest {
@@ -242,7 +242,7 @@ func TestLinkedVersionNeedsOnlyChanges(t *testing.T) {
 	home := liveSite(t, map[string]string{"a.css": big, "index.html": "old"})
 	spare := uint64(1 << 20)
 	deploy := func() error {
-		_, err := extractLinked(openHome(t, home), deltaFile(t, rid(1), "a.css", big), testDomain, rid(2), Limits{}, &spare, deployTime)
+		_, err := extractLinked(openHome(t, home), deltaFile(t, rid(1), "a.css", big), testDomain, rid(2), Limits{}, &spare, nil, deployTime)
 		return err
 	}
 	// A file that has to be copied needs its room.
@@ -399,7 +399,7 @@ func TestCopyInsteadOfALinkNeedsRoom(t *testing.T) {
 			}
 			t.Cleanup(func() { copyBody = io.Copy })
 			archive := deltaOf(t, rid(1), map[string]string{"index.html": "next"}, tc.reused)
-			_, err := extractLinked(openHome(t, home), archive, testDomain, rid(2), Limits{}, &tc.spare, deployTime)
+			_, err := extractLinked(openHome(t, home), archive, testDomain, rid(2), Limits{}, &tc.spare, nil, deployTime)
 			assert.LessOrEqual(t, copied, int64(tc.spare))
 			if !tc.fits {
 				require.ErrorIs(t, err, syscall.ENOSPC)

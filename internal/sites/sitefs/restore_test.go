@@ -73,7 +73,7 @@ func TestRestoreExact(t *testing.T) {
 	home := t.TempDir()
 	_, err := extractLinked(openHome(t, home), archiveFile(t, zipOf(t,
 		file("index.html", "index"), file("pidgin.toml", config), file("a.css", "a1"), file("b.css", "b"),
-		file("d/e/f.js", "f"), file(hashedJS, "js"), dir("empty"), symlink("l", "d/e/f.js"))), testDomain, rid(1), Limits{}, nil, at(1))
+		file("d/e/f.js", "f"), file(hashedJS, "js"), dir("empty"), symlink("l", "d/e/f.js"))), testDomain, rid(1), Limits{}, nil, nil, at(1))
 	require.NoError(t, err)
 	_, err = Activate(openHome(t, home), testDomain, rid(1))
 	require.NoError(t, err)
