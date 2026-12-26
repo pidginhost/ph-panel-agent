@@ -95,9 +95,15 @@ func (s *site) purge() error {
 		return err
 	}
 	if previous.ready && previous.exists {
-		// The version waits in the home until one is live again.
+		// The version waits in the home until one is live again. On a full
+		// quota the assets have to go before there is room for the link.
 		s.previous = previous
-		if err := s.leadToVersion(); err != nil {
+		if err := s.leadToVersion(); noRoomForLink(err) {
+			if err := s.removeKeptAssets(); err != nil {
+				return err
+			}
+			return s.leadToVersion()
+		} else if err != nil {
 			return err
 		}
 	}

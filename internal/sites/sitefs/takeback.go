@@ -124,7 +124,9 @@ func (m managedSite) stopped(s *site) (string, error) {
 	if err != nil && !errors.Is(err, fs.ErrPermission) {
 		return "", err
 	}
-	if listed {
+	if listed || s.previous.ready {
+		// The assets a ready link names may be gone, when there was no room to
+		// lead it back.
 		return id, nil
 	}
 	// Without a revision to keep only its assets tell.
@@ -172,10 +174,13 @@ func (m managedSite) takeBack(s *site, was before) error {
 	}
 	// Open pages find their assets on the volume before those here go. Without
 	// room for a link that has to wait until something is gone.
-	if err := m.leadBack(s); err != nil && !outOfQuota(err) && !errors.Is(err, syscall.ENOSPC) {
+	if err := m.leadBack(s); err != nil && !noRoomForLink(err) {
 		return err
 	}
 	if err := s.freeAdopted(id, was); err != nil {
+		return err
+	}
+	if err := s.leadToVersion(); err != nil {
 		return err
 	}
 	// One that stays has to be written anew, which needs room.
@@ -196,7 +201,8 @@ func (m managedSite) takeBack(s *site, was before) error {
 }
 
 // forget is takeBack of a version that is about to be deleted. Nothing has to
-// lead to it any more, which also needs no room.
+// lead to it any more, which also needs no room: a link that could not be led
+// back goes with the version.
 func (m managedSite) forget(s *site, id string) error {
 	stopped, err := m.stopped(s)
 	if err != nil {
@@ -241,7 +247,13 @@ func (s *site) dropAdopted(id string) error {
 	return s.dropManifests(id, was)
 }
 
+// noRoomForLink reports whether err is that no link could be made, as on a full
+// quota or disk.
+func noRoomForLink(err error) bool { return outOfQuota(err) || errors.Is(err, syscall.ENOSPC) }
+
 // freeAdopted removes the objects and assets that adopting version id made.
+// Without room for a link previous may go on leading to those assets. Who needs
+// it calls leadToVersion again: what went made room.
 func (s *site) freeAdopted(id string, was before) error {
 	target, err := s.dir.Readlink(linkPrevious)
 	if err == nil && target == assetsFolder+"/"+id {
@@ -257,7 +269,7 @@ func (s *site) freeAdopted(id string, was before) error {
 			return err
 		}
 	}
-	if err := s.leadToVersion(); err != nil {
+	if err := s.leadToVersion(); err != nil && !noRoomForLink(err) {
 		return err
 	}
 	if err := settleStep("undo assets"); err != nil {

@@ -1,6 +1,7 @@
 package sitefs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -267,4 +268,173 @@ func TestAdoptWithoutRoomForTheReadyLink(t *testing.T) {
 	adopted(t, home, volume, 5)
 	assert.Equal(t, []string{rid(1)}, revisionIDs(t, home))
 	backToLocal(t, home)
+}
+
+// noNewFiles is a home whose quota is full of files. One that goes makes room
+// for another, unless ever.
+func noNewFiles(t *testing.T, home string, ever bool, errno syscall.Errno) {
+	t.Helper()
+	limit := filesUnder(t, home)
+	onEveryWrite(t, func(creates bool) error {
+		if creates && (ever || filesUnder(t, home) >= limit) {
+			return errno
+		}
+		return nil
+	})
+}
+
+// managedAnswer is an operation of the managed worker whose refusal is an error
+// too.
+func managedAnswer(t *testing.T, home, volume string, req Request) error {
+	t.Helper()
+	req.Domain = testDomain
+	resp, err := RunManaged(openHome(t, home), openHome(t, volume), req, nil, at(5))
+	if err == nil && resp.Error != nil {
+		return resp.Error
+	}
+	return err
+}
+
+// readyOnVolume is a site with its version before in the home and a candidate
+// on the volume, whose adoption was stopped before step: previous leads to the
+// assets by then.
+func readyOnVolume(t *testing.T, keep int, step string) (home, volume string) {
+	t.Helper()
+	home, volume = adoptLocal(t)
+	addVersionFiles(t, volume, rid(3), at(3), "", numbered(3))
+	settleStep = func(name string) error {
+		if name == step {
+			return errStopped
+		}
+		return nil
+	}
+	t.Cleanup(func() { settleStep = func(string) error { return nil } })
+	_, err := tryAdopt(t, home, volume, keep)
+	require.ErrorIs(t, err, errStopped)
+	settleStep = func(string) error { return nil }
+	require.Equal(t, readyAssets+rid(1), linkOf(t, home, "previous"))
+	return home, volume
+}
+
+// Deleting the version replaced makes room, so it must need none, wherever it
+// is stopped before it is repeated.
+func TestDeleteWithoutRoomForALink(t *testing.T) {
+	unsynced(t)
+	for _, keep := range []int{0, 5} {
+		for _, errno := range []syscall.Errno{syscall.EDQUOT, syscall.ENOSPC} {
+			for n, more := 0, true; more; n++ {
+				require.Less(t, n, 50)
+				t.Run(fmt.Sprint(keep, "/", errno, "/", n), func(t *testing.T) {
+					home, volume := readyOnVolume(t, keep, "aside")
+					remove := func() error {
+						return managedAnswer(t, home, volume, Request{Op: OpDeleteRelease, ReleaseID: rid(1)})
+					}
+					t.Run("full", func(t *testing.T) {
+						noNewFiles(t, home, true, errno)
+						stopAt(t, n)
+						err := remove()
+						more = errors.Is(err, errStopped)
+						if !more {
+							require.NoError(t, err)
+						} else {
+							stopAt(t, -1)
+							require.NoError(t, remove())
+						}
+					})
+					assert.Empty(t, linkOf(t, home, "previous"))
+					assert.NoDirExists(t, inVersion(home, 1, ""))
+					assert.NoDirExists(t, revisionsDir(home))
+					assert.NoDirExists(t, filepath.Join(siteDir(home), assetsFolder))
+					assert.Equal(t, "two", bodyOf(t, filepath.Join(siteDir(home), "current", "index.html")))
+					onVolume(t, home, volume, Request{Op: OpDeleteRelease, ReleaseID: rid(3)})
+					adopted(t, home, volume, 5)
+					assert.Empty(t, revisionIDs(t, home), "a deleted version does not come back")
+				})
+			}
+		}
+	}
+}
+
+// Taking an adoption back frees the assets it made before it needs a link.
+func TestTakeBackWithoutRoomForALink(t *testing.T) {
+	unsynced(t)
+	for _, keep := range []int{0, 5} {
+		for _, errno := range []syscall.Errno{syscall.EDQUOT, syscall.ENOSPC} {
+			for n, more := 0, true; more; n++ {
+				require.Less(t, n, 50)
+				t.Run(fmt.Sprint(keep, "/", errno, "/", n), func(t *testing.T) {
+					home, volume := readyOnVolume(t, keep, "aside")
+					recoverSite := func() error { return managedAnswer(t, home, volume, Request{Op: OpRecover}) }
+					t.Run("full", func(t *testing.T) {
+						noNewFiles(t, home, false, errno)
+						stopAt(t, n)
+						err := recoverSite()
+						more = errors.Is(err, errStopped)
+						if !more {
+							require.NoError(t, err)
+						} else {
+							stopAt(t, -1)
+							require.NoError(t, recoverSite())
+						}
+					})
+					assert.Equal(t, "releases/"+rid(1), linkOf(t, home, "previous"))
+					assert.Equal(t, "js1", readable(filepath.Join(siteDir(home), "previous", onlyJS)))
+					assert.NoDirExists(t, revisionsDir(home))
+					assert.NoDirExists(t, filepath.Join(siteDir(home), assetsFolder))
+				})
+			}
+		}
+	}
+}
+
+// Not even then is there room: the link that leads nowhere still tells what the
+// version is, and the next run ends it.
+func TestTakeBackThatNeverFindsRoom(t *testing.T) {
+	for _, keep := range []int{0, 5} {
+		home, volume := readyOnVolume(t, keep, "aside")
+		t.Run(fmt.Sprint(keep), func(t *testing.T) {
+			noNewFiles(t, home, true, syscall.EDQUOT)
+			for range 2 {
+				err := managedAnswer(t, home, volume, Request{Op: OpRecover})
+				require.True(t, outOfQuota(err), "%v", err)
+				assert.DirExists(t, inVersion(home, 1, ""))
+				assert.Equal(t, readyAssets+rid(1), linkOf(t, home, "previous"))
+			}
+		})
+		onVolume(t, home, volume, Request{Op: OpRecover})
+		assert.Equal(t, "releases/"+rid(1), linkOf(t, home, "previous"))
+		assert.NoDirExists(t, revisionsDir(home))
+	}
+}
+
+func TestPurgeWithoutRoomForALink(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.EDQUOT, syscall.ENOSPC} {
+		home := readySite(t, "aside")
+		require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
+		purge := func(t *testing.T) error {
+			s, err := openSiteOf(openHome(t, home), testDomain, true)
+			require.NoError(t, err)
+			defer s.close()
+			return s.purge()
+		}
+		t.Run(fmt.Sprint(errno, " never"), func(t *testing.T) {
+			noNewFiles(t, home, true, errno)
+			require.Error(t, purge(t))
+			assert.DirExists(t, inVersion(home, 2, ""))
+		})
+		home = readySite(t, "aside")
+		require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
+		t.Run(errno.Error(), func(t *testing.T) {
+			// The revisions went before, and what they freed is used again.
+			s, err := openSiteOf(openHome(t, home), testDomain, true)
+			require.NoError(t, err)
+			require.NoError(t, s.removeRevisions())
+			s.close()
+			noNewFiles(t, home, false, errno)
+			require.NoError(t, purge(t))
+		})
+		assert.Equal(t, "releases/"+rid(2), linkOf(t, home, "previous"))
+		assert.Equal(t, "js2", readable(filepath.Join(siteDir(home), "previous", hashedJS)))
+		assert.NoDirExists(t, filepath.Join(siteDir(home), assetsFolder))
+	}
 }
