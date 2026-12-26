@@ -115,6 +115,9 @@ type scenario struct {
 	asIs bool
 	// kept is how many revisions the way before the setting keeps.
 	kept int
+	// prunes is the version that goes when the call's adoption is killed
+	// before the site has left the volume, 0 for none.
+	prunes int
 }
 
 // bench runs scenarios.
@@ -284,6 +287,10 @@ func scenarios() []scenario {
 		{
 			name: "adopt with a publish", volume: true, keep: keeping(5), build: onVolume, lived: []int{1, 2},
 			call: func(b *bench) error { return b.publish(host, 4) }, makes: 4,
+			// The publish goes on although the site could not be moved. On
+			// the volume it is pruned as ever, to one version before the
+			// live one, so the rollback of until then goes.
+			prunes: 1,
 		},
 		{
 			name: "adopt without revisions", volume: true, keep: keeping(0), build: onVolume, lived: []int{2},
@@ -478,7 +485,20 @@ func livedThen(lived []int, v int) []int {
 type attempt struct {
 	kill, run int
 	agent     bool
-	repeat    bool // next is the same call again, not another publish
+	repeat    bool   // next is the same call again, not another publish
+	step      string // of the kill, with the operation of its worker
+}
+
+// switched says that the worker was killed when both links were moved and only
+// its answer was missing.
+func (a attempt) switched() bool {
+	return a.step == sitefs.OpActivate+": answer" || a.step == sitefs.OpCommit+": answer"
+}
+
+// onVolume says that an adoption was killed before the site left the volume.
+func (a attempt) onVolume() bool {
+	step, ok := strings.CutPrefix(a.step, sitefs.OpAdopt+": ")
+	return ok && !slices.Contains([]string{"adopt managed link", "adopt sign", "answer"}, step)
 }
 
 func (b *bench) try(sc *scenario, a attempt) {
@@ -503,7 +523,21 @@ func (b *bench) try(sc *scenario, a attempt) {
 		})
 	}
 	// It may succeed all the same: what comes after the switch is only logged.
+	if a.switched() && sc.makes > 0 {
+		// The agent undoes this switch. Who loaded the new page in between
+		// finds its script nowhere, as before there were revisions. Only the
+		// script of that version may be missing, only in this call.
+		undone := fmt.Sprintf("version(%d)", sc.makes)
+		b.crowd.undone.Store(&undone)
+	}
+	tolerated := b.crowd.tolerated.Load()
 	_ = b.with(ctx, func() error { return sc.call(b) })
+	if b.crowd.undone.Load() != nil {
+		b.crowd.pause(func() { b.crowd.undone.Store(nil) })
+		if b.crowd.tolerated.Load() > tolerated {
+			require.NotEqual(b.t, sc.makes, b.versionAt("current"), "a script was missing and the switch was not undone")
+		}
+	}
 	if a.agent {
 		b.worker.watch(nil)
 		b.boot()
@@ -546,7 +580,7 @@ func (b *bench) try(sc *scenario, a attempt) {
 	b.crowd.pause(func() {})
 	require.Equal(b.t, lived[len(lived)-1], b.checkLive(sc))
 	b.checkSettled(sc)
-	b.checkRevisions(sc, lived, a.repeat)
+	b.checkRevisions(sc, lived, a)
 	b.crowd.look()
 }
 
@@ -559,7 +593,7 @@ func (b *bench) with(ctx context.Context, call func() error) error {
 
 // checkRevisions makes sure that no version that was live is lost, and brings
 // each back byte for byte.
-func (b *bench) checkRevisions(sc *scenario, lived []int, repeated bool) {
+func (b *bench) checkRevisions(sc *scenario, lived []int, a attempt) {
 	b.t.Helper()
 	listed := map[int]*agentv1.SiteRelease{}
 	for _, r := range b.list(host) {
@@ -569,13 +603,17 @@ func (b *bench) checkRevisions(sc *scenario, lived []int, repeated bool) {
 		listed[v] = r
 	}
 	want := slices.DeleteFunc(slices.Clone(lived[:len(lived)-1]), func(v int) bool { return v == sc.delete })
+	if sc.prunes != 0 && a.onVolume() {
+		require.NotContains(b.t, listed, sc.prunes, "pruned on the volume")
+		want = slices.DeleteFunc(want, func(v int) bool { return v == sc.prunes })
+	}
 	want = want[max(0, len(want)-int(*sc.keep)):]
 	if sc.full {
 		// Any may have gone for space, but what is listed is whole.
 		want = slices.DeleteFunc([]int{1, 2, 3, 4, 90}, func(v int) bool { return listed[v] == nil || listed[v].GetLive() })
 		require.Equal(b.t, expected(small(13, b.kib)), digests(b.t, b.path(second, "current")), "the other site")
 	}
-	if sc.delete != 0 && repeated {
+	if sc.delete != 0 && a.repeat {
 		require.NotContains(b.t, listed, sc.delete, "deleted")
 	}
 	for _, v := range want {
@@ -642,6 +680,7 @@ func TestKilledWorkerLive(t *testing.T) {
 		t.Logf("killed %4d times at %s", b.steps[step], step)
 		kills += b.steps[step]
 	}
+	t.Logf("%d scripts were missing after an undone switch", b.crowd.tolerated.Load())
 	t.Logf("%d kills at a step and %d between workers in %s, %d requests, %d failures",
 		kills, b.between, time.Since(start).Round(time.Second), b.crowd.requests.Load(), b.crowd.failures.Load())
 	assert.Zero(t, b.crowd.failures.Load())
@@ -682,7 +721,7 @@ func (b *bench) scenario(sc *scenario) {
 			if testing.Short() && repeat != (i%2 == 0) {
 				continue
 			}
-			b.named(fmt.Sprintf("killed at %d, %s, repeat %t", i+1, line, repeat), func() { b.try(sc, attempt{kill: i + 1, repeat: repeat}) })
+			b.named(fmt.Sprintf("killed at %d, %s, repeat %t", i+1, line, repeat), func() { b.try(sc, attempt{kill: i + 1, repeat: repeat, step: line}) })
 			_, step, _ := strings.Cut(line, ": ")
 			b.steps[step]++
 		}

@@ -477,6 +477,10 @@ type crowd struct {
 	wg                 sync.WaitGroup
 	rounds             [6]atomic.Int64
 	requests, failures atomic.Int64
+	// undone, if set, is the version of a page whose script may be missing.
+	// tolerated counts those.
+	undone    atomic.Pointer[string]
+	tolerated atomic.Int64
 }
 
 func (l *lab) newCrowd(host string) *crowd {
@@ -516,6 +520,13 @@ func (c *crowd) round(v visitor) {
 		return
 	}
 	time.Sleep(time.Duration(rand.IntN(30)) * time.Millisecond) // #nosec G404 -- spreads the requests
+	if undone := c.undone.Load(); undone != nil && *undone == version {
+		c.requests.Add(1)
+		if status, _, _, err := v.get(c.host, m[1]); err == nil && status == http.StatusNotFound {
+			c.tolerated.Add(1)
+			return
+		}
+	}
 	if script, ok := c.get(v, m[1]); ok && script != version {
 		c.fail("the script of %s is %q", version, script)
 	}
