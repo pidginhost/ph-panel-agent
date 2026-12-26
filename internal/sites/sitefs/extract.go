@@ -101,7 +101,10 @@ type Response struct {
 	// what caused that. It is for the log, never for the customer.
 	Unfinished string `json:"unfinished,omitempty"`
 	// Retired answers an inspect: the version was live before and is gone.
-	Retired bool   `json:"retired,omitempty"`
+	Retired bool `json:"retired,omitempty"`
+	// Managed answers an adopt: the site still needs the release volume, and
+	// Unfinished says why.
+	Managed bool   `json:"managed,omitempty"`
 	Usage   *Usage `json:"usage,omitempty"`
 }
 

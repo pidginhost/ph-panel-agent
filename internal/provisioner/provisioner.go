@@ -11,14 +11,17 @@ import (
 
 // TenantInfo is the provisioner-facing view of a tenant.
 type TenantInfo struct {
-	ID         string
-	Username   string
-	Status     string // "active", "suspended"
-	HomeDir    string
-	UID        int
-	GID        int
-	Limits     ResourceLimits
-	Runtime    RuntimeInfo
+	ID       string
+	Username string
+	Status   string // "active", "suspended"
+	HomeDir  string
+	UID      int
+	GID      int
+	Limits   ResourceLimits
+	Runtime  RuntimeInfo
+	// Revisions is how many earlier versions of each static site the account
+	// keeps in its home, nil from a panel that does not know the setting.
+	Revisions  *int
 	Domains    []DomainInfo
 	SpamPolicy MailSpamPolicy
 

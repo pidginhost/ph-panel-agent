@@ -115,6 +115,10 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 		return fmt.Errorf("site operation %s has nothing to accept", req.Op)
 	}
 	switch req.Op {
+	case sitefs.OpAdopt:
+		if req.Keep == nil || req.ManagedRoot == "" {
+			return errors.New("site operation adopt needs the release volume and the revisions to keep")
+		}
 	case sitefs.OpSettle, sitefs.OpRestore, sitefs.OpDiscard, sitefs.OpUsage:
 		if !revisions {
 			return fmt.Errorf("site operation %s is for accounts with revisions", req.Op)
@@ -180,7 +184,7 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if mistake := resp.Error; mistake != nil {
 		switch {
 		case resp.Done || resp.NodeFull || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil ||
-			resp.Retired || resp.Usage != nil || !revisions && (resp.Removed != nil || resp.Unfinished != ""):
+			resp.Retired || resp.Managed || resp.Usage != nil || !revisions && (resp.Removed != nil || resp.Unfinished != ""):
 			return errors.New("its answer holds both a mistake and a result")
 		case !mistake.Code.Known():
 			return fmt.Errorf("its answer has the unknown code %q", mistake.Code)
@@ -214,6 +218,9 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if !resp.Done {
 		return errors.New("its answer holds neither a mistake nor a finished operation")
 	}
+	if resp.Managed && req.Op != sitefs.OpAdopt {
+		return errors.New("its answer has a site on the release volume that nobody moves")
+	}
 	if resp.Unfinished != "" && !mayBeUnfinished(req) {
 		return errors.New("its answer says the operation is unfinished")
 	}
@@ -222,6 +229,14 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	}
 	if err := checkRemoved(req, resp.Removed); err != nil {
 		return err
+	}
+	if req.Op == sitefs.OpAdopt {
+		rest := *resp
+		rest.Managed, rest.Removed, rest.Unfinished = false, nil, ""
+		if !reflect.DeepEqual(rest, sitefs.Response{Done: true}) {
+			return errors.New("its answer has another result than a moved site")
+		}
+		return nil
 	}
 	if resp.Retired && (!revisions || req.Op != sitefs.OpInspect || req.ReleaseID == "" || resp.Release != nil) {
 		return errors.New("its answer has a retired version that nobody asked for")
@@ -279,10 +294,10 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 }
 
 // mayBeUnfinished reports whether the operation may say beside its result what
-// it could not do. Without revisions only a prune does.
+// it could not do. Without revisions only a prune and an adopt do.
 func mayBeUnfinished(req sitefs.Request) bool {
 	if !hasRevisions(req) {
-		return req.Op == sitefs.OpPrune
+		return req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt
 	}
 	switch req.Op {
 	case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpActivate, sitefs.OpSetLinks, sitefs.OpSettle, sitefs.OpPrune,
@@ -300,14 +315,14 @@ func checkUnfinished(note string) error {
 }
 
 // checkRemoved checks the versions an operation says it removed. Without
-// revisions only a prune does; with them every operation that settles or makes
-// room on a full quota, which can remove those of the account's other sites as
-// "<domain>/<id>".
+// revisions only a prune and an adopt do; with them every operation that
+// settles or makes room on a full quota, which can remove those of the
+// account's other sites as "<domain>/<id>".
 func checkRemoved(req sitefs.Request, removed []string) error {
 	if len(removed) == 0 {
 		return nil
 	}
-	may := req.Op == sitefs.OpPrune
+	may := req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt
 	if hasRevisions(req) {
 		switch req.Op {
 		case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpActivate, sitefs.OpSettle, sitefs.OpDeleteRelease:

@@ -29,7 +29,11 @@ func (s *site) remember(id string) error {
 		return nil
 	}
 	ids = append(slices.DeleteFunc(ids, func(was string) bool { return was == id }), id)
-	ids = ids[max(0, len(ids)-maxHistory):]
+	return s.writeHistory(ids[max(0, len(ids)-maxHistory):])
+}
+
+// writeHistory replaces the history, whole or not at all.
+func (s *site) writeHistory(ids []string) error {
 	tmp := tmpPrefix + historyName
 	if err := removeFile(s.dir, tmp); err != nil {
 		return err

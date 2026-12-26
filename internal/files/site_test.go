@@ -801,6 +801,11 @@ func TestSiteRequestChecks(t *testing.T) {
 		{"settle without a site", sitefs.Request{Op: sitefs.OpSettle, Keep: keep(5)}, false},
 		{"restore", sitefs.Request{Op: sitefs.OpRestore, Domain: siteTestDomain, ReleaseID: siteTestRelease, Keep: keep(5), Accept: true}, true},
 		{"restore of nothing", sitefs.Request{Op: sitefs.OpRestore, Domain: siteTestDomain, Keep: keep(5)}, false},
+		{"adopt", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(0)}, true},
+		{"adopt without the volume", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, Keep: keep(5)}, false},
+		{"adopt without the setting", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1"}, false},
+		{"adopt nothing", sitefs.Request{Op: sitefs.OpAdopt, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
+		{"adopt six", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(6)}, false},
 		{"discard of a bad id", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: "../x", Keep: keep(5)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -811,6 +816,41 @@ func TestSiteRequestChecks(t *testing.T) {
 				require.Error(t, err)
 			}
 		})
+	}
+}
+
+func TestSiteAdoptResponse(t *testing.T) {
+	keep := 5
+	adopt := sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: &keep}
+	for name, tc := range map[string]struct {
+		resp sitefs.Response
+		good bool
+	}{
+		"adopted":        {sitefs.Response{Done: true}, true},
+		"trimmed":        {sitefs.Response{Done: true, Removed: []string{siteTestRelease}, Unfinished: "x"}, true},
+		"held":           {sitefs.Response{Done: true, Managed: true, Unfinished: "no room"}, true},
+		"not done":       {sitefs.Response{Managed: true}, false},
+		"other site":     {sitefs.Response{Done: true, Removed: []string{"other.example/" + siteTestRelease}}, false},
+		"long note":      {sitefs.Response{Done: true, Unfinished: strings.Repeat("x", sitefs.MaxUnfinishedBytes+1)}, false},
+		"another result": {sitefs.Response{Done: true, Links: &sitefs.Links{}}, false},
+		"full node":      {sitefs.Response{NodeFull: true, Managed: true}, false},
+		"mistake":        {sitefs.Response{Managed: true, Error: &sitefs.Error{Code: sitefs.CodePathConflict, Message: "x"}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := checkSiteResponse(adopt, &tc.resp)
+			if tc.good {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+	for _, req := range []sitefs.Request{
+		{Op: sitefs.OpPrune, Domain: siteTestDomain},
+		{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: &keep},
+		{Op: sitefs.OpPrune, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: &keep},
+	} {
+		require.ErrorContains(t, checkSiteResponse(req, &sitefs.Response{Done: true, Managed: true}), "volume")
 	}
 }
 

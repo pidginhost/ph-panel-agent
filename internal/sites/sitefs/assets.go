@@ -69,7 +69,7 @@ func (s *site) removeAssets(keep ...string) (int, error) {
 // for these: nothing leads to those any more.
 func (r *settling) keepAssets() error {
 	err := r.buildAssets()
-	if !outOfQuota(err) {
+	if r.sparing || !outOfQuota(err) {
 		return err
 	}
 	if err := r.clearing(r.s.removeAssets()); err != nil {
@@ -190,6 +190,9 @@ func (r *settling) keepAsset(e ManifestEntry) error {
 		// The customer may have removed it meanwhile.
 		if info, err = lstatFile(r.folder, e.Path); err != nil || info == nil {
 			return err
+		}
+		if r.fetch != nil {
+			return r.fetch(e, assetsFolder, assetsFolder+"/"+r.old+"/"+e.Path, info)
 		}
 	}
 	return r.linkFile(from, assetsFolder, assetsFolder+"/"+r.old+"/"+e.Path, info)

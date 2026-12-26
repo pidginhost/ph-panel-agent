@@ -59,6 +59,12 @@ type settling struct {
 	// history makes room on a full quota. Without a version to settle it is
 	// nil: nothing may go for small files of ours alone.
 	history *room
+	// sparing gives up nothing on a full quota: no history goes and the
+	// version replaced stays until all of it is kept.
+	sparing bool
+	// fetch copies a file of a version replaced that is not in the home. It
+	// takes the place of linkFile, nil when the version is there.
+	fetch func(e ManifestEntry, dir, to string, info fs.FileInfo) error
 }
 
 // settleSteps is the order that lets a run be stopped anywhere and repeated.
@@ -106,6 +112,11 @@ var settleSteps = []struct {
 // The caller holds the lock of the account: every temporary name of the site
 // is taken for a leftover.
 func settle(home *os.Root, domain string, keep int, now time.Time, protect ...string) (*Settled, error) {
+	return settleKeeping(home, domain, keep, now, false, protect...)
+}
+
+// settleKeeping is settle, with sparing as in settling.
+func settleKeeping(home *os.Root, domain string, keep int, now time.Time, sparing bool, protect ...string) (*Settled, error) {
 	if keep < 0 {
 		return nil, fmt.Errorf("cannot keep %d revisions", keep)
 	}
@@ -120,7 +131,7 @@ func settle(home *os.Root, domain string, keep int, now time.Time, protect ...st
 	if !s.current.exists {
 		return &Settled{}, nil
 	}
-	r := &settling{s: s, keep: keep, now: now}
+	r := &settling{s: s, keep: keep, now: now, sparing: sparing}
 	defer r.close()
 	if s.previous.present && !s.previous.managed && s.previous.id != s.current.id {
 		r.old, r.cleared = s.previous.id, true
@@ -132,7 +143,7 @@ func settle(home *os.Root, domain string, keep int, now time.Time, protect ...st
 	}
 	for _, step := range settleSteps {
 		history := r.history
-		if step.cheap {
+		if step.cheap || sparing {
 			history = nil
 		}
 		err := history.retry(func() error {
@@ -437,6 +448,9 @@ func (r *settling) writeRevision() error {
 // drop goes on without a revision of the version replaced. Older revisions that
 // needed its files are marked later.
 func (r *settling) drop(cause error) error {
+	if r.sparing {
+		return cause
+	}
 	r.note(fmt.Errorf("the version %s is not kept as a revision: %w", r.old, cause))
 	r.manifest = nil
 	if r.s.revisions == nil {
@@ -562,6 +576,9 @@ func (r *settling) store(e ManifestEntry, info fs.FileInfo) error {
 		}
 	}
 	dir := revisionsFolder + "/" + objectsFolder
+	if r.fetch != nil {
+		return r.fetch(e, dir, dir+"/"+e.Key, info)
+	}
 	return r.linkFile("releases/"+r.old+"/"+e.Path, dir, dir+"/"+e.Key, info)
 }
 

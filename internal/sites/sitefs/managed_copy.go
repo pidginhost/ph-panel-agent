@@ -197,7 +197,7 @@ func copyRegular(src, dst *os.Root, p string, info fs.FileInfo) error {
 		err = out.Chmod(info.Mode().Perm())
 	}
 	if err == nil {
-		err = out.Sync()
+		err = flush(out)
 	}
 	if err = errors.Join(err, out.Close()); err != nil {
 		return err

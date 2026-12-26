@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"syscall"
 	"time"
@@ -31,6 +30,9 @@ const (
 func RunManaged(home, store *os.Root, req Request, archive *os.File, now time.Time) (*Response, error) {
 	if home == nil || store == nil || !ValidDomain(req.Domain) || req.ReleaseID != "" && !ValidReleaseID(req.ReleaseID) {
 		return nil, errors.New("invalid managed site operation")
+	}
+	if req.Op == OpAdopt {
+		return adopt(home, store, req, now)
 	}
 	m := managedSite{home: home, store: store, domain: req.Domain}
 	r := &Response{}
@@ -93,7 +95,13 @@ func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time
 	case OpDeleteRelease:
 		err = m.delete(id)
 	case OpRemove:
-		if err = Remove(m.home, d); err == nil {
+		if q.Keep != nil {
+			// A stopped adoption may have left revisions.
+			err = (&revisionRun{home: m.home, req: q, keep: *q.Keep, now: now}).remove()
+		} else {
+			err = Remove(m.home, d)
+		}
+		if err == nil {
 			err = Remove(m.store, d)
 		}
 	default:
@@ -111,7 +119,7 @@ func (m managedSite) list() ([]Release, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err := openSite(m.home, m.domain)
+	s, err := m.open()
 	if err != nil {
 		return nil, err
 	}
@@ -135,7 +143,7 @@ func (m managedSite) list() ([]Release, error) {
 }
 
 func (m managedSite) inspect(id string) (*Release, error) {
-	s, err := openSite(m.home, m.domain)
+	s, err := m.open()
 	if err != nil {
 		return nil, err
 	}
@@ -166,11 +174,14 @@ func (m managedSite) prepare() (*site, error) {
 			return nil, err
 		}
 	}
-	s, err := openSite(m.home, m.domain)
+	s, err := m.open()
 	if err != nil {
 		return nil, err
 	}
-	if err = m.prepareLinks(s); err != nil {
+	if err = m.prepareLinks(s); err == nil {
+		err = m.takeBack(s)
+	}
+	if err != nil {
 		s.close()
 		return nil, err
 	}
@@ -181,7 +192,7 @@ func (m managedSite) prepareLinks(s *site) error {
 	if _, err := s.clearTempLinks(); err != nil {
 		return err
 	}
-	target := filepath.Join(m.store.Name(), s.path, "releases")
+	target := m.linkTarget(s)
 	old, err := s.dir.Readlink("managed")
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
@@ -406,13 +417,18 @@ func (m managedSite) delete(id string) error {
 	if !ValidReleaseID(id) {
 		return errors.New("invalid release")
 	}
-	s, err := openSite(m.home, m.domain)
+	s, err := m.open()
 	if err != nil {
 		return err
 	}
 	defer s.close()
 	if s.current.id == id {
 		return refuse(CodeReleaseLive, "That release is live.")
+	}
+	if s.previous.id == id {
+		if err := m.takeBack(s); err != nil {
+			return err
+		}
 	}
 	if err := DeleteRelease(m.home, m.domain, id); err != nil {
 		return err
@@ -534,8 +550,12 @@ func (m managedSite) move(id string, undo *Links, reverting bool) (Links, error)
 	return before, syncDirectory(s.dir, ".")
 }
 
-func (m managedSite) recover() error {
-	s, err := openSite(m.home, m.domain)
+func (m managedSite) recover() error { return m.recoverSwitch(false) }
+
+// recoverSwitch is recover that, when the site is to be adopted, leaves what a
+// stopped adoption made to the next one.
+func (m managedSite) recoverSwitch(adopting bool) error {
+	s, err := m.open()
 	if err != nil {
 		return err
 	}
@@ -597,6 +617,14 @@ func (m managedSite) recover() error {
 		if err := s.dir.Remove(managedPrior); err != nil {
 			return err
 		}
+	}
+	if adopting {
+		err = m.leadBack(s)
+	} else {
+		err = m.takeBack(s)
+	}
+	if err != nil {
+		return err
 	}
 	if err := s.checkManagedPrevious(); err != nil {
 		return err
