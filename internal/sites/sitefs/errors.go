@@ -50,7 +50,8 @@ type Error struct {
 	// Line is the line of pidgin.toml the mistake is on, 0 when none.
 	Line int `json:"line,omitempty"`
 	// Paths are the first files, sorted, whose content an incomplete revision
-	// lacks, at most maxErrorPaths, and Count is how many there are.
+	// lacks, at most maxErrorPaths, and Count is how many there are. Both are
+	// empty when all it lists is there and it had more than a manifest holds.
 	Paths []string `json:"paths,omitempty"`
 	Count int      `json:"count,omitempty"`
 }
@@ -66,7 +67,7 @@ func (e *Error) CheckPaths() error {
 		}
 		return nil
 	}
-	if len(e.Paths) == 0 || e.Count > MaxEntries || len(e.Paths) != min(e.Count, maxErrorPaths) {
+	if e.Count > MaxEntries || len(e.Paths) != min(e.Count, maxErrorPaths) {
 		return fmt.Errorf("%d paths of %d files", len(e.Paths), e.Count)
 	}
 	last := ""

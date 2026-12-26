@@ -1031,7 +1031,7 @@ func discard(home, releases *os.Root, created []string, id string, kept keptFile
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("extraction stopped (%v) and what it wrote could not be removed: %w", cause, err)
+		return fmt.Errorf("making the version stopped (%v) and what it wrote could not be removed: %w", cause, err)
 	}
 	if quotaFull(cause) {
 		return refuse(CodeQuotaExceeded, "The account has no disk space or number of files left for this version.")

@@ -12,6 +12,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// maxRestoredBytes bounds the files of a restored version. Tests lower it.
+var maxRestoredBytes = MaxExtractedBytes
+
 // restoring is one run of restore.
 type restoring struct {
 	s      *site
@@ -24,6 +27,12 @@ type restoring struct {
 	// live are the files of the live version by path, and from its folder.
 	live map[string]fs.FileInfo
 	from string
+	// passing are the files, by path, of the folders of ours that go by the
+	// end of the settling: the leftover this version replaces and the assets
+	// kept for open pages.
+	passing []map[string]fs.FileInfo
+	// left is how many bytes the files may still have.
+	left uint64
 
 	manifest *Manifest // of the version as it will be
 	files    []verified
@@ -44,11 +53,13 @@ type verified struct {
 // from the revision of that version, so it can be made live. It takes each
 // file from the objects or from the live version, as a link where it can, so
 // the caller must settle after the switch. It changes nothing else, and after
-// an error nothing at all, but for a leftover it had begun to replace.
+// an error nothing at all, but for temporary names and a leftover it had begun
+// to replace.
 //
-// Content that is gone is refused with CodeRevisionIncomplete. With accept
-// such a file is taken as the live version has it, or left out when that one
-// has none.
+// Content that is gone is refused with CodeRevisionIncomplete, and so is a
+// revision marked incomplete: it may lack what no manifest can list, and then
+// the refusal names no files. With accept a file that is gone is taken as the
+// live version has it, or left out when that one has none.
 //
 // The folder is returned as it is when it is live or not settled yet, or when
 // there is no revision to build it from. Any other folder of that name may
@@ -83,8 +94,11 @@ func restore(home *os.Root, domain, id string, accept bool, now time.Time) (*Ext
 	case m == nil:
 		return nil, releaseMissing(id)
 	}
-	r := &restoring{s: s, id: id, accept: accept, now: now, leftover: exists}
-	if err := r.readLive(); err != nil {
+	r := &restoring{s: s, id: id, accept: accept, now: now, leftover: exists, left: maxRestoredBytes}
+	if err := r.clear(); err != nil {
+		return nil, err
+	}
+	if err := r.readFolders(); err != nil {
 		return nil, err
 	}
 	if err := r.verify(m); err != nil {
@@ -106,53 +120,95 @@ func (s *site) revisionToRestore(id string) (*Manifest, error) {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, nil
 	case err != nil:
-		return nil, revisionDamaged(id)
+		return nil, revisionDamaged(id, err)
 	}
 	return m, nil
 }
 
 // revisionDamaged says that the manifest of version id cannot be used. What
-// the version held is unknown then, so it is as good as gone.
-func revisionDamaged(id string) error {
-	return refuse(CodeReleaseMissing, "The list of files of version %s on the server is damaged, so it cannot be brought back.", quote(id))
+// the version held is unknown then, so it is as good as gone. The cause is for
+// the log.
+func revisionDamaged(id string, cause error) error {
+	refusal := refuse(CodeReleaseMissing, "The list of files of version %s on the server is damaged, so it cannot be brought back.", quote(id))
+	return fmt.Errorf("%w: %w", refusal, cause)
 }
 
-func (r *restoring) readLive() error {
+// clear removes what a killed run left under the temporary names of the
+// version. It goes before the files are verified: these names can be second
+// names of them, and losing one counts as a change of the file.
+func (r *restoring) clear() error {
+	if r.s.releases == nil {
+		return nil
+	}
+	for _, suffix := range []string{"", ".toml", manifestSuffix} {
+		if err := r.s.releases.RemoveAll(tmpPrefix + r.id + suffix); err != nil {
+			return fmt.Errorf("remove leftover of version %s: %w", r.id, err)
+		}
+	}
+	return nil
+}
+
+// readFolders lists the live version and the folders in passing.
+func (r *restoring) readFolders() error {
 	s := r.s
+	if r.leftover {
+		if err := r.pass(s.releases, r.id, s.path+"/releases/"+r.id); err != nil {
+			return err
+		}
+	}
 	if !s.current.exists {
+		// The assets go only when a version is replaced.
 		return nil
 	}
 	r.from = "releases/" + s.current.id
-	folder, err := openFolder(s.releases, s.current.id, s.path+"/"+r.from)
-	if err != nil || folder == nil {
+	var err error
+	if r.live, err = filesIn(s.releases, s.current.id, s.path+"/"+r.from); err != nil {
 		return err
 	}
-	defer folder.Close() //nolint:errcheck // read-only
-	// The list follows no links, so no file is in it under two folders.
-	r.live, _, err = regularFiles(folder)
+	if !s.keptAssets.exists {
+		return nil
+	}
+	shown := s.path + "/" + assetsFolder
+	assets, err := openFolder(s.dir, assetsFolder, shown)
+	if err != nil || assets == nil {
+		return err
+	}
+	defer assets.Close() //nolint:errcheck // read-only
+	return r.pass(assets, s.keptAssets.id, shown+"/"+s.keptAssets.id)
+}
+
+func (r *restoring) pass(parent *os.Root, name, shown string) error {
+	files, err := filesIn(parent, name, shown)
+	r.passing = append(r.passing, files)
 	return err
+}
+
+// filesIn lists the files of folder parent/name by path. It follows no links,
+// so no file is listed under a folder that only leads to it.
+func filesIn(parent *os.Root, name, shown string) (map[string]fs.FileInfo, error) {
+	folder, err := openFolder(parent, name, shown)
+	if err != nil || folder == nil {
+		return nil, err
+	}
+	defer folder.Close() //nolint:errcheck // read-only
+	files, _, err := regularFiles(folder)
+	return files, err
 }
 
 // verify finds and reads every file of the manifest m, and writes nothing.
 func (r *restoring) verify(m *Manifest) error {
 	r.manifest = &Manifest{Format: manifestFormat, ID: r.id, Created: r.now.UTC(), Config: m.Config}
 	folders := map[string]bool{".": true}
-	left := MaxExtractedBytes
 	refusal := Error{Code: CodeRevisionIncomplete}
 	for _, e := range m.Entries {
 		if !folders[path.Dir(e.Path)] {
-			return revisionDamaged(r.id)
+			return revisionDamaged(r.id, fmt.Errorf("%s is in no folder", quote(e.Path)))
 		}
 		if e.Key == "" {
 			folders[e.Path] = e.Dir
 			r.manifest.Entries = append(r.manifest.Entries, e)
 			continue
 		}
-		// Bounds what is read, whatever the manifest claims.
-		if !fitsBytes(e.Size, left) {
-			return tooLarge(Limits{ExtractedBytes: MaxExtractedBytes})
-		}
-		left -= uint64(e.Size) // #nosec G115 -- size validated above
 		f, err := r.find(e)
 		if err != nil {
 			return err
@@ -171,23 +227,35 @@ func (r *restoring) verify(m *Manifest) error {
 		r.x.Files++
 		r.x.Bytes += uint64(f.entry.Size) // #nosec G115 -- a file size is never negative
 	}
-	if refusal.Count > 0 {
+	switch {
+	case refusal.Count == 0 && (r.accept || !m.Incomplete):
+		return nil
+	case refusal.Count == 0:
+		refusal.Message = fmt.Sprintf("The version %s cannot be brought back exactly. Something it had could not be kept.", quote(r.id))
+	default:
 		refusal.Message = fmt.Sprintf("The version %s cannot be brought back exactly. Files changed or deleted since then: %s.",
 			quote(r.id), formatCount(uint64(refusal.Count))) // #nosec G115 -- counted up from 0
-		return &refusal
 	}
-	return nil
+	return &refusal
 }
 
 // find returns a file with the content of e, or with accept the live file at
-// its path. It returns nil when there is none.
+// its path. It returns nil when there is none. What it reads must fit in left.
+// An object and the live file read in its place are one file of the version,
+// so they count once, with the larger size.
 func (r *restoring) find(e ManifestEntry) (*verified, error) {
+	var read int64
+	defer func() { r.left -= uint64(read) }() // #nosec G115 -- sizes checked against left
 	if r.s.objects != nil {
 		info, err := lstatFile(r.s.objects, e.Key)
 		if err != nil {
 			return nil, err
 		}
 		if info != nil && info.Size() == e.Size {
+			if !fitsBytes(e.Size, r.left) {
+				return nil, tooLarge(Limits{ExtractedBytes: maxRestoredBytes})
+			}
+			read = e.Size
 			f, err := r.read(revisionsFolder+"/"+objectsFolder+"/"+e.Key, e.Path, info)
 			if err != nil && !unusable(err) {
 				return nil, err
@@ -201,9 +269,10 @@ func (r *restoring) find(e ManifestEntry) (*verified, error) {
 	if info == nil || info.Size() != e.Size && !r.accept {
 		return nil, nil
 	}
-	if !fitsBytes(info.Size(), MaxExtractedBytes-r.x.Bytes) {
-		return nil, tooLarge(Limits{ExtractedBytes: MaxExtractedBytes})
+	if !fitsBytes(info.Size(), r.left) {
+		return nil, tooLarge(Limits{ExtractedBytes: maxRestoredBytes})
 	}
+	read = max(read, info.Size())
 	f, err := r.read(r.from+"/"+e.Path, e.Path, info)
 	switch {
 	case err == nil && (r.accept || f.entry.Key == e.Key):
@@ -286,11 +355,6 @@ func (r *restoring) write(home *os.Root) error {
 	}
 	if err := s.settingsConflict(r.id); err != nil {
 		return err
-	}
-	for _, suffix := range []string{"", ".toml", manifestSuffix} {
-		if err := s.releases.RemoveAll(tmpPrefix + r.id + suffix); err != nil {
-			return fmt.Errorf("remove leftover of version %s: %w", r.id, err)
-		}
 	}
 	err := r.build()
 	if err == nil {
@@ -405,20 +469,12 @@ func (r *restoring) take(f *verified, to string) error {
 	return syncFile(site, to)
 }
 
-// names counts the names of f that are ours and go by the end of the
-// settling: its own, the one among the assets kept for open pages, and the
-// one in the leftover this version replaces. Any other name is the
-// customer's, who may write to it at any time. The assets go only when a
-// version is replaced.
+// names counts the names of f that are ours: its own and those in passing. Any
+// other name is the customer's, who may write to it at any time.
 func (r *restoring) names(f *verified) uint64 {
-	others := []string{"releases/" + r.id}
-	if r.s.current.exists && r.s.keptAssets.exists {
-		others = append(others, assetsFolder+"/"+r.s.keptAssets.id)
-	}
 	n := uint64(1)
-	for _, folder := range others {
-		info, err := r.s.dir.Lstat(folder + "/" + f.entry.Path)
-		if err == nil && os.SameFile(info, f.info) {
+	for _, files := range r.passing {
+		if info := files[f.entry.Path]; info != nil && os.SameFile(info, f.info) {
 			n++
 		}
 	}

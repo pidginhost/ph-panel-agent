@@ -457,6 +457,112 @@ func writeAnyManifest(t *testing.T, name string, m *Manifest) {
 	require.NoError(t, os.WriteFile(name, gzipped(t, raw, gzip.BestSpeed), 0o644))
 }
 
+// A killed run leaves second names of the very files a restore takes.
+// Removing them must not look like a change of these files.
+func TestRestoreAfterAKill(t *testing.T) {
+	for name, c := range map[string]struct {
+		id    int
+		build func(t *testing.T) string
+	}{
+		"while building": {1, func(t *testing.T) string {
+			home := twoVersions(t)
+			restored(t, home, 1, false, at(3))
+			require.NoError(t, os.Rename(inVersion(home, 1, ""), filepath.Join(releasesDir(home), tmpPrefix+rid(1))))
+			return home
+		}},
+		"with the leftover set aside": {1, func(t *testing.T) string {
+			home := twoVersions(t)
+			restored(t, home, 1, false, at(3))
+			tmp := filepath.Join(releasesDir(home), tmpPrefix+rid(1))
+			require.NoError(t, os.Rename(inVersion(home, 1, ""), tmp+manifestSuffix))
+			require.NoError(t, os.Mkdir(tmp, 0o755))
+			for _, file := range []string{"a.css", "b.css"} {
+				require.NoError(t, os.Link(filepath.Join(tmp+manifestSuffix, file), filepath.Join(tmp, file)))
+			}
+			return home
+		}},
+		"settling stopped after aside": {2, func(t *testing.T) string {
+			home := resumeSite(t)
+			stopBefore(t, home, 5, at(3), "link")
+			require.DirExists(t, filepath.Join(releasesDir(home), tmpPrefix+rid(2)))
+			return home
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := c.build(t)
+			want := snapshotOfRevision(t, home, c.id)
+			restored(t, home, c.id, false, at(4))
+			assert.Equal(t, want, filesOf(t, home, c.id))
+			switched(t, home, c.id, at(4))
+		})
+	}
+}
+
+// The bound is on what is there, not on what the manifest claims.
+func TestRestoreIsBounded(t *testing.T) {
+	was := maxRestoredBytes
+	t.Cleanup(func() { maxRestoredBytes = was })
+	// index.html takes 5 bytes, b.css comes from an object.
+	home := t.TempDir()
+	published(t, home, 5, 1, map[string]string{"a.css": "a", "b.css": "b1", "c.css": "c"})
+	published(t, home, 5, 2, map[string]string{"a.css": "a", "b.css": "b2", "c.css": "c"})
+	maxRestoredBytes = 9
+	assert.Equal(t, &Extracted{Files: 4, Bytes: 9}, restored(t, home, 1, false, at(3)))
+	maxRestoredBytes = 8
+	refusedRestore(t, home, 1, false, CodeLimitExceeded)
+
+	// Accepted live files count with the size they have now, also when they
+	// alone are over the limit.
+	edit(t, home, 2, "a.css", strings.Repeat("a", 19))
+	edit(t, home, 2, "c.css", strings.Repeat("c", 30))
+	for _, limit := range []uint64{18, 20, 21, 55} {
+		maxRestoredBytes = limit
+		refusedRestore(t, home, 1, true, CodeLimitExceeded)
+	}
+	maxRestoredBytes = 56
+	assert.Equal(t, &Extracted{Files: 4, Bytes: 56}, restored(t, home, 1, true, at(3)))
+}
+
+// A broken object and the live file in its place are one file of the version.
+func TestRestoreCountsAFileOnce(t *testing.T) {
+	was := maxRestoredBytes
+	t.Cleanup(func() { maxRestoredBytes = was })
+	home := twoVersions(t)
+	require.NoError(t, os.WriteFile(objectPath(home, "a.css", "a1"), []byte("XX"), 0o644))
+	edit(t, home, 2, "a.css", "a1")
+	maxRestoredBytes = 9
+	assert.Equal(t, &Extracted{Files: 4, Bytes: 9}, restored(t, home, 1, false, at(3)))
+}
+
+// No manifest can hold a pipe, so what is listed is not all the site had.
+func TestRestoreOfASiteThatHadAPipe(t *testing.T) {
+	home := t.TempDir()
+	published(t, home, 5, 1, map[string]string{"a.css": "a1"})
+	require.NoError(t, syscall.Mkfifo(inVersion(home, 1, "pipe"), 0o644))
+	published(t, home, 5, 2, map[string]string{"a.css": "a2"})
+	require.True(t, revisionOf(t, home, 1).Incomplete)
+	e := refusedRestore(t, home, 1, false, CodeRevisionIncomplete)
+	assert.Zero(t, e.Count)
+	assert.Empty(t, e.Paths)
+	require.NoError(t, e.CheckPaths())
+	restored(t, home, 1, true, at(3))
+	assert.Equal(t, map[string]string{"a.css": "a1", "index.html": "index"}, snapshotFiles(t, home, 1))
+	switched(t, home, 1, at(3))
+}
+
+// A leftover may lead to the live files through a link, which gives them no
+// name of their own there.
+func TestRestoreCountsNoNamesThroughLinks(t *testing.T) {
+	home := t.TempDir()
+	published(t, home, 5, 1, map[string]string{"d/b.css": "b", "a.css": "a1"})
+	published(t, home, 5, 2, map[string]string{"d/b.css": "b", "a.css": "a2"})
+	require.NoError(t, os.Mkdir(inVersion(home, 1, ""), 0o755))
+	require.NoError(t, os.Symlink("../"+rid(2)+"/d", inVersion(home, 1, "d")))
+	require.NoError(t, os.Link(inVersion(home, 2, "d/b.css"), filepath.Join(home, "mine")))
+	restored(t, home, 1, false, at(3))
+	switched(t, home, 1, at(3))
+}
+
 func TestRestoreRefusesACraftedManifest(t *testing.T) {
 	key := keyOf("a.css", "a1")
 	for name, c := range map[string]struct {
@@ -467,7 +573,7 @@ func TestRestoreRefusesACraftedManifest(t *testing.T) {
 		"below a file":    {[]ManifestEntry{{Path: "a.css", Size: 2, Key: key}, {Path: "a.css/b", Dir: true}}, CodeReleaseMissing},
 		"below a link":    {[]ManifestEntry{{Path: "a", Target: "."}, {Path: "a/b", Dir: true}}, CodeReleaseMissing},
 		"out of the site": {[]ManifestEntry{{Path: "../a.css", Size: 2, Key: key}}, CodeReleaseMissing},
-		"too large":       {[]ManifestEntry{{Path: "a.css", Size: 2 << 30, Key: key}, {Path: "b.css", Size: 1, Key: key}}, CodeLimitExceeded},
+		"another size":    {[]ManifestEntry{{Path: "a.css", Size: 2 << 30, Key: key}}, CodeRevisionIncomplete},
 		"another path":    {[]ManifestEntry{{Path: "other.css", Size: 2, Key: key}}, CodeRevisionIncomplete},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -481,6 +587,8 @@ func TestRestoreRefusesACraftedManifest(t *testing.T) {
 		candidate(t, home, 1, nil)
 		require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(1)+manifestSuffix), []byte("junk"), 0o644))
 		refusedRestore(t, home, 1, true, CodeReleaseMissing)
+		_, err := restore(openHome(t, home), testDomain, rid(1), true, at(3))
+		require.ErrorIs(t, err, errManifestDamaged, "for the log")
 	})
 }
 
@@ -516,6 +624,7 @@ func TestRestoreFailsAtTheEnd(t *testing.T) {
 		before := snapshot(t, siteDir(home))
 		_, err := restore(openHome(t, home), testDomain, rid(1), false, at(3))
 		requireFailure(t, err)
+		assert.NotContains(t, err.Error(), "extraction")
 		assert.Equal(t, before, snapshot(t, siteDir(home)))
 	}
 	home := twoVersions(t)
@@ -539,7 +648,8 @@ func TestCheckPaths(t *testing.T) {
 		{"one", Error{Code: CodeRevisionIncomplete, Paths: []string{"a"}, Count: 1}, true},
 		{"many", Error{Code: CodeRevisionIncomplete, Paths: many[:20], Count: MaxEntries}, true},
 		{"no paths with another code", Error{Code: CodeReleaseMissing}, true},
-		{"none", Error{Code: CodeRevisionIncomplete}, false},
+		{"none", Error{Code: CodeRevisionIncomplete}, true},
+		{"count without paths", Error{Code: CodeRevisionIncomplete, Count: 1}, false},
 		{"another code", Error{Code: CodeReleaseMissing, Paths: []string{"a"}, Count: 1}, false},
 		{"count with another code", Error{Code: CodeReleaseMissing, Count: 1}, false},
 		{"too many", Error{Code: CodeRevisionIncomplete, Paths: many, Count: 21}, false},
