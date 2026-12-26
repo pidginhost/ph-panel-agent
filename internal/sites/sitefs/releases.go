@@ -55,11 +55,15 @@ type site struct {
 	path      string   // sites/<domain>, as messages show it
 	current   link
 	previous  link
+	// keptAssets is where previous leads once the version before is settled.
+	// It is no version, so previous is then empty.
+	keptAssets link
 }
 
 // link is what current or previous names.
 type link struct {
 	managed bool
+	assets  bool   // leads to assets/<id>, not to a version
 	id      string // the release id in the link, "" when there is no link
 	present bool
 	exists  bool // whether that version is there
@@ -91,8 +95,16 @@ func (s *site) open(home *os.Root, domain string) error {
 	if s.current, err = s.readLink(linkCurrent); err != nil {
 		return err
 	}
-	s.previous, err = s.readLink(linkPrevious)
-	return err
+	previous, err := s.readLink(linkPrevious)
+	if err != nil {
+		return err
+	}
+	if previous.assets {
+		s.keptAssets = previous
+	} else {
+		s.previous = previous
+	}
+	return nil
 }
 
 func (s *site) close() {
@@ -136,7 +148,8 @@ func openFolder(parent *os.Root, name, shown string) (*os.Root, error) {
 
 // readLink reads current or previous. A link must be relative and name a
 // version, "releases/<id>": nginx follows it only when the link and its
-// target have one owner, and anything else may lead out of the site.
+// target have one owner, and anything else may lead out of the site. Only
+// previous may also name the assets of a settled version, "assets/<id>".
 func (s *site) readLink(name string) (link, error) {
 	if s.dir == nil {
 		return link{}, nil
@@ -160,6 +173,13 @@ func (s *site) readLink(name string) (link, error) {
 	// managed worker can resolve them against its separate, trusted root.
 	if id, ok := strings.CutPrefix(target, "managed/"); ok && ValidReleaseID(id) {
 		return link{id: id, present: true, managed: true}, nil
+	}
+	if id, ok := strings.CutPrefix(target, assetsFolder+"/"); ok && name == linkPrevious && ValidReleaseID(id) {
+		exists, err := s.hasAssets(id)
+		if err != nil {
+			return link{}, err
+		}
+		return link{id: id, present: true, assets: true, exists: exists}, nil
 	}
 	id, ok := strings.CutPrefix(target, "releases/")
 	if !ok || !ValidReleaseID(id) {
@@ -241,6 +261,9 @@ func (s *site) links() Links {
 	}
 	if s.previous.exists {
 		l.Previous = s.previous.id
+	}
+	if s.keptAssets.exists {
+		l.PreviousAssets = s.keptAssets.id
 	}
 	return l
 }
@@ -343,10 +366,13 @@ func Activate(home *os.Root, domain, releaseID string) (before Links, err error)
 // It undoes an activation. Every version it names must exist, or nothing
 // changes.
 func SetLinks(home *os.Root, domain string, l Links) error {
-	for _, id := range []string{l.Current, l.Previous} {
+	for _, id := range []string{l.Current, l.Previous, l.PreviousAssets} {
 		if id != "" && !ValidReleaseID(id) {
 			return fmt.Errorf("release id %q is not a lower-case UUID", id)
 		}
+	}
+	if l.Previous != "" && l.PreviousAssets != "" {
+		return errors.New("previous cannot lead to a version and to assets")
 	}
 	s, err := openSite(home, domain)
 	if err != nil {
@@ -376,7 +402,22 @@ func SetLinks(home *os.Root, domain string, l Links) error {
 	if err := s.setLink(linkCurrent, l.Current, s.current); err != nil {
 		return err
 	}
-	return s.setLink(linkPrevious, l.Previous, s.previous)
+	if l.PreviousAssets != "" {
+		exists, err := s.hasAssets(l.PreviousAssets)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return s.pointTo(linkPrevious, assetsFolder+"/"+l.PreviousAssets)
+		}
+		// Assets that are gone must not keep the served version from
+		// coming back.
+	}
+	was := s.previous
+	if s.keptAssets.present {
+		was = link{present: true}
+	}
+	return s.setLink(linkPrevious, l.Previous, was)
 }
 
 func (s *site) setLink(name, id string, was link) error {

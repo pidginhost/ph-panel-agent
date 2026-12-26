@@ -118,7 +118,7 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 			return errors.New("site operation set-links needs the links")
 		}
 		// An empty id removes that link.
-		for _, id := range []string{req.Links.Current, req.Links.Previous} {
+		for _, id := range []string{req.Links.Current, req.Links.Previous, req.Links.PreviousAssets} {
 			if id != "" {
 				ids = append(ids, id)
 			}
@@ -189,7 +189,7 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		if resp.Links == nil {
 			return errors.New("its answer has no links")
 		}
-		for _, id := range []string{resp.Links.Current, resp.Links.Previous} {
+		for _, id := range []string{resp.Links.Current, resp.Links.Previous, resp.Links.PreviousAssets} {
 			if id != "" && !sitefs.ValidReleaseID(id) {
 				return fmt.Errorf("its answer has a link to %q", id)
 			}

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
+	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
 )
 
 const (
@@ -1401,4 +1403,37 @@ func TestStaticRoutingSnapshot(t *testing.T) {
 	require.Empty(t, n.p.StaticRouting("t2", "alice", names))
 	require.Empty(t, n.p.StaticRouting("t1", "bob", names))
 	require.Equal(t, 1, n.releases.count("site.example"))
+}
+
+// The assets kept of an earlier version are those nginx looks up in previous.
+func TestHashedAssetMatchesNginx(t *testing.T) {
+	broad := regexp.MustCompile(nginx.StaticBroadHash)
+	for name, want := range map[string]bool{
+		"assets/app-3f9a1c2b.js":         true,
+		"assets/a/b/app-3f9a1c2b.js":     true,
+		"assets/-3f9a1c2b.js":            true,
+		"assets/my-settings.js":          true,
+		"assets/app-3f9a_-2b.woff2":      true,
+		"assets/app-3f9a1c2.js":          false,
+		"assets/app-3f9a1c2b":            false,
+		"assets/app-3f9a1c2b.min.js":     false,
+		"assets/app-3f9a1c2b.js/x":       false,
+		"assets/app-3f9a1c2b.js\n":       false,
+		"assets/app.js":                  false,
+		"Assets/app-3f9a1c2b.js":         false,
+		"blog/assets/app-3f9a1c2b.js":    false,
+		"_next/static/x":                 true,
+		"_next/static/chunks/a b.js":     true,
+		"_next/static":                   false,
+		"_next/data/x.json":              false,
+		"_astro/x.css":                   true,
+		"_nuxt/entry.js":                 true,
+		"_app/immutable/chunks/index.js": true,
+		"_app/version.json":              false,
+		"index.html":                     false,
+		"":                               false,
+	} {
+		assert.Equal(t, want, broad.MatchString("/"+name), name)
+		assert.Equal(t, want, sitefs.HashedAsset(name), name)
+	}
 }

@@ -28,6 +28,9 @@ func SetLegacyHTTP2(t testing.TB, legacy bool) {
 // RenderStaticRules renders a site's rules as the provisioner writes them.
 func RenderStaticRules(e siteconfig.Effective) ([]byte, error) { return renderStaticRules(e) }
 
+// StaticBroadHash is the pattern of the names looked up in previous.
+const StaticBroadHash = staticBroadHash
+
 // SetStaticACMEBase points the removal of static challenge directories at a
 // directory the test owns.
 func SetStaticACMEBase(p *Provisioner, dir string) { p.staticACMEBase = dir }

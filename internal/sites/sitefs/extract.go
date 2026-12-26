@@ -95,6 +95,9 @@ const MaxUnfinishedBytes = 4096
 type Links struct {
 	Current  string `json:"current,omitempty"` // release ids, "" when absent
 	Previous string `json:"previous,omitempty"`
+	// PreviousAssets is set instead of Previous when that version is settled
+	// and previous leads to the assets kept of it.
+	PreviousAssets string `json:"previous_assets,omitempty"`
 }
 
 // Release describes one kept version.

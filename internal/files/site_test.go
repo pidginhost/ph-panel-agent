@@ -409,6 +409,8 @@ func TestWorkerClientSiteChecksTheWorkersAnswer(t *testing.T) {
 		{"first activation", activate, `{"done":true,"links":{}}`, ""},
 		{"activation without links", activate, `{"done":true}`, "links"},
 		{"link with a bad id", activate, `{"done":true,"links":{"previous":"releases"}}`, `"releases"`},
+		{"assets before", activate, `{"done":true,"links":{"current":"` + other + `","previous_assets":"` + other + `"}}`, ""},
+		{"assets with a bad id", activate, `{"done":true,"links":{"previous_assets":"assets"}}`, `"assets"`},
 
 		{"no versions", list, `{"done":true}`, ""},
 		{"versions", list, `{"done":true,"releases":[` + release(siteTestRelease, `,"live":true`) + `,` + release(other, "") + `]}`, ""},
@@ -470,6 +472,7 @@ func TestWorkerClientSiteChecksNamesBeforeStarting(t *testing.T) {
 		{Op: sitefs.OpSetLinks, Domain: siteTestDomain},
 		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{Current: "../../x"}},
 		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{Previous: strings.ToUpper(siteTestRelease)}},
+		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{PreviousAssets: "../../x"}},
 	}
 	for _, op := range []string{sitefs.OpExtract, sitefs.OpInspect, sitefs.OpActivate, sitefs.OpSetLinks,
 		sitefs.OpList, sitefs.OpPrune, sitefs.OpDeleteRelease, sitefs.OpRemove} {
