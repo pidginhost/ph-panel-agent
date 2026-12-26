@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-26
+
+Paired with PH Panel 1.10.0.
+
 ### Changed
 
 - Sites with the web application firewall in blocking mode can now accept larger uploads within the site's own limit.
