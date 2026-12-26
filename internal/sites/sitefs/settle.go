@@ -145,7 +145,11 @@ func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Se
 		return nil, s.badAssets
 	}
 	if !s.current.exists {
-		return &Settled{}, nil
+		// Nothing leads to these, and they count in the quota.
+		if err := r.clearing(s.clearOldAssets()); err != nil {
+			r.note(err)
+		}
+		return r.result(nil), nil
 	}
 	r.s, r.protect = s, protect
 	defer r.close()
@@ -223,6 +227,16 @@ func (r *settling) begin() error {
 	return syncDirectory(r.s.dir, ".")
 }
 
+// clearOldAssets is clearAssets for a site that is not settled.
+func (s *site) clearOldAssets() (int, error) {
+	assets, err := ourFolder(s.dir, assetsFolder, s.path+"/"+assetsFolder)
+	if err != nil || assets == nil {
+		return 0, err
+	}
+	defer assets.Close() //nolint:errcheck // the removal through it is checked
+	return clearAssets(assets)
+}
+
 // clearing notes whether a removal gave something back.
 func (r *settling) clearing(removed int, err error) error {
 	r.cleared = r.cleared || removed > 0
@@ -264,6 +278,7 @@ func (s *site) clearLeftovers(but ...string) (int, error) {
 	if assets != nil {
 		defer assets.Close() //nolint:errcheck // the removal through it is checked
 		count(removeCopies(assets))
+		count(clearAssets(assets))
 	}
 	return removed, errors.Join(errs...)
 }
@@ -326,13 +341,7 @@ func (s *site) clearReleases(orphans bool) (int, error) {
 // removeNames removes the entries of dir that doomed picks, and returns how
 // many went.
 func removeNames(dir *os.Root, doomed func(fs.DirEntry) bool) (int, error) {
-	var names []string
-	err := visitFolder(dir, ".", maxScanned, func(e fs.DirEntry) error {
-		if doomed(e) {
-			names = append(names, e.Name())
-		}
-		return nil
-	})
+	names, err := pickNames(dir, doomed)
 	if err != nil {
 		return 0, err
 	}
@@ -344,17 +353,32 @@ func removeNames(dir *os.Root, doomed func(fs.DirEntry) bool) (int, error) {
 	return len(names), nil
 }
 
+// pickNames lists the entries of dir that picked takes.
+func pickNames(dir *os.Root, picked func(fs.DirEntry) bool) ([]string, error) {
+	var names []string
+	err := visitFolder(dir, ".", maxScanned, func(e fs.DirEntry) error {
+		if picked(e) {
+			names = append(names, e.Name())
+		}
+		return nil
+	})
+	return names, err
+}
+
+// removeAll removes a folder of ours. Tests replace it to stop halfway.
+var removeAll = (*os.Root).RemoveAll
+
 // removeTree is RemoveAll for a folder of ours. The customer can take the
 // right to list or to change folders in it, which must not keep it for ever.
 func removeTree(dir *os.Root, name string) error {
-	err := dir.RemoveAll(name)
+	err := removeAll(dir, name)
 	if !errors.Is(err, fs.ErrPermission) {
 		return err
 	}
 	if opened := openFolders(dir, name); opened != nil {
 		return errors.Join(err, opened)
 	}
-	return dir.RemoveAll(name)
+	return removeAll(dir, name)
 }
 
 // openFolders gives the owner back the right to use folder name of dir and

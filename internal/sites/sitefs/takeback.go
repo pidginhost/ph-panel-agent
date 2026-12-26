@@ -129,15 +129,18 @@ func (m managedSite) stopped(s *site) (string, error) {
 		// lead it back.
 		return id, nil
 	}
-	// Without a revision to keep only its assets tell.
-	info, err := s.dir.Lstat(assetsFolder + "/" + id)
-	switch {
-	case err == nil && info.IsDir():
-		return id, nil
-	case err == nil, errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR), errors.Is(err, fs.ErrPermission):
-		return "", nil
+	// Without a revision to keep only its assets tell, also half removed.
+	for _, name := range []string{id, tmpPrefix + id} {
+		info, err := s.dir.Lstat(assetsFolder + "/" + name)
+		switch {
+		case err == nil && info.IsDir():
+			return id, nil
+		case err == nil, errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR), errors.Is(err, fs.ErrPermission):
+		default:
+			return "", fmt.Errorf("inspect kept assets of %s: %w", s.path, err)
+		}
 	}
-	return "", fmt.Errorf("inspect kept assets of %s: %w", s.path, err)
+	return "", nil
 }
 
 // leadBack leads previous to the volume again after a stopped adoption.
@@ -281,12 +284,20 @@ func (s *site) freeAdopted(id string, was before) error {
 	}
 	if assets != nil {
 		defer assets.Close() //nolint:errcheck // the removals through it are checked
-		// The copies first: without the assets a repeat may not get here.
+		// The leftovers first: without the assets a repeat may not get here.
 		if _, err := removeCopies(assets); err != nil {
 			return err
 		}
-		if _, err := removeNames(assets, func(e fs.DirEntry) bool { return e.IsDir() && e.Name() == id }); err != nil {
+		names, err := pickNames(assets, func(e fs.DirEntry) bool {
+			return e.IsDir() && (e.Name() == id || e.Name() == tmpPrefix+id)
+		})
+		if err != nil {
 			return err
+		}
+		if len(names) > 0 {
+			if err := removeAssetsOf(assets, id); err != nil {
+				return err
+			}
 		}
 	}
 	if s.releases != nil && s.current.id != "" && !was.listed {

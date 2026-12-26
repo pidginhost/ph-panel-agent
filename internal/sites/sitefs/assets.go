@@ -9,6 +9,7 @@ import (
 	"path"
 	"regexp"
 	"slices"
+	"strings"
 	"syscall"
 )
 
@@ -75,16 +76,62 @@ func (s *site) removeAssets(keep ...string) (int, error) {
 		return 0, err
 	}
 	defer assets.Close() //nolint:errcheck // the removals through it are checked
-	removed, err := removeNames(assets, func(e fs.DirEntry) bool {
+	removed, err := clearAssets(assets)
+	if err != nil {
+		return removed, err
+	}
+	names, err := pickNames(assets, func(e fs.DirEntry) bool {
 		return e.IsDir() && ValidReleaseID(e.Name()) && !slices.Contains(keep, e.Name())
 	})
 	if err != nil {
 		return removed, err
 	}
+	for _, id := range names {
+		if err := removeAssetsOf(assets, id); err != nil {
+			return removed, err
+		}
+		removed++
+	}
 	if err := removeIfEmpty(s.dir, assetsFolder); err != nil {
 		return removed, fmt.Errorf("remove %s/%s: %w", s.path, assetsFolder, err)
 	}
 	return removed, nil
+}
+
+// clearAssets removes the assets that a killed run was removing, and returns of
+// how many versions.
+func clearAssets(assets *os.Root) (int, error) {
+	return removeNames(assets, func(e fs.DirEntry) bool {
+		id, tmp := strings.CutPrefix(e.Name(), tmpPrefix)
+		return tmp && e.IsDir() && ValidReleaseID(id)
+	})
+}
+
+// removeAssetsOf removes assets/<id>. It is first renamed to its temporary
+// name: half of it under its own would pass for the assets of open pages.
+func removeAssetsOf(assets *os.Root, id string) error {
+	tmp := tmpPrefix + id
+	if err := removeTree(assets, tmp); err != nil {
+		return fmt.Errorf("remove leftover %s: %w", tmp, err)
+	}
+	err := rename(assets, id, tmp)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case noRoomForLink(err):
+		// A full account has to get rid of them all the same.
+		tmp = id
+	case err != nil:
+		return fmt.Errorf("set assets of %s aside: %w", id, err)
+	default:
+		if err := syncDirectory(assets, "."); err != nil && !noRoomForLink(err) {
+			return fmt.Errorf("sync kept assets: %w", err)
+		}
+	}
+	if err := removeTree(assets, tmp); err != nil {
+		return fmt.Errorf("remove assets of %s: %w", id, err)
+	}
+	return nil
 }
 
 // keepAssets is buildAssets that goes without them on a full quota. A revision
