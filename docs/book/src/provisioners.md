@@ -1117,18 +1117,22 @@ An account with the [setting for earlier versions](#earlier-versions), also with
 `keep` 0, keeps nothing on the volume. If it has no directory there, the agent makes
 none and does not check the volume for room. Otherwise the agent moves its sites into
 the home one by one, each at the first `Deploy`, `Activate` or `DeleteRelease`, in
-`ApplyRevisions`, or in the hourly round, which gives each site 2 minutes. Accounts
-without the setting stay on the volume.
+`ApplyRevisions`, when a provisioning pass links a site that has no live version, or in
+the hourly round, which gives each site 2 minutes. Accounts without the setting stay on
+the volume.
 
 The version before the live one becomes an earlier version in the home. Only files
 that differ are copied, and they are checked before the copy on the volume goes. With
-`keep` 0 only the assets for open pages are copied. Versions on the volume that never
-went live are removed, unless the call asks for one.
+`keep` 0 only the assets for open pages are copied, and that version is gone. All other
+versions of the site on the volume are removed, also older ones that were live. If the
+call asks for one of them, the site stays on the volume for now.
 
 A site that cannot be moved works as before, on the volume, and the next call tries
 again. The log says `the site stays on the release volume` with the reason, for
 example too little quota for the files that differ, a file that cannot be read, or
-links that do not say which version is live. Moving removes no history to make room.
+links that do not say which version is live. After another failure, such as a timeout,
+the log says `move the site off the release volume`, and `Activate` can fail with
+`INTERNAL`: call again. Moving removes no history to make room.
 Until such a site is moved:
 
 - A publish leaves only one version before the live one, whatever `keep` says.
@@ -1147,28 +1151,73 @@ file at a time, and the time for a large site has not been measured. Run
 
 To take a node off the volume:
 
-1. Back up the homes and the volume together, outside the node.
-2. Upgrade the agent. Have the panel send the setting for every account of the
-   node, also those that keep nothing.
-3. Repeat `ApplyRevisions` for each account until it answers `settled=true`. A site
+1. Check that the volume is mounted: `findmnt --mountpoint <root>` must print it. If
+   each account has a mount of its own below the root, check each one with
+   `findmnt --mountpoint <root>/<tenant-id>`. Stop if one is missing: a volume that is not
+   mounted looks empty, and so would its backup.
+2. Back up the homes and the volume together, outside the node.
+3. Upgrade the agent. Have the panel send the setting for every account of the
+   node, also those that keep nothing. An account with a published site needs `keep` of
+   at least 1 to keep its rollback. With `keep` 0 the move deletes the version before the
+   live one for good. Send 0 only where the customer chose that.
+4. Repeat `ApplyRevisions` for each account until it answers `settled=true`. A site
    whose move failed counts as not settled until a later call, even when the rest of the
    work was done.
-4. Run `find <root> -type f` as root, with the path of the volume. It must print
-   nothing. An `aquota.user` file directly on the volume belongs to its quotas and does
-   not count. `settled` does not speak for every domain that left its account, so this
-   check is needed too.
-5. Make sure that the panel no longer asks for room on a release volume when it
+5. Check the mounts again as in step 1. Right after that run `find <root> -type f` as
+   root. It must print nothing. An `aquota.user` file directly on the volume belongs to
+   its quotas and does not count. `settled` does not speak for domains that left their
+   account, nor for accounts that are not on the node, so this check is needed too. For
+   files it prints, see [below](#files-left-on-the-volume).
+6. Make sure that the panel no longer asks for room on a release volume when it
    checks the capacity of this node.
-6. Only then remove `static_release_root` and `static_release_quotas` from the
+7. Only then remove `static_release_root` and `static_release_quotas` from the
    configuration and restart the agent.
+8. Before you unmount the volume, remove its mount from the requirements of the agent's
+   systemd unit, or the agent may not start.
 
-Do not remove the settings earlier. Without them the agent does not look at the
-volume: calls for a site whose links lead there fail, and history can go that tells
-which version on the volume is still needed.
+**When the volume is not mounted.** `ApplyRevisions` checks this too. The root must be on
+another device than the home and than the folder it is in, or the account's own folder
+must be a mount. Otherwise the call changes nothing, answers `settled=false`, and logs
+`the release volume is not mounted`. The agent cannot see everything: when the root is a
+mount and an account's own mount below it is missing, the empty folder looks like that of
+an account without versions. Only `findmnt` shows that. Meanwhile sites that are in the
+home work as usual, and calls for a site whose links lead to the volume fail.
 
-A domain that left the account while its move was stopped is moved by no later call.
-With `keep` 0 the account then stays at `settled=false`. Check what
-`<root>/<tenant-id>/sites/<domain>` holds, back it up, and remove that folder.
+**Do not remove the settings earlier.** Without them the agent takes it that there is no
+volume:
+
+- The next settling of a site removes a `previous` link that leads to the volume, also
+  when that version is still there. The files on the volume stay, but nobody can go back
+  to that version any more.
+- If `current` leads to the volume, calls for the site answer `path_conflict` or
+  `FAILED_PRECONDITION`.
+- Earlier versions in the home can go that tell which version on the volume is still
+  needed.
+
+#### Files left on the volume
+
+Files under `<root>/<tenant-id>/sites/<domain>` can belong to a domain that left its
+account. No later call moves them, and `settled` can be true all the same. If a move of
+the domain was stopped and the account has `keep` 0, it stays false. The safe way is to
+add the domain to the account again and repeat `ApplyRevisions`.
+
+If that is not possible, look at `<home>/sites/<domain>/current` with `readlink`. Remove
+the folder on the volume only if `current` leads to `releases/<id>` and that folder is
+there in the home. In every other case, for example when it leads to `managed/<id>` or is
+missing, the volume can have the only copy of the live version: do not remove it. Then:
+
+1. Back up `<root>/<tenant-id>/sites/<domain>`. It can hold the rollback of the site.
+2. Remove that folder.
+3. As the user of the account, remove the link `managed` in `<home>/sites/<domain>`, and
+   `previous` if it leads to `managed/<id>`. With that `previous` left there, the site is
+   never settled if the domain comes back while the settings are there.
+
+A folder `<root>/<tenant-id>` can also belong to an account that is not on this node any
+more. The agent does not remove it with the account unless `static_release_quotas` is on.
+`ApplyRevisions` answers `NOT_FOUND` for such an account. Find out from the panel whose it
+was. If the account should be here, have the panel send it again. If it was deleted, back
+the folder up, and remove it only after the owner of the node agrees. If the call answers
+`FAILED_PRECONDITION`, the account is being removed: let that finish first.
 
 ### Prepare a node
 

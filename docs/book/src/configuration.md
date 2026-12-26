@@ -534,7 +534,7 @@ on a separate volume. Leave both unset on a new node: accounts with the setting 
 [earlier versions](provisioners.md#earlier-versions) keep everything in their home.
 Remove them only after the steps in
 [Move off the release volume](provisioners.md#move-off-the-release-volume): every
-account has answered `settled`, and the volume holds no files.
+account has answered `settled`, and the volume is mounted and holds no files.
 
 `tenants.static_release_root` opts into
 [managed releases](provisioners.md#managed-release-storage).

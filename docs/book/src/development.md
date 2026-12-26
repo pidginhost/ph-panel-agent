@@ -176,12 +176,18 @@ machine with nginx, `quota` and `e2fsprogs`; they refuse to start where an agent
 a user `alice` or `bob`, or something on port 80 is found:
 
 ```bash
-PH_TEST_REVISIONS=1 go test -race -count=1 -timeout 90m -run 'Live$' ./internal/sites
+PH_TEST_REVISIONS=1 go test -race -count=1 -timeout 12h -run 'Live$' ./internal/sites
 PH_TEST_REVISIONS=1 go test -count=1 -timeout 30m -run TestGoingBackTimeLive ./internal/sites
 ```
 
-They need about 12 GB of disk. Only times without `-race` count. `-short` kills
-a worker at each different step only the last time that step is passed.
+They need about 12 GB of disk. Only times without `-race` count. `TestKilledWorkerLive`
+takes hours: it kills a worker at every step of each scenario. Its whole time has not been
+measured, so the limit of 12 hours is a guess on the safe side. `-short` kills
+a worker at each different step only the last time that step is passed. To run one
+scenario, name it with underscores for spaces, as in
+`-run 'TestKilledWorkerLive/^going_back$'`. The test then still ends as failed, with
+`no kill at step` for the steps that only other scenarios reach; the result of the
+scenario itself is the one that counts.
 Parts that need disk quotas are skipped, with the reason, where the kernel has
 none, as that of Docker Desktop (`CONFIG_QFMT_V2`). With
 `PH_TEST_REVISIONS_QUOTA=1` they fail instead, so use it wherever quotas are

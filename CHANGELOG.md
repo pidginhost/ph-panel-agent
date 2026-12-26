@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Deprecated
 
-- `tenants.static_release_root` and `tenants.static_release_quotas` are still accepted. Remove them only after every account on the node answered `settled` to `ApplyRevisions` and the volume holds no files; the provisioners guide has the steps.
+- `tenants.static_release_root` and `tenants.static_release_quotas` are still accepted. Remove them only after every account on the node answered `settled` to `ApplyRevisions` and the mounted volume holds no files; the provisioners guide has the steps.
 
 ## [1.10.0] - 2026-12-26
 

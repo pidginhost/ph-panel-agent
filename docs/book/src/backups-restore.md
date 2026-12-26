@@ -146,7 +146,10 @@ it after the release settings are gone from the configuration, the agent counts 
 as gone and the next settling removes the link. The version comes back only from a backup of
 the volume. If `current` leads to `managed/`, the backup lacks the live version: calls for
 the site answer `path_conflict` or `FAILED_PRECONDITION` until you remove that link and
-publish again.
+publish again. Use a new release ID for that, as a repeat of the refused deploy gets the
+same answer again. This is about accounts that have the setting for earlier versions, also
+with 0. For the others, calls for a site with either link answer `INTERNAL`: have the panel
+send the setting first.
 
 With the default backend, the releases of a static site, their settings and the links `current` and
 `previous` are part of the home (see

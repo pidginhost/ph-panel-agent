@@ -177,3 +177,39 @@ func TestApplyRevisionsWithAMountPerAccount(t *testing.T) {
 	assert.True(t, setup(t, true).apply().GetSettled())
 	assert.False(t, setup(t, false).apply().GetSettled())
 }
+
+// These are the operator's two ways, in the guide, with the files of a domain
+// that left its account.
+func TestFilesOfADomainThatLeft(t *testing.T) {
+	const domain = "example.com"
+	setup := func(t *testing.T) (n *node, back func()) {
+		n = managedNode(t, 1<<20)
+		n.deploy(releaseOne, site(t, "one"))
+		n.deploy(releaseTwo, site(t, "two"))
+		n.keep(5)
+		var domains []*agentv1.Domain
+		n.change(alice, func(a *agentv1.Tenant) { domains, a.Domains = a.Domains, nil })
+		assert.True(t, n.apply().GetSettled())
+		require.DirExists(t, n.onVolume(domain, releaseOne))
+		return n, func() { n.change(alice, func(a *agentv1.Tenant) { a.Domains = domains }) }
+	}
+	folder := func(n *node) string { return filepath.Dir(filepath.Dir(n.onVolume(domain, releaseOne))) }
+	t.Run("it comes back", func(t *testing.T) {
+		n, back := setup(t)
+		back()
+		assert.True(t, n.apply().GetSettled())
+		assert.NoDirExists(t, folder(n))
+		assertList(t, n, map[string]string{releaseTwo: "live", releaseOne: "previous"})
+	})
+	t.Run("its folder is removed", func(t *testing.T) {
+		n, back := setup(t)
+		require.Equal(t, "releases/"+releaseTwo, linkIn(t, n, "current"))
+		require.NoError(t, os.RemoveAll(folder(n)))
+		require.NoError(t, os.Remove(n.path(domain, "managed")))
+		back()
+		assert.False(t, n.apply().GetSettled(), "previous leads to what is gone")
+		require.NoError(t, os.Remove(n.path(domain, "previous")))
+		assert.True(t, n.apply().GetSettled())
+		assert.Equal(t, "two", n.live())
+	})
+}

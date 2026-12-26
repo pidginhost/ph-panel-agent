@@ -351,7 +351,9 @@ account), `bytes` (the space they
 take) and `settled` (no site has work left for the setting). Only
 `ApplyRevisions` answers `settled`. It is false while a site is busy, failed or
 is still on the [release volume](provisioners.md#move-off-the-release-volume), and
-while a replaced version waits on a site that has no live one; call again then. A
+with `keep` above 0 while a replaced version waits on a site that has no live one; call
+again then. While a release volume is configured but not mounted, the call changes nothing
+and `settled` is false for every account; the agent's log says so. A
 site whose move off the volume failed counts as failed in that call, also when the
 settling after it worked. A call that ends early leaves its place
 to the next one. With `keep` 0 it also removes the earlier versions of sites
