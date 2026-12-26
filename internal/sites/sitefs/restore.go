@@ -101,6 +101,9 @@ func restore(home *os.Root, domain, id string, accept bool, now time.Time, note 
 		return nil, releaseMissing(id)
 	}
 	r := &restoring{s: s, id: id, accept: accept, now: now, note: note, leftover: exists, left: maxRestoredBytes}
+	if err := settleStep("restore clear"); err != nil {
+		return nil, err
+	}
 	if err := r.clear(); err != nil {
 		return nil, err
 	}
@@ -108,6 +111,9 @@ func restore(home *os.Root, domain, id string, accept bool, now time.Time, note 
 		return nil, err
 	}
 	if err := r.verify(m); err != nil {
+		return nil, err
+	}
+	if err := settleStep("restore build"); err != nil {
 		return nil, err
 	}
 	if err := r.write(home); err != nil {
@@ -415,6 +421,9 @@ func (r *restoring) build() error {
 		}
 	}
 	for i := range r.files {
+		if err := settleStep("restore file"); err != nil {
+			return err
+		}
 		if err := r.take(&r.files[i], "releases/"+tmp+"/"+r.files[i].entry.Path); err != nil {
 			return err
 		}
@@ -428,6 +437,9 @@ func (r *restoring) build() error {
 		if err := makeLink(v, e.Target, e.Path); err != nil {
 			return fmt.Errorf("create link %s: %w", e.Path, err)
 		}
+	}
+	if err := settleStep("restore sync"); err != nil {
+		return err
 	}
 	for d := range made {
 		if err := releases.Chtimes(d, r.now, r.now); err != nil {
@@ -509,6 +521,9 @@ func (r *restoring) names(f *verified) uint64 {
 func (r *restoring) place() error {
 	releases := r.s.releases
 	tmp := tmpPrefix + r.id
+	if err := settleStep("restore manifest"); err != nil {
+		return err
+	}
 	if err := writeManifest(releases, r.id+manifestSuffix, r.manifest); err != nil {
 		return err
 	}
@@ -516,13 +531,22 @@ func (r *restoring) place() error {
 		// Set aside first, so a run killed here leaves no version with
 		// files missing. Settling removes this name.
 		aside := tmp + manifestSuffix
+		if err := settleStep("restore aside"); err != nil {
+			return err
+		}
 		if err := rename(releases, r.id, aside); err != nil {
 			return fmt.Errorf("set version %s aside: %w", r.id, err)
 		}
 		r.leftover = false
+		if err := settleStep("restore leftover"); err != nil {
+			return err
+		}
 		if err := r.s.removeFolder(aside); err != nil {
 			return fmt.Errorf("remove leftover of version %s: %w", r.id, err)
 		}
+	}
+	if err := settleStep("restore settings"); err != nil {
+		return err
 	}
 	if err := r.s.removeSettings(r.id); err != nil {
 		return err
@@ -531,6 +555,9 @@ func (r *restoring) place() error {
 		if err := rename(releases, tmp+".toml", r.id+".toml"); err != nil {
 			return fmt.Errorf("move settings file into place: %w", err)
 		}
+	}
+	if err := settleStep("restore place"); err != nil {
+		return err
 	}
 	if err := rename(releases, tmp, r.id); err != nil {
 		return fmt.Errorf("move version into place: %w", err)

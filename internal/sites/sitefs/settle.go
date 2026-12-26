@@ -32,8 +32,9 @@ type Settled struct {
 	cleared bool
 }
 
-// settleStep runs as each step begins and between the parts of one. Tests
-// replace it to stop a run there.
+// settleStep runs as each step begins and between the parts of one, of a
+// settling, a restore, a removal and an adoption. Tests replace it to stop a
+// run there.
 var settleStep = func(string) error { return nil }
 
 // settling is one run of settle.
