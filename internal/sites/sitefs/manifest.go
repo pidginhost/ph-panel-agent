@@ -150,6 +150,8 @@ func (m *Manifest) check(id string) error {
 		return fmt.Errorf("it is of version %s", quote(m.ID))
 	case len(m.Config) > maxSettingsBytes:
 		return errors.New("the settings are too large")
+	case len(m.Entries) > MaxEntries:
+		return errors.New("too many entries")
 	}
 	last := ""
 	for _, e := range m.Entries {
@@ -184,9 +186,13 @@ func (e ManifestEntry) check() error {
 	return nil
 }
 
-// writeManifest stores m as name, whole or not at all. One past the bounds
-// is refused: it could never be read, and would keep every object.
+// writeManifest stores m as name, whole or not at all. One that reading
+// would call damaged, or past the bounds, is refused: it would keep every
+// object.
 func writeManifest(dir *os.Root, name string, m *Manifest) error {
+	if err := m.check(m.ID); err != nil {
+		return fmt.Errorf("check manifest %s: %w", name, err)
+	}
 	raw, err := json.Marshal(m)
 	if err != nil {
 		return fmt.Errorf("encode manifest %s: %w", name, err)
@@ -282,7 +288,7 @@ func scanManifest(v *os.Root, known map[string]string) (*Manifest, error) {
 				remaining -= uint64(info.Size()) // #nosec G115 -- size validated above
 				e.Size = info.Size()
 				if e.Key = known[p]; e.Key == "" {
-					if e.Key, err = fileKey(v, p, e.Size); err != nil {
+					if e.Key, err = fileKey(v, p, info); err != nil {
 						return err
 					}
 				}
@@ -301,15 +307,30 @@ func scanManifest(v *os.Root, known map[string]string) (*Manifest, error) {
 	return m, nil
 }
 
-// fileKey reads file name of v, of the given size, and returns its key.
-func fileKey(v *os.Root, name string, size int64) (string, error) {
-	f, err := referenceFile(v, name, size)
+// fileKey reads file name of v, which info describes, and returns its key.
+// Only a file that is no longer that one counts as changed. Any other
+// failure would come again on the next deploy, so it keeps its cause.
+func fileKey(v *os.Root, name string, info fs.FileInfo) (string, error) {
+	// Without blocking: a pipe swapped in meanwhile must not hang the
+	// worker.
+	f, err := v.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("read %s: %w", name, err)
 	}
 	defer f.Close() //nolint:errcheck // read-only
+	opened, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", name, err)
+	}
+	if !os.SameFile(info, opened) || opened.Size() != info.Size() {
+		return "", baseChanged()
+	}
 	h := fileHash(name)
-	if n, err := io.Copy(h, io.LimitReader(f, size+1)); err != nil || n != size {
+	n, err := io.Copy(h, io.LimitReader(f, info.Size()+1))
+	if err != nil {
+		return "", fmt.Errorf("read %s: %w", name, err)
+	}
+	if n != info.Size() {
 		return "", baseChanged()
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

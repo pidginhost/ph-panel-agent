@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -82,20 +83,52 @@ func TestManifestRoundTrip(t *testing.T) {
 
 // A manifest that could never be read back would keep every object for good.
 func TestManifestIsNotWrittenPastItsBounds(t *testing.T) {
-	noise := func(n int) []byte {
-		b := make([]byte, n)
+	// links makes a good manifest of n links, each with the target given.
+	links := func(n int, target func() string) *Manifest {
+		m := sampleManifest()
+		m.Entries = make([]ManifestEntry, n)
+		for i := range m.Entries {
+			m.Entries[i] = ManifestEntry{Path: fmt.Sprintf("d%06d", i), Target: target()}
+		}
+		return m
+	}
+	plain := strings.Repeat("a", 2000)
+	noise := func() string {
+		b := make([]byte, 525) // 700 characters
 		_, err := rand.Read(b)
 		require.NoError(t, err)
-		return b
+		return base64.RawURLEncoding.EncodeToString(b)
 	}
-	for name, config := range map[string][]byte{
-		"unpacked": make([]byte, 49<<20), // base64 makes it more than 64 MiB
-		"packed":   noise(20 << 20),
+	for name, m := range map[string]*Manifest{
+		"unpacked": links(40_000, func() string { return plain }),
+		"packed":   links(40_000, noise),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			err := writeManifest(openHome(t, dir), "x.manifest", m)
+			require.ErrorContains(t, err, "too large")
+			assert.Empty(t, entries(t, dir))
+		})
+	}
+}
+
+// What reading would call damaged is not written either.
+func TestManifestIsNotWrittenDamaged(t *testing.T) {
+	for name, change := range map[string]func(*Manifest){
+		"a key that is not one": func(m *Manifest) { m.Entries[0].Key = "ABC" },
+		"a format of another":   func(m *Manifest) { m.Format = 2 },
+		"unsorted paths":        func(m *Manifest) { m.Entries[0].Path = "z.css" },
+		"50,001 entries": func(m *Manifest) {
+			m.Entries = make([]ManifestEntry, MaxEntries+1)
+			for i := range m.Entries {
+				m.Entries[i] = ManifestEntry{Path: fmt.Sprintf("d%06d", i), Dir: true}
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			m := sampleManifest()
-			m.Config = config
+			change(m)
 			require.Error(t, writeManifest(openHome(t, dir), "x.manifest", m))
 			assert.Empty(t, entries(t, dir))
 		})
@@ -259,7 +292,33 @@ func TestScanManifestUsesKnownKeys(t *testing.T) {
 
 	// Without the key the file must be read, and leaving it out would lose it.
 	_, err = scanFolder(t, dir, nil)
-	require.Error(t, err)
+	require.ErrorIs(t, err, fs.ErrPermission)
+	// Deploying again would not help, so it is not the customer's mistake.
+	requireFailure(t, err)
+}
+
+// Only a file that did change asks for another deploy.
+func TestFileKeyOfAChangedFile(t *testing.T) {
+	for name, change := range map[string]func(p string) error{
+		"longer": func(p string) error { return os.WriteFile(p, []byte("longer"), 0o644) },
+		"replaced": func(p string) error {
+			if err := os.WriteFile(p+".new", []byte("css"), 0o644); err != nil {
+				return err
+			}
+			return os.Rename(p+".new", p)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			p := filepath.Join(dir, "a.css")
+			require.NoError(t, os.WriteFile(p, []byte("css"), 0o644))
+			info, err := os.Lstat(p)
+			require.NoError(t, err)
+			require.NoError(t, change(p))
+			_, err = fileKey(openHome(t, dir), "a.css", info)
+			requireCode(t, err, CodeChecksumMismatch)
+		})
+	}
 }
 
 // The tenant can fill a version by hand, with more than any archive holds.

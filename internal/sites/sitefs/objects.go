@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 )
 
 // An earlier version is kept as revisions/<id>.manifest, and each of its
@@ -25,12 +26,41 @@ const (
 // every file of five revisions and of one more being settled.
 const maxObjects = 6 * MaxEntries
 
-// revision is an earlier version as listed. A damaged one has only its ID.
+// maxManifests bounds the manifests of a site, a few more than the
+// revisions one keeps. Decoding one takes far more memory than its file, and
+// the worker runs outside the memory limits of the account.
+const maxManifests = 16
+
+// revision is an earlier version as listed: counts, not the files, so a list
+// takes little memory. A damaged one has only its ID.
 type revision struct {
-	*Manifest
-	damaged bool
+	ID                string
+	Created, Replaced time.Time
+	Incomplete        bool
+	damaged           bool
+	Files             int
+	Bytes             uint64
+	HTMLFiles         int // at most 2, as in tally
 	// stored is the size of the objects that only this revision names.
 	stored uint64
+}
+
+func summary(id string, m *Manifest) revision {
+	if m == nil {
+		return revision{ID: id, damaged: true}
+	}
+	r := revision{ID: id, Created: m.Created, Replaced: m.Replaced, Incomplete: m.Incomplete}
+	for _, e := range m.Entries {
+		if e.Dir || e.Target != "" {
+			continue
+		}
+		r.Files++
+		r.Bytes += uint64(e.Size) // #nosec G115 -- check refuses a negative size
+		if r.HTMLFiles < 2 && isHTML(e.Path) {
+			r.HTMLFiles++
+		}
+	}
+	return r
 }
 
 func validKey(key string) bool {
@@ -103,16 +133,22 @@ func makeFolder(parent *os.Root, name, shown string) (*os.Root, error) {
 }
 
 // eachManifest calls visit for every manifest of revisions/, with a nil
-// Manifest for a damaged one.
+// Manifest for a damaged one. They are decoded one at a time, and visit must
+// not keep one.
 func (s *site) eachManifest(visit func(id string, m *Manifest)) error {
 	if s.revisions == nil {
 		return nil
 	}
 	var ids []string
 	err := visitFolder(s.revisions, ".", maxScanned, func(e fs.DirEntry) error {
-		if id, ok := strings.CutSuffix(e.Name(), manifestSuffix); ok && ValidReleaseID(id) {
-			ids = append(ids, id)
+		id, ok := strings.CutSuffix(e.Name(), manifestSuffix)
+		if !ok || !ValidReleaseID(id) {
+			return nil
 		}
+		if len(ids) == maxManifests {
+			return refuse(CodeLimitExceeded, "%s holds more than %d manifests of earlier versions; delete some and try again.", quote(s.path+"/"+revisionsFolder), maxManifests)
+		}
+		ids = append(ids, id)
 		return nil
 	})
 	if err != nil {
@@ -148,8 +184,8 @@ func (s *site) objectSizes() (map[string]uint64, error) {
 	return sizes, err
 }
 
-// readRevisions lists the revisions, newest first, up to maxListed. Damaged
-// ones have no time and come last.
+// readRevisions lists the revisions, newest first. Damaged ones have no
+// time and come last.
 func (s *site) readRevisions() ([]revision, error) {
 	if err := s.openRevisions(); err != nil {
 		return nil, err
@@ -158,16 +194,15 @@ func (s *site) readRevisions() ([]revision, error) {
 	if err != nil {
 		return nil, err
 	}
-	// owner is the one revision that names an object, "" when more do. All
-	// manifests decide it, also those left off the list.
+	// owner is the one revision that names an object, "" when more do.
 	owner := map[string]string{}
 	var list []revision
 	err = s.eachManifest(func(id string, m *Manifest) {
-		r := revision{Manifest: m}
+		list = append(list, summary(id, m))
 		if m == nil {
-			r = revision{Manifest: &Manifest{ID: id}, damaged: true}
+			return
 		}
-		for _, e := range r.Entries {
+		for _, e := range m.Entries {
 			if _, ok := sizes[e.Key]; !ok {
 				continue
 			}
@@ -177,11 +212,6 @@ func (s *site) readRevisions() ([]revision, error) {
 				owner[e.Key] = ""
 			}
 		}
-		list = append(list, r)
-		slices.SortFunc(list, func(a, b revision) int {
-			return cmp.Or(b.Replaced.Compare(a.Replaced), strings.Compare(b.ID, a.ID))
-		})
-		list = list[:min(len(list), maxListed)]
 	})
 	if err != nil {
 		return nil, err
@@ -193,6 +223,9 @@ func (s *site) readRevisions() ([]revision, error) {
 	for i := range list {
 		list[i].stored = stored[list[i].ID]
 	}
+	slices.SortFunc(list, func(a, b revision) int {
+		return cmp.Or(b.Replaced.Compare(a.Replaced), strings.Compare(b.ID, a.ID))
+	})
 	return list, nil
 }
 

@@ -1,9 +1,11 @@
 package sitefs
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -106,24 +108,95 @@ func TestReadRevisions(t *testing.T) {
 	}
 }
 
-// The tenant can fill the folder; what is listed is bounded, and the objects
-// of those left off the list are still theirs.
-func TestReadRevisionsIsBounded(t *testing.T) {
+func TestReadRevisionsCounts(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(siteDir(home), 0o755))
+	s := openTestSite(t, home)
+	require.NoError(t, s.ensureRevisions())
+	entry := func(path string, size int64) ManifestEntry {
+		return ManifestEntry{Path: path, Size: size, Key: keyOf(path, "")}
+	}
+	many := &Manifest{
+		Format: 1, ID: rid(2), Created: deployTime, Replaced: deployTime.Add(time.Hour),
+		Incomplete: true,
+		Entries: []ManifestEntry{
+			entry("a.html", 1), entry("b.HTM", 2), entry("c.htm", 4),
+			{Path: "d.html", Dir: true},
+			{Path: "e.html", Target: "a.html"},
+			entry("f.css", 8),
+		},
+	}
+	one := &Manifest{Format: 1, ID: rid(1), Entries: []ManifestEntry{entry("index.html", 16)}}
+	for _, m := range []*Manifest{many, one} {
+		require.NoError(t, writeManifest(s.revisions, m.ID+".manifest", m))
+	}
+
+	list, err := s.readRevisions()
+	require.NoError(t, err)
+	assert.Equal(t, []revision{
+		{ID: rid(2), Created: deployTime, Replaced: deployTime.Add(time.Hour), Incomplete: true, Files: 4, Bytes: 15, HTMLFiles: 2},
+		{ID: rid(1), Files: 1, Bytes: 16, HTMLFiles: 1},
+	}, list)
+}
+
+// Each manifest takes memory and time to decode, so their number is bounded
+// before any is read.
+func TestTooManyManifests(t *testing.T) {
 	home := revisionSite(t)
 	s := openTestSite(t, home)
-	for n := 10; n < 10+maxListed; n++ {
-		m := &Manifest{Format: 1, ID: rid(n), Replaced: deployTime.Add(time.Duration(n) * time.Hour)}
-		require.NoError(t, writeManifest(s.revisions, rid(n)+".manifest", m))
+	for n := 4; n <= maxManifests; n++ {
+		require.NoError(t, writeManifest(s.revisions, rid(n)+".manifest", &Manifest{Format: 1, ID: rid(n)}))
 	}
 	list, err := s.readRevisions()
 	require.NoError(t, err)
-	require.Len(t, list, maxListed)
-	assert.Equal(t, rid(10+maxListed-1), list[0].ID)
-	assert.Equal(t, rid(10), list[maxListed-1].ID)
+	assert.Len(t, list, maxManifests)
 
-	removed, _, err := s.collectObjects()
-	require.NoError(t, err)
+	require.NoError(t, writeManifest(s.revisions, rid(99)+".manifest", &Manifest{Format: 1, ID: rid(99)}))
+	require.NoError(t, os.Remove(filepath.Join(revisionsDir(home), rid(1)+".manifest")))
+	require.NoError(t, os.WriteFile(filepath.Join(revisionsDir(home), rid(1)+".manifest"), []byte("junk"), 0o644))
+	before := snapshot(t, revisionsDir(home))
+
+	_, err = s.readRevisions()
+	requireCode(t, err, CodeLimitExceeded)
+	assert.ErrorContains(t, err, "sites/"+testDomain+"/revisions")
+	removed, freed, err := s.collectObjects()
+	requireCode(t, err, CodeLimitExceeded)
 	assert.Zero(t, removed)
+	assert.Zero(t, freed)
+	assert.Equal(t, before, snapshot(t, revisionsDir(home)))
+}
+
+// What is listed must not grow with what the manifests hold: the worker runs
+// outside the memory limits of the account.
+func TestReadRevisionsKeepsNoEntries(t *testing.T) {
+	home := t.TempDir()
+	require.NoError(t, os.MkdirAll(siteDir(home), 0o755))
+	s := openTestSite(t, home)
+	require.NoError(t, s.ensureRevisions())
+	const manifests, files = 8, 5000
+	deep := strings.Repeat(strings.Repeat("d", 200)+"/", 4)
+	// Each manifest holds some 4 MiB of names.
+	for n := range manifests {
+		m := &Manifest{Format: 1, ID: rid(n), Entries: make([]ManifestEntry, files)}
+		for i := range m.Entries {
+			m.Entries[i] = ManifestEntry{Path: fmt.Sprintf("%s%06d", deep, i), Dir: true}
+		}
+		require.NoError(t, writeManifest(s.revisions, rid(n)+".manifest", m))
+	}
+	heap := func() int64 {
+		runtime.GC()
+		var stats runtime.MemStats
+		runtime.ReadMemStats(&stats)
+		return int64(stats.HeapAlloc) // #nosec G115 -- a test heap is small
+	}
+
+	before := heap()
+	list, err := s.readRevisions()
+	require.NoError(t, err)
+	grown := heap() - before
+	require.Len(t, list, manifests)
+	assert.Less(t, grown, int64(4<<20), "bytes still held after listing")
+	runtime.KeepAlive(list)
 }
 
 func TestCollectObjects(t *testing.T) {
