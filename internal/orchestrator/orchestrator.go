@@ -586,6 +586,7 @@ func (o *Orchestrator) toTenantInfo(t *agentv1.Tenant) *provisioner.TenantInfo {
 		TrafficPaused: t.Status == "suspended" && t.GetTrafficPaused(),
 		HomeDir:       filepath.Join(o.homeBase, t.Username),
 		Limits:        o.defaultLimits,
+		Revisions:     StaticRevisions(t),
 	}
 
 	if t.Limits != nil {

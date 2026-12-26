@@ -44,8 +44,9 @@ const (
 
 // fakeWorker runs the operations in this process, on the real folders.
 type fakeWorker struct {
-	mu   sync.Mutex
-	reqs []sitefs.Request
+	mu    sync.Mutex
+	reqs  []sitefs.Request
+	homes []files.TenantInfo // the account of each request
 	// before runs ahead of an operation and after behind it; an error from
 	// either is the operation's failure, a *sitefs.Error its mistake.
 	before, after func(ctx context.Context, req sitefs.Request) error
@@ -54,6 +55,7 @@ type fakeWorker struct {
 func (w *fakeWorker) Site(ctx context.Context, t *files.TenantInfo, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
 	w.mu.Lock()
 	w.reqs = append(w.reqs, req)
+	w.homes = append(w.homes, *t)
 	before, after := w.before, w.after
 	w.mu.Unlock()
 	if before != nil {

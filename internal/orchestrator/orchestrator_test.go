@@ -1413,3 +1413,28 @@ func TestSuspendedCreationNeverStartsRuntime(t *testing.T) {
 	assert.Equal(t, []string{"provision:alice", "suspend:alice"}, system.actions)
 	assert.Equal(t, []string{"suspend:alice"}, runtime.actions)
 }
+
+// An absent setting and one that keeps no version are different accounts.
+func TestDiffNoticesStaticRevisions(t *testing.T) {
+	keeping := func(n uint32) *agentv1.StaticRevisions { return &agentv1.StaticRevisions{Keep: n} }
+	for _, tc := range []struct {
+		name            string
+		current, wanted *agentv1.StaticRevisions
+		changed         bool
+	}{
+		{"both absent", nil, nil, false},
+		{"same keep", keeping(5), keeping(5), false},
+		{"absent to none", nil, keeping(0), true},
+		{"none to absent", keeping(0), nil, true},
+		{"none to five", keeping(0), keeping(5), true},
+		{"five to none", keeping(5), keeping(0), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := func(keep *agentv1.StaticRevisions) *agentv1.DesiredState {
+				return &agentv1.DesiredState{Tenants: []*agentv1.Tenant{{Id: "t1", Username: "alice", Status: "active", StaticRevisions: keep}}}
+			}
+			diff := orchestrator.ComputeDiff(state(tc.current), state(tc.wanted))
+			assert.Equal(t, tc.changed, len(diff.ToUpdate) == 1)
+		})
+	}
+}

@@ -104,6 +104,15 @@ them. An address that is not a canonical global unicast IP, a second address
 of one family, a name that is not a DNS name, or an address held by two
 accounts refuses the change (`success=false`) or the whole `SyncState`
 (`InvalidArgument`). See [Dedicated addresses](provisioners.md#dedicated-addresses).
+
+`Tenant.static_revisions.keep` is how many earlier versions of each static site
+the account keeps in its home, from 0 (off) to 5. A higher number refuses
+`SyncState` and `ApplyChange` with `InvalidArgument`. A message that is absent
+means the panel does not know the setting, which is not the same as 0. The agent
+then keeps what it has stored, on an UPDATE and on a full sync; an account that
+never had the message behaves as without the feature. Offer the setting only on
+nodes that report the
+[`static_revisions_v1`](control-channel.md#node-capabilities) capability.
 `Tenant.database_users` carries standalone database credentials plus explicit
 per-database grants. A grants-only `DatabaseUser` update may omit `password`;
 the agent preserves the stored credential while reconciling the new grants.
@@ -330,6 +339,17 @@ the sites are served, see [Static sites](provisioners.md#static-sites).
 | `Activate` | Unary | Makes an existing release live |
 | `DeleteRelease` | Unary | Removes a release that is not live |
 | `RemoveSite` | Unary | Removes every release of the site |
+| `GetRevisions` | Unary | Reads what the earlier versions of the account's sites take. Answers `UNIMPLEMENTED` for now |
+| `ApplyRevisions` | Unary | Settles every site of the account with the stored setting; safe to repeat. Answers `UNIMPLEMENTED` for now |
+
+**Earlier versions.** `GetRevisions` and `ApplyRevisions` take a `tenant_id` and
+return `RevisionsState`: `set` (the panel has sent the setting), `keep`,
+`revisions` (earlier versions kept, over all sites), `bytes` (the space they
+take) and `settled` (no site has work left for the setting). On a
+`SiteRelease`, `stored_bytes` is the space an earlier version takes by itself
+and `incomplete` marks one that lacks files. `Activate` refuses such a version
+with `revision_incomplete`, unless `accept_incomplete` is set. The `SiteError`
+then has `count`, the number of files it lacks, and `paths`, at most 20 of them.
 
 **Incremental publishing.** Call `ListReleases` with `inventory_only` for the
 tenant and primary domain. A compatible node returns `inventory_format=phd1`,
@@ -434,6 +454,7 @@ A `SiteError` is the customer's to solve; repeating the same call does not help.
 | `rules_rejected` | nginx refused the redirects or headers of `pidgin.toml` |
 | `release_missing` | The release does not exist |
 | `release_live` | The release is live, so it cannot be deleted |
+| `revision_incomplete` | The earlier version lacks files; `Activate` it with `accept_incomplete` to go back anyway |
 | `upload_lost` | The upload expired or went with an agent restart; upload again |
 | `path_conflict` | Something else is in the way of the site's folder, or another account has a static site for the domain |
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Agent contract for keeping earlier versions of static sites in the customer's space: the per-account setting `Tenant.static_revisions`, the `static_revisions_v1` capability and the `GetRevisions` and `ApplyRevisions` calls.
+
 ## [1.10.0] - 2026-12-26
 
 Paired with PH Panel 1.10.0.

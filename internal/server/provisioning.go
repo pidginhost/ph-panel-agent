@@ -35,6 +35,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	dbprov "github.com/pidginhost/ph-panel-agent/internal/provisioner/db"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
+	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
 	"github.com/pidginhost/ph-panel-agent/internal/tenantcmd"
 )
@@ -815,6 +816,9 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 		if err := validateTenantStatus(t.GetStatus()); err != nil {
 			return nil, status.Errorf(codes.InvalidArgument, "tenant %s: %v", t.GetId(), err)
 		}
+		if err := validateStaticRevisions(t); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "tenant %s: %v", t.GetId(), err)
+		}
 	}
 	if err := validateDedicatedAddresses(desired); err != nil {
 		return nil, status.Error(codes.InvalidArgument, err.Error())
@@ -847,6 +851,7 @@ func (s *provisioningService) SyncState(ctx context.Context, desired *agentv1.De
 	if removalConflict(stored, desired, "") {
 		return nil, status.Error(codes.FailedPrecondition, "account removal underway")
 	}
+	orchestrator.KeepStaticRevisions(stored, desired)
 	// A tenant this node cannot serve stays locked and stays as it is: it
 	// takes no part in admission, the diff or the save below.
 	desired, refused := s.orch.SplitRefused(stored, desired)
@@ -940,6 +945,13 @@ func keepTenants(ds *agentv1.DesiredState, ids []string) *agentv1.DesiredState {
 // configured, the method falls back to its original pass-through
 // behaviour: every call executes.
 func (s *provisioningService) ApplyChange(ctx context.Context, req *agentv1.ChangeRequest) (*agentv1.ChangeResult, error) {
+	// Refused as a call error, before the operation id caches an answer. A
+	// delete applies no setting.
+	if !tenantDelete(req) {
+		if err := validateStaticRevisions(req.GetTenant()); err != nil {
+			return nil, status.Errorf(codes.InvalidArgument, "tenant %s: %v", req.GetTenantId(), err)
+		}
+	}
 	if req.OperationId == "" || s.idempotency == nil {
 		return s.executeApplyChange(ctx, req, nil)
 	}
@@ -1746,6 +1758,9 @@ func mergeTenantFromCreate(dst, src *agentv1.Tenant) {
 	if src.Addresses != nil {
 		dst.Addresses = src.Addresses
 	}
+	if src.StaticRevisions != nil {
+		dst.StaticRevisions = src.StaticRevisions
+	}
 
 	for _, d := range src.Domains {
 		// A resync can revoke or restore mail without carrying the
@@ -1911,6 +1926,15 @@ func validateDedicatedAddresses(ds *agentv1.DesiredState) error {
 	return nil
 }
 
+// validateStaticRevisions refuses a setting that keeps more earlier versions
+// of a site than the site code can.
+func validateStaticRevisions(t *agentv1.Tenant) error {
+	if keep := t.GetStaticRevisions().GetKeep(); keep > sitefs.MaxRevisions {
+		return fmt.Errorf("static revisions keep %d, not from 0 to %d", keep, sitefs.MaxRevisions)
+	}
+	return nil
+}
+
 // validTenantStatuses is the closed set the orchestrator acts on. A status
 // outside it would persist to bbolt and replay forever, and chainFor
 // withdraws only a suspended tenant and applies every other one, so
@@ -1954,6 +1978,10 @@ func applyTenantChange(tenant *agentv1.Tenant, ct agentv1.ChangeType, update *ag
 		if update.Addresses != nil {
 			// An empty message releases the dedicated addresses.
 			tenant.Addresses = update.Addresses
+		}
+		if update.StaticRevisions != nil {
+			// Keep 0 turns the setting off, which is not the same as absent.
+			tenant.StaticRevisions = update.StaticRevisions
 		}
 		if update.Status != "" {
 			if err := validateTenantStatus(update.Status); err != nil {

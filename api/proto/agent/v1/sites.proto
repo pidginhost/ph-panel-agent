@@ -32,6 +32,11 @@ service SiteService {
   rpc RemoveSite(RemoveSiteRequest) returns (RemoveSiteResponse);
   // GetAccountState checks the host and the vhosts loaded by nginx.
   rpc GetAccountState(GetAccountStateRequest) returns (GetAccountStateResponse);
+  // GetRevisions reads what the earlier versions of an account's sites take.
+  rpc GetRevisions(GetRevisionsRequest) returns (RevisionsState);
+  // ApplyRevisions settles every site of the account with the stored
+  // setting. It is safe to repeat.
+  rpc ApplyRevisions(ApplyRevisionsRequest) returns (RevisionsState);
 }
 
 // SiteError is a customer mistake, not a failure of the agent.
@@ -39,6 +44,8 @@ message SiteError {
   string code = 1;
   string message = 2;
   uint32 line = 3;      // line of pidgin.toml, or 0
+  repeated string paths = 4; // some of the files an incomplete version lacks
+  uint32 count = 5;          // how many files it lacks
 }
 
 message SiteRelease {
@@ -48,6 +55,8 @@ message SiteRelease {
   uint64 bytes = 4;
   bool live = 5;
   bool previous = 6;
+  uint64 stored_bytes = 7; // space an earlier version takes by itself
+  bool incomplete = 8;     // an earlier version that lacks files
 }
 
 message UploadSiteArchiveRequest {
@@ -149,6 +158,7 @@ message ActivateSiteRequest {
   string tenant_id = 1;
   string domain = 2;
   string release_id = 3;
+  bool accept_incomplete = 4; // go back even to a version that lacks files
 }
 
 message ActivateSiteResponse {
@@ -184,4 +194,20 @@ message GetAccountStateResponse {
   bool suspended = 3;        // All loaded vhosts are suspended.
   uint64 disk_limit_mb = 4;  // Applied quota in MiB, zero if unlimited.
   repeated string sites = 5; // Domains with a loaded vhost.
+}
+
+message GetRevisionsRequest {
+  string tenant_id = 1;
+}
+
+message ApplyRevisionsRequest {
+  string tenant_id = 1;
+}
+
+message RevisionsState {
+  bool set = 1;         // false: the panel never sent the setting
+  uint32 keep = 2;      // the stored setting
+  uint32 revisions = 3; // earlier versions kept, over all sites
+  uint64 bytes = 4;     // space they take
+  bool settled = 5;     // no site has work left for the setting
 }

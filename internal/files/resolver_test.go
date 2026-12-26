@@ -76,3 +76,32 @@ func TestResolveRefusesReservedTenantNames(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveStaticRevisions(t *testing.T) {
+	none, five := 0, 5
+	for _, tc := range []struct {
+		name   string
+		stored *agentv1.StaticRevisions
+		want   *int
+	}{
+		{"the panel does not know the setting", nil, nil},
+		{"keeps none", &agentv1.StaticRevisions{}, &none},
+		{"keeps five", &agentv1.StaticRevisions{Keep: 5}, &five},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := state.Open(filepath.Join(t.TempDir(), "test.db"))
+			require.NoError(t, err)
+			defer store.Close()
+			tenant := &agentv1.Tenant{Id: "t1", Username: "alice", StaticRevisions: tc.stored}
+			require.NoError(t, orchestrator.SaveDesiredState(store, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{tenant}}))
+			resolver := files.NewTenantResolver(store, "/home")
+
+			resolved, err := resolver.Resolve("t1")
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, resolved.Revisions)
+			info, err := resolver.Info(tenant)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, info.Revisions)
+		})
+	}
+}

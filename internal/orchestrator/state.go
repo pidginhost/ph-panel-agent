@@ -224,6 +224,29 @@ func idSet(ids []string) map[string]struct{} {
 	return set
 }
 
+// KeepStaticRevisions gives each account of desired that names no static
+// revisions setting the stored one. A full sync replaces the account, and a
+// panel that does not know the setting must not drop it.
+func KeepStaticRevisions(stored, desired *agentv1.DesiredState) {
+	had := tenantsByID(stored)
+	for _, t := range desired.GetTenants() {
+		if t.GetStaticRevisions() == nil && had[t.GetId()] != nil {
+			t.StaticRevisions = had[t.GetId()].GetStaticRevisions()
+		}
+	}
+}
+
+// StaticRevisions is how many earlier versions of each static site the
+// account keeps, nil while no panel has said.
+func StaticRevisions(t *agentv1.Tenant) *int {
+	m := t.GetStaticRevisions()
+	if m == nil {
+		return nil
+	}
+	keep := int(m.GetKeep())
+	return &keep
+}
+
 // Removing is an internal status, never accepted from the panel. Keep the
 // complete tenant until every stage of teardown has succeeded. Replaying a
 // normal reconcile in between would recreate what was already removed.
