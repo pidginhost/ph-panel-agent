@@ -294,23 +294,24 @@ var tempLinks = []string{tmpPrefix + linkCurrent, tmpPrefix + linkPrevious}
 
 // clearTempLinks removes the temporary links a killed run left. Anything
 // else under their names is not ours to remove.
-func (s *site) clearTempLinks() error {
+func (s *site) clearTempLinks() (removed int, err error) {
 	for _, name := range tempLinks {
 		info, err := s.dir.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("inspect %s/%s: %w", s.path, name, err)
+			return removed, fmt.Errorf("inspect %s/%s: %w", s.path, name, err)
 		}
 		if info.Mode()&fs.ModeSymlink == 0 {
-			return notALink(s.path + "/" + name)
+			return removed, notALink(s.path + "/" + name)
 		}
 		if err := s.dir.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove %s/%s: %w", s.path, name, err)
+			return removed, fmt.Errorf("remove %s/%s: %w", s.path, name, err)
 		}
+		removed++
 	}
-	return nil
+	return removed, nil
 }
 
 // makeLink makes one link. Tests replace it to run out of space.
@@ -332,7 +333,7 @@ func (s *site) pointTo(name, target string) error {
 		}
 		return fmt.Errorf("create link %s: %w", tmp, err)
 	}
-	if err := s.dir.Rename(tmp, name); err != nil {
+	if err := rename(s.dir, tmp, name); err != nil {
 		return fmt.Errorf("replace %s: %w", name, err)
 	}
 	return nil
@@ -372,7 +373,7 @@ func (s *site) activate(releaseID string) (before Links, err error) {
 	if before.Current == releaseID {
 		return before, nil
 	}
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return Links{}, err
 	}
 	if before.Current != "" && s.previous.id != before.Current {
@@ -430,7 +431,7 @@ func (s *site) setLinks(l Links) error {
 		// No site and nothing to link.
 		return nil
 	}
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return err
 	}
 	// current first: an undo puts the served version back soonest.

@@ -214,7 +214,7 @@ func writeManifest(dir *os.Root, name string, m *Manifest) error {
 	if err := writeSynced(dir, tmp, packed.Bytes()); err != nil {
 		return errors.Join(fmt.Errorf("write manifest %s: %w", name, err), dir.RemoveAll(tmp))
 	}
-	if err := dir.Rename(tmp, name); err != nil {
+	if err := rename(dir, tmp, name); err != nil {
 		return errors.Join(fmt.Errorf("move manifest %s into place: %w", name, err), dir.RemoveAll(tmp))
 	}
 	// Files are moved or removed on the strength of a manifest, so its name
@@ -229,7 +229,7 @@ func writeManifest(dir *os.Root, name string, m *Manifest) error {
 var writeBody = (*os.File).Write
 
 func writeSynced(dir *os.Root, name string, body []byte) error {
-	f, err := dir.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := createFile(dir, name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
@@ -238,9 +238,9 @@ func writeSynced(dir *os.Root, name string, body []byte) error {
 		err = f.Chmod(0o644)
 	}
 	if err == nil {
-		err = f.Sync()
+		err = flush(f)
 	}
-	return errors.Join(err, f.Close())
+	return errors.Join(err, closeFile(f))
 }
 
 // scanManifest lists the version in folder v; the caller fills in all but

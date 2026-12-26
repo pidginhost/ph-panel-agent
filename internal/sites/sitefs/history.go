@@ -37,7 +37,7 @@ func (s *site) remember(id string) error {
 	if err := writeSynced(s.dir, tmp, []byte(strings.Join(ids, "\n")+"\n")); err != nil {
 		return errors.Join(fmt.Errorf("write %s/%s: %w", s.path, historyName, err), removeFile(s.dir, tmp))
 	}
-	if err := s.dir.Rename(tmp, historyName); err != nil {
+	if err := rename(s.dir, tmp, historyName); err != nil {
 		return fmt.Errorf("replace %s/%s: %w", s.path, historyName, err)
 	}
 	return syncDirectory(s.dir, ".")

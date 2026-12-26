@@ -178,7 +178,7 @@ func (m managedSite) prepare() (*site, error) {
 }
 
 func (m managedSite) prepareLinks(s *site) error {
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return err
 	}
 	target := filepath.Join(m.store.Name(), s.path, "releases")
@@ -478,7 +478,7 @@ func (m managedSite) move(id string, undo *Links, reverting bool) (Links, error)
 	if s.dir == nil {
 		return Links{}, releaseMissing(id)
 	}
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return Links{}, err
 	}
 	before := Links{Current: s.current.id, Previous: s.previous.id}
@@ -543,7 +543,7 @@ func (m managedSite) recover() error {
 	if s.dir == nil {
 		return nil
 	}
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return err
 	}
 	for _, name := range []string{tmpPrefix + managedPending, tmpPrefix + managedPrior} {

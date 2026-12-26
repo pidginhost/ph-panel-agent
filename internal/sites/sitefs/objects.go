@@ -116,7 +116,7 @@ func (s *site) ensureRevisions() error {
 
 // makeFolder creates parent/name unless it is there, and opens it.
 func makeFolder(parent *os.Root, name, shown string) (*os.Root, error) {
-	switch err := parent.Mkdir(name, 0o755); {
+	switch err := makeDir(parent, name, 0o755); {
 	case err == nil:
 		// Whatever the umask of the worker.
 		if err := parent.Chmod(name, 0o755); err != nil {
@@ -271,6 +271,9 @@ func (s *site) collectObjects() (removed int, freed uint64, err error) {
 		}
 		object, err := fileNames(info)
 		if err != nil {
+			return removed, freed, err
+		}
+		if err := settleStep("collect object"); err != nil {
 			return removed, freed, err
 		}
 		if err := s.objects.Remove(key); err != nil {

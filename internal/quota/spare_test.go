@@ -33,6 +33,8 @@ func TestSpareBytes(t *testing.T) {
 		{name: "short row", res: platform.CmdResult{Stdout: header + "alice,ok,ok,1\n"}, err: "alice"},
 		{name: "no used column", res: platform.CmdResult{Stdout: "User,BlockHardLimit\nalice,4\n"}, err: "alice"},
 		{name: "too large", res: platform.CmdResult{Stdout: header + "alice,ok,ok,0,0,18446744073709551615,,0,0,0,\n"}, err: "overflows"},
+		{name: "largest", res: platform.CmdResult{Stdout: header + "alice,ok,ok,1,0,18014398509481984,,0,0,0,\n"}, spare: 18014398509481983 << 10, limited: true},
+		{name: "too large by one", res: platform.CmdResult{Stdout: header + "alice,ok,ok,0,0,18014398509481984,,0,0,0,\n"}, err: "overflows"},
 		{name: "failed", res: platform.CmdResult{ExitCode: 1, Stderr: "quota not on"}, err: "quota not on"},
 		{name: "not run", fails: errExec, err: errExec.Error()},
 	} {

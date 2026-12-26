@@ -22,8 +22,9 @@ const maxFreed = 10_000
 //
 // It touches nothing in releases/ of any site: a version not settled yet may
 // hold files that are nowhere else. A site it cannot make sense of is left as
-// it is, and so is one without a live version, as with settle. It is for a full quota only, as the disk of the node is not the
-// customer's to make room on.
+// it is, and so is one without a live version, as with settle. It is for a
+// full quota only, as the disk of the node is not the customer's to make room
+// on.
 //
 // The caller holds the lock of the account. A nil room makes none.
 type room struct {
@@ -187,13 +188,14 @@ func (r *room) look(domain string) (assets, revisions []roomStep) {
 	if !s.current.exists {
 		return nil, nil
 	}
-	gone := lastNames{}
-	found, at, err := s.assetsToFree(r.keptAssets(domain), gone)
+	gone, at, err := s.assetsToFree(r.keptAssets(domain))
 	if err != nil {
 		skip(err)
 	}
-	if found {
+	if gone != nil {
 		assets = []roomStep{{domain: domain, replaced: at}}
+	} else {
+		gone = lastNames{}
 	}
 	list, err := s.revisionsToFree(r.keptRevisions(s, domain), gone)
 	if err != nil {
@@ -283,14 +285,15 @@ func (l lastNames) bytes() uint64 {
 	return sum
 }
 
-// assetsToFree looks for assets kept of versions other than keep and drops
-// their names in gone. at is when the newest were made. Assets that cannot be
-// listed count for nothing.
-func (s *site) assetsToFree(keep []string, gone lastNames) (found bool, at time.Time, err error) {
+// assetsToFree looks for assets kept of versions other than keep. gone follows
+// their files as all those names go, and is nil when there are none or when
+// they cannot be listed. at is when the newest were made. An error beside gone
+// tells of a folder that counts for nothing.
+func (s *site) assetsToFree(keep []string) (gone lastNames, at time.Time, err error) {
 	shown := s.path + "/" + assetsFolder
 	assets, err := ourFolder(s.dir, assetsFolder, shown)
 	if err != nil || assets == nil {
-		return false, at, err
+		return nil, at, err
 	}
 	defer assets.Close() //nolint:errcheck // read-only
 	var unread error
@@ -302,13 +305,15 @@ func (s *site) assetsToFree(keep []string, gone lastNames) (found bool, at time.
 		if err != nil {
 			return fmt.Errorf("inspect %s/%s: %w", shown, e.Name(), err)
 		}
-		found = true
+		if gone == nil {
+			gone = lastNames{}
+		}
 		if info.ModTime().After(at) {
 			at = info.ModTime()
 		}
 		files, err := filesIn(assets, e.Name(), shown+"/"+e.Name())
 		if err != nil {
-			unread = err
+			unread = errors.Join(unread, err)
 			return nil //nolint:nilerr // reported at the end, and the other assets still count
 		}
 		for _, info := range files {
@@ -319,17 +324,17 @@ func (s *site) assetsToFree(keep []string, gone lastNames) (found bool, at time.
 		return nil
 	})
 	if err != nil {
-		return false, at, err
+		return nil, at, err
 	}
-	return found, at, unread
+	return gone, at, unread
 }
 
 // freeAssets removes the assets kept of versions other than keep. The link to
-// them goes first, as when they expire.
+// them goes first, as when they expire. What could not be read goes too, and
+// is an error beside done, as freed does not count it.
 func (s *site) freeAssets(keep []string) (done bool, freed uint64, err error) {
-	gone := lastNames{}
-	found, _, unread := s.assetsToFree(keep, gone)
-	if !found {
+	gone, _, unread := s.assetsToFree(keep)
+	if gone == nil {
 		return false, 0, unread
 	}
 	if s.keptAssets.present && !slices.Contains(keep, s.keptAssets.id) {
@@ -340,10 +345,13 @@ func (s *site) freeAssets(keep []string) (done bool, freed uint64, err error) {
 			return false, 0, fmt.Errorf("sync %s: %w", s.path, err)
 		}
 	}
-	if err := s.removeAssets(keep...); err != nil {
+	if err := settleStep("free assets"); err != nil {
 		return false, 0, err
 	}
-	return true, gone.bytes(), nil
+	if _, err := s.removeAssets(keep...); err != nil {
+		return false, 0, errors.Join(err, unread)
+	}
+	return true, gone.bytes(), unread
 }
 
 // revisionsToFree lists the revisions other than keep, the oldest first, and
@@ -420,6 +428,9 @@ func (s *site) freeRevision(id string) (done bool, freed uint64, err error) {
 	// A manifest that came back after a crash would miss its objects.
 	if err := syncDirectory(s.revisions, "."); err != nil {
 		return true, freed, fmt.Errorf("sync revisions: %w", err)
+	}
+	if err := settleStep("free objects"); err != nil {
+		return true, freed, err
 	}
 	_, objects, err := s.collectObjects()
 	return true, freed + objects, err

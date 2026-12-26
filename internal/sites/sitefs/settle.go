@@ -55,6 +55,7 @@ type settling struct {
 	// that old is not in the history yet.
 	unlisted error
 	late     bool
+	moved    bool // old was set aside by this run
 	// history makes room on a full quota. Without a version to settle it is
 	// nil: nothing may go for small files of ours alone.
 	history *room
@@ -72,21 +73,23 @@ var settleSteps = []struct {
 	name    string
 	run     func(*settling) error
 	without func(r *settling, cause error) error
+	// cheap is a step whose without costs nothing, so no history goes for it.
+	cheap bool
 }{
-	{"begin", (*settling).begin, nil},
-	{"forget", (*settling).forget, nil},
-	{"history", (*settling).remember, (*settling).rememberLate},
-	{"manifest", (*settling).writeRevision, (*settling).drop},
-	{"promote", (*settling).promote, nil},
-	{"move", (*settling).move, (*settling).drop},
-	{"assets", (*settling).keepAssets, nil},
-	{"sync", (*settling).sync, nil},
-	{"aside", (*settling).aside, nil},
-	{"link", (*settling).link, (*settling).unlink},
-	{"old", (*settling).removeOld, nil},
-	{"mark", (*settling).mark, (*settling).unmarked},
-	{"trim", (*settling).trim, nil},
-	{"expire", (*settling).expire, nil},
+	{"begin", (*settling).begin, nil, false},
+	{"forget", (*settling).forget, nil, false},
+	{"history", (*settling).remember, (*settling).rememberLate, true},
+	{"manifest", (*settling).writeRevision, (*settling).drop, false},
+	{"promote", (*settling).promote, nil, false},
+	{"move", (*settling).move, (*settling).drop, false},
+	{"assets", (*settling).keepAssets, nil, false},
+	{"sync", (*settling).sync, nil, false},
+	{"aside", (*settling).aside, nil, false},
+	{"link", (*settling).link, (*settling).unlink, false},
+	{"old", (*settling).removeOld, nil, false},
+	{"mark", (*settling).mark, (*settling).unmarked, false},
+	{"trim", (*settling).trim, nil, false},
+	{"expire", (*settling).expire, nil, false},
 }
 
 // settle follows a switch of versions. It turns the version replaced into a
@@ -128,7 +131,11 @@ func settle(home *os.Root, domain string, keep int, now time.Time, protect ...st
 		}
 	}
 	for _, step := range settleSteps {
-		err := r.history.retry(func() error {
+		history := r.history
+		if step.cheap {
+			history = nil
+		}
+		err := history.retry(func() error {
 			if err := settleStep(step.name); err != nil {
 				return err
 			}
@@ -182,53 +189,77 @@ func (r *settling) close() {
 // begin removes what a stopped run left under temporary names. The switch
 // itself must be on disk before anything is taken from the version replaced.
 func (r *settling) begin() error {
-	s := r.s
-	if err := s.clearTempLinks(); err != nil {
-		return err
-	}
-	if err := s.openRevisions(); err != nil {
-		return err
-	}
-	if err := removeFile(s.dir, tmpPrefix+historyName); err != nil {
-		return err
-	}
-	leftovers, err := s.clearReleases(false)
-	r.cleared = r.cleared || leftovers > 0
+	err := r.clearing(r.s.clearLeftovers())
 	if err != nil {
 		return err
 	}
+	return syncDirectory(r.s.dir, ".")
+}
+
+// clearing notes whether a removal gave something back.
+func (r *settling) clearing(removed int, err error) error {
+	r.cleared = r.cleared || removed > 0
+	return err
+}
+
+// clearLeftovers removes the temporary names a killed run left anywhere in the
+// site, which are dead under the lock of the account. One it cannot remove
+// does not keep the others. It returns how many went.
+func (s *site) clearLeftovers() (int, error) {
+	var removed int
+	var errs []error
+	count := func(n int, err error) {
+		removed += n
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if s.dir == nil {
+		return 0, nil
+	}
+	count(s.clearTempLinks())
+	count(removeLeftover(s.dir, tmpPrefix+historyName))
+	count(s.clearReleases(false))
+	count(0, s.openRevisions())
 	if s.revisions != nil {
-		_, err := removeNames(s.revisions, func(e fs.DirEntry) bool {
+		count(removeNames(s.revisions, func(e fs.DirEntry) bool {
 			id, ok := strings.CutPrefix(e.Name(), tmpPrefix)
 			id, manifest := strings.CutSuffix(id, manifestSuffix)
 			return ok && manifest && ValidReleaseID(id)
-		})
-		if err != nil {
-			return err
-		}
+		}))
+	}
+	if s.objects != nil {
+		count(removeLeftover(s.objects, copyName))
 	}
 	assets, err := openFolder(s.dir, assetsFolder, s.path+"/"+assetsFolder)
-	if err != nil {
-		return err
-	}
+	count(0, err)
 	if assets != nil {
 		defer assets.Close() //nolint:errcheck // the removal through it is checked
+		count(removeLeftover(assets, copyName))
 	}
-	for _, dir := range []*os.Root{s.objects, assets} {
-		if dir == nil {
-			continue
-		}
-		if err := removeFile(dir, copyName); err != nil {
-			return err
-		}
+	return removed, errors.Join(errs...)
+}
+
+// removeLeftover is removeFile that counts.
+func removeLeftover(dir *os.Root, name string) (int, error) {
+	err := dir.Remove(name)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return 0, nil
+	case err != nil:
+		return 0, fmt.Errorf("remove %s: %w", name, err)
 	}
-	return syncDirectory(s.dir, ".")
+	return 1, nil
 }
 
 // clearReleases removes the temporary names of the folder of versions and,
 // with orphans, the files beside a version that is gone. It returns how many
-// went.
+// went. Without a live version nothing settles the version set aside last, and
+// it may be all the site has, so it stays.
 func (s *site) clearReleases(orphans bool) (int, error) {
+	if s.releases == nil {
+		return 0, nil
+	}
 	return removeNames(s.releases, func(e fs.DirEntry) bool {
 		id, tmp := strings.CutPrefix(e.Name(), tmpPrefix)
 		id, settings := strings.CutSuffix(id, ".toml")
@@ -237,7 +268,7 @@ func (s *site) clearReleases(orphans bool) (int, error) {
 		case !ValidReleaseID(id) || settings && manifest:
 			return false
 		case tmp:
-			return true
+			return s.current.exists || id != s.previous.id
 		case !orphans || !settings && !manifest || e.IsDir() || id == s.current.id:
 			return false
 		}
@@ -324,7 +355,7 @@ func (r *settling) forget() error {
 	if r.s.revisions == nil {
 		return nil
 	}
-	if err := removeFile(r.s.revisions, r.s.current.id+manifestSuffix); err != nil {
+	if err := r.clearing(removeLeftover(r.s.revisions, r.s.current.id+manifestSuffix)); err != nil {
 		return err
 	}
 	return syncDirectory(r.s.revisions, ".")
@@ -451,7 +482,7 @@ func (r *settling) promote() error {
 		if err := settleStep("promote object"); err != nil {
 			return err
 		}
-		if err := removeFile(r.s.objects, key); err != nil {
+		if err := r.clearing(removeLeftover(r.s.objects, key)); err != nil {
 			return err
 		}
 	}
@@ -564,7 +595,7 @@ func (r *settling) linkFile(from, dir, to string, info fs.FileInfo) error {
 	if err := syncFile(site, tmp); err != nil {
 		return errors.Join(err, removeFile(site, tmp))
 	}
-	if err := site.Rename(tmp, to); err != nil {
+	if err := rename(site, tmp, to); err != nil {
 		return errors.Join(err, removeFile(site, tmp))
 	}
 	return nil
@@ -590,7 +621,7 @@ func syncFile(dir *os.Root, name string) error {
 	if err != nil {
 		return fmt.Errorf("open %s: %w", name, err)
 	}
-	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+	if err := errors.Join(flush(f), f.Close()); err != nil {
 		return fmt.Errorf("sync %s: %w", name, err)
 	}
 	return nil
@@ -646,11 +677,14 @@ func (r *settling) aside() error {
 		return nil
 	}
 	tmp := tmpPrefix + r.old
-	if err := r.s.removeFolder(tmp); err != nil {
-		return fmt.Errorf("remove leftover %s: %w", tmp, err)
-	}
-	if err := r.s.releases.Rename(r.old, tmp); err != nil {
-		return fmt.Errorf("set version %s aside: %w", r.old, err)
+	if !r.moved {
+		if err := r.s.removeFolder(tmp); err != nil {
+			return fmt.Errorf("remove leftover %s: %w", tmp, err)
+		}
+		if err := rename(r.s.releases, r.old, tmp); err != nil {
+			return fmt.Errorf("set version %s aside: %w", r.old, err)
+		}
+		r.moved = true // the sync can fail on a full quota and be repeated
 	}
 	return syncDirectory(r.s.releases, ".")
 }
@@ -667,7 +701,7 @@ func (r *settling) link() error {
 		return err
 	}
 	// A try on a full quota may have left one.
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return err
 	}
 	if exists {
@@ -696,7 +730,7 @@ func (r *settling) unlink(cause error) error {
 // removeOld removes the version set aside, files beside versions that are
 // gone, and all assets but those previous leads to.
 func (r *settling) removeOld() error {
-	if _, err := r.s.clearReleases(true); err != nil {
+	if err := r.clearing(r.s.clearReleases(true)); err != nil {
 		return err
 	}
 	if r.late {
@@ -714,7 +748,7 @@ func (r *settling) removeOld() error {
 	if r.s.keptAssets.present {
 		keep = r.s.keptAssets.id
 	}
-	return r.s.removeAssets(keep)
+	return r.clearing(r.s.removeAssets(keep))
 }
 
 // unmarked goes on without the marks. A restore checks every file, so it finds
@@ -830,7 +864,7 @@ func (r *settling) expire() error {
 				return err
 			}
 			r.cleared = true
-			if err := s.removeAssets(); err != nil {
+			if _, err := s.removeAssets(); err != nil {
 				return err
 			}
 		}
@@ -851,7 +885,5 @@ func (r *settling) expire() error {
 			return err
 		}
 	}
-	orphans, err := s.clearReleases(true)
-	r.cleared = r.cleared || orphans > 0
-	return err
+	return r.clearing(s.clearReleases(true))
 }

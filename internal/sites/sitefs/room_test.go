@@ -418,19 +418,46 @@ func TestFullArchiveFreesWhileWriting(t *testing.T) {
 func everyWrite(t *testing.T, home string, n int) (failed func() bool) {
 	t.Helper()
 	revisions := len(revisionIDs(t, home))
-	calls, hit := 0, false
+	calls, hit, changed := 0, false, false
 	full := func() error {
 		calls++
 		if calls > n && len(revisionIDs(t, home)) >= revisions {
 			hit = true
 			return syscall.EDQUOT
 		}
+		changed = true
 		return nil
 	}
 	wasDir, wasBody, wasSmall, wasLink, wasSymlink := makeDir, copyBody, writeBody, hardLink, makeLink
+	wasCreate, wasClose, wasFlush, wasRename := createFile, closeFile, flush, rename
 	t.Cleanup(func() {
 		makeDir, copyBody, writeBody, hardLink, makeLink = wasDir, wasBody, wasSmall, wasLink, wasSymlink
+		createFile, closeFile, flush, rename = wasCreate, wasClose, wasFlush, wasRename
 	})
+	createFile = func(d *os.Root, name string, flag int, mode os.FileMode) (*os.File, error) {
+		if err := full(); err != nil {
+			return nil, err
+		}
+		return wasCreate(d, name, flag, mode)
+	}
+	closeFile = func(f *os.File) error { return errors.Join(wasClose(f), full()) }
+	flush = func(f *os.File) error {
+		info, err := f.Stat()
+		require.NoError(t, err)
+		if info.IsDir() && !changed {
+			return wasFlush(f) // nothing in it waits for blocks
+		}
+		if err := full(); err != nil {
+			return err
+		}
+		return wasFlush(f)
+	}
+	rename = func(d *os.Root, from, to string) error {
+		if err := full(); err != nil {
+			return err
+		}
+		return wasRename(d, from, to)
+	}
 	makeDir = func(d *os.Root, name string, mode os.FileMode) error {
 		if err := full(); err != nil {
 			return err
@@ -561,6 +588,72 @@ func TestPublishingUnderAQuota(t *testing.T) {
 	}
 	assert.Positive(t, removed)
 	assert.GreaterOrEqual(t, len(revisionIDs(t, home)), 2, "only what was needed went")
+}
+
+// filesUnder counts what takes a file of the quota in home.
+func filesUnder(t *testing.T, home string) int {
+	t.Helper()
+	seen := map[node]bool{}
+	require.NoError(t, filepath.WalkDir(home, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		n, err := nodeOf(info)
+		seen[n] = true
+		return err
+	}))
+	return len(seen)
+}
+
+// The limit on the number of files answers EDQUOT too, but only when a file is
+// made. Each step gives back at least the file of a manifest, so freeing goes
+// on until the version fits or no history is left.
+func TestPublishingUnderAFileLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		spare   int
+		removed int
+		fits    bool
+	}{
+		{"nothing to free", 20, 0, true},
+		{"assets", 0, 0, true},
+		{"one revision", -3, 1, true},
+		{"two revisions", -6, 2, true},
+		{"never", -20, 3, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			versions(t, home, 1, 4)
+			limit := filesUnder(t, home) + tc.spare
+			wasCreate, wasDir, wasSymlink := createFile, makeDir, makeLink
+			t.Cleanup(func() { createFile, makeDir, makeLink = wasCreate, wasDir, wasSymlink })
+			createFile = func(d *os.Root, name string, flag int, mode os.FileMode) (*os.File, error) {
+				if filesUnder(t, home) >= limit {
+					return nil, syscall.EDQUOT
+				}
+				return wasCreate(d, name, flag, mode)
+			}
+			makeDir = func(d *os.Root, name string, mode os.FileMode) error {
+				if filesUnder(t, home) >= limit {
+					return syscall.EDQUOT
+				}
+				return wasDir(d, name, mode)
+			}
+			resp := answered(t, home, 5, at(5), Request{Op: OpExtract, ReleaseID: rid(5)}, delta(t, 4, 5))
+			assert.Len(t, resp.Removed, tc.removed)
+			if tc.fits {
+				require.Nil(t, resp.Error)
+			} else {
+				require.NotNil(t, resp.Error)
+				assert.Equal(t, CodeQuotaExceeded, resp.Error.Code)
+				assert.Equal(t, big(4)["a.css"], bodyOf(t, inVersion(home, 4, "a.css")))
+			}
+		})
+	}
 }
 
 func TestRestoreNeverRemovesItsTarget(t *testing.T) {
@@ -726,6 +819,289 @@ func TestHistoryFileOnAFullQuota(t *testing.T) {
 	assert.Empty(t, finished(t, home, 0, at(2), Request{Op: OpSettle}).Unfinished)
 	checkSite(t, home, 0)
 	assert.True(t, answered(t, home, 0, at(2), Request{Op: OpInspect, ReleaseID: rid(1)}, nil).Retired)
+}
+
+// The history is a small file that can wait, so no revision goes for it.
+func TestHistoryFileCostsNoRevision(t *testing.T) {
+	home := t.TempDir()
+	versions(t, home, 1, 3)
+	deployed(t, home, 4, big(4))
+	was := writeBody
+	t.Cleanup(func() { writeBody = was })
+	writeBody = func(f *os.File, b []byte) (int, error) {
+		if _, err := os.Lstat(inVersion(home, 3, "")); err == nil && strings.HasSuffix(f.Name(), historyName) {
+			return 0, syscall.EDQUOT
+		}
+		return was(f, b)
+	}
+	resp := finished(t, home, 5, at(4), Request{Op: OpSettle})
+	assert.Empty(t, resp.Removed)
+	assert.Empty(t, resp.Unfinished)
+	assert.Len(t, revisionIDs(t, home), 3)
+	checkSite(t, home, 5)
+	gone, err := openTestSite(t, home).wasLive(rid(3))
+	require.NoError(t, err)
+	assert.True(t, gone)
+}
+
+// leftover is a file of that many bytes under a name of a killed run.
+func leftover(t *testing.T, home, name string, size int) {
+	t.Helper()
+	p := filepath.Join(siteDir(home), name)
+	require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
+	require.NoError(t, os.WriteFile(p, bytes.Repeat([]byte("x"), size), 0o644))
+}
+
+// What a killed run left counts in the number the agent read, and is ours to
+// remove: it must neither refuse a publish nor cost a revision.
+func TestLeftoversAreNoReasonToRefuse(t *testing.T) {
+	t.Run("first publish", func(t *testing.T) {
+		home := t.TempDir()
+		leftover(t, home, "releases/"+tmpPrefix+rid(1)+"/big.bin", 3<<20)
+		underQuota(t, home, 4<<20)
+		free := uint64(1 << 20)
+		resp := answered(t, home, 5, at(1), Request{Op: OpExtract, ReleaseID: rid(1), QuotaFree: &free}, archiveFile(t, zipOf(t, withIndex(big(1))...)))
+		require.Nil(t, resp.Error)
+		activateAndSettle(t, home, 5, 1, at(1))
+	})
+	t.Run("only the folder of the site", func(t *testing.T) {
+		home := t.TempDir()
+		require.NoError(t, os.MkdirAll(siteDir(home), 0o755))
+		require.Nil(t, publishing(t, home, 5, 1, at(1), big(1)).Error)
+	})
+	t.Run("settling fails at once", func(t *testing.T) {
+		home := t.TempDir()
+		publish(t, home, 5, 4, map[string]string{"a.css": "a", "same.css": "same"})
+		require.NoError(t, os.WriteFile(filepath.Join(siteDir(home), "assets"), []byte("mine"), 0o644))
+		setLink(t, home, "previous", "assets/"+rid(3))
+		leftover(t, home, "releases/"+tmpPrefix+rid(5)+"/big.bin", 2<<20)
+		resp := publishDelta(t, home, 4, 5, deltaNeed-1)
+		require.Nil(t, resp.Error)
+		assert.Contains(t, resp.Unfinished, "assets")
+		assert.Equal(t, "mine", bodyOf(t, filepath.Join(siteDir(home), "assets")))
+	})
+	t.Run("a copy among the objects", func(t *testing.T) {
+		home := t.TempDir()
+		versions(t, home, 1, 4)
+		leftover(t, home, "revisions/objects/"+copyName, 2<<20)
+		resp := publishDelta(t, home, 4, 5, deltaNeed-1)
+		require.Nil(t, resp.Error)
+		assert.Empty(t, resp.Removed)
+		assert.Len(t, revisionIDs(t, home), 3)
+	})
+	t.Run("restore without a live version", func(t *testing.T) {
+		home := t.TempDir()
+		versions(t, home, 1, 3)
+		require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
+		leftover(t, home, "releases/"+tmpPrefix+rid(9)+"/big.bin", 2<<20)
+		underQuota(t, home, usedBy(t, home)-1<<20)
+		resp := answered(t, home, 5, at(4), Request{Op: OpRestore, ReleaseID: rid(1), Accept: true}, nil)
+		require.Nil(t, resp.Error)
+		assert.Equal(t, big(1)["a.css"], bodyOf(t, inVersion(home, 1, "a.css")))
+	})
+}
+
+// Without a live version a version set aside may be all the site has.
+func TestLeftoversKeepTheVersionSetAside(t *testing.T) {
+	home := t.TempDir()
+	versions(t, home, 1, 1)
+	deployed(t, home, 2, big(2))
+	stopBefore(t, home, 5, at(2), "link")
+	aside := filepath.Join(releasesDir(home), tmpPrefix+rid(1))
+	require.DirExists(t, aside)
+	require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
+	require.Nil(t, publishing(t, home, 5, 3, at(3), big(3)).Error)
+	assert.Equal(t, big(1)["a.css"], bodyOf(t, filepath.Join(aside, "a.css")))
+}
+
+func TestSettlingTellsThatItRemoved(t *testing.T) {
+	for name, put := range map[string]func(t *testing.T, home string){
+		"history":       func(t *testing.T, home string) { leftover(t, home, tmpPrefix+historyName, 9) },
+		"link":          func(t *testing.T, home string) { setLink(t, home, tmpPrefix+linkCurrent, "releases/"+rid(2)) },
+		"version":       func(t *testing.T, home string) { leftover(t, home, "releases/"+tmpPrefix+rid(9)+"/x", 9) },
+		"manifest":      func(t *testing.T, home string) { leftover(t, home, "revisions/"+tmpPrefix+rid(9)+manifestSuffix, 9) },
+		"live manifest": func(t *testing.T, home string) { leftover(t, home, "revisions/"+rid(2)+manifestSuffix, 9) },
+		"object copy":   func(t *testing.T, home string) { leftover(t, home, "revisions/objects/"+copyName, 9) },
+		"asset copy":    func(t *testing.T, home string) { leftover(t, home, "assets/"+copyName, 9) },
+		"old assets":    func(t *testing.T, home string) { leftover(t, home, "assets/"+rid(9)+"/x", 9) },
+		"orphan":        func(t *testing.T, home string) { leftover(t, home, "releases/"+rid(9)+".toml", 9) },
+		"live object": func(t *testing.T, home string) {
+			require.NoError(t, os.Link(inVersion(home, 2, "a.css"), objectPath(home, "a.css", big(2)["a.css"])))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			versions(t, home, 1, 2)
+			assert.False(t, settled(t, home, 5, at(2)).cleared)
+			put(t, home)
+			assert.True(t, settled(t, home, 5, at(2)).cleared)
+			assert.False(t, settled(t, home, 5, at(2)).cleared)
+			checkSite(t, home, 5)
+		})
+	}
+}
+
+// Assets listed only in part must not count: they may never be removed.
+func TestAssetsListedInPartCountForNothing(t *testing.T) {
+	home := t.TempDir()
+	versions(t, home, 1, 1)
+	leftover(t, home, "assets/"+rid(8)+"/x", 8<<10)
+	leftover(t, home, "assets/"+rid(9)+"/x", 8<<10)
+	was := maxScanned
+	t.Cleanup(func() { maxScanned = was })
+	maxScanned = 1
+	gone, _, err := openTestSite(t, home).assetsToFree(nil)
+	require.Error(t, err)
+	assert.Nil(t, gone)
+}
+
+func TestFreeAssetsTellsWhatItCouldNotRead(t *testing.T) {
+	home := t.TempDir()
+	versions(t, home, 1, 1)
+	leftover(t, home, "assets/"+rid(8)+"/x", 8<<10)
+	leftover(t, home, "assets/"+rid(9)+"/x", 8<<10)
+	closeFolder(t, filepath.Join(siteDir(home), "assets", rid(8)), 0)
+	done, freed, err := openTestSite(t, home).freeAssets(nil)
+	assert.True(t, done)
+	assert.Equal(t, uint64(8<<10), freed)
+	require.ErrorContains(t, err, rid(8))
+	assert.NoDirExists(t, filepath.Join(siteDir(home), "assets"))
+}
+
+// When the sites cannot be listed nobody knows what could be freed, so the
+// kernel decides.
+func TestPublishWithoutAListOfSites(t *testing.T) {
+	home, unlisted := twoSites(t), t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(unlisted, "sites"), nil, 0o644))
+	r, notes := testRoom(t, unlisted)
+	none := uint64(0)
+	r.quotaFree = &none
+	_, err := extractLinked(openHome(t, home), delta(t, 4, 5), testDomain, rid(5), Limits{}, nil, r, at(5))
+	require.NoError(t, err)
+	assert.Contains(t, fmt.Sprint(*notes), "sites")
+	assert.Empty(t, r.removed)
+}
+
+// killedWhileFreeing runs do and stops it for good at the n-th point inside a
+// freeing step, counted from 0. It reports whether it got there.
+func killedWhileFreeing(t *testing.T, n int, do func()) (where string) {
+	t.Helper()
+	settleStep = func(name string) error {
+		if name == "free assets" || name == "free objects" || name == "collect object" {
+			if n--; n < 0 {
+				where = name
+				panic(errStopped) // nothing after it runs, as when killed
+			}
+		}
+		return nil
+	}
+	defer func() {
+		settleStep = func(string) error { return nil }
+		if p := recover(); p != nil && p != any(errStopped) {
+			panic(p)
+		}
+	}()
+	do()
+	return ""
+}
+
+// checkPromises looks at a site where a run was killed: a revision that does
+// not say it is incomplete still has all its files, and previous leads to
+// assets that are there.
+func checkPromises(t *testing.T, home string) {
+	t.Helper()
+	s := openTestSite(t, home)
+	require.NoError(t, s.openRevisions())
+	for _, id := range revisionIDs(t, home) {
+		m, err := readManifest(s.revisions, id+manifestSuffix, id)
+		require.NoError(t, err)
+		if _, err := s.releases.Lstat(id); err == nil || m.Incomplete {
+			continue // not settled yet, or honest
+		}
+		for _, e := range m.Entries {
+			if e.Key == "" {
+				continue
+			}
+			if _, err := s.objects.Lstat(e.Key); err == nil {
+				continue
+			}
+			body, err := s.dir.ReadFile("current/" + e.Path)
+			require.NoError(t, err, "%s of revision %s", e.Path, id)
+			require.Equal(t, e.Key, keyOf(e.Path, string(body)), "%s of revision %s", e.Path, id)
+		}
+	}
+	assert.Equal(t, s.keptAssets.present, s.keptAssets.exists, "previous leads to assets that are gone")
+}
+
+func TestKilledWhileFreeing(t *testing.T) {
+	built := twoSites(t)
+	r, _ := testRoom(t, built)
+	gain, err := r.reclaimable()
+	require.NoError(t, err)
+	free := deltaNeed - gain
+	runs := map[string]struct {
+		do func(t *testing.T, home string)
+		// live is the version that is live in the end.
+		live int
+	}{
+		"publish": {func(t *testing.T, home string) {
+			require.Nil(t, publishDelta(t, home, 4, 5, free).Error)
+		}, 5},
+		"return": {func(t *testing.T, home string) {
+			manifestsFail(t)
+			answered(t, home, 5, at(5), Request{Op: OpRestore, ReleaseID: rid(3)}, nil)
+		}, 3},
+		"settle": {func(t *testing.T, home string) {
+			if linkOf(t, home, "current") == "releases/"+rid(4) {
+				deployed(t, home, 5, big(5))
+			}
+			manifestsFail(t)
+			answered(t, home, 5, at(5), Request{Op: OpSettle}, nil)
+		}, 0},
+	}
+	for name, run := range runs {
+		t.Run(name, func(t *testing.T) {
+			seen := map[string]bool{}
+			for n := 0; ; n++ {
+				require.Less(t, n, 100)
+				home := t.TempDir()
+				require.NoError(t, os.Mkdir(filepath.Join(home, "sites"), 0o755))
+				for _, domain := range []string{testDomain, otherDomain} {
+					require.NoError(t, os.Rename(filepath.Join(copyOfSite(t, filepath.Join(built, "sites", domain)), "."), filepath.Join(home, "sites", domain)))
+				}
+				was := writeBody
+				where := killedWhileFreeing(t, n, func() { run.do(t, home) })
+				writeBody = was
+				if where == "" {
+					break
+				}
+				seen[where] = true
+				checkPromises(t, home)
+				asOther(t, home, func() { checkPromises(t, home) })
+				switch name {
+				case "publish":
+					resp := publishing(t, home, 5, 5, at(5), big(5))
+					require.Nil(t, resp.Error)
+				case "return":
+					finished(t, home, 5, at(5), Request{Op: OpRestore, ReleaseID: rid(3)})
+				}
+				if run.live != 0 {
+					finished(t, home, 5, at(5), Request{Op: OpActivate, ReleaseID: rid(run.live)})
+				}
+				finished(t, home, 5, at(5), Request{Op: OpSettle})
+				asOther(t, home, func() {
+					settled(t, home, 5, at(20))
+					assert.Equal(t, big(14)["a.css"], bodyOf(t, inVersion(home, 14, "a.css")))
+				})
+				checkSites(t, home)
+				// Nothing is left that no revision needs.
+				_, freed, err := openTestSite(t, home).collectObjects()
+				require.NoError(t, err)
+				assert.Zero(t, freed, "%s %d", where, n)
+			}
+			assert.Equal(t, map[string]bool{"free assets": true, "free objects": true, "collect object": true}, seen)
+		})
+	}
 }
 
 func TestNodeFullRemovesNothing(t *testing.T) {

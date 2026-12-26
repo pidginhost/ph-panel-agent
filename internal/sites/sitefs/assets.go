@@ -46,22 +46,22 @@ func (s *site) hasAssets(id string) (bool, error) {
 
 // removeAssets removes the assets of every version but the ones to keep. Other
 // names in the folder are the customer's.
-func (s *site) removeAssets(keep ...string) error {
+func (s *site) removeAssets(keep ...string) (int, error) {
 	assets, err := openFolder(s.dir, assetsFolder, s.path+"/"+assetsFolder)
 	if err != nil || assets == nil {
-		return err
+		return 0, err
 	}
 	defer assets.Close() //nolint:errcheck // the removals through it are checked
-	_, err = removeNames(assets, func(e fs.DirEntry) bool {
+	removed, err := removeNames(assets, func(e fs.DirEntry) bool {
 		return e.IsDir() && ValidReleaseID(e.Name()) && !slices.Contains(keep, e.Name())
 	})
 	if err != nil {
-		return err
+		return removed, err
 	}
 	if err := removeIfEmpty(s.dir, assetsFolder); err != nil {
-		return fmt.Errorf("remove %s/%s: %w", s.path, assetsFolder, err)
+		return removed, fmt.Errorf("remove %s/%s: %w", s.path, assetsFolder, err)
 	}
-	return nil
+	return removed, nil
 }
 
 // keepAssets is buildAssets that goes without them on a full quota. A revision
@@ -72,14 +72,14 @@ func (r *settling) keepAssets() error {
 	if !outOfQuota(err) {
 		return err
 	}
-	if err := r.s.removeAssets(); err != nil {
+	if err := r.clearing(r.s.removeAssets()); err != nil {
 		return err
 	}
 	if err = r.buildAssets(); !outOfQuota(err) {
 		return err
 	}
 	r.note(fmt.Errorf("no assets are kept for open pages: %w", err))
-	return r.s.removeAssets()
+	return r.clearing(r.s.removeAssets())
 }
 
 // buildAssets makes assets/<old>. The files are links to objects or to the
@@ -203,7 +203,7 @@ func makeFolders(dir *os.Root, name string, made map[string]bool) error {
 		missing = append(missing, name)
 	}
 	for _, d := range slices.Backward(missing) {
-		if err := dir.Mkdir(d, 0o755); err != nil {
+		if err := makeDir(dir, d, 0o755); err != nil {
 			return fmt.Errorf("create %s: %w", d, err)
 		}
 		// Whatever the umask of the worker.

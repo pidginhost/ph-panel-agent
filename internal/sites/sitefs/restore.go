@@ -413,7 +413,7 @@ func (r *restoring) build() error {
 		if e.Target == "" {
 			continue
 		}
-		if err := v.Symlink(e.Target, e.Path); err != nil {
+		if err := makeLink(v, e.Target, e.Path); err != nil {
 			return fmt.Errorf("create link %s: %w", e.Path, err)
 		}
 	}
@@ -504,7 +504,7 @@ func (r *restoring) place() error {
 		// Set aside first, so a run killed here leaves no version with
 		// files missing. Settling removes this name.
 		aside := tmp + manifestSuffix
-		if err := releases.Rename(r.id, aside); err != nil {
+		if err := rename(releases, r.id, aside); err != nil {
 			return fmt.Errorf("set version %s aside: %w", r.id, err)
 		}
 		r.leftover = false
@@ -516,11 +516,11 @@ func (r *restoring) place() error {
 		return err
 	}
 	if r.manifest.Config != nil {
-		if err := releases.Rename(tmp+".toml", r.id+".toml"); err != nil {
+		if err := rename(releases, tmp+".toml", r.id+".toml"); err != nil {
 			return fmt.Errorf("move settings file into place: %w", err)
 		}
 	}
-	if err := releases.Rename(tmp, r.id); err != nil {
+	if err := rename(releases, tmp, r.id); err != nil {
 		return fmt.Errorf("move version into place: %w", err)
 	}
 	return nil

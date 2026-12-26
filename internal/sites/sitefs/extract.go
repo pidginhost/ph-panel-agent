@@ -167,6 +167,14 @@ var copyBody = io.Copy
 // makeDir makes one folder of a version. Tests replace it to run out of space.
 var makeDir = (*os.Root).Mkdir
 
+// The other calls a full quota can fail. Tests replace them likewise.
+var (
+	createFile = (*os.Root).OpenFile
+	closeFile  = (*os.File).Close
+	flush      = (*os.File).Sync
+	rename     = (*os.Root).Rename
+)
+
 // Extract unpacks archive, a .zip or .tar.gz, into
 // sites/<domain>/releases/<releaseID> of home, and keeps the archive's
 // pidgin.toml byte for byte as releases/<releaseID>.toml. It makes nothing
@@ -510,7 +518,8 @@ const manifestRoom = 1 << 20
 // makeRoom removes history until the version, which needs that many bytes
 // beside its manifest, fits in what the account may still write. One that would
 // not fit without any history is refused and nothing removed. What is known
-// only while writing is left to the kernel, also when the numbers are old.
+// only while writing is left to the kernel, also when the numbers are old or
+// the sites cannot be listed.
 func (p *plan) makeRoom(need uint64) error {
 	h := p.how.history
 	if h == nil || h.quotaFree == nil || p.unsized {
@@ -523,7 +532,8 @@ func (p *plan) makeRoom(need uint64) error {
 	short := need - *h.quotaFree
 	gain, err := h.reclaimable()
 	if err != nil {
-		return err
+		h.note(err)
+		return nil
 	}
 	if gain < short {
 		return quotaShort(short - gain)
@@ -843,7 +853,7 @@ func (p *plan) write(home *os.Root, releasesDir, id string, now time.Time) (*Ext
 			return nil, discard(home, releases, created, id, kept, err)
 		}
 	}
-	if err := history.retry(func() error { return releases.Rename(tmp, id) }); err != nil {
+	if err := history.retry(func() error { return rename(releases, tmp, id) }); err != nil {
 		return nil, discard(home, releases, created, id, kept, fmt.Errorf("move version into place: %w", err))
 	}
 	return x, nil
@@ -864,7 +874,7 @@ func ensureFolders(home *os.Root, releasesDir string, history *room) ([]string, 
 		case !errors.Is(err, fs.ErrNotExist):
 			return created, fmt.Errorf("inspect %s: %w", p, err)
 		}
-		err = history.retry(func() error { return home.Mkdir(p, 0o755) })
+		err = history.retry(func() error { return makeDir(home, p, 0o755) })
 		if errors.Is(err, fs.ErrExist) {
 			// A deploy of another domain of the account made it meanwhile.
 			if info, err := home.Lstat(p); err == nil && info.IsDir() {
@@ -949,7 +959,7 @@ func (p *plan) fill(releases *os.Root, tmp string, links *linking, now time.Time
 		return nil, err
 	}
 	for _, i := range p.links {
-		if err := history.retry(func() error { return v.Symlink(p.members[i].target, p.rel[i]) }); err != nil {
+		if err := history.retry(func() error { return makeLink(v, p.members[i].target, p.rel[i]) }); err != nil {
 			return nil, fmt.Errorf("create link %s: %w", p.rel[i], err)
 		}
 	}
@@ -1011,7 +1021,7 @@ func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, links *
 			}
 		}()
 	}
-	f, err := v.OpenFile(rel, flags|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := createFile(v, rel, flags|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return 0, fmt.Errorf("create %s: %w", rel, err)
 	}
@@ -1032,7 +1042,7 @@ func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, links *
 		// archive or the umask say.
 		err = f.Chmod(0o644)
 	}
-	if closeErr := f.Close(); err == nil && closeErr != nil {
+	if closeErr := closeFile(f); err == nil && closeErr != nil {
 		err = closeErr
 	}
 	switch {
@@ -1085,15 +1095,15 @@ func (p *plan) keepSettings(releases *os.Root, id string, now time.Time) (bool, 
 		return false, nil
 	}
 	tmp := ".tmp-" + final
-	f, err := releases.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := createFile(releases, tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return false, fmt.Errorf("create settings file: %w", err)
 	}
-	_, err = f.Write(p.settings)
+	_, err = writeBody(f, p.settings)
 	if err == nil {
 		err = f.Chmod(0o644)
 	}
-	if closeErr := f.Close(); err == nil && closeErr != nil {
+	if closeErr := closeFile(f); err == nil && closeErr != nil {
 		err = closeErr
 	}
 	if err == nil {
@@ -1102,7 +1112,7 @@ func (p *plan) keepSettings(releases *os.Root, id string, now time.Time) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("write settings file: %w", err)
 	}
-	if err := releases.Rename(tmp, final); err != nil {
+	if err := rename(releases, tmp, final); err != nil {
 		return false, fmt.Errorf("move settings file into place: %w", err)
 	}
 	return true, nil

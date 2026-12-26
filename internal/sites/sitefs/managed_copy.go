@@ -118,7 +118,7 @@ func syncDirectory(root *os.Root, name string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return errors.Join(flush(d), d.Close())
 }
 
 func copyTree(src, dst *os.Root) error {

@@ -242,6 +242,8 @@ func (r *revisionRun) extract(archive *os.File) error {
 		return err
 	}
 	defer s.close()
+	// Settling may have stopped before it got there, or had no live version.
+	r.clearLeftovers(s)
 	if pending := s.pending(); failed != nil && pending != "" {
 		// The next switch takes previous away from it, and then only the
 		// history tells that it was live.
@@ -278,6 +280,12 @@ func (r *revisionRun) restore() error {
 	if err := r.settle(r.keepOneMore(), id); err != nil {
 		return err
 	}
+	s, err := openSiteOf(r.home, r.req.Domain, true)
+	if err != nil {
+		return err
+	}
+	r.clearLeftovers(s) // settling leaves a site without a live version alone
+	s.close()
 	// A step of freeing can take a name from the files that were checked,
 	// so each try starts anew.
 	return r.withHistory(func(history *room) error {
@@ -287,6 +295,17 @@ func (r *revisionRun) restore() error {
 			return err
 		})
 	}, id)
+}
+
+// clearLeftovers removes what killed runs left before room is made: it counts
+// in the quota, and neither a refusal nor a revision may come of it. What the
+// agent read of the quota before is wrong then.
+func (r *revisionRun) clearLeftovers(s *site) {
+	removed, err := s.clearLeftovers()
+	r.settled = r.settled || removed > 0
+	if err != nil {
+		r.note(err)
+	}
 }
 
 // keepOneMore is what to keep before a revision goes: brought back or deleted,
@@ -781,7 +800,8 @@ func (s *site) removeKeptAssets() error {
 	if err := removeOurFile(assets, copyName); err != nil {
 		return err
 	}
-	return s.removeAssets()
+	_, err = s.removeAssets()
+	return err
 }
 
 // usage reads no manifest, so it is quick for an account with many sites.

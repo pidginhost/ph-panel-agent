@@ -132,8 +132,8 @@ func (l *linking) reference(ref *referenceReader, rel string, room *uint64, now 
 }
 
 // share replaces the written file rel by a link when the live file at that
-// path holds the same, and reports whether it did. The written file is right whatever the tenant does to
-// the live one meanwhile, so in doubt it stays.
+// path holds the same, and reports whether it did. The written file is right
+// whatever the tenant does to the live one meanwhile, so in doubt it stays.
 func (l *linking) share(rel string, size int64, key string) (bool, error) {
 	l.keys[rel] = key
 	if l.live == nil {
@@ -169,7 +169,7 @@ func (l *linking) share(rel string, size int64, key string) (bool, error) {
 	if err != nil || !same {
 		return false, errors.Join(err, l.site.Remove(tmp))
 	}
-	if err := l.site.Rename(tmp, l.to+"/"+rel); err != nil {
+	if err := rename(l.site, tmp, l.to+"/"+rel); err != nil {
 		return false, fmt.Errorf("replace %s by a link: %w", rel, err)
 	}
 	return true, nil
@@ -243,7 +243,7 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, size int64, names 
 		}
 		*room -= need
 	}
-	f, err := site.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := createFile(site, to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		if room != nil {
 			*room += need
@@ -258,7 +258,7 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, size int64, names 
 		// Whatever the umask of the worker.
 		err = f.Chmod(0o644)
 	}
-	if err = errors.Join(err, f.Close()); err == nil {
+	if err = errors.Join(err, closeFile(f)); err == nil {
 		err = site.Chtimes(to, now, now)
 	}
 	switch {
