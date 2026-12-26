@@ -580,9 +580,10 @@ func TestApplyRevisionsOff(t *testing.T) {
 		state := n.apply()
 		assert.True(t, state.GetSettled())
 		assert.Zero(t, state.GetRevisions())
-		assert.Zero(t, state.GetBytes())
+		assert.EqualValues(t, len("two"), state.GetBytes(), "for open pages of the other site")
 		assert.Equal(t, "three", read(t, n.path(second, "releases", releaseThree, "index.html")))
-		for _, name := range []string{"revisions", "assets", "previous", ".history"} {
+		assert.FileExists(t, n.path(second, ".history"))
+		for _, name := range []string{"revisions", "assets", "previous"} {
 			_, err := os.Lstat(n.path(second, name))
 			assert.ErrorIs(t, err, fs.ErrNotExist, name)
 		}

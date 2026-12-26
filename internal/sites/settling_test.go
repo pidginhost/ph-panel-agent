@@ -120,13 +120,6 @@ func TestApplyRevisionsOffEverywhere(t *testing.T) {
 		}
 		return n
 	}
-	gone := func(t *testing.T, n *node, domain string) {
-		t.Helper()
-		for _, name := range []string{"revisions", "assets", ".history", "previous"} {
-			_, err := os.Lstat(n.path(domain, name))
-			assert.ErrorIs(t, err, os.ErrNotExist, "%s of %s", name, domain)
-		}
-	}
 	t.Run("a domain that left", func(t *testing.T) {
 		n := setup(t)
 		n.keep(0)
@@ -134,8 +127,8 @@ func TestApplyRevisionsOffEverywhere(t *testing.T) {
 		state := n.apply()
 		assert.True(t, state.GetSettled())
 		assert.Zero(t, state.GetRevisions())
-		assert.Zero(t, state.GetBytes())
-		gone(t, n, second)
+		assert.NoDirExists(t, n.path(second, "revisions"))
+		assert.FileExists(t, n.path(second, ".history"))
 		assert.Equal(t, "two", read(t, n.path(second, "current", "index.html")))
 		assert.Equal(t, "two", n.live())
 	})
@@ -171,14 +164,15 @@ func TestApplyRevisionsOffEverywhere(t *testing.T) {
 			t.Skip("root may write anywhere")
 		}
 		n := keepNode(t, 0)
-		require.NoError(t, os.MkdirAll(n.path("left.example"), 0o755))
-		require.NoError(t, os.WriteFile(n.path("left.example", ".history"), nil, 0o644))
-		require.NoError(t, os.Chmod(n.path("left.example"), 0o555))
-		t.Cleanup(func() { _ = os.Chmod(n.path("left.example"), 0o755) })
+		left := n.path("left.example", "revisions")
+		require.NoError(t, os.MkdirAll(left, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(left, ".tmp-"+releaseOne+".manifest"), nil, 0o644))
+		require.NoError(t, os.Chmod(left, 0o555))
+		t.Cleanup(func() { _ = os.Chmod(left, 0o755) })
 		state := n.apply()
 		assert.Zero(t, state.GetRevisions())
 		assert.False(t, state.GetSettled())
-		require.NoError(t, os.Chmod(n.path("left.example"), 0o755))
+		require.NoError(t, os.Chmod(left, 0o755))
 		assert.True(t, n.apply().GetSettled())
 	})
 	t.Run("the setting is on again", func(t *testing.T) {
@@ -201,6 +195,87 @@ func TestApplyRevisionsOffEverywhere(t *testing.T) {
 		assert.True(t, n.apply().GetSettled())
 		assert.FileExists(t, n.path(second, "revisions", releaseOne+".manifest"))
 	})
+}
+
+// With revisions off the versions that were live stay known, so a repeat of a
+// deploy whose answer was lost does not put old content live.
+func TestRepeatedDeployAfterApplyRevisionsOff(t *testing.T) {
+	n := keepNode(t, 5)
+	first := n.request(releaseOne, site(t, "one"))
+	_, err := n.client.Deploy(ctxOf(t), first)
+	require.NoError(t, err)
+	n.deploy(releaseTwo, site(t, "two"))
+	n.keep(0)
+	assert.True(t, n.apply().GetSettled())
+	n.restart()
+	switched := len(n.web.calls)
+	again, err := n.client.Deploy(ctxOf(t), first)
+	require.NoError(t, err)
+	require.Nil(t, again.GetError())
+	assert.False(t, again.GetRelease().GetLive())
+	assert.Equal(t, "two", n.live())
+	assert.Len(t, n.web.calls, switched)
+	checkSite(t, n, "example.com")
+}
+
+// Pages open since before the last publish find their assets for an hour, with
+// revisions off too.
+func TestOpenPagesAfterApplyRevisionsOff(t *testing.T) {
+	n := keepNode(t, 5)
+	n.deploy(releaseOne, site(t, "one"))
+	n.deploy(releaseTwo, site(t, "two"))
+	n.keep(0)
+	asset := n.path("example.com", "previous", "assets", "one-3f9a1c2b.js")
+	for range 2 {
+		assert.True(t, n.apply().GetSettled())
+		assert.Equal(t, "one", read(t, asset))
+	}
+	old := time.Now().Add(-61 * time.Minute)
+	require.NoError(t, os.Chtimes(n.path("example.com", "assets", releaseOne), old, old))
+	state := n.apply()
+	assert.True(t, state.GetSettled())
+	assert.Zero(t, state.GetBytes())
+	for _, name := range []string{"assets", "previous"} {
+		_, err := os.Lstat(n.path("example.com", name))
+		assert.ErrorIs(t, err, os.ErrNotExist, name)
+	}
+}
+
+// An adoption stopped halfway leaves the only whole copy on the volume and the
+// manifest in the home as its sign.
+func TestApplyRevisionsOffAfterAStoppedAdoption(t *testing.T) {
+	n := managedNode(t, 1<<20)
+	n.deploy(releaseOne, site(t, "one"))
+	n.deploy(releaseTwo, site(t, "two"))
+	n.keep(5)
+	sign := n.path("example.com", "revisions", releaseOne+".manifest")
+	require.NoError(t, os.MkdirAll(filepath.Dir(sign), 0o755))
+	require.NoError(t, os.WriteFile(sign, nil, 0o644))
+	require.NoError(t, os.Remove(n.path("example.com", "previous"))) // as without hashed assets
+	n.keep(0)
+	n.worker.set(failOp(sitefs.OpAdopt), nil)
+	assert.False(t, n.apply().GetSettled())
+	assert.FileExists(t, sign)
+
+	// A round before the account had the setting could prune there.
+	home, err := os.OpenRoot(n.home("alice"))
+	require.NoError(t, err)
+	defer home.Close() //nolint:errcheck // a test's handle
+	volume, err := os.OpenRoot(filepath.Join(n.managedRoot, alice))
+	require.NoError(t, err)
+	defer volume.Close() //nolint:errcheck // a test's handle
+	keep := 0
+	_, err = sitefs.RunManaged(home, volume, sitefs.Request{Op: sitefs.OpPrune, Domain: "example.com", Keep: &keep}, nil, time.Now())
+	require.NoError(t, err)
+	assert.Equal(t, "one", read(t, filepath.Join(n.onVolume("example.com", releaseOne), "index.html")))
+
+	n.worker.set(nil, nil)
+	state := n.apply()
+	assert.True(t, state.GetSettled())
+	assert.Zero(t, state.GetRevisions())
+	assert.Equal(t, "two", n.live())
+	assert.NoDirExists(t, filepath.Join(n.managedRoot, alice, "sites", "example.com"))
+	checkSite(t, n, "example.com")
 }
 
 // What a site still on the release volume has there is not touched.

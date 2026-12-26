@@ -383,7 +383,12 @@ func (s *Service) purge(ctx context.Context, tenantID string, wait time.Duration
 	info.Revisions = keep
 	ctx, cancel := context.WithTimeout(ctx, s.removeLimit)
 	defer cancel()
-	resp, err := s.run(ctx, s.homeOf(info), sitefs.Request{Op: sitefs.OpPurge}, nil)
+	home := s.homeOf(info)
+	// Only there shows what a stopped move still needs.
+	if home.managed, err = s.hasVolume(home); err != nil {
+		return false, err
+	}
+	resp, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpPurge}, nil)
 	return err == nil && resp.Unfinished == "", err
 }
 

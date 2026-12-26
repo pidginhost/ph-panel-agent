@@ -33,6 +33,10 @@ const (
 // independently capped volume holds candidates and the rollback copy.
 // The agent serializes switches and all other mutations of these roots.
 func RunManaged(home, store *os.Root, req Request, archive *os.File, now time.Time) (*Response, error) {
+	if req.Op == OpPurge && home != nil && store != nil && req.Keep != nil {
+		r := &revisionRun{home: home, req: req, keep: *req.Keep, now: now}
+		return r.finish(r.purge(store))
+	}
 	if home == nil || store == nil || !ValidDomain(req.Domain) || req.ReleaseID != "" && !ValidReleaseID(req.ReleaseID) {
 		return nil, errors.New("invalid managed site operation")
 	}

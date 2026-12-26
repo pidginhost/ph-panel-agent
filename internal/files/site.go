@@ -125,7 +125,7 @@ func CheckSiteRequest(req sitefs.Request, archive *os.File) error {
 			return errors.New("site operation make-room is for sites on the release volume and accounts with revisions")
 		}
 	case sitefs.OpPurge:
-		if !revisions || *req.Keep != 0 {
+		if req.Keep == nil || *req.Keep != 0 {
 			return errors.New("site operation purge is for accounts that keep no revisions")
 		}
 	case sitefs.OpSettle, sitefs.OpRestore, sitefs.OpDiscard, sitefs.OpUsage:
@@ -316,11 +316,11 @@ func CheckSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 
 // mayBeUnfinished reports whether the operation may say beside its result what
 // it could not do. Without revisions only a prune does, and on the release
-// volume an adopt, a making of room and the removal of a version whose adoption
-// was stopped.
+// volume an adopt, a making of room, a purge and the removal of a version whose
+// adoption was stopped.
 func mayBeUnfinished(req sitefs.Request) bool {
 	if !hasRevisions(req) {
-		return req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt || req.Op == sitefs.OpMakeRoom ||
+		return req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt || req.Op == sitefs.OpMakeRoom || req.Op == sitefs.OpPurge ||
 			req.Op == sitefs.OpDeleteRelease && req.Keep != nil
 	}
 	switch req.Op {

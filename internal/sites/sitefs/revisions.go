@@ -35,8 +35,10 @@ const (
 	// no domain.
 	OpUsage = "usage"
 	// OpPurge removes the revisions of all sites of the home, whatever became
-	// of them, with their objects, the assets kept and the history. It has no
-	// domain and needs Keep 0. Versions stay.
+	// of them, with their objects, and where no version is live the assets
+	// kept. It has no domain and needs Keep 0. Versions and the history stay.
+	// With Request.ManagedRoot it leaves alone, and notes, a site whose
+	// adoption was stopped.
 	OpPurge = "purge"
 )
 
@@ -99,7 +101,7 @@ func RunRevisions(home *os.Root, req Request, archive *os.File, now time.Time) (
 	case OpUsage:
 		err = r.usage()
 	case OpPurge:
-		err = r.purge()
+		err = r.purge(nil)
 	default:
 		return nil, fmt.Errorf("unknown site operation %q", req.Op)
 	}
@@ -730,18 +732,6 @@ func (r *revisionRun) remove() error {
 			return fmt.Errorf("remove %s/releases: %w", s.path, err)
 		}
 	}
-	if err := s.removeHistory(); err != nil {
-		return err
-	}
-	if err := removeIfEmpty(s.top, r.req.Domain); err != nil {
-		return fmt.Errorf("remove %s: %w", s.path, err)
-	}
-	return nil
-}
-
-// removeHistory removes all that is kept of versions that were live before,
-// except for their folders.
-func (s *site) removeHistory() error {
 	if err := s.removeRevisions(); err != nil {
 		return err
 	}
@@ -752,6 +742,9 @@ func (s *site) removeHistory() error {
 		if err := removeOurFile(s.dir, name); err != nil {
 			return err
 		}
+	}
+	if err := removeIfEmpty(s.top, r.req.Domain); err != nil {
+		return fmt.Errorf("remove %s: %w", s.path, err)
 	}
 	return nil
 }

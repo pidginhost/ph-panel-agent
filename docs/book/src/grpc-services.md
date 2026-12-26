@@ -352,7 +352,8 @@ is still on the release volume, and while a replaced version waits on a site
 that has no live one; call again then. A call that ends early leaves its place
 to the next one. With `keep` 0 it also removes the earlier versions of sites
 without a live version and of domains the account no longer has; complete
-releases stay. `GetRevisions` only reads and waits for nobody. On a
+releases stay, and so do for an hour the assets that open pages of the version
+before still ask for. `GetRevisions` only reads and waits for nobody. On a
 `SiteRelease`, `stored_bytes` is the space an earlier version takes by itself
 and `incomplete` marks one that lacks files. `Activate` refuses such a version
 with `revision_incomplete`, unless `accept_incomplete` is set. The `SiteError`

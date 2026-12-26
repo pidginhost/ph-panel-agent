@@ -821,7 +821,10 @@ func TestSiteRequestChecks(t *testing.T) {
 		{"purge with revisions to keep", sitefs.Request{Op: sitefs.OpPurge, Keep: keep(1)}, false},
 		{"purge without the setting", sitefs.Request{Op: sitefs.OpPurge}, false},
 		{"purge of a site", sitefs.Request{Op: sitefs.OpPurge, Domain: siteTestDomain, Keep: keep(0)}, false},
-		{"purge of a managed volume", sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1", Keep: keep(0)}, false},
+		{"purge beside a managed volume", sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1", Keep: keep(0)}, true},
+		{"purge beside a managed volume with revisions", sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1", Keep: keep(1)}, false},
+		{"purge of a site on a managed volume", sitefs.Request{Op: sitefs.OpPurge, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(0)}, false},
+		{"purge of a managed volume without the setting", sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1"}, false},
 		{"make room", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: keep(5), QuotaFree: &free}, true},
 		{"make room for no version", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
 		{"make room in the home", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, Keep: keep(5)}, false},
@@ -877,6 +880,7 @@ func TestSiteAdoptResponse(t *testing.T) {
 func TestSitePurgeAndRoomResponses(t *testing.T) {
 	none, keep := 0, 5
 	purge := sitefs.Request{Op: sitefs.OpPurge, Keep: &none}
+	beside := sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1", Keep: &none}
 	room := sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: &keep}
 	mistake := &sitefs.Error{Code: sitefs.CodeQuotaExceeded, Message: "x"}
 	for _, tc := range []struct {
@@ -891,6 +895,8 @@ func TestSitePurgeAndRoomResponses(t *testing.T) {
 		{"purged and a release", purge, sitefs.Response{Done: true, Release: &sitefs.Release{ID: siteTestRelease, Live: true}}, false},
 		{"purged with links", purge, sitefs.Response{Done: true, Links: &sitefs.Links{}}, false},
 		{"purged on the volume", purge, sitefs.Response{Done: true, Managed: true}, false},
+		{"purged in part beside the volume", beside, sitefs.Response{Done: true, Unfinished: "x"}, true},
+		{"purged beside the volume and named", beside, sitefs.Response{Done: true, Removed: []string{siteTestRelease}}, false},
 		{"room made", room, sitefs.Response{Done: true, Removed: []string{"other.example/" + siteTestRelease}, Unfinished: "x"}, true},
 		{"no room", room, sitefs.Response{Error: mistake, Unfinished: "x"}, true},
 		{"room of a bad site", room, sitefs.Response{Done: true, Removed: []string{"../" + siteTestRelease}}, false},

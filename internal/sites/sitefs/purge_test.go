@@ -1,6 +1,7 @@
 package sitefs
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -21,15 +22,20 @@ func purge(t *testing.T, home string) *Response {
 	return resp
 }
 
-// notHistory is what a purge must leave: everything but our own names.
-func notHistory(t *testing.T, home string) map[string]string {
+// afterPurge is what a purge must leave: everything but the revisions, and
+// but the assets kept where no version is live.
+func afterPurge(t *testing.T, home string, notLive ...string) map[string]string {
 	t.Helper()
-	left := map[string]string{}
-	for name, body := range snapshot(t, home) {
-		if strings.Contains(name, "/revisions") || strings.Contains(name, "/assets") && !strings.Contains(name, "/releases/") || strings.HasSuffix(name, "/"+historyName) {
-			continue
+	left := snapshot(t, home)
+	for name := range left {
+		if strings.Contains(name, "/revisions") {
+			delete(left, name)
 		}
-		left[name] = body
+		for _, domain := range notLive {
+			if strings.HasPrefix(name, "sites/"+domain+"/assets") || name == "sites/"+domain+"/previous" {
+				delete(left, name)
+			}
+		}
 	}
 	return left
 }
@@ -52,17 +58,15 @@ func TestPurge(t *testing.T) {
 		previous, _ = os.Readlink(filepath.Join(dir, "previous"))
 		return current, previous
 	}
-	want := notHistory(t, home)
-	for _, domain := range []string{testDomain, otherDomain} {
-		for name := range want {
-			if strings.HasSuffix(name, domain+"/previous") {
-				delete(want, name) // it leads to assets
-			}
-		}
-	}
+	want := afterPurge(t, home, otherDomain)
 	assert.Equal(t, &Response{Done: true}, purge(t, home))
 	assert.Equal(t, want, snapshot(t, home))
-	assert.Equal(t, &Usage{}, finished(t, home, 0, at(20), Request{Op: OpUsage}).Usage)
+	assert.Zero(t, finished(t, home, 0, at(20), Request{Op: OpUsage}).Usage.Revisions)
+	for _, dir := range []string{mine, other, third} {
+		assert.FileExists(t, filepath.Join(dir, historyName))
+	}
+	assert.DirExists(t, filepath.Join(mine, "previous", "assets"), "open pages still need it")
+	assert.NoDirExists(t, filepath.Join(other, "assets"))
 	current, previous := links(third)
 	assert.Equal(t, "releases/"+rid(23), current)
 	assert.Equal(t, "releases/"+rid(22), previous, "whole until it is settled")
@@ -85,16 +89,92 @@ func TestPurgeLeavesWhatIsNotOurs(t *testing.T) {
 	other := filepath.Join(home, "sites", otherDomain)
 	require.NoError(t, os.RemoveAll(filepath.Join(other, "revisions")))
 	require.NoError(t, os.Symlink(outside, filepath.Join(other, "revisions")))
-	require.NoError(t, os.Remove(filepath.Join(other, historyName)))
-	require.NoError(t, os.Mkdir(filepath.Join(other, historyName), 0o755))
 	assert.Equal(t, &Response{Done: true}, purge(t, home))
 	for _, name := range notes {
 		assert.Equal(t, "mine", bodyOf(t, filepath.Join(siteDir(home), name)))
 	}
 	assert.FileExists(t, filepath.Join(outside, rid(1)+manifestSuffix))
-	assert.DirExists(t, filepath.Join(other, historyName))
 	assert.Empty(t, revisionIDs(t, home))
 	assert.Equal(t, []string{"notes"}, objectNames(t, home))
+}
+
+// Behind a current that is not ours something may be served.
+func TestPurgeWithAForeignCurrent(t *testing.T) {
+	home := twoSites(t)
+	require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
+	setLink(t, home, "current", "releases/mine")
+	want := afterPurge(t, home)
+	assert.Equal(t, &Response{Done: true}, purge(t, home))
+	assert.Equal(t, want, snapshot(t, home))
+}
+
+// The manifest in the home is all that tells of a stopped adoption. Without it
+// the version that only the volume has would be one that nobody needs.
+func TestPurgeLeavesAStoppedAdoption(t *testing.T) {
+	unsynced(t)
+	zero := 0
+	purgeBoth := func(t *testing.T, home, volume string) *Response {
+		t.Helper()
+		resp, err := RunManaged(openHome(t, home), openHome(t, volume), Request{Op: OpPurge, Keep: &zero}, nil, at(20))
+		require.NoError(t, err)
+		require.True(t, resp.Done)
+		return resp
+	}
+	for name, one := range kindsOfSite {
+		for _, keep := range []int{0, 5} {
+			home, volume := managedPairOf(t, one)
+			seen := stopAt(t, -1)
+			adopted(t, home, volume, keep)
+			points := *seen
+			for i, point := range points {
+				t.Run(fmt.Sprint(name, "/", keep, "/", i, " ", point), func(t *testing.T) {
+					home, volume := managedPairOf(t, one)
+					asOther(t, home, func() { versions(t, home, 11, 14) })
+					stopAt(t, i)
+					_, err := tryAdopt(t, home, volume, keep)
+					require.ErrorIs(t, err, errStopped)
+					settleStep = func(string) error { return nil }
+					if _, err := os.Stat(inVersion(volume, 1, "")); err != nil {
+						require.Equal(t, "adopt sign", point)
+						assert.Empty(t, purgeBoth(t, home, volume).Unfinished)
+						return
+					}
+					site, onDisk := snapshot(t, siteDir(home)), snapshot(t, volume)
+					begun := false
+					for name := range site {
+						begun = begun || strings.HasSuffix(name, manifestSuffix) && strings.Contains(name, "revisions/")
+					}
+					resp := purgeBoth(t, home, volume)
+					if begun {
+						assert.Contains(t, resp.Unfinished, rid(1))
+						assert.Equal(t, site, snapshot(t, siteDir(home)))
+					}
+					assert.Equal(t, onDisk, snapshot(t, volume))
+					assert.NoDirExists(t, filepath.Join(home, "sites", otherDomain, "revisions"), "the others go on")
+
+					assert.Empty(t, onVolume(t, home, volume, Request{Op: OpPrune, Keep: &zero}).Removed)
+					assert.DirExists(t, inVersion(volume, 1, ""))
+					adopted(t, home, volume, 0)
+					assert.Empty(t, purgeBoth(t, home, volume).Unfinished)
+					assert.Empty(t, revisionIDs(t, home))
+				})
+			}
+		}
+	}
+	t.Run("its revision was lost", func(t *testing.T) {
+		home, volume := managedPair(t)
+		stopAdoptAt(t, home, volume, "adopt volume")
+		require.NoError(t, os.RemoveAll(revisionsDir(home)))
+		require.NoError(t, os.Remove(filepath.Join(siteDir(home), "current")))
+		before := snapshot(t, home)
+		assert.Contains(t, purgeBoth(t, home, volume).Unfinished, rid(1))
+		assert.Equal(t, before, snapshot(t, home), "previous still tells of it")
+	})
+	for _, req := range []Request{{Op: OpPurge}, {Op: OpPurge, Keep: new(5)}, {Op: OpPurge, Keep: &zero, Domain: testDomain}} {
+		home, volume := managedPair(t)
+		_, err := RunManaged(openHome(t, home), openHome(t, volume), req, nil, at(20))
+		requireFailure(t, err)
+	}
 }
 
 // One site that cannot be cleared does not keep the others.
