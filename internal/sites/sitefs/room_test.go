@@ -1188,3 +1188,54 @@ func TestActivateOnAFullQuota(t *testing.T) {
 	settled(t, home, 5, at(5))
 	checkSites(t, home)
 }
+
+// A link to the volume that nothing is behind any more must not keep history
+// from making room. Only the agent can say so, and never against the links to
+// the versions.
+func TestRoomWithALeftoverLink(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		noVolume, uses bool
+		goes           bool
+	}{
+		{"nothing there", true, false, true},
+		{"not known", false, false, false},
+		{"still used", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := twoSites(t)
+			var before map[string]string
+			asOther(t, home, func() {
+				setLink(t, home, managedLink, "/gone/releases")
+				if tc.uses {
+					require.NoError(t, os.Remove(filepath.Join(siteDir(home), linkPrevious)))
+					setLink(t, home, linkPrevious, "managed/"+rid(10))
+				}
+				before = snapshot(t, siteDir(home))
+			})
+			onEveryWrite(t, func(bool) error { return syscall.EDQUOT })
+			keep := 5
+			resp, err := Run(openHome(t, home), Request{Op: OpExtract, Domain: testDomain, ReleaseID: rid(5), Keep: &keep, NoVolume: tc.noVolume},
+				archiveFile(t, zipOf(t, withIndex(big(5))...)), at(20))
+			require.NoError(t, err)
+			require.NotNil(t, resp.Error)
+			asOther(t, home, func() {
+				if tc.goes {
+					assert.Empty(t, revisionIDs(t, home))
+				} else {
+					assert.Equal(t, before, snapshot(t, siteDir(home)))
+				}
+			})
+		})
+	}
+	// The settling makes room of its own.
+	home := twoSites(t)
+	asOther(t, home, func() { setLink(t, home, managedLink, "/gone/releases") })
+	deployed(t, home, 5, big(5))
+	copyBodyFails(t, syscall.EDQUOT)
+	manifestsFail(t)
+	keep := 5
+	resp, err := Run(openHome(t, home), Request{Op: OpSettle, Domain: testDomain, Keep: &keep, NoVolume: true}, nil, at(20))
+	require.NoError(t, err)
+	assert.Contains(t, resp.Removed, otherDomain+"/"+rid(11))
+}

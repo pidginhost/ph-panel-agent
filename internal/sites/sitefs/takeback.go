@@ -215,6 +215,26 @@ func (m managedSite) forget(s *site, id string) error {
 	return nil
 }
 
+// dropAdopted removes the revision of version id that an adoption finished and
+// then stopped, with the version gone from the volume and the site not yet. The
+// manifest goes last, so a repeat finds what is left.
+func (s *site) dropAdopted(id string) error {
+	if err := s.openOurRevisions(); err != nil && !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	listed, err := s.hasManifest(id)
+	if err != nil || !listed {
+		return err
+	}
+	// The live version keeps its list of files, and the history its entry:
+	// this one was live.
+	was := before{listed: true}
+	if err := s.freeAdopted(id, was); err != nil {
+		return err
+	}
+	return s.dropManifests(id, was)
+}
+
 // freeAdopted removes the objects and assets that adopting version id made.
 func (s *site) freeAdopted(id string, was before) error {
 	target, err := s.dir.Readlink(linkPrevious)

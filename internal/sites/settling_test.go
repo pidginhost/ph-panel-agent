@@ -639,3 +639,160 @@ func TestManagedWithoutTheField(t *testing.T) {
 		"delete-release", "prune", "remove",
 	}, " "), strings.Join(ops, " "))
 }
+
+// A version that never was live goes two hours after it was made, but not under
+// the call that asks for it.
+func TestAnOldCandidateThatIsAskedFor(t *testing.T) {
+	setup := func(t *testing.T, keep uint32, unsettled bool) (*node, *agentv1.DeploySiteRequest) {
+		n := keepNode(t, keep)
+		n.deploy(releaseOne, site(t, "one"))
+		req := n.request(releaseThree, site(t, "three"))
+		n.worker.set(nil, failOp(sitefs.OpExtract))
+		_, err := n.client.Deploy(ctxOf(t), req)
+		require.Error(t, err)
+		n.worker.set(nil, nil)
+		if unsettled {
+			n.worker.set(failOp(sitefs.OpSettle), nil)
+		}
+		n.deploy(releaseTwo, site(t, "two"))
+		n.worker.set(nil, nil)
+		old := time.Now().Add(-150 * time.Minute)
+		require.NoError(t, os.Chtimes(n.path("example.com", "releases", releaseThree), old, old))
+		n.restart()
+		return n, req
+	}
+	check := func(t *testing.T, n *node, keep uint32) {
+		t.Helper()
+		assert.Equal(t, "three", n.live())
+		want := map[string]string{releaseThree: "live"}
+		if keep > 0 {
+			want[releaseTwo] = "previous"
+		}
+		if keep > 1 {
+			want[releaseOne] = "kept"
+		}
+		assertList(t, n, want)
+		checkSite(t, n, "example.com")
+	}
+	for _, keep := range []uint32{0, 1, 5} {
+		for _, unsettled := range []bool{false, true} {
+			t.Run(fmt.Sprint("activate/", keep, "/", unsettled), func(t *testing.T) {
+				n, _ := setup(t, keep, unsettled)
+				resp := n.activate("example.com", releaseThree, false)
+				require.Nil(t, resp.GetError(), "%v", resp.GetError())
+				check(t, n, keep)
+			})
+			t.Run(fmt.Sprint("deploy/", keep, "/", unsettled), func(t *testing.T) {
+				n, req := setup(t, keep, unsettled)
+				extracted := len(n.worker.requests(sitefs.OpExtract))
+				resp, err := n.client.Deploy(ctxOf(t), req)
+				require.NoError(t, err)
+				require.Nil(t, resp.GetError(), "%v", resp.GetError())
+				assert.Len(t, n.worker.requests(sitefs.OpExtract), extracted, "it goes on from the version made")
+				check(t, n, keep)
+			})
+			t.Run(fmt.Sprint("pass/", keep, "/", unsettled), func(t *testing.T) {
+				n, _ := setup(t, keep, unsettled)
+				require.NoError(t, os.Remove(n.path("example.com", "current")))
+				unlock, err := n.store.TenantLocks().Lock(ctxOf(t), alice)
+				require.NoError(t, err)
+				defer unlock()
+				got, err := livePass(n, releaseThree)
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				assert.Equal(t, "three", n.live())
+			})
+		}
+	}
+	t.Run("not asked for", func(t *testing.T) {
+		n, _ := setup(t, 5, true)
+		require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
+		assert.False(t, n.kept(releaseThree))
+	})
+}
+
+// Moving a site off the volume takes only the live version and the one before.
+// One that is only there and asked for goes live there first.
+func TestACandidateOnTheVolumeThatIsAskedFor(t *testing.T) {
+	setup := func(t *testing.T) (*node, *agentv1.DeploySiteRequest) {
+		n := managedNode(t, 1<<20)
+		n.deploy(releaseOne, site(t, "one"))
+		n.deploy(releaseTwo, site(t, "two"))
+		req := n.request(releaseThree, site(t, "three"))
+		n.worker.set(nil, failOp(sitefs.OpExtract))
+		_, err := n.client.Deploy(ctxOf(t), req)
+		require.Error(t, err)
+		n.worker.set(nil, nil)
+		require.DirExists(t, n.onVolume("example.com", releaseThree))
+		n.keep(5)
+		n.restart()
+		return n, req
+	}
+	check := func(t *testing.T, n *node) {
+		t.Helper()
+		assert.Equal(t, "three", n.live())
+		assert.True(t, n.apply().GetSettled(), "the next call moves the site")
+		assertList(t, n, map[string]string{releaseThree: "live", releaseTwo: "previous"})
+		assert.NoDirExists(t, filepath.Join(n.managedRoot, alice, "sites", "example.com"))
+		checkSite(t, n, "example.com")
+	}
+	t.Run("activate", func(t *testing.T) {
+		n, _ := setup(t)
+		resp := n.activate("example.com", releaseThree, false)
+		require.Nil(t, resp.GetError(), "%v", resp.GetError())
+		check(t, n)
+	})
+	t.Run("deploy", func(t *testing.T) {
+		n, req := setup(t)
+		extracted := len(n.worker.requests(sitefs.OpExtract))
+		resp, err := n.client.Deploy(ctxOf(t), req)
+		require.NoError(t, err)
+		require.Nil(t, resp.GetError(), "%v", resp.GetError())
+		assert.Len(t, n.worker.requests(sitefs.OpExtract), extracted)
+		check(t, n)
+	})
+}
+
+// The worker sees only the home, so the agent tells it when the account has
+// nothing on the volume, and only when it knows.
+func TestWorkerKnowsThatNothingIsOnTheVolume(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(t *testing.T, n *node)
+		want   bool
+	}{
+		"no release root": {func(_ *testing.T, n *node) { n.managedRoot = "" }, true},
+		"no folder there": {func(t *testing.T, n *node) {
+			require.NoError(t, os.RemoveAll(filepath.Join(n.managedRoot, alice)))
+		}, true},
+		"a folder there": {func(*testing.T, *node) {}, false},
+		"the volume is gone": {func(t *testing.T, n *node) {
+			require.NoError(t, os.RemoveAll(n.managedRoot))
+		}, false},
+		"the volume cannot be read": {func(t *testing.T, n *node) {
+			if os.Geteuid() == 0 {
+				t.Skip("root may read anything")
+			}
+			require.NoError(t, os.Chmod(n.managedRoot, 0))
+			t.Cleanup(func() { _ = os.Chmod(n.managedRoot, 0o755) })
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := managedNode(t, 1<<30)
+			n.keep(5)
+			tc.change(t, n)
+			n.restart()
+			n.deploy(releaseOne, site(t, "one"))
+			n.deploy(releaseTwo, site(t, "two"))
+			for _, op := range []string{sitefs.OpExtract, sitefs.OpActivate, sitefs.OpSettle} {
+				reqs := n.worker.requests(op)
+				require.NotEmpty(t, reqs, op)
+				assert.Equal(t, tc.want, reqs[len(reqs)-1].NoVolume, op)
+			}
+		})
+	}
+	n := newNode(t)
+	n.deploy(releaseOne, site(t, "one"))
+	for _, r := range n.worker.reqs {
+		assert.False(t, r.NoVolume, "without the setting")
+	}
+}

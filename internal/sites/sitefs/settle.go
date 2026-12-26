@@ -59,6 +59,11 @@ type settling struct {
 	// history makes room on a full quota. Without a version to settle it is
 	// nil: nothing may go for small files of ours alone.
 	history *room
+	// protect are versions that stay whatever their age: one a customer asked
+	// for must not go before the switch to it.
+	protect []string
+	// noVolume is Request.NoVolume.
+	noVolume bool
 	// sparing gives up nothing on a full quota: no history goes and the
 	// version replaced stays until all of it is kept.
 	sparing bool
@@ -109,7 +114,7 @@ var settleSteps = []struct {
 // version is left as it is, as its other versions are all it has.
 //
 // On a full quota older history makes room, but for the revisions protect
-// names. If that is not enough the version replaced goes without a revision,
+// names. A version it names stays too when it never was live and is old. If that is not enough the version replaced goes without a revision,
 // and Settled.Unfinished says so.
 //
 // The caller holds the lock of the account: every temporary name of the site
@@ -134,12 +139,12 @@ func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Se
 	if !s.current.exists {
 		return &Settled{}, nil
 	}
-	r.s = s
+	r.s, r.protect = s, protect
 	defer r.close()
 	if s.previous.present && !s.previous.managed && s.previous.id != s.current.id {
 		r.old, r.cleared = s.previous.id, true
 		r.history = newRoom(home, domain, append(protect, r.old)...)
-		r.history.note = r.note
+		r.history.note, r.history.noVolume = r.note, r.noVolume
 		if r.folder, err = openFolder(s.releases, r.old, s.path+"/releases/"+r.old); err != nil {
 			return nil, err
 		}
@@ -899,7 +904,7 @@ func (r *settling) expire() error {
 		return err
 	}
 	for _, v := range slices.Backward(c.versions) {
-		if v.name == s.current.id || v.name == s.previous.id || !v.made.Before(r.now.Add(-candidateAge)) {
+		if v.name == s.current.id || v.name == s.previous.id || slices.Contains(r.protect, v.name) || !v.made.Before(r.now.Add(-candidateAge)) {
 			continue
 		}
 		if err := settleStep("expire candidate"); err != nil {

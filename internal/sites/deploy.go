@@ -46,7 +46,7 @@ func (s *Service) Deploy(ctx context.Context, req *agentv1.DeploySiteRequest) (*
 	if err != nil {
 		return nil, s.failure(ctx, "deploy the version", err)
 	}
-	s.noted(t, s.begin(ctx, home, t))
+	s.noted(t, s.begin(ctx, home, t, req.GetReleaseId()))
 	key := resultKey{t.tenantID, t.site, req.GetReleaseId()}
 	if resp := s.finished(ctx, home, key); resp != nil {
 		s.discardUpload(req)
@@ -309,7 +309,7 @@ func (s *Service) goBack(ctx context.Context, req *agentv1.ActivateSiteRequest) 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.move(ctx, home, t, s.extractLimit); err != nil {
+	if err := s.move(ctx, home, t, req.GetReleaseId(), s.extractLimit); err != nil {
 		return nil, err
 	}
 	version, err := s.inspect(ctx, home, t.site, req.GetReleaseId())
@@ -323,7 +323,7 @@ func (s *Service) goBack(ctx context.Context, req *agentv1.ActivateSiteRequest) 
 		// One that never was live. The switch to it would take the link from a
 		// version not settled yet, which then is no revision. A restore settles
 		// by itself.
-		if _, err := s.settle(ctx, home, t); err != nil {
+		if _, err := s.settle(ctx, home, t, version.ID); err != nil {
 			return nil, err
 		}
 	}

@@ -13,7 +13,9 @@ import (
 
 // OpAdopt moves the version kept on the release volume into the home, as a
 // revision or with Keep 0 as assets for open pages, and removes the site from
-// the volume. It needs both Request.ManagedRoot and Request.Keep.
+// the volume. It needs both Request.ManagedRoot and Request.Keep. A version
+// that never was live goes with the volume, so with Request.ReleaseID naming
+// one there the site stays.
 const OpAdopt = "adopt"
 
 // managedLink leads from the site to its versions on the volume.
@@ -61,6 +63,9 @@ func (a *adoption) adopt() error {
 	if err := a.m.adoptable(); err != nil {
 		return a.hold(err)
 	}
+	if err := a.keepAsked(); err != nil {
+		return a.hold(err)
+	}
 	if err := settleStep("adopt recover"); err != nil {
 		return err
 	}
@@ -81,6 +86,33 @@ func (a *adoption) adopt() error {
 		}
 	}
 	return nil
+}
+
+// keepAsked holds the site when the caller is about to make a version live that
+// only the volume has and that would not be adopted.
+func (a *adoption) keepAsked() error {
+	id := a.run.req.ReleaseID
+	if id == "" {
+		return nil
+	}
+	s, err := a.m.open()
+	if err != nil {
+		return err
+	}
+	defer s.close()
+	if id == s.current.id || id == s.previous.id || id == s.keptAssets.id {
+		return nil
+	}
+	volume, err := openSite(a.m.store, a.m.domain)
+	if err != nil {
+		return err
+	}
+	defer volume.close()
+	stored, err := volume.version(id)
+	if err == nil && stored {
+		err = held("version %s is asked for", id)
+	}
+	return err
 }
 
 // holdable reports whether err leaves the site on the volume without being a
@@ -621,7 +653,7 @@ func copyChecked(volume, site *os.Root, e ManifestEntry, tmp string, info fs.Fil
 // settle ends in the state every settling leaves. No history goes for room,
 // and a version before that is still in the home is not given up either.
 func (a *adoption) settle() error {
-	done, err := settleAs(a.run.home, a.run.req.Domain, &settling{keep: a.run.keep, now: a.run.now, sparing: true, adopting: a.old})
+	done, err := settleAs(a.run.home, a.run.req.Domain, &settling{keep: a.run.keep, now: a.run.now, sparing: true, adopting: a.old}, a.run.asked()...)
 	if done != nil {
 		a.run.resp.Removed = append(a.run.resp.Removed, done.Removed...)
 		for _, n := range done.notes {

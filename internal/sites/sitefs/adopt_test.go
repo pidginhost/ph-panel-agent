@@ -1077,3 +1077,39 @@ func TestAdoptWithoutRemovingTheLink(t *testing.T) {
 	adopted(t, home, volume, 5)
 	adoptedOneAgain(t, home)
 }
+
+// Killed inside the removal the version can be gone from the volume and the
+// site not yet, so the volume's worker is still the one to delete it.
+func TestManagedDeleteOfAnAdoptedVersion(t *testing.T) {
+	for kind, one := range kindsOfSite {
+		t.Run(kind, func(t *testing.T) {
+			setup := func(t *testing.T) (home, volume string) {
+				home, volume = managedPairOf(t, one)
+				stopAdoptAt(t, home, volume, "adopt managed link")
+				require.NoError(t, os.MkdirAll(releasesDir(volume), 0o755))
+				require.Equal(t, []string{rid(1)}, revisionIDs(t, home))
+				return home, volume
+			}
+			keep := 5
+			home, volume := setup(t)
+			onVolume(t, home, volume, Request{Op: OpDeleteRelease, ReleaseID: rid(1), Keep: &keep})
+			assert.NoDirExists(t, revisionsDir(home))
+			assert.NoDirExists(t, filepath.Join(siteDir(home), assetsFolder))
+			assert.Empty(t, linkOf(t, home, linkPrevious))
+			adopted(t, home, volume, 5)
+			assert.Empty(t, revisionIDs(t, home), "it does not come back")
+
+			// What cannot be removed is not answered as done.
+			if os.Geteuid() == 0 {
+				return
+			}
+			home, volume = setup(t)
+			closeFolder(t, revisionsDir(home), 0o555)
+			_, err := RunManaged(openHome(t, home), openHome(t, volume), Request{Op: OpDeleteRelease, Domain: testDomain, ReleaseID: rid(1), Keep: &keep}, nil, at(5))
+			require.Error(t, err)
+			require.NoError(t, os.Chmod(revisionsDir(home), 0o755))
+			onVolume(t, home, volume, Request{Op: OpDeleteRelease, ReleaseID: rid(1), Keep: &keep})
+			assert.Empty(t, revisionIDs(t, home))
+		})
+	}
+}

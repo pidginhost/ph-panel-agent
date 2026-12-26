@@ -23,7 +23,8 @@ const (
 // Operations of accounts with Request.Keep only.
 const (
 	// OpSettle turns the version replaced into a revision and removes those
-	// past the ones to keep.
+	// past the ones to keep, and versions that never were live once they are
+	// old, but for Request.ReleaseID.
 	OpSettle = "settle"
 	// OpRestore builds a version again from its revision. It is made live
 	// by OpActivate.
@@ -85,7 +86,7 @@ func RunRevisions(home *os.Root, req Request, archive *os.File, now time.Time) (
 	case OpRestore:
 		err = r.restore()
 	case OpSettle, OpPrune:
-		if err = r.settle(r.keep); err == nil {
+		if err = r.settle(r.keep, r.asked()...); err == nil {
 			r.resp.Pending, err = r.waits()
 		}
 	case OpInspect:
@@ -187,7 +188,7 @@ func (r *revisionRun) activate() error {
 // answers what it removed. The revisions protect names stay.
 func (r *revisionRun) withHistory(do func(history *room) error, protect ...string) error {
 	history := newRoom(r.home, r.req.Domain, protect...)
-	history.note = r.note
+	history.note, history.noVolume = r.note, r.req.NoVolume
 	if !r.settled {
 		history.quotaFree = r.req.QuotaFree
 	}
@@ -229,10 +230,18 @@ func (r *revisionRun) note(err error) {
 	r.resp.Unfinished = cut(text, MaxUnfinishedBytes)
 }
 
-// settle settles the site. The revisions protect names stay whatever the quota
-// says.
+// asked is the version the caller is about to make live, if it names one.
+func (r *revisionRun) asked() []string {
+	if r.req.ReleaseID == "" {
+		return nil
+	}
+	return []string{r.req.ReleaseID}
+}
+
+// settle settles the site. The versions protect names stay whatever the quota
+// and their age say.
 func (r *revisionRun) settle(keep int, protect ...string) error {
-	done, err := settle(r.home, r.req.Domain, keep, r.now, protect...)
+	done, err := settleAs(r.home, r.req.Domain, &settling{keep: keep, now: r.now, noVolume: r.req.NoVolume}, protect...)
 	if done != nil {
 		r.resp.Removed = append(r.resp.Removed, done.Removed...)
 		r.settled = r.settled || done.cleared
@@ -250,7 +259,7 @@ func (r *revisionRun) extract(archive *os.File) error {
 	if err := CheckSite(domain, id); err != nil {
 		return err
 	}
-	failed := r.settle(r.keep)
+	failed := r.settle(r.keep, id)
 	if failed != nil {
 		r.note(failed)
 	}

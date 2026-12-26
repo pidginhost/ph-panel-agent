@@ -71,6 +71,20 @@ func (s *Service) hasVolume(home *tenantHome) (bool, error) {
 	return true, nil
 }
 
+// nothingOnVolume reports whether the agent knows that the account has nothing on
+// a release volume. With a volume that is not there or cannot be read it does
+// not know.
+func (s *Service) nothingOnVolume(home *tenantHome) bool {
+	if s.releaseRoot == "" {
+		return true
+	}
+	if _, err := os.Stat(s.releaseRoot); err != nil {
+		return false
+	}
+	has, err := s.hasVolume(home)
+	return err == nil && !has
+}
+
 // onVolume reports whether the volume still has a folder of the site. When it
 // cannot tell it says so, as the only copy of a version may be there.
 func (s *Service) onVolume(home *tenantHome, site string) bool {
@@ -94,7 +108,10 @@ func (s *Service) onVolume(home *tenantHome, site string) bool {
 //
 // It comes first and nothing is pruned before it: a prune could take the copy
 // that a site with a lost link still needs.
-func (s *Service) move(ctx context.Context, home *tenantHome, t *target, limit time.Duration) error {
+//
+// asked is the version the call is about to make live, "" without one. It is
+// not removed for its age or with the volume.
+func (s *Service) move(ctx context.Context, home *tenantHome, t *target, asked string, limit time.Duration) error {
 	if home.Revisions == nil {
 		return nil
 	}
@@ -102,18 +119,18 @@ func (s *Service) move(ctx context.Context, home *tenantHome, t *target, limit t
 	if err != nil || !has {
 		return err
 	}
-	return s.adopt(ctx, home, t, limit)
+	return s.adopt(ctx, home, t, asked, limit)
 }
 
 // begin is move that also settles what an earlier operation left. It is not for
 // a call that names a kept version: such a one may be past the ones to keep
 // once the last publish is settled. The worker's operations for it settle too,
 // but leave that one.
-func (s *Service) begin(ctx context.Context, home *tenantHome, t *target) error {
-	if err := s.move(ctx, home, t, s.extractLimit); err != nil || !home.keeps() {
+func (s *Service) begin(ctx context.Context, home *tenantHome, t *target, asked string) error {
+	if err := s.move(ctx, home, t, asked, s.extractLimit); err != nil || !home.keeps() {
 		return err
 	}
-	_, err := s.settle(ctx, home, t)
+	_, err := s.settle(ctx, home, t, asked)
 	return err
 }
 
@@ -125,11 +142,11 @@ func (s *Service) noted(t *target, err error) {
 	}
 }
 
-func (s *Service) adopt(ctx context.Context, home *tenantHome, t *target, limit time.Duration) error {
+func (s *Service) adopt(ctx context.Context, home *tenantHome, t *target, asked string, limit time.Duration) error {
 	runCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	home.managed = true
-	resp, err := s.run(runCtx, home, sitefs.Request{Op: sitefs.OpAdopt, Domain: t.site}, nil)
+	resp, err := s.run(runCtx, home, sitefs.Request{Op: sitefs.OpAdopt, Domain: t.site, ReleaseID: asked}, nil)
 	if err != nil {
 		// The volume's worker can go on with a site that is half moved.
 		home.managed = s.onVolume(home, t.site)
@@ -141,11 +158,11 @@ func (s *Service) adopt(ctx context.Context, home *tenantHome, t *target, limit 
 }
 
 // settle reports whether a version still waits to be settled, as the site has
-// no live one.
-func (s *Service) settle(ctx context.Context, home *tenantHome, t *target) (pending bool, err error) {
+// no live one. asked is as in move.
+func (s *Service) settle(ctx context.Context, home *tenantHome, t *target, asked string) (pending bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, pruneTimeout)
 	defer cancel()
-	resp, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpSettle, Domain: t.site}, nil)
+	resp, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpSettle, Domain: t.site, ReleaseID: asked}, nil)
 	if err != nil {
 		return false, fmt.Errorf("settle the versions of the site: %w", err)
 	}
@@ -160,7 +177,7 @@ func (s *Service) tidy(ctx context.Context, home *tenantHome, t *target) {
 	case !home.keeps():
 		s.prune(ctx, home, t)
 	default:
-		if _, err := s.settle(ctx, home, t); err != nil {
+		if _, err := s.settle(ctx, home, t, ""); err != nil {
 			s.log.Warn("static sites: the version replaced is not settled yet", "tenant", t.tenantID, "site", t.site, "error", err)
 		}
 	}
@@ -251,14 +268,14 @@ func (s *Service) settleSite(ctx context.Context, tenantID, domain string, wait,
 	if err != nil {
 		return false, err
 	}
-	if err := s.move(ctx, home, t, limit); err != nil {
+	if err := s.move(ctx, home, t, "", limit); err != nil {
 		return false, err
 	}
 	if !home.keeps() {
 		s.prune(ctx, home, t)
 		return false, nil
 	}
-	pending, err := s.settle(ctx, home, t)
+	pending, err := s.settle(ctx, home, t, "")
 	// With nothing to keep, a site without a live version is done all the same:
 	// what waits is a complete version, and those stay.
 	return err == nil && (!pending || *home.Revisions == 0), err

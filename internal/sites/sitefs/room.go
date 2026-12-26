@@ -37,7 +37,9 @@ type room struct {
 	// quotaFree is how many bytes the account could still write before the
 	// first step, nil when that is not known.
 	quotaFree *uint64
-	note      func(error) // takes what a step goes on without
+	// noVolume is Request.NoVolume.
+	noVolume bool
+	note     func(error) // takes what a step goes on without
 
 	planned plannedSites
 	steps   []roomStep // still to be taken
@@ -210,7 +212,7 @@ func (r *room) look(domain string) (assets, revisions []roomStep) {
 	if !s.current.exists {
 		return nil, nil
 	}
-	if on, err := s.onVolume(); err != nil || on {
+	if on, err := r.onVolume(s); err != nil || on {
 		if err != nil {
 			skip(err)
 		}
@@ -261,7 +263,7 @@ func (r *room) take(step roomStep) (done bool, freed uint64, err error) {
 	if !s.current.exists {
 		return false, 0, nil
 	}
-	if on, err := s.onVolume(); err != nil || on {
+	if on, err := r.onVolume(s); err != nil || on {
 		return false, 0, err
 	}
 	if step.id == "" {
@@ -271,8 +273,13 @@ func (r *room) take(step roomStep) (done bool, freed uint64, err error) {
 }
 
 // onVolume reports whether the site has the link to its versions on the release
-// volume. It is there from the first publish until an adoption is finished.
-func (s *site) onVolume() (bool, error) {
+// volume. It is there from the first publish until an adoption is finished, and
+// it can be left over where no adoption can run any more. Then it counts only
+// with a version that is there.
+func (r *room) onVolume(s *site) (bool, error) {
+	if r.noVolume && !s.current.managed && !s.previous.managed {
+		return false, nil
+	}
 	info, err := s.dir.Lstat(managedLink)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil

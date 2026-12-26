@@ -63,7 +63,7 @@ func (s *Service) link(ctx context.Context, home *tenantHome, site, wanted strin
 	}
 	defer unlock()
 	t := &target{tenantID: home.TenantID, site: site}
-	s.noted(t, s.begin(ctx, home, t))
+	s.noted(t, s.begin(ctx, home, t, wanted))
 	// A call that held the lock may have made a version live.
 	version, err := s.inspect(ctx, home, site, "")
 	if err != nil || version != nil {

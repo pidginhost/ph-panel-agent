@@ -68,6 +68,9 @@ type Request struct {
 	// MaxRevisions. Without it the site has no revisions and the fields below
 	// mean nothing.
 	Keep *int `json:"keep,omitempty"`
+	// NoVolume says that the account has nothing on a release volume. Then a
+	// link to it that was left in the home tells of no unfinished move.
+	NoVolume bool `json:"no_volume,omitempty"`
 	// Accept lets OpRestore bring back a version whose content is partly gone.
 	Accept bool `json:"accept,omitempty"`
 	// QuotaFree is how many bytes the account may still write, nil when that

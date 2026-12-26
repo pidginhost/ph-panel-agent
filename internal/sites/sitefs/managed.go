@@ -458,6 +458,11 @@ func (m managedSite) delete(id string) error {
 	if err := m.forget(s, id); err != nil {
 		return err
 	}
+	if m.keeps {
+		if err := s.dropAdopted(id); err != nil {
+			return err
+		}
+	}
 	if err := DeleteRelease(m.home, m.domain, id); err != nil {
 		return err
 	}

@@ -417,6 +417,7 @@ func (s *Service) run(ctx context.Context, home *tenantHome, req sitefs.Request,
 			req.Spare = &spare
 		}
 	}
+	req.NoVolume = home.keeps() && s.nothingOnVolume(home)
 	if home.keeps() && (req.Op == sitefs.OpExtract || req.Op == sitefs.OpRestore) || req.Op == sitefs.OpMakeRoom {
 		req.QuotaFree = s.freeQuota(ctx, home)
 	}
@@ -598,7 +599,7 @@ func (s *Service) deleteRelease(ctx context.Context, req *agentv1.DeleteSiteRele
 	if err != nil {
 		return err
 	}
-	s.noted(t, s.move(ctx, home, t, s.extractLimit))
+	s.noted(t, s.move(ctx, home, t, "", s.extractLimit))
 	_, err = s.run(ctx, home, sitefs.Request{Op: sitefs.OpDeleteRelease, Domain: t.site, ReleaseID: req.GetReleaseId()}, nil)
 	return err
 }

@@ -109,6 +109,9 @@ func CheckSiteRequest(req sitefs.Request, archive *os.File) error {
 		}
 	}
 	revisions := hasRevisions(req)
+	if req.NoVolume && !revisions {
+		return fmt.Errorf("site operation %s has no use for a missing release volume", req.Op)
+	}
 	if req.QuotaFree != nil && req.Keep == nil {
 		return fmt.Errorf("site operation %s has a free quota without revisions", req.Op)
 	}
@@ -154,8 +157,9 @@ func CheckSiteRequest(req sitefs.Request, archive *os.File) error {
 	case sitefs.OpActivate, sitefs.OpPrepare, sitefs.OpCommit, sitefs.OpDeleteRelease, sitefs.OpRestore, sitefs.OpDiscard,
 		sitefs.OpMakeRoom:
 		ids = []string{req.ReleaseID}
-	case sitefs.OpInspect:
-		// Without a release id it describes the live version.
+	case sitefs.OpInspect, sitefs.OpSettle, sitefs.OpAdopt:
+		// Without a release id an inspect describes the live version, and the
+		// others have none to spare.
 		if req.ReleaseID != "" {
 			ids = []string{req.ReleaseID}
 		}
