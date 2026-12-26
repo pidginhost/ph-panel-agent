@@ -102,6 +102,9 @@ type Response struct {
 	Unfinished string `json:"unfinished,omitempty"`
 	// Retired answers an inspect: the version was live before and is gone.
 	Retired bool `json:"retired,omitempty"`
+	// Pending answers a settling that left the version replaced as it is,
+	// because the site has no live version.
+	Pending bool `json:"pending,omitempty"`
 	// Managed says that the site is on the release volume. It answers an adopt
 	// that could not move it, with the reason in Unfinished, and any operation
 	// with Request.Keep that was asked for without the volume and did nothing.
@@ -549,21 +552,7 @@ func (p *plan) makeRoom(need uint64) error {
 	if need <= *h.quotaFree {
 		return nil
 	}
-	short := need - *h.quotaFree
-	gain, err := h.reclaimable()
-	if err != nil {
-		h.note(err)
-		return nil
-	}
-	if gain < short {
-		return quotaShort(short - gain)
-	}
-	for h.freed < short {
-		if _, more, err := h.free(); err != nil || !more {
-			return err
-		}
-	}
-	return nil
+	return h.cover(need - *h.quotaFree)
 }
 
 func newPlan(src source, members []member, lim Limits) (*plan, error) {

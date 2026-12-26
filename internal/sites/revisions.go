@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -85,39 +87,46 @@ func (s *Service) onVolume(home *tenantHome, site string) bool {
 	return !errors.Is(err, os.ErrNotExist)
 }
 
-// begin is called right after lockSite by every call that changes a site. For
-// an account with revisions it moves the site off the release volume and
-// finishes what an earlier operation left. A site that cannot be moved goes on
-// the old way in this call. Without the setting it does nothing.
+// move is called right after lockSite by every call that changes a site. For
+// an account with revisions it moves the site off the release volume, in at
+// most limit. A site that cannot be moved goes on the old way in this call.
+// Without the setting it does nothing.
 //
-// Moving comes first and nothing is pruned before it: a prune could take the
-// copy that a site with a lost link still needs.
-func (s *Service) begin(ctx context.Context, home *tenantHome, t *target) error {
+// It comes first and nothing is pruned before it: a prune could take the copy
+// that a site with a lost link still needs.
+func (s *Service) move(ctx context.Context, home *tenantHome, t *target, limit time.Duration) error {
 	if home.Revisions == nil {
 		return nil
 	}
 	has, err := s.hasVolume(home)
-	if err != nil {
+	if err != nil || !has {
 		return err
 	}
-	if has {
-		if err := s.adopt(ctx, home, t); err != nil || home.managed {
-			return err
-		}
-	}
-	return s.settle(ctx, home, t)
+	return s.adopt(ctx, home, t, limit)
 }
 
-// beginNoted is begin for a call that history must not stop: the worker's
-// operations of a publish take care of a version that is not settled.
-func (s *Service) beginNoted(ctx context.Context, home *tenantHome, t *target) {
-	if err := s.begin(ctx, home, t); err != nil {
+// begin is move that also settles what an earlier operation left. It is not for
+// a call that names a kept version: such a one may be past the ones to keep
+// once the last publish is settled. The worker's operations for it settle too,
+// but leave that one.
+func (s *Service) begin(ctx context.Context, home *tenantHome, t *target) error {
+	if err := s.move(ctx, home, t, s.extractLimit); err != nil || !home.keeps() {
+		return err
+	}
+	_, err := s.settle(ctx, home, t)
+	return err
+}
+
+// noted logs the error of a begin or move that must not stop the call: the
+// worker's operations take care of a version that is not settled.
+func (s *Service) noted(t *target, err error) {
+	if err != nil {
 		s.log.Warn("static sites: what an earlier operation left could not be finished", "tenant", t.tenantID, "site", t.site, "error", err)
 	}
 }
 
-func (s *Service) adopt(ctx context.Context, home *tenantHome, t *target) error {
-	runCtx, cancel := context.WithTimeout(ctx, s.extractLimit)
+func (s *Service) adopt(ctx context.Context, home *tenantHome, t *target, limit time.Duration) error {
+	runCtx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	home.managed = true
 	resp, err := s.run(runCtx, home, sitefs.Request{Op: sitefs.OpAdopt, Domain: t.site}, nil)
@@ -131,13 +140,16 @@ func (s *Service) adopt(ctx context.Context, home *tenantHome, t *target) error 
 	return nil
 }
 
-func (s *Service) settle(ctx context.Context, home *tenantHome, t *target) error {
+// settle reports whether a version still waits to be settled, as the site has
+// no live one.
+func (s *Service) settle(ctx context.Context, home *tenantHome, t *target) (pending bool, err error) {
 	ctx, cancel := context.WithTimeout(ctx, pruneTimeout)
 	defer cancel()
-	if _, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpSettle, Domain: t.site}, nil); err != nil {
-		return fmt.Errorf("settle the versions of the site: %w", err)
+	resp, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpSettle, Domain: t.site}, nil)
+	if err != nil {
+		return false, fmt.Errorf("settle the versions of the site: %w", err)
 	}
-	return nil
+	return resp.Pending, nil
 }
 
 // tidy ends a call that made another version live. What it cannot do, the next
@@ -148,7 +160,7 @@ func (s *Service) tidy(ctx context.Context, home *tenantHome, t *target) {
 	case !home.keeps():
 		s.prune(ctx, home, t)
 	default:
-		if err := s.settle(ctx, home, t); err != nil {
+		if _, err := s.settle(ctx, home, t); err != nil {
 			s.log.Warn("static sites: the version replaced is not settled yet", "tenant", t.tenantID, "site", t.site, "error", err)
 		}
 	}
@@ -225,16 +237,12 @@ func (s *Service) refresh(ctx context.Context, home *tenantHome, t *target, vers
 }
 
 // settleSite does for one site what the hourly round and ApplyRevisions need.
-// Both locks are taken only briefly: a call at work settles its site itself.
+// It waits at most wait for each lock: a call at work settles its site itself.
 // The account is read under them, as an old setting could cost it revisions.
-// done is false when the site is still on the release volume.
-func (s *Service) settleSite(ctx context.Context, tenantID, domain string, wait time.Duration) (done bool, err error) {
-	waitCtx, cancel := context.WithTimeout(ctx, wait)
-	defer cancel()
-	t, unlock, err := s.lockSite(waitCtx, tenantID, domain)
-	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-		return false, fmt.Errorf("%w: %w", errSiteBusy, err)
-	}
+// limit bounds a move off the release volume. done is false when the site is
+// still there, and when a version waits that a site without a live one has.
+func (s *Service) settleSite(ctx context.Context, tenantID, domain string, wait, limit time.Duration) (done bool, err error) {
+	t, unlock, err := s.lockSiteWithin(ctx, tenantID, domain, wait)
 	if err != nil {
 		return false, err
 	}
@@ -243,22 +251,39 @@ func (s *Service) settleSite(ctx context.Context, tenantID, domain string, wait 
 	if err != nil {
 		return false, err
 	}
-	if err := s.begin(ctx, home, t); err != nil {
+	if err := s.move(ctx, home, t, limit); err != nil {
 		return false, err
 	}
-	if home.managed {
+	if !home.keeps() {
 		s.prune(ctx, home, t)
 		return false, nil
 	}
-	return true, nil
+	pending, err := s.settle(ctx, home, t)
+	// With nothing to keep, a site without a live version is done all the same:
+	// what waits is a complete version, and those stay.
+	return err == nil && (!pending || *home.Revisions == 0), err
 }
 
-// settleIdle is settleSite for the hourly round.
-func (s *Service) settleIdle(ctx context.Context, account *agentv1.Tenant, domain string) {
-	_, err := s.settleSite(ctx, account.GetId(), domain, idleSiteWait)
-	if err != nil && !errors.Is(err, errSiteBusy) && ctx.Err() == nil {
-		s.log.Warn("static sites: the hourly round could not settle a site", "tenant", account.GetId(), "site", domain, "error", err)
+// skippedRounds is how many rounds in a row may find a site busy before the
+// log tells.
+const skippedRounds = 3
+
+// settleIdle is settleSite for the hourly round. It reports whether the site
+// was busy, for the rounds-th time in a row.
+func (s *Service) settleIdle(ctx context.Context, account *agentv1.Tenant, domain string, rounds int) (busy bool) {
+	_, err := s.settleSite(ctx, account.GetId(), domain, s.idleWait, idleAdoptTimeout)
+	log := s.log.With("tenant", account.GetId(), "site", domain)
+	switch {
+	case err == nil || ctx.Err() != nil:
+	case !errors.Is(err, errSiteBusy):
+		log.Warn("static sites: the hourly round could not settle a site", "error", err)
+	default:
+		if rounds >= skippedRounds {
+			log.Warn("static sites: a site was busy in several rounds and is not settled", "rounds", rounds)
+		}
+		return true
 	}
+	return false
 }
 
 // GetRevisions implements SiteService. It only reads, so it does not say
@@ -276,7 +301,8 @@ func (s *Service) GetRevisions(ctx context.Context, req *agentv1.GetRevisionsReq
 }
 
 // ApplyRevisions implements SiteService. One site that fails or is busy does
-// not stop the others, and the same call again goes on.
+// not stop the others. A call that ends before it got to all of them leaves its
+// place to the next one, so an account with many has them all done in the end.
 func (s *Service) ApplyRevisions(ctx context.Context, req *agentv1.ApplyRevisionsRequest) (*agentv1.RevisionsState, error) {
 	account, err := s.account(req.GetTenantId())
 	if err != nil {
@@ -286,14 +312,16 @@ func (s *Service) ApplyRevisions(ctx context.Context, req *agentv1.ApplyRevision
 	if keep == nil {
 		return &agentv1.RevisionsState{}, nil
 	}
-	settled, wait := true, s.linkWait
-	for _, d := range account.GetDomains() {
+	settled, busy, wait := true, false, s.linkWait
+	for _, d := range s.applied.from(account) {
 		if ctx.Err() != nil {
 			break
 		}
+		// Also when it takes all the time: the others have their turn then.
+		s.applied.reached(account.GetId(), d.GetName())
 		// A parked domain is included: its own folder can have revisions from
 		// before it was parked.
-		done, err := s.settleSite(ctx, account.GetId(), d.GetName(), wait)
+		done, err := s.settleSite(ctx, account.GetId(), d.GetName(), wait, s.extractLimit)
 		if status.Code(err) == codes.NotFound {
 			continue // the account lost the domain meanwhile
 		}
@@ -302,7 +330,21 @@ func (s *Service) ApplyRevisions(ctx context.Context, req *agentv1.ApplyRevision
 		}
 		if errors.Is(err, errSiteBusy) {
 			// A deploy holds the account for minutes.
-			wait = min(wait, idleSiteWait)
+			busy, wait = true, min(wait, s.idleWait)
+		}
+		settled = settled && done
+	}
+	if ctx.Err() == nil {
+		s.applied.finished(account.GetId())
+	}
+	if *keep == 0 && ctx.Err() == nil {
+		done := false
+		// A deploy from before the setting has only its site's lock.
+		if !busy {
+			done, err = s.purge(ctx, account.GetId(), wait)
+		}
+		if err != nil {
+			s.log.Warn("static sites: not every earlier version of an account could be removed", "tenant", account.GetId(), "error", err)
 		}
 		settled = settled && done
 	}
@@ -313,10 +355,77 @@ func (s *Service) ApplyRevisions(ctx context.Context, req *agentv1.ApplyRevision
 	if err != nil {
 		return nil, s.failure(ctx, "apply the setting for earlier versions", err)
 	}
-	// The setting can have changed on the way, and a site without a live
-	// version keeps its revisions.
+	// The setting can have changed on the way.
 	state.Settled = settled && state.GetKeep() == count(*keep) && (*keep > 0 || state.GetRevisions() == 0)
 	return state, nil
+}
+
+// purge ends turning revisions off: it removes those that no settling gets to,
+// of sites without a live version and of domains the account no longer has.
+func (s *Service) purge(ctx context.Context, tenantID string, wait time.Duration) (done bool, err error) {
+	unlock, err := lockWithin(ctx, s.store.TenantLocks(), tenantID, wait)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	account, err := s.account(tenantID)
+	if err != nil {
+		return false, err
+	}
+	keep := orchestrator.StaticRevisions(account)
+	if keep == nil || *keep != 0 {
+		return false, nil // turned on again meanwhile
+	}
+	info, err := s.tenants.Info(account)
+	if err != nil {
+		return false, fmt.Errorf("resolve the account's home: %w", err)
+	}
+	info.Revisions = keep
+	ctx, cancel := context.WithTimeout(ctx, s.removeLimit)
+	defer cancel()
+	resp, err := s.run(ctx, s.homeOf(info), sitefs.Request{Op: sitefs.OpPurge}, nil)
+	return err == nil && resp.Unfinished == "", err
+}
+
+// turns remembers where the last unfinished ApplyRevisions of an account was.
+type turns struct {
+	mu   sync.Mutex
+	last map[string]string // by tenant id, a domain
+}
+
+// from returns the account's domains, those after the last one first.
+func (p *turns) from(account *agentv1.Tenant) []*agentv1.Domain {
+	p.mu.Lock()
+	last := p.last[account.GetId()]
+	p.mu.Unlock()
+	all := account.GetDomains()
+	at := slices.IndexFunc(all, func(d *agentv1.Domain) bool { return d.GetName() == last }) + 1
+	return slices.Concat(all[at:], all[:at])
+}
+
+func (p *turns) reached(tenantID, domain string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.last == nil {
+		p.last = map[string]string{}
+	}
+	p.last[tenantID] = domain
+}
+
+func (p *turns) finished(tenantID string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.last, tenantID)
+}
+
+// makeRoom frees history of the account's other sites for a version that waits
+// on the release volume, and reports whether another try can help.
+func (s *Service) makeRoom(ctx context.Context, home *tenantHome, t *target, releaseID string) bool {
+	_, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpMakeRoom, Domain: t.site, ReleaseID: releaseID}, nil)
+	if err != nil {
+		s.log.Warn("static sites: no room was made for a version", "tenant", t.tenantID, "site", t.site, "release", releaseID, "error", err)
+	}
+	return err == nil
 }
 
 // revisions reads what the revisions of the account's sites take.

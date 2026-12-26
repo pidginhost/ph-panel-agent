@@ -52,6 +52,10 @@ const (
 	// does before it leaves the site to the next hour.
 	accountSiteWait = 5 * time.Second
 	idleSiteWait    = 100 * time.Millisecond
+	// idleAdoptTimeout is how long the hourly round may move one site off the
+	// release volume: passes and deploys of the account wait meanwhile. The
+	// next round goes on from there.
+	idleAdoptTimeout = 2 * time.Minute
 	// extractWait is how long a deploy waits for its turn to unpack, and
 	// extractTimeout how long it may take then. 2 GiB in 50,000 files takes
 	// a slow disk minutes.
@@ -130,6 +134,12 @@ type Service struct {
 	results  *results
 	checks   chan modeCheck
 	linkWait time.Duration
+	// idleWait is how long the hourly round waits for each lock.
+	idleWait time.Duration
+	// skipped counts for how many rounds in a row a site was busy, by its
+	// name. Only the hourly round uses it.
+	skipped map[string]int
+	applied turns
 	// removeLimit bounds the worker of one removal.
 	removeLimit time.Duration
 	// extractions has a place for each archive unpacked at the same time,
@@ -161,6 +171,7 @@ func NewService(d Deps) *Service {
 		results:     newResults(),
 		checks:      make(chan modeCheck, 64),
 		linkWait:    accountSiteWait,
+		idleWait:    idleSiteWait,
 
 		removeLimit:  removeTimeout,
 		extractions:  make(chan struct{}, extractionPlaces(runtime.NumCPU())),
@@ -293,21 +304,27 @@ var errNeedsAccount = errors.New("the account has revisions")
 // release volume and for an account with revisions it takes the account's lock
 // first.
 func (s *Service) lockSite(ctx context.Context, tenantID, domain string) (*target, func(), error) {
-	t, unlock, err := s.lockSiteWith(ctx, tenantID, domain, s.releaseRoot != "")
+	return s.lockSiteWithin(ctx, tenantID, domain, 0)
+}
+
+// lockSiteWithin is lockSite that ends with errSiteBusy when it waited that
+// long for one of the locks. A wait of 0 has no end.
+func (s *Service) lockSiteWithin(ctx context.Context, tenantID, domain string, wait time.Duration) (*target, func(), error) {
+	t, unlock, err := s.lockSiteWith(ctx, tenantID, domain, wait, s.releaseRoot != "")
 	if errors.Is(err, errNeedsAccount) {
-		return s.lockSiteWith(ctx, tenantID, domain, true)
+		return s.lockSiteWith(ctx, tenantID, domain, wait, true)
 	}
 	return t, unlock, err
 }
 
-// lockSiteWith is lockSite with the account's lock or without. Without it, it
-// ends with errNeedsAccount for an account with revisions, also when that
-// setting came while it waited for the site.
-func (s *Service) lockSiteWith(ctx context.Context, tenantID, domain string, withAccount bool) (*target, func(), error) {
+// lockSiteWith is lockSiteWithin with the account's lock or without. Without
+// it, it ends with errNeedsAccount for an account with revisions, also when
+// that setting came while it waited for the site.
+func (s *Service) lockSiteWith(ctx context.Context, tenantID, domain string, wait time.Duration, withAccount bool) (*target, func(), error) {
 	var account func()
 	if withAccount {
 		var err error
-		account, err = s.store.TenantLocks().Lock(ctx, tenantID)
+		account, err = lockWithin(ctx, s.store.TenantLocks(), tenantID, wait)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -324,7 +341,7 @@ func (s *Service) lockSiteWith(ctx context.Context, tenantID, domain string, wit
 	if err != nil {
 		return nil, nil, err
 	}
-	unlock, err := s.sites.Lock(ctx, t.site)
+	unlock, err := lockWithin(ctx, &s.sites, t.site, wait)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -400,7 +417,7 @@ func (s *Service) run(ctx context.Context, home *tenantHome, req sitefs.Request,
 			req.Spare = &spare
 		}
 	}
-	if home.keeps() && (req.Op == sitefs.OpExtract || req.Op == sitefs.OpRestore) {
+	if home.keeps() && (req.Op == sitefs.OpExtract || req.Op == sitefs.OpRestore) || req.Op == sitefs.OpMakeRoom {
 		req.QuotaFree = s.freeQuota(ctx, home)
 	}
 	resp, err := s.worker.Site(ctx, home.TenantInfo, req, archive)
@@ -581,7 +598,7 @@ func (s *Service) deleteRelease(ctx context.Context, req *agentv1.DeleteSiteRele
 	if err != nil {
 		return err
 	}
-	s.beginNoted(ctx, home, t)
+	s.noted(t, s.move(ctx, home, t, s.extractLimit))
 	_, err = s.run(ctx, home, sitefs.Request{Op: sitefs.OpDeleteRelease, Domain: t.site, ReleaseID: req.GetReleaseId()}, nil)
 	return err
 }
@@ -657,9 +674,18 @@ func (s *Service) removeSite(ctx context.Context, req *agentv1.RemoveSiteRequest
 // lockBriefly takes a site's lock for a caller that must not wait for a
 // whole deploy.
 func (s *Service) lockBriefly(ctx context.Context, site string, wait time.Duration) (func(), error) {
+	return lockWithin(ctx, &s.sites, site, wait)
+}
+
+// lockWithin ends with errSiteBusy when it waited that long. A wait of 0 has no
+// end.
+func lockWithin(ctx context.Context, locks *state.TenantLocks, key string, wait time.Duration) (func(), error) {
+	if wait == 0 {
+		return locks.Lock(ctx, key)
+	}
 	lockCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	unlock, err := s.sites.Lock(lockCtx, site)
+	unlock, err := locks.Lock(lockCtx, key)
 	if err != nil && ctx.Err() == nil {
 		return nil, fmt.Errorf("%w: %w", errSiteBusy, err)
 	}
@@ -682,6 +708,8 @@ func (s *Service) pruneAll(ctx context.Context) {
 		s.log.Error("static sites: hourly prune could not read the desired state", "error", err)
 		return
 	}
+	skipped := map[string]int{}
+	defer func() { s.skipped = skipped }()
 	for _, t := range ds.GetTenants() {
 		for _, d := range t.GetDomains() {
 			if d.GetStaticSite() == nil {
@@ -693,7 +721,10 @@ func (s *Service) pruneAll(ctx context.Context) {
 			if orchestrator.StaticRevisions(t) != nil {
 				// Also a parked one: assets kept for its open pages from before
 				// that take the customer's space.
-				s.settleIdle(ctx, t, d.GetName())
+				rounds := s.skipped[d.GetName()] + 1
+				if s.settleIdle(ctx, t, d.GetName(), rounds) {
+					skipped[d.GetName()] = rounds
+				}
 				continue
 			}
 			if !strings.EqualFold(d.GetStaticSite().GetSite(), d.GetName()) {

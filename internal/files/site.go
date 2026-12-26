@@ -42,7 +42,7 @@ const siteWaitDelay = time.Second
 func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Request, archive *os.File) (*sitefs.Response, error) {
 	// The worker checks the names too; checking them here keeps a bad one
 	// from ever reaching a process that runs as the tenant.
-	if err := checkSiteRequest(req, archive); err != nil {
+	if err := CheckSiteRequest(req, archive); err != nil {
 		return nil, err
 	}
 	body, err := json.Marshal(req)
@@ -87,7 +87,7 @@ func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Reque
 	if err := json.Unmarshal(stdout.Bytes(), &resp); err != nil {
 		return nil, workerFailure("site "+req.Op, stderr, fmt.Errorf("decode its answer: %w", err))
 	}
-	if err := checkSiteResponse(req, &resp); err != nil {
+	if err := CheckSiteResponse(req, &resp); err != nil {
 		return nil, workerFailure("site "+req.Op, stderr, err)
 	}
 	return &resp, nil
@@ -96,9 +96,10 @@ func (w *WorkerClient) Site(ctx context.Context, t *TenantInfo, req sitefs.Reque
 // hasRevisions reports whether sitefs.RunRevisions serves the request.
 func hasRevisions(req sitefs.Request) bool { return req.Keep != nil && req.ManagedRoot == "" }
 
-// checkSiteRequest refuses names that are not a domain and release ids,
-// before any worker starts.
-func checkSiteRequest(req sitefs.Request, archive *os.File) error {
+// CheckSiteRequest refuses names that are not a domain and release ids,
+// before any worker starts. It is exported, as CheckSiteResponse is, for the
+// tests that run a worker of their own.
+func CheckSiteRequest(req sitefs.Request, archive *os.File) error {
 	if req.Keep != nil {
 		if *req.Keep < 0 || *req.Keep > sitefs.MaxRevisions {
 			return fmt.Errorf("site operation %s keeps %d revisions, not from 0 to %d", req.Op, *req.Keep, sitefs.MaxRevisions)
@@ -119,14 +120,22 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 		if req.Keep == nil || req.ManagedRoot == "" {
 			return errors.New("site operation adopt needs the release volume and the revisions to keep")
 		}
+	case sitefs.OpMakeRoom:
+		if req.Keep == nil || req.ManagedRoot == "" {
+			return errors.New("site operation make-room is for sites on the release volume and accounts with revisions")
+		}
+	case sitefs.OpPurge:
+		if !revisions || *req.Keep != 0 {
+			return errors.New("site operation purge is for accounts that keep no revisions")
+		}
 	case sitefs.OpSettle, sitefs.OpRestore, sitefs.OpDiscard, sitefs.OpUsage:
 		if !revisions {
 			return fmt.Errorf("site operation %s is for accounts with revisions", req.Op)
 		}
 	}
-	if req.Op == sitefs.OpUsage {
+	if req.Op == sitefs.OpUsage || req.Op == sitefs.OpPurge {
 		if req.Domain != "" {
-			return errors.New("site operation usage is for the whole account")
+			return fmt.Errorf("site operation %s is for the whole account", req.Op)
 		}
 		return nil
 	}
@@ -142,7 +151,8 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 			return errors.New("site operation extract needs the archive")
 		}
 		ids = []string{req.ReleaseID}
-	case sitefs.OpActivate, sitefs.OpPrepare, sitefs.OpCommit, sitefs.OpDeleteRelease, sitefs.OpRestore, sitefs.OpDiscard:
+	case sitefs.OpActivate, sitefs.OpPrepare, sitefs.OpCommit, sitefs.OpDeleteRelease, sitefs.OpRestore, sitefs.OpDiscard,
+		sitefs.OpMakeRoom:
 		ids = []string{req.ReleaseID}
 	case sitefs.OpInspect:
 		// Without a release id it describes the live version.
@@ -168,10 +178,10 @@ func checkSiteRequest(req sitefs.Request, archive *os.File) error {
 	return nil
 }
 
-// checkSiteResponse makes sure an answer holds either a mistake the panel
+// CheckSiteResponse makes sure an answer holds either a mistake the panel
 // knows how to show, or that the node is full, or the result the operation
 // promises, with names the agent can use.
-func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
+func CheckSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if inv := resp.Inventory; inv != nil {
 		if req.Op != sitefs.OpInventory || !reflect.DeepEqual(resp, &sitefs.Response{Done: true, Inventory: inv}) ||
 			(inv.Base != "" && !sitefs.ValidReleaseID(inv.Base)) || (inv.Base == "" && len(inv.Hashes) > 0) ||
@@ -181,10 +191,11 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		}
 	}
 	revisions := hasRevisions(req)
+	noted := revisions || req.Op == sitefs.OpMakeRoom
 	if mistake := resp.Error; mistake != nil {
 		switch {
 		case resp.Done || resp.NodeFull || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil ||
-			resp.Retired || resp.Managed || resp.Usage != nil || !revisions && (resp.Removed != nil || resp.Unfinished != ""):
+			resp.Retired || resp.Managed || resp.Pending || resp.Usage != nil || !noted && (resp.Removed != nil || resp.Unfinished != ""):
 			return errors.New("its answer holds both a mistake and a result")
 		case !mistake.Code.Known():
 			return fmt.Errorf("its answer has the unknown code %q", mistake.Code)
@@ -203,7 +214,7 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	}
 	if resp.NodeFull {
 		rest := *resp
-		if revisions {
+		if noted {
 			// The log needs what the operation went on without.
 			rest.Unfinished, rest.Removed = "", nil
 		}
@@ -233,13 +244,17 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if err := checkRemoved(req, resp.Removed); err != nil {
 		return err
 	}
-	if req.Op == sitefs.OpAdopt {
+	switch req.Op {
+	case sitefs.OpAdopt, sitefs.OpMakeRoom, sitefs.OpPurge:
 		rest := *resp
 		rest.Managed, rest.Removed, rest.Unfinished = false, nil, ""
 		if !reflect.DeepEqual(rest, sitefs.Response{Done: true}) {
-			return errors.New("its answer has another result than a moved site")
+			return fmt.Errorf("its answer has another result than operation %s", req.Op)
 		}
 		return nil
+	}
+	if resp.Pending && (!revisions || req.Op != sitefs.OpSettle && req.Op != sitefs.OpPrune) {
+		return errors.New("its answer has a pending version that nobody asked for")
 	}
 	if resp.Retired && (!revisions || req.Op != sitefs.OpInspect || req.ReleaseID == "" || resp.Release != nil) {
 		return errors.New("its answer has a retired version that nobody asked for")
@@ -300,15 +315,17 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 }
 
 // mayBeUnfinished reports whether the operation may say beside its result what
-// it could not do. Without revisions only a prune and an adopt do, and on the
-// release volume the removal of a version whose adoption was stopped.
+// it could not do. Without revisions only a prune does, and on the release
+// volume an adopt, a making of room and the removal of a version whose adoption
+// was stopped.
 func mayBeUnfinished(req sitefs.Request) bool {
 	if !hasRevisions(req) {
-		return req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt || req.Op == sitefs.OpDeleteRelease && req.Keep != nil
+		return req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt || req.Op == sitefs.OpMakeRoom ||
+			req.Op == sitefs.OpDeleteRelease && req.Keep != nil
 	}
 	switch req.Op {
 	case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpActivate, sitefs.OpSetLinks, sitefs.OpSettle, sitefs.OpPrune,
-		sitefs.OpInspect, sitefs.OpList, sitefs.OpDeleteRelease:
+		sitefs.OpInspect, sitefs.OpList, sitefs.OpDeleteRelease, sitefs.OpPurge:
 		return true
 	}
 	return false
@@ -322,14 +339,14 @@ func checkUnfinished(note string) error {
 }
 
 // checkRemoved checks the versions an operation says it removed. Without
-// revisions only a prune and an adopt do; with them every operation that
-// settles or makes room on a full quota, which can remove those of the
-// account's other sites as "<domain>/<id>".
+// revisions only a prune does and on the release volume an adopt; with them
+// every operation that settles or makes room on a full quota, which can remove
+// those of the account's other sites as "<domain>/<id>".
 func checkRemoved(req sitefs.Request, removed []string) error {
 	if len(removed) == 0 {
 		return nil
 	}
-	may := req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt
+	may := req.Op == sitefs.OpPrune || req.Op == sitefs.OpAdopt || req.Op == sitefs.OpMakeRoom
 	if hasRevisions(req) {
 		switch req.Op {
 		case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpActivate, sitefs.OpSettle, sitefs.OpDeleteRelease:
@@ -346,7 +363,7 @@ func checkRemoved(req sitefs.Request, removed []string) error {
 	for _, name := range removed {
 		id := name
 		if domain, rest, other := strings.Cut(name, "/"); other {
-			if !hasRevisions(req) || !sitefs.ValidDomain(domain) || domain == req.Domain {
+			if !hasRevisions(req) && req.Op != sitefs.OpMakeRoom || !sitefs.ValidDomain(domain) || domain == req.Domain {
 				return fmt.Errorf("its answer has removed %q", name)
 			}
 			id = rest

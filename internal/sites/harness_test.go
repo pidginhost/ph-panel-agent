@@ -58,6 +58,9 @@ func (w *fakeWorker) Site(ctx context.Context, t *files.TenantInfo, req sitefs.R
 	w.homes = append(w.homes, *t)
 	before, after := w.before, w.after
 	w.mu.Unlock()
+	if err := files.CheckSiteRequest(req, archive); err != nil {
+		return nil, err
+	}
 	if before != nil {
 		err := before(ctx, req)
 		var mistake *sitefs.Error
@@ -89,6 +92,9 @@ func (w *fakeWorker) Site(ctx context.Context, t *files.TenantInfo, req sitefs.R
 		resp, err = sitefs.RunManaged(home, store, req, archive, time.Now())
 	} else {
 		resp, err = sitefs.Run(home, req, archive, time.Now())
+	}
+	if err == nil {
+		err = files.CheckSiteResponse(req, resp)
 	}
 	if err != nil {
 		return nil, err

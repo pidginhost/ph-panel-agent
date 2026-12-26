@@ -1,0 +1,566 @@
+package sites
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
+	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
+)
+
+// unsettledNode has three live, two replaced and not settled, and one as a
+// revision.
+func unsettledNode(t *testing.T, keep uint32) *node {
+	t.Helper()
+	n := keepNode(t, keep)
+	n.deploy(releaseOne, site(t, "one"))
+	n.deploy(releaseTwo, site(t, "two"))
+	n.worker.set(failOp(sitefs.OpSettle), nil)
+	n.deploy(releaseThree, site(t, "three"))
+	n.worker.set(nil, nil)
+	assertList(t, n, map[string]string{releaseThree: "live", releaseTwo: "previous", releaseOne: "kept"})
+	return n
+}
+
+// What the list offers can be made live and nothing else goes with a deletion,
+// also when the last publish is not settled yet.
+func TestActivateBeforeSettling(t *testing.T) {
+	for keep, want := range map[uint32]map[string]string{
+		1: {releaseOne: "live", releaseThree: "previous"},
+		5: {releaseOne: "live", releaseThree: "previous", releaseTwo: "kept"},
+	} {
+		t.Run(fmt.Sprint(keep), func(t *testing.T) {
+			n := unsettledNode(t, keep)
+			resp := n.activate("example.com", releaseOne, false)
+			require.Nil(t, resp.GetError(), "%v", resp.GetError())
+			assert.Equal(t, "one", n.live())
+			assertList(t, n, want)
+			checkSite(t, n, "example.com")
+
+			n = unsettledNode(t, keep)
+			require.Nil(t, n.activate("example.com", releaseTwo, false).GetError())
+			assert.Equal(t, "two", n.live())
+			checkSite(t, n, "example.com")
+		})
+	}
+}
+
+func TestDeleteBeforeSettling(t *testing.T) {
+	for _, keep := range []uint32{1, 5} {
+		t.Run(fmt.Sprint(keep), func(t *testing.T) {
+			n := unsettledNode(t, keep)
+			resp, err := n.client.DeleteRelease(ctxOf(t), &agentv1.DeleteSiteReleaseRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseTwo})
+			require.NoError(t, err)
+			require.Nil(t, resp.GetError())
+			assertList(t, n, map[string]string{releaseThree: "live", releaseOne: "previous"})
+			require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
+			checkSite(t, n, "example.com")
+		})
+	}
+}
+
+// Only previous tells that a version replaced is not settled, and the switch to
+// one that never was live takes that link.
+func TestActivateCandidateBeforeSettling(t *testing.T) {
+	n := keepNode(t, 5)
+	n.deploy(releaseOne, site(t, "one"))
+	n.worker.set(failOp(sitefs.OpSettle), nil)
+	n.deploy(releaseTwo, site(t, "two"))
+	n.worker.set(nil, nil)
+	n.extracted(releaseThree, site(t, "three"))
+	require.Nil(t, n.activate("example.com", releaseThree, false).GetError())
+	assertList(t, n, map[string]string{releaseThree: "live", releaseTwo: "previous", releaseOne: "kept"})
+	checkSite(t, n, "example.com")
+}
+
+// The version of a deploy whose answer was lost never went live, so going back
+// meanwhile, which makes the live one the newer, does not end it.
+func TestRepeatedDeployAfterGoingBack(t *testing.T) {
+	n := keepNode(t, 5)
+	n.deploy(releaseOne, site(t, "one"))
+	n.deploy(releaseTwo, site(t, "two"))
+	req := n.request(releaseThree, site(t, "three"))
+	n.worker.set(nil, failOp(sitefs.OpExtract))
+	_, err := n.client.Deploy(ctxOf(t), req)
+	require.Error(t, err)
+	n.worker.set(nil, nil)
+	n.restart()
+	time.Sleep(5 * time.Millisecond) // the clock of the disk
+	require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
+	resp, err := n.client.Deploy(ctxOf(t), req)
+	require.NoError(t, err)
+	require.Nil(t, resp.GetError())
+	assert.True(t, resp.GetRelease().GetLive())
+	assert.Equal(t, "three", n.live())
+	assertList(t, n, map[string]string{releaseThree: "live", releaseOne: "previous", releaseTwo: "kept"})
+	checkSite(t, n, "example.com")
+}
+
+// With the setting off every revision goes, whatever became of its site, and
+// only those.
+func TestApplyRevisionsOffEverywhere(t *testing.T) {
+	setup := func(t *testing.T) *node {
+		n := keepNode(t, 5)
+		for _, domain := range []string{"example.com", second} {
+			n.deployTo(domain, releaseOne, site(t, "one"))
+			n.deployTo(domain, releaseTwo, site(t, "two"))
+		}
+		return n
+	}
+	gone := func(t *testing.T, n *node, domain string) {
+		t.Helper()
+		for _, name := range []string{"revisions", "assets", ".history", "previous"} {
+			_, err := os.Lstat(n.path(domain, name))
+			assert.ErrorIs(t, err, os.ErrNotExist, "%s of %s", name, domain)
+		}
+	}
+	t.Run("a domain that left", func(t *testing.T) {
+		n := setup(t)
+		n.keep(0)
+		n.change(alice, func(a *agentv1.Tenant) { a.Domains = a.Domains[:1] })
+		state := n.apply()
+		assert.True(t, state.GetSettled())
+		assert.Zero(t, state.GetRevisions())
+		assert.Zero(t, state.GetBytes())
+		gone(t, n, second)
+		assert.Equal(t, "two", read(t, n.path(second, "current", "index.html")))
+		assert.Equal(t, "two", n.live())
+	})
+	t.Run("a version not settled", func(t *testing.T) {
+		n := setup(t)
+		n.worker.set(failOp(sitefs.OpSettle), nil)
+		n.deploy(releaseThree, site(t, "three"))
+		n.keep(0)
+		state := n.apply()
+		assert.False(t, state.GetSettled())
+		assert.Zero(t, state.GetRevisions())
+		assert.True(t, n.kept(releaseTwo), "whole until it is settled")
+		assert.Equal(t, "three", n.live())
+		n.worker.set(nil, nil)
+		assert.True(t, n.apply().GetSettled())
+		assert.False(t, n.kept(releaseTwo))
+	})
+	t.Run("the account is busy at the end", func(t *testing.T) {
+		n := setup(t)
+		n.keep(0)
+		n.change(alice, func(a *agentv1.Tenant) { a.Domains = nil })
+		n.svc.linkWait = 20 * time.Millisecond
+		unlock, err := n.store.TenantLocks().Lock(ctxOf(t), alice)
+		require.NoError(t, err)
+		state := n.apply()
+		assert.False(t, state.GetSettled())
+		assert.EqualValues(t, 2, state.GetRevisions())
+		unlock()
+		assert.True(t, n.apply().GetSettled())
+	})
+	t.Run("something cannot be removed", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root may write anywhere")
+		}
+		n := keepNode(t, 0)
+		require.NoError(t, os.MkdirAll(n.path("left.example"), 0o755))
+		require.NoError(t, os.WriteFile(n.path("left.example", ".history"), nil, 0o644))
+		require.NoError(t, os.Chmod(n.path("left.example"), 0o555))
+		t.Cleanup(func() { _ = os.Chmod(n.path("left.example"), 0o755) })
+		state := n.apply()
+		assert.Zero(t, state.GetRevisions())
+		assert.False(t, state.GetSettled())
+		require.NoError(t, os.Chmod(n.path("left.example"), 0o755))
+		assert.True(t, n.apply().GetSettled())
+	})
+	t.Run("the setting is on again", func(t *testing.T) {
+		n := setup(t)
+		n.keep(0)
+		n.change(alice, func(a *agentv1.Tenant) { a.Domains = a.Domains[:1] })
+		n.worker.set(nil, func(_ context.Context, r sitefs.Request) error {
+			if r.Op == sitefs.OpSettle {
+				n.keep(5)
+			}
+			return nil
+		})
+		assert.False(t, n.apply().GetSettled())
+		assert.FileExists(t, n.path(second, "revisions", releaseOne+".manifest"))
+	})
+	t.Run("still kept", func(t *testing.T) {
+		n := setup(t)
+		n.keep(1)
+		n.change(alice, func(a *agentv1.Tenant) { a.Domains = a.Domains[:1] })
+		assert.True(t, n.apply().GetSettled())
+		assert.FileExists(t, n.path(second, "revisions", releaseOne+".manifest"))
+	})
+}
+
+// What a site still on the release volume has there is not touched.
+func TestApplyRevisionsOffOnTheVolume(t *testing.T) {
+	n := mixedNode(t)
+	n.keep(0)
+	volume := filepath.Join(n.managedRoot, alice, "sites", second)
+	inHome, onVolume := tree(t, n.path(second)), tree(t, volume)
+	state := n.apply()
+	assert.False(t, state.GetSettled())
+	assert.Zero(t, state.GetRevisions())
+	assert.Equal(t, inHome, tree(t, n.path(second)))
+	assert.Equal(t, onVolume, tree(t, volume))
+	require.Nil(t, n.activate(second, releaseOne, false).GetError())
+	assert.Equal(t, "one", read(t, n.path(second, "current", "index.html")))
+	require.NoError(t, os.Remove(n.path(second, "revisions")))
+	assert.True(t, n.apply().GetSettled())
+	assert.NoDirExists(t, volume)
+}
+
+// A real deploy holds the account: nothing goes under it, and the repeat ends
+// what the setting asks for.
+func TestApplyRevisionsOffDuringADeploy(t *testing.T) {
+	n := keepNode(t, 5)
+	n.deploy(releaseOne, site(t, "one"))
+	n.deploy(releaseTwo, site(t, "two"))
+	n.svc.linkWait = 20 * time.Millisecond
+	unpacking, goOn := make(chan struct{}), make(chan struct{})
+	n.worker.set(func(_ context.Context, r sitefs.Request) error {
+		if r.Op == sitefs.OpExtract {
+			close(unpacking)
+			<-goOn
+		}
+		return nil
+	}, nil)
+	req := n.request(releaseThree, site(t, "three"))
+	answer := make(chan error, 1)
+	go func() {
+		resp, err := n.client.Deploy(ctxOf(t), req)
+		if err == nil && resp.GetError() != nil {
+			err = errors.New(resp.GetError().GetMessage())
+		}
+		answer <- err
+	}()
+	<-unpacking
+	n.keep(0)
+	before := tree(t, n.siteDir())
+	state := n.apply()
+	assert.False(t, state.GetSettled())
+	assert.EqualValues(t, 1, state.GetRevisions())
+	assert.Equal(t, before, tree(t, n.siteDir()))
+	close(goOn)
+	require.NoError(t, <-answer)
+	state = n.apply()
+	assert.True(t, state.GetSettled())
+	assert.Zero(t, state.GetRevisions())
+	assert.Equal(t, "three", n.live())
+	assertList(t, n, map[string]string{releaseThree: "live"})
+}
+
+// heldNode has example.com held on the release volume and three revisions of
+// second.example in the home, 1 MiB each. free is what its quota leaves.
+func heldNode(t *testing.T, free uint64) *node {
+	t.Helper()
+	n := managedNode(t, 64<<20)
+	n.deployTo("example.com", releaseOne, large(t, "a", 1))
+	n.deployTo(second, releaseOne, large(t, "a", 1))
+	n.keep(5)
+	require.NoError(t, os.WriteFile(n.path("example.com", "revisions"), nil, 0o644))
+	for i, id := range []string{releaseTwo, releaseThree, releaseFour} {
+		n.deployTo(second, id, large(t, string(rune('b'+i)), 1))
+	}
+	require.Len(t, n.list(second), 4)
+	limit := blocksUsed(t, n.home("alice")) + free
+	n.quotaFree = func(context.Context, string) (uint64, bool, error) {
+		return limit - min(limit, blocksUsed(t, n.home("alice"))), true, nil
+	}
+	n.restart()
+	// The kernel of the test machine has no quota.
+	n.worker.set(func(_ context.Context, r sitefs.Request) error {
+		if r.Op != sitefs.OpPrepare || r.Domain != "example.com" {
+			return nil
+		}
+		next := blocksUsed(t, n.onVolume(r.Domain, r.ReleaseID))
+		if blocksUsed(t, n.home("alice"))-blocksUsed(t, n.path(r.Domain, "releases"))+next > limit {
+			return &sitefs.Error{Code: sitefs.CodeQuotaExceeded, Message: "no room"}
+		}
+		return nil
+	}, nil)
+	return n
+}
+
+const releaseFour = "7b1f0000-1b2c-4d3e-8f4a-5b6c7d8e9f00"
+
+func large(t *testing.T, letter string, mib int) []byte {
+	return zipOf(t, map[string]string{"index.html": letter, "about.html": "a", "big.css": strings.Repeat(letter, mib<<20)})
+}
+
+// The volume has the new version already, but it goes live in the home, where
+// earlier versions of the other sites must not stop it.
+func TestManagedPublishFreesHistory(t *testing.T) {
+	n := heldNode(t, 512<<10)
+	n.deployTo("example.com", releaseTwo, large(t, "z", 2))
+	assert.Equal(t, "z", n.live())
+	var left []string
+	for _, r := range n.list(second) {
+		left = append(left, r.GetId())
+	}
+	assert.Equal(t, []string{releaseFour, releaseThree}, left, "the oldest two went, no more")
+	checkSite(t, n, second)
+	tries := 0
+	for _, r := range n.worker.requests(sitefs.OpPrepare) {
+		if r.ReleaseID == releaseTwo {
+			tries++
+		}
+	}
+	assert.Equal(t, 2, tries)
+}
+
+func TestManagedPublishRefusedFreesNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		mib    int
+		change func(n *node)
+		code   string
+	}{
+		"not even without history": {mib: 9, code: "quota_exceeded"},
+		"the live sites alone are too much": {mib: 2, code: "quota_exceeded", change: func(n *node) {
+			n.worker.set(nil, nil)
+			n.change(alice, func(a *agentv1.Tenant) { a.Limits.DiskQuotaBytes = 3 << 20 })
+		}},
+		"nginx refuses the rules": {mib: 2, code: "rules_rejected", change: func(n *node) {
+			n.worker.set(nil, nil)
+			n.web.on(nil, func(nginx.StaticActivation) error { return nginx.ErrRulesRejected })
+		}},
+		"the node is full": {mib: 2, change: func(n *node) {
+			n.worker.set(func(_ context.Context, r sitefs.Request) error {
+				if r.Op == sitefs.OpPrepare {
+					return errNodeFull
+				}
+				return nil
+			}, nil)
+		}},
+		"the volume is full": {mib: 2, change: func(n *node) {
+			n.worker.set(func(_ context.Context, r sitefs.Request) error {
+				if r.Op == sitefs.OpExtract {
+					return errNodeFull
+				}
+				return nil
+			}, nil)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := heldNode(t, 512<<10)
+			if tc.change != nil {
+				tc.change(n)
+			}
+			before := tree(t, n.path(second))
+			resp, err := n.client.Deploy(ctxOf(t), n.request(releaseTwo, large(t, "z", tc.mib)))
+			if tc.code == "" {
+				assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tc.code, resp.GetError().GetCode())
+			}
+			assert.Equal(t, before, tree(t, n.path(second)))
+			assert.Equal(t, "a", n.live())
+		})
+	}
+}
+
+// Calls that end before all sites are settled reach every one in turn.
+func TestApplyRevisionsGoesOn(t *testing.T) {
+	n := keepNode(t, 5)
+	n.change(alice, func(a *agentv1.Tenant) {
+		a.Domains = nil
+		for _, name := range []string{"a.example", "b.example", "c.example", "d.example"} {
+			a.Domains = append(a.Domains, domain(name))
+		}
+	})
+	var settled []string
+	for range 4 {
+		ctx, cancel := context.WithCancel(t.Context())
+		n.worker.set(nil, func(_ context.Context, r sitefs.Request) error {
+			if r.Op == sitefs.OpSettle {
+				settled = append(settled, r.Domain)
+				cancel()
+			}
+			return nil
+		})
+		_, err := n.svc.ApplyRevisions(ctx, &agentv1.ApplyRevisionsRequest{TenantId: alice})
+		require.Error(t, err)
+		cancel()
+	}
+	assert.Equal(t, []string{"a.example", "b.example", "c.example", "d.example"}, settled)
+
+	// One that takes all the time does not keep the others from their turn.
+	settled = nil
+	for range 4 {
+		ctx, cancel := context.WithCancel(t.Context())
+		n.worker.set(func(_ context.Context, r sitefs.Request) error {
+			if r.Op == sitefs.OpSettle && r.Domain == "a.example" {
+				cancel()
+				return errors.New("too long")
+			}
+			return nil
+		}, func(_ context.Context, r sitefs.Request) error {
+			if r.Op == sitefs.OpSettle {
+				settled = append(settled, r.Domain)
+			}
+			return nil
+		})
+		_, err := n.svc.ApplyRevisions(ctx, &agentv1.ApplyRevisionsRequest{TenantId: alice})
+		require.Error(t, err)
+		cancel()
+	}
+	assert.Subset(t, settled, []string{"b.example", "c.example", "d.example"})
+	n.worker.set(nil, nil)
+	assert.True(t, n.apply().GetSettled())
+}
+
+// Without a live version nothing settles the one replaced.
+func TestApplyRevisionsWithoutALiveVersion(t *testing.T) {
+	n := unsettledNode(t, 5)
+	require.NoError(t, os.Remove(n.path("example.com", "current")))
+	state := n.apply()
+	assert.False(t, state.GetSettled())
+	assert.EqualValues(t, 1, state.GetRevisions())
+	assert.True(t, n.kept(releaseTwo))
+
+	n = keepNode(t, 5)
+	n.deploy(releaseOne, site(t, "one"))
+	n.deploy(releaseTwo, site(t, "two"))
+	require.NoError(t, os.Remove(n.path("example.com", "current")))
+	assert.True(t, n.apply().GetSettled(), "nothing waits here")
+}
+
+// The round waits little for locks, but reading the state of a large node may
+// take its time.
+func TestHourlyRoundOnALargeNode(t *testing.T) {
+	n := unsettledNode(t, 5)
+	n.change(alice, func(a *agentv1.Tenant) { a.Domains[0] = static("example.com", "example.com", "") })
+	ds, err := orchestrator.LoadDesiredState(n.store)
+	require.NoError(t, err)
+	many := &agentv1.Tenant{Id: "many", Username: "many", Status: "active"}
+	for i := range 20_000 {
+		many.Domains = append(many.Domains, domain(fmt.Sprintf("d%d.example", i)))
+	}
+	n.save(append(ds.GetTenants(), many)...)
+	n.svc.idleWait = time.Millisecond
+	n.svc.pruneAll(ctxOf(t))
+	assert.False(t, n.kept(releaseTwo))
+	checkSite(t, n, "example.com")
+}
+
+func TestHourlyRoundLogsWhatItSkips(t *testing.T) {
+	skipped := func(rounds ...int) string {
+		return logged(t, func(n *node) {
+			n.keep(5)
+			n.change(alice, func(a *agentv1.Tenant) { a.Domains[0] = static("example.com", "example.com", "") })
+			for _, count := range rounds {
+				unlock, err := n.store.TenantLocks().Lock(ctxOf(t), alice)
+				require.NoError(t, err)
+				for range count {
+					n.svc.pruneAll(ctxOf(t))
+				}
+				unlock()
+				n.svc.pruneAll(ctxOf(t))
+			}
+		})
+	}
+	assert.NotContains(t, skipped(2, 2), "busy in several rounds")
+	out := skipped(3)
+	assert.Contains(t, out, "busy in several rounds")
+	assert.Contains(t, out, "rounds=3")
+	assert.Contains(t, out, "site=example.com")
+}
+
+// Passes and deploys wait for the account while the round has it.
+func TestHourlyRoundLimitsAnAdoption(t *testing.T) {
+	n := mixedNode(t)
+	n.change(alice, func(a *agentv1.Tenant) { a.Domains[0] = static("example.com", "example.com", "") })
+	var limits []time.Duration
+	n.worker.set(func(ctx context.Context, r sitefs.Request) error {
+		if r.Op == sitefs.OpAdopt {
+			until, _ := ctx.Deadline()
+			limits = append(limits, time.Until(until).Round(time.Minute))
+			return errors.New("killed")
+		}
+		return nil
+	}, nil)
+	n.svc.pruneAll(context.Background())
+	_, err := n.svc.ApplyRevisions(context.Background(), &agentv1.ApplyRevisionsRequest{TenantId: alice})
+	require.NoError(t, err)
+	assert.Equal(t, []time.Duration{2 * time.Minute, 15 * time.Minute, 15 * time.Minute}, limits)
+}
+
+// The caller is gone between the restore and the switch: the site is as before.
+func TestActivateGivenUpAfterTheRestore(t *testing.T) {
+	n := keepNode(t, 5)
+	n.deploy(releaseOne, site(t, "one"))
+	n.deploy(releaseTwo, site(t, "two"))
+	before := tree(t, n.siteDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	n.worker.set(nil, func(_ context.Context, r sitefs.Request) error {
+		if r.Op == sitefs.OpRestore {
+			assert.True(t, n.kept(releaseOne))
+			cancel()
+		}
+		return nil
+	})
+	_, err := n.svc.Activate(ctx, &agentv1.ActivateSiteRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseOne})
+	assert.Equal(t, codes.Canceled, status.Code(err))
+	assert.Equal(t, before, tree(t, n.siteDir()))
+	n.worker.set(nil, nil)
+	require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
+	assert.Equal(t, "one", n.live())
+	checkSite(t, n, "example.com")
+}
+
+// The customer let the settings of a version grow past what a revision holds.
+// All files it lists are there, so there is nothing to name.
+func TestActivateIncompleteWithoutPaths(t *testing.T) {
+	n := keepNode(t, 5)
+	n.deploy(releaseOne, zipOf(t, map[string]string{"index.html": "one", "pidgin.toml": "not_found = \"index.html\"\n"}))
+	require.NoError(t, os.WriteFile(n.path("example.com", "releases", releaseOne+".toml"), []byte("#"+strings.Repeat("x", 70<<10)), 0o644))
+	n.deploy(releaseTwo, site(t, "two"))
+	resp := n.activate("example.com", releaseOne, false)
+	assert.Equal(t, "revision_incomplete", resp.GetError().GetCode())
+	assert.Zero(t, resp.GetError().GetCount())
+	assert.Empty(t, resp.GetError().GetPaths())
+	assert.Equal(t, "two", n.live())
+	require.Nil(t, n.activate("example.com", releaseOne, true).GetError())
+	assert.Equal(t, "one", n.live())
+	checkSite(t, n, "example.com")
+}
+
+// On the release volume too, an account without the setting is served by the
+// same operations in the same order as ever.
+func TestManagedWithoutTheField(t *testing.T) {
+	n := managedNode(t, 1<<20)
+	n.deploy(releaseOne, site(t, "one"))
+	n.deploy(releaseTwo, site(t, "two"))
+	require.Nil(t, n.activate("example.com", releaseOne, true).GetError())
+	_, err := n.client.DeleteRelease(ctxOf(t), &agentv1.DeleteSiteReleaseRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseTwo})
+	require.NoError(t, err)
+	n.change(alice, func(a *agentv1.Tenant) { a.Domains[0] = static("example.com", "example.com", "") })
+	n.svc.pruneAll(ctxOf(t))
+	n.change(alice, func(a *agentv1.Tenant) { a.Domains[0] = domain("example.com") })
+	_, err = n.client.RemoveSite(ctxOf(t), &agentv1.RemoveSiteRequest{TenantId: alice, Domain: "example.com"})
+	require.NoError(t, err)
+	var ops []string
+	for _, r := range n.worker.reqs {
+		assert.Equal(t, filepath.Join(n.managedRoot, alice), r.ManagedRoot)
+		ops = append(ops, r.Op)
+	}
+	publish := "inspect extract inspect list recover-managed prepare-managed commit-managed recover-managed prune"
+	assert.Equal(t, strings.Join([]string{
+		publish, publish,
+		"inspect list recover-managed prepare-managed commit-managed recover-managed prune",
+		"delete-release", "prune", "remove",
+	}, " "), strings.Join(ops, " "))
+}

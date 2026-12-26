@@ -71,6 +71,26 @@ func (r *room) reclaimable() (uint64, error) {
 	return r.gain - min(r.freed, r.gain), nil
 }
 
+// cover frees short bytes. When all steps together would not give that much it
+// refuses and removes nothing. Without a list of the sites it removes nothing
+// either and leaves the refusal to the kernel.
+func (r *room) cover(short uint64) error {
+	gain, err := r.reclaimable()
+	if err != nil {
+		r.note(err)
+		return nil
+	}
+	if gain < short {
+		return quotaShort(short - gain)
+	}
+	for r.freed < short {
+		if _, more, err := r.free(); err != nil || !more {
+			return err
+		}
+	}
+	return nil
+}
+
 // free takes one step. It returns the revision removed, "" for assets, and
 // reports false when nothing is left to remove. A step that fails is noted and
 // the next one taken: history must not stop a publish. One that gave back

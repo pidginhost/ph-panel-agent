@@ -695,6 +695,10 @@ func TestSiteResponseChecks(t *testing.T) {
 		{"usage and more", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{}, Release: &one}, "usage", "usage"},
 		{"usage and a mistake", sitefs.OpUsage, sitefs.Response{Error: mistake, Usage: &sitefs.Usage{}}, "both", "both"},
 
+		{"pending", sitefs.OpSettle, sitefs.Response{Done: true, Pending: true}, "", "pending"},
+		{"pending on a list", sitefs.OpList, sitefs.Response{Done: true, Pending: true}, "pending", "pending"},
+		{"pending and a mistake", sitefs.OpSettle, sitefs.Response{Error: mistake, Pending: true}, "both", "both"},
+
 		{"removed by a settling", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{other}}, "", "removed"},
 		{"removed by a publish", sitefs.OpExtract, sitefs.Response{Done: true, Extracted: extracted, Removed: []string{other}}, "", "removed"},
 		{"removed before a restore", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: extracted, Removed: []string{other}}, "", "removed"},
@@ -762,7 +766,7 @@ func TestSiteResponseChecks(t *testing.T) {
 			} {
 				c.req.Op, c.req.Domain, c.req.ReleaseID = tc.op, siteTestDomain, siteTestRelease
 				resp := tc.resp
-				err := checkSiteResponse(c.req, &resp)
+				err := CheckSiteResponse(c.req, &resp)
 				if c.failure == "" {
 					require.NoError(t, err)
 					continue
@@ -772,7 +776,7 @@ func TestSiteResponseChecks(t *testing.T) {
 		})
 	}
 	// Only a version asked for by its id can be retired.
-	require.ErrorContains(t, checkSiteResponse(sitefs.Request{Op: sitefs.OpInspect, Domain: siteTestDomain, Keep: &keep},
+	require.ErrorContains(t, CheckSiteResponse(sitefs.Request{Op: sitefs.OpInspect, Domain: siteTestDomain, Keep: &keep},
 		&sitefs.Response{Done: true, Retired: true}), "retired")
 }
 
@@ -813,10 +817,19 @@ func TestSiteRequestChecks(t *testing.T) {
 		{"adopt without the setting", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1"}, false},
 		{"adopt nothing", sitefs.Request{Op: sitefs.OpAdopt, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
 		{"adopt six", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(6)}, false},
+		{"purge", sitefs.Request{Op: sitefs.OpPurge, Keep: keep(0)}, true},
+		{"purge with revisions to keep", sitefs.Request{Op: sitefs.OpPurge, Keep: keep(1)}, false},
+		{"purge without the setting", sitefs.Request{Op: sitefs.OpPurge}, false},
+		{"purge of a site", sitefs.Request{Op: sitefs.OpPurge, Domain: siteTestDomain, Keep: keep(0)}, false},
+		{"purge of a managed volume", sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1", Keep: keep(0)}, false},
+		{"make room", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: keep(5), QuotaFree: &free}, true},
+		{"make room for no version", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
+		{"make room in the home", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, Keep: keep(5)}, false},
+		{"make room without the setting", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1"}, false},
 		{"discard of a bad id", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: "../x", Keep: keep(5)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkSiteRequest(tc.req, nil)
+			err := CheckSiteRequest(tc.req, nil)
 			if tc.good {
 				require.NoError(t, err)
 			} else {
@@ -844,7 +857,7 @@ func TestSiteAdoptResponse(t *testing.T) {
 		"mistake":        {sitefs.Response{Managed: true, Error: &sitefs.Error{Code: sitefs.CodePathConflict, Message: "x"}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := checkSiteResponse(adopt, &tc.resp)
+			err := CheckSiteResponse(adopt, &tc.resp)
 			if tc.good {
 				require.NoError(t, err)
 			} else {
@@ -857,7 +870,41 @@ func TestSiteAdoptResponse(t *testing.T) {
 		{Op: sitefs.OpUsage, Keep: &keep},
 		{Op: sitefs.OpPrune, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: &keep},
 	} {
-		require.ErrorContains(t, checkSiteResponse(req, &sitefs.Response{Done: true, Managed: true}), "volume")
+		require.ErrorContains(t, CheckSiteResponse(req, &sitefs.Response{Done: true, Managed: true}), "volume")
+	}
+}
+
+func TestSitePurgeAndRoomResponses(t *testing.T) {
+	none, keep := 0, 5
+	purge := sitefs.Request{Op: sitefs.OpPurge, Keep: &none}
+	room := sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: &keep}
+	mistake := &sitefs.Error{Code: sitefs.CodeQuotaExceeded, Message: "x"}
+	for _, tc := range []struct {
+		name string
+		req  sitefs.Request
+		resp sitefs.Response
+		good bool
+	}{
+		{"purged", purge, sitefs.Response{Done: true}, true},
+		{"purged in part", purge, sitefs.Response{Done: true, Unfinished: "x"}, true},
+		{"purged and named", purge, sitefs.Response{Done: true, Removed: []string{siteTestRelease}}, false},
+		{"purged and a release", purge, sitefs.Response{Done: true, Release: &sitefs.Release{ID: siteTestRelease, Live: true}}, false},
+		{"purged with links", purge, sitefs.Response{Done: true, Links: &sitefs.Links{}}, false},
+		{"purged on the volume", purge, sitefs.Response{Done: true, Managed: true}, false},
+		{"room made", room, sitefs.Response{Done: true, Removed: []string{"other.example/" + siteTestRelease}, Unfinished: "x"}, true},
+		{"no room", room, sitefs.Response{Error: mistake, Unfinished: "x"}, true},
+		{"room of a bad site", room, sitefs.Response{Done: true, Removed: []string{"../" + siteTestRelease}}, false},
+		{"room of the site itself", room, sitefs.Response{Done: true, Removed: []string{siteTestDomain + "/" + siteTestRelease}}, false},
+		{"room and links", room, sitefs.Response{Done: true, Links: &sitefs.Links{}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckSiteResponse(tc.req, &tc.resp)
+			if tc.good {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
 	}
 }
 
@@ -866,9 +913,9 @@ func TestSiteManagedDeleteNotes(t *testing.T) {
 	keep := 5
 	noted := sitefs.Response{Done: true, Unfinished: "no history"}
 	req := sitefs.Request{Op: sitefs.OpDeleteRelease, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: &keep}
-	require.NoError(t, checkSiteResponse(req, &noted))
+	require.NoError(t, CheckSiteResponse(req, &noted))
 	req.Keep = nil
-	require.ErrorContains(t, checkSiteResponse(req, &noted), "unfinished")
+	require.ErrorContains(t, CheckSiteResponse(req, &noted), "unfinished")
 }
 
 // The new fields cross to the real worker and back.
@@ -910,13 +957,13 @@ func TestWorkerClientSiteRevisions(t *testing.T) {
 func TestSiteInventoryResponse(t *testing.T) {
 	r := sitefs.Request{Op: sitefs.OpInventory, Domain: siteTestDomain}
 	for _, inv := range []*sitefs.Inventory{nil, {Base: "bad"}, {Hashes: make([]byte, 32)}, {Base: siteTestRelease, Hashes: make([]byte, 1)}, {Base: siteTestRelease, Hashes: make([]byte, 32*(sitefs.MaxEntries+1))}} {
-		require.Error(t, checkSiteResponse(r, &sitefs.Response{Done: true, Inventory: inv}))
+		require.Error(t, CheckSiteResponse(r, &sitefs.Response{Done: true, Inventory: inv}))
 	}
 	resp := &sitefs.Response{Done: true, Inventory: &sitefs.Inventory{Base: siteTestRelease, Hashes: make([]byte, 32)}}
-	require.NoError(t, checkSiteResponse(r, resp))
-	require.Error(t, checkSiteResponse(extractRequest(), resp))
+	require.NoError(t, CheckSiteResponse(r, resp))
+	require.Error(t, CheckSiteResponse(extractRequest(), resp))
 	resp.Release = &sitefs.Release{}
-	require.Error(t, checkSiteResponse(r, resp))
+	require.Error(t, CheckSiteResponse(r, resp))
 }
 
 func TestManagedVolumeFailsClosed(t *testing.T) {

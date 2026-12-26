@@ -34,6 +34,10 @@ const (
 	// OpUsage counts what the revisions of all sites of the home take. It has
 	// no domain.
 	OpUsage = "usage"
+	// OpPurge removes the revisions of all sites of the home, whatever became
+	// of them, with their objects, the assets kept and the history. It has no
+	// domain and needs Keep 0. Versions stay.
+	OpPurge = "purge"
 )
 
 // Usage is what turning revisions off would free: their manifests and objects
@@ -79,7 +83,9 @@ func RunRevisions(home *os.Root, req Request, archive *os.File, now time.Time) (
 	case OpRestore:
 		err = r.restore()
 	case OpSettle, OpPrune:
-		err = r.settle(r.keep)
+		if err = r.settle(r.keep); err == nil {
+			r.resp.Pending, err = r.waits()
+		}
 	case OpInspect:
 		err = r.inspect()
 	case OpList:
@@ -92,6 +98,8 @@ func RunRevisions(home *os.Root, req Request, archive *os.File, now time.Time) (
 		err = r.remove()
 	case OpUsage:
 		err = r.usage()
+	case OpPurge:
+		err = r.purge()
 	default:
 		return nil, fmt.Errorf("unknown site operation %q", req.Op)
 	}
@@ -157,6 +165,13 @@ func (r *revisionRun) activate() error {
 		return err
 	}
 	defer s.close()
+	if pending := s.pending(); pending != "" && pending != r.req.ReleaseID && r.req.ReleaseID != s.current.id {
+		// The switch takes previous away from it, and then only the history
+		// tells that it was live.
+		if err := s.remember(pending); err != nil {
+			r.note(err)
+		}
+	}
 	return r.withHistory(func(history *room) error {
 		return history.retry(func() error {
 			before, err := s.activate(r.req.ReleaseID)
@@ -715,6 +730,18 @@ func (r *revisionRun) remove() error {
 			return fmt.Errorf("remove %s/releases: %w", s.path, err)
 		}
 	}
+	if err := s.removeHistory(); err != nil {
+		return err
+	}
+	if err := removeIfEmpty(s.top, r.req.Domain); err != nil {
+		return fmt.Errorf("remove %s: %w", s.path, err)
+	}
+	return nil
+}
+
+// removeHistory removes all that is kept of versions that were live before,
+// except for their folders.
+func (s *site) removeHistory() error {
 	if err := s.removeRevisions(); err != nil {
 		return err
 	}
@@ -725,9 +752,6 @@ func (r *revisionRun) remove() error {
 		if err := removeOurFile(s.dir, name); err != nil {
 			return err
 		}
-	}
-	if err := removeIfEmpty(s.top, r.req.Domain); err != nil {
-		return fmt.Errorf("remove %s: %w", s.path, err)
 	}
 	return nil
 }
@@ -810,25 +834,35 @@ func (r *revisionRun) usage() error {
 		return errors.New("site operation usage is for the whole account")
 	}
 	r.resp.Usage = &Usage{}
-	top, err := openFolder(r.home, "sites", "sites")
-	if err != nil || top == nil {
-		return err
-	}
-	defer top.Close() //nolint:errcheck // read-only
-	return visitFolder(top, ".", MaxEntries, func(e fs.DirEntry) error {
-		if !e.IsDir() || !ValidDomain(e.Name()) {
-			return nil
-		}
-		s := &site{path: "sites/" + e.Name()}
-		defer s.close()
-		var err error
-		if s.dir, err = openFolder(top, e.Name(), s.path); err != nil || s.dir == nil {
+	return eachSite(r.home, func(s *site, err error) error {
+		if err != nil || s.dir == nil {
 			return err
 		}
 		if err := s.addUsage(r.resp.Usage); err != nil {
 			return fmt.Errorf("usage of %s: %w", s.path, err)
 		}
 		return nil
+	})
+}
+
+// eachSite calls visit with every folder of sites/ that can be a site, whether
+// or not the account has the domain. Only the folder itself is opened; err is
+// why it could not be.
+func eachSite(home *os.Root, visit func(s *site, err error) error) error {
+	top, err := openFolder(home, "sites", "sites")
+	if err != nil || top == nil {
+		return err
+	}
+	defer top.Close() //nolint:errcheck // removals through it are checked
+	return visitFolder(top, ".", MaxEntries, func(e fs.DirEntry) error {
+		if !e.IsDir() || !ValidDomain(e.Name()) {
+			return nil
+		}
+		s := &site{path: "sites/" + e.Name(), keeps: true}
+		defer s.close()
+		var err error
+		s.dir, err = openFolder(top, e.Name(), s.path)
+		return visit(s, err)
 	})
 }
 

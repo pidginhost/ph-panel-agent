@@ -46,7 +46,7 @@ func (s *Service) Deploy(ctx context.Context, req *agentv1.DeploySiteRequest) (*
 	if err != nil {
 		return nil, s.failure(ctx, "deploy the version", err)
 	}
-	s.beginNoted(ctx, home, t)
+	s.noted(t, s.begin(ctx, home, t))
 	key := resultKey{t.tenantID, t.site, req.GetReleaseId()}
 	if resp := s.finished(ctx, home, key); resp != nil {
 		s.discardUpload(req)
@@ -116,7 +116,8 @@ func (s *Service) deploy(ctx context.Context, home *tenantHome, t *target, req *
 		return nil, err
 	case version.Revision || home.keeps() && version.Previous:
 		return &agentv1.DeploySiteResponse{Release: release(version)}, nil
-	case unpacked == nil && !version.Live:
+	case unpacked == nil && !version.Live && !home.keeps():
+		// With revisions the cases above know every version that was live.
 		replaced, err := s.replaced(ctx, home, t.site, version)
 		if err != nil {
 			return nil, err
@@ -127,6 +128,11 @@ func (s *Service) deploy(ctx context.Context, home *tenantHome, t *target, req *
 	}
 
 	notices, err := s.activate(ctx, home, t, version)
+	var mistake *sitefs.Error
+	if home.managed && home.Revisions != nil && errors.As(err, &mistake) && mistake.Code == sitefs.CodeQuotaExceeded && s.makeRoom(ctx, home, t, version.ID) {
+		// The volume's worker does not know the history of the other sites.
+		notices, err = s.activate(ctx, home, t, version)
+	}
 	if err != nil {
 		if unpacked != nil {
 			s.takeBack(ctx, home, key, err)
@@ -303,9 +309,7 @@ func (s *Service) goBack(ctx context.Context, req *agentv1.ActivateSiteRequest) 
 	if err != nil {
 		return nil, err
 	}
-	// The version live now becomes a revision, for which what an earlier
-	// operation left has to be out of the way.
-	if err := s.begin(ctx, home, t); err != nil {
+	if err := s.move(ctx, home, t, s.extractLimit); err != nil {
 		return nil, err
 	}
 	version, err := s.inspect(ctx, home, t.site, req.GetReleaseId())
@@ -314,6 +318,14 @@ func (s *Service) goBack(ctx context.Context, req *agentv1.ActivateSiteRequest) 
 	}
 	if err != nil {
 		return nil, err
+	}
+	if home.keeps() && !version.Live && !version.Previous && !version.Revision {
+		// One that never was live. The switch to it would take the link from a
+		// version not settled yet, which then is no revision. A restore settles
+		// by itself.
+		if _, err := s.settle(ctx, home, t); err != nil {
+			return nil, err
+		}
 	}
 	wasLive, restored := version.Live, version.Revision
 	if restored {

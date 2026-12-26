@@ -22,6 +22,10 @@ const (
 	OpUndo = "undo-managed"
 	// OpRecover settles a pending or interrupted switch outside nginx.
 	OpRecover = "recover-managed"
+	// OpMakeRoom removes revisions and kept assets of the account's other
+	// sites until the version, which waits on the volume, fits in the home. It
+	// removes nothing when all of them would not be enough.
+	OpMakeRoom = "make-room"
 )
 
 // RunManaged is the two-volume worker. Both roots belong to one tenant.
@@ -32,8 +36,11 @@ func RunManaged(home, store *os.Root, req Request, archive *os.File, now time.Ti
 	if home == nil || store == nil || !ValidDomain(req.Domain) || req.ReleaseID != "" && !ValidReleaseID(req.ReleaseID) {
 		return nil, errors.New("invalid managed site operation")
 	}
-	if req.Op == OpAdopt {
+	switch req.Op {
+	case OpAdopt:
 		return adopt(home, store, req, now)
+	case OpMakeRoom:
+		return makeRoom(home, store, req, now)
 	}
 	r := &Response{}
 	m := managedSite{home: home, store: store, domain: req.Domain, keeps: req.Keep != nil}

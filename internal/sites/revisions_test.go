@@ -457,10 +457,10 @@ func TestDeploySucceedsWhenSettlingFails(t *testing.T) {
 	n.deploy(releaseTwo, site(t, "two"))
 	n.deploy(releaseThree, site(t, "three"))
 	assert.Equal(t, "three", n.live())
-	resp, err := n.client.Activate(ctxOf(t), &agentv1.ActivateSiteRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseOne})
-	assert.Equal(t, codes.Internal, status.Code(err), "%v", resp)
-	assert.Equal(t, "three", n.live())
+	require.Nil(t, n.activate("example.com", releaseOne, false).GetError(), "the restore settles by itself")
+	assert.Equal(t, "one", n.live())
 	n.worker.set(nil, nil)
+	n.apply()
 	require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
 	assertList(t, n, map[string]string{releaseOne: "live", releaseThree: "previous", releaseTwo: "kept"})
 	checkSite(t, n, "example.com")
@@ -549,7 +549,7 @@ func TestApplyRevisionsOff(t *testing.T) {
 		}, nil)
 		state := n.apply()
 		assert.False(t, state.GetSettled())
-		assert.EqualValues(t, 2, state.GetRevisions(), "the other site is done")
+		assert.Zero(t, state.GetRevisions(), "the last step does not need the settling")
 		n.worker.set(nil, nil)
 		off(t, n)
 	})
@@ -561,6 +561,7 @@ func TestApplyRevisionsOff(t *testing.T) {
 		state := n.apply()
 		assert.False(t, state.GetSettled())
 		assert.EqualValues(t, 2, state.GetRevisions())
+		assert.Empty(t, n.worker.requests(sitefs.OpPurge), "a deploy from before the setting may be at work")
 		unlock()
 		off(t, n)
 	})
@@ -572,13 +573,19 @@ func TestApplyRevisionsOff(t *testing.T) {
 		})
 		off(t, n)
 	})
-	// Without a live version the worker leaves a site alone.
+	// Its complete versions are all such a site has, its revisions are not.
 	t.Run("no live version", func(t *testing.T) {
 		n := setup(t)
 		require.NoError(t, os.Remove(n.path(second, "current")))
 		state := n.apply()
-		assert.False(t, state.GetSettled(), "revisions are left")
-		assert.EqualValues(t, 2, state.GetRevisions())
+		assert.True(t, state.GetSettled())
+		assert.Zero(t, state.GetRevisions())
+		assert.Zero(t, state.GetBytes())
+		assert.Equal(t, "three", read(t, n.path(second, "releases", releaseThree, "index.html")))
+		for _, name := range []string{"revisions", "assets", "previous", ".history"} {
+			_, err := os.Lstat(n.path(second, name))
+			assert.ErrorIs(t, err, fs.ErrNotExist, name)
+		}
 	})
 	t.Run("unknown account", func(t *testing.T) {
 		n := newNode(t)
@@ -871,6 +878,12 @@ func TestNotesGoToTheLog(t *testing.T) {
 		require.NoError(t, os.RemoveAll(n.path("example.com", "assets")))
 		require.NoError(t, os.WriteFile(n.path("example.com", "assets"), nil, 0o644))
 		assertList(t, n, map[string]string{releaseThree: "live", releaseTwo: "previous"})
+		list, err := n.client.ListReleases(ctxOf(t), &agentv1.ListSiteReleasesRequest{TenantId: alice, Domain: "example.com"})
+		require.NoError(t, err)
+		for _, answer := range []string{list.String(), n.deploy(releaseFour, site(t, "four")).String(), n.apply().String()} {
+			assert.NotContains(t, answer, "assets")
+			assert.NotContains(t, answer, "sites/")
+		}
 	})
 	assert.Contains(t, out, "revisions removed")
 	assert.Contains(t, out, "count=1")
