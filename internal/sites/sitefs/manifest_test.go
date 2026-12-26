@@ -83,6 +83,7 @@ func TestManifestRoundTrip(t *testing.T) {
 
 // A manifest that could never be read back would keep every object for good.
 func TestManifestIsNotWrittenPastItsBounds(t *testing.T) {
+	t.Parallel()
 	// links makes a good manifest of n links, each with the target given.
 	links := func(n int, target func() string) *Manifest {
 		m := sampleManifest()

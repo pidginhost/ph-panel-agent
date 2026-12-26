@@ -445,11 +445,13 @@ func copyOfSite(t *testing.T, from string) string {
 		}
 		made[n] = dst
 		require.NoError(t, os.WriteFile(dst, []byte(bodyOf(t, p)), 0o644))
+		require.NoError(t, os.Chmod(dst, info.Mode().Perm()))
 		return os.Chtimes(dst, info.ModTime(), info.ModTime())
 	}))
 	for _, rel := range slices.Backward(dirs) {
-		made := statOf(t, filepath.Join(from, rel)).ModTime()
-		require.NoError(t, os.Chtimes(filepath.Join(to, rel), made, made))
+		was, dst := statOf(t, filepath.Join(from, rel)), filepath.Join(to, rel)
+		require.NoError(t, os.Chtimes(dst, was.ModTime(), was.ModTime()))
+		require.NoError(t, os.Chmod(dst, was.Mode().Perm()))
 	}
 	return to
 }

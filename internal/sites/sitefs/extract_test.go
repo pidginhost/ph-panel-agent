@@ -332,6 +332,7 @@ func manyTomlsTree(n int) map[string]string {
 }
 
 func TestExtractRefuses(t *testing.T) {
+	t.Parallel()
 	big := strings.Repeat("\x00", 4<<20)
 	cases := []struct {
 		name    string

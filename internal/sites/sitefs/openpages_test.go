@@ -140,21 +140,22 @@ func TestOpenPagesLoadWhileAnAdoptionIsTakenBack(t *testing.T) {
 	}
 	for name, build := range map[string]func(*testing.T) (string, string){"volume": managedPair, "home": adoptLocal} {
 		for _, keep := range []int{0, 5} {
-			home, volume := build(t)
+			builtHome, builtVolume := build(t)
+			home, volume := copyOfPair(t, builtHome, builtVolume)
 			seen := watchPrevious(t, home, onlyJS, "js1", -1)
 			_, err := tryAdopt(t, home, volume, keep)
 			require.NoError(t, err)
 			for i, point := range *seen {
+				killedHome, killedVolume := copyOfPair(t, builtHome, builtVolume)
+				watchPrevious(t, killedHome, onlyJS, "js1", i)
+				_, err := tryAdopt(t, killedHome, killedVolume, keep)
+				require.ErrorIs(t, err, errStopped)
 				for j, more := 0, true; more; j++ {
 					require.Less(t, j, 50)
 					t.Run(fmt.Sprint(name, "/", keep, "/", i, " ", point, "/", j), func(t *testing.T) {
-						home, volume := build(t)
-						watchPrevious(t, home, onlyJS, "js1", i)
-						_, err := tryAdopt(t, home, volume, keep)
-						require.ErrorIs(t, err, errStopped)
-
+						home, volume := copyOfPair(t, killedHome, killedVolume)
 						watchPrevious(t, home, onlyJS, "js1", j)
-						err = recoverSite(t, home, volume)
+						err := recoverSite(t, home, volume)
 						more = err != nil
 						if more {
 							require.ErrorIs(t, err, errStopped)

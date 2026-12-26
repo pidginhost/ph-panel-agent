@@ -192,6 +192,21 @@ func adoptResponse(t *testing.T, home, volume string, keep int) *Response {
 	return resp
 }
 
+// copyOfPair is copyOfSite of a home and its release volume. The link from one
+// to the other leads to the copy.
+func copyOfPair(t *testing.T, home, volume string) (homeCopy, volumeCopy string) {
+	t.Helper()
+	homeCopy, volumeCopy = copyOfSite(t, home), copyOfSite(t, volume)
+	link := filepath.Join(siteDir(homeCopy), managedLink)
+	if target, err := os.Readlink(link); err == nil {
+		rest, ok := strings.CutPrefix(target, volume+"/")
+		require.True(t, ok, target)
+		require.NoError(t, os.Remove(link))
+		require.NoError(t, os.Symlink(filepath.Join(volumeCopy, rest), link))
+	}
+	return homeCopy, volumeCopy
+}
+
 // The version before is still in the home on a node that got its volume later.
 func adoptLocal(t *testing.T) (home, volume string) {
 	t.Helper()
@@ -596,12 +611,13 @@ func fullFrom(t *testing.T, home string, n, limit int, errno syscall.Errno) (fai
 func TestAdoptWithoutRoomAnywhere(t *testing.T) {
 	unsynced(t)
 	for kind, one := range kindsOfSite {
+		builtHome, builtVolume := managedPairOf(t, one)
 		for _, keep := range []int{0, 5} {
 			for _, errno := range []syscall.Errno{syscall.EDQUOT, syscall.ENOSPC} {
 				held := 0
 				for n := 0; ; n++ {
 					require.Less(t, n, 200)
-					home, volume := managedPairOf(t, one)
+					home, volume := copyOfPair(t, builtHome, builtVolume)
 					more := true
 					t.Run(fmt.Sprint(kind, "/", keep, "/", errno, "/", n), func(t *testing.T) {
 						before, onDisk := snapshot(t, home), snapshot(t, volume)
@@ -803,15 +819,16 @@ func TestAdoptInterrupted(t *testing.T) {
 			one = adoptedPlain
 		}
 		for _, keep := range []int{0, 5} {
-			home, volume := build(t)
+			builtHome, builtVolume := build(t)
+			home, volume := copyOfPair(t, builtHome, builtVolume)
 			seen := stopAt(t, -1)
 			adopted(t, home, volume, keep)
 			want := snapshot(t, siteDir(home))
 			points := *seen
 			for i, point := range points {
-				// stopped returns the site as the kill left it.
-				stopped := func(t *testing.T) (string, string) {
-					home, volume := build(t)
+				// kill returns the site as the kill left it.
+				kill := func(t *testing.T) (string, string) {
+					home, volume := copyOfPair(t, builtHome, builtVolume)
 					stopAt(t, i)
 					_, err := tryAdopt(t, home, volume, keep)
 					require.ErrorIs(t, err, errStopped)
@@ -823,6 +840,8 @@ func TestAdoptInterrupted(t *testing.T) {
 					return home, volume
 				}
 				t.Run(fmt.Sprint(name, "/", keep, "/", i, " ", point), func(t *testing.T) {
+					killedHome, killedVolume := kill(t)
+					stopped := func(t *testing.T) (string, string) { return copyOfPair(t, killedHome, killedVolume) }
 					home, volume := stopped(t)
 					adopted(t, home, volume, keep)
 					assert.Equal(t, want, snapshot(t, siteDir(home)))
@@ -872,7 +891,8 @@ func TestAdoptInterrupted(t *testing.T) {
 func TestAdoptWhileTheCustomerEdits(t *testing.T) {
 	unsynced(t)
 	for kind, one := range kindsOfSite {
-		home, volume := managedPairOf(t, one)
+		builtHome, builtVolume := managedPairOf(t, one)
+		home, volume := copyOfPair(t, builtHome, builtVolume)
 		seen := stopAt(t, -1)
 		adopted(t, home, volume, 5)
 		points := *seen
@@ -882,7 +902,7 @@ func TestAdoptWhileTheCustomerEdits(t *testing.T) {
 			}
 			for _, killed := range []bool{false, true} {
 				t.Run(fmt.Sprint(kind, "/", i, " ", point, "/", killed), func(t *testing.T) {
-					home, volume := managedPairOf(t, one)
+					home, volume := copyOfPair(t, builtHome, builtVolume)
 					edit := func() {
 						require.NoError(t, os.WriteFile(inVersion(home, 2, "same.css"), []byte("mine"), 0o644))
 					}
@@ -1188,19 +1208,21 @@ func TestFreeingLeavesAStoppedAdoption(t *testing.T) {
 		},
 	}
 	for kind, one := range kindsOfSite {
+		builtHome, builtVolume := managedPairOf(t, one)
+		asOther(t, builtHome, func() { versions(t, builtHome, 11, 14) })
 		for _, keep := range []int{1, 5} {
-			home, volume := managedPairOf(t, one)
+			home, volume := copyOfPair(t, builtHome, builtVolume)
 			seen := stopAt(t, -1)
 			adopted(t, home, volume, keep)
 			for i, point := range *seen {
+				killedHome, killedVolume := copyOfPair(t, builtHome, builtVolume)
+				stopAt(t, i)
+				_, err := tryAdopt(t, killedHome, killedVolume, keep)
+				require.ErrorIs(t, err, errStopped)
+				settleStep = func(string) error { return nil }
 				for way, free := range ways {
 					t.Run(fmt.Sprint(kind, "/", keep, "/", i, " ", point, "/", way), func(t *testing.T) {
-						home, volume := managedPairOf(t, one)
-						asOther(t, home, func() { versions(t, home, 11, 14) })
-						stopAt(t, i)
-						_, err := tryAdopt(t, home, volume, keep)
-						require.ErrorIs(t, err, errStopped)
-						settleStep = func(string) error { return nil }
+						home, volume := copyOfPair(t, killedHome, killedVolume)
 						site := snapshot(t, siteDir(home))
 
 						free(t, home, volume, keep)

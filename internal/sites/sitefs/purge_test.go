@@ -121,15 +121,16 @@ func TestPurgeLeavesAStoppedAdoption(t *testing.T) {
 		return resp
 	}
 	for name, one := range kindsOfSite {
+		builtHome, builtVolume := managedPairOf(t, one)
+		asOther(t, builtHome, func() { versions(t, builtHome, 11, 14) })
 		for _, keep := range []int{0, 5} {
-			home, volume := managedPairOf(t, one)
+			home, volume := copyOfPair(t, builtHome, builtVolume)
 			seen := stopAt(t, -1)
 			adopted(t, home, volume, keep)
 			points := *seen
 			for i, point := range points {
 				t.Run(fmt.Sprint(name, "/", keep, "/", i, " ", point), func(t *testing.T) {
-					home, volume := managedPairOf(t, one)
-					asOther(t, home, func() { versions(t, home, 11, 14) })
+					home, volume := copyOfPair(t, builtHome, builtVolume)
 					stopAt(t, i)
 					_, err := tryAdopt(t, home, volume, keep)
 					require.ErrorIs(t, err, errStopped)
