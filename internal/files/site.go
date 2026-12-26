@@ -112,6 +112,9 @@ func CheckSiteRequest(req sitefs.Request, archive *os.File) error {
 	if req.NoVolume && !revisions {
 		return fmt.Errorf("site operation %s has no use for a missing release volume", req.Op)
 	}
+	if req.NoReleaseRoot && !req.NoVolume {
+		return fmt.Errorf("site operation %s has something on a release volume that the node does not have", req.Op)
+	}
 	if req.QuotaFree != nil && req.Keep == nil {
 		return fmt.Errorf("site operation %s has a free quota without revisions", req.Op)
 	}

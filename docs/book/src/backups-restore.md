@@ -142,9 +142,11 @@ Once an account is [off that volume](provisioners.md#move-off-the-release-volume
 its home holds everything, also the
 [earlier versions](provisioners.md#earlier-versions) of its sites. A home backup from
 before the move can still have a `previous` link that leads to `managed/`. If you restore
-it after the release settings are gone from the configuration, calls for that site fail and
-the log says `the site is on the release volume`. Remove that `previous` link. The version
-it named comes back only from a backup of the volume.
+it after the release settings are gone from the configuration, the agent counts that version
+as gone and the next settling removes the link. The version comes back only from a backup of
+the volume. If `current` leads to `managed/`, the backup lacks the live version: calls for
+the site answer `path_conflict` or `FAILED_PRECONDITION` until you remove that link and
+publish again.
 
 With the default backend, the releases of a static site, their settings and the links `current` and
 `previous` are part of the home (see

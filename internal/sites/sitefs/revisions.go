@@ -188,7 +188,7 @@ func (r *revisionRun) activate() error {
 // answers what it removed. The revisions protect names stay.
 func (r *revisionRun) withHistory(do func(history *room) error, protect ...string) error {
 	history := newRoom(r.home, r.req.Domain, protect...)
-	history.note, history.noVolume = r.note, r.req.NoVolume
+	history.note, history.noVolume, history.noRoot = r.note, r.req.NoVolume, r.req.NoReleaseRoot
 	if !r.settled {
 		history.quotaFree = r.req.QuotaFree
 	}
@@ -241,7 +241,7 @@ func (r *revisionRun) asked() []string {
 // settle settles the site. The versions protect names stay whatever the quota
 // and their age say.
 func (r *revisionRun) settle(keep int, protect ...string) error {
-	done, err := settleAs(r.home, r.req.Domain, &settling{keep: keep, now: r.now, noVolume: r.req.NoVolume}, protect...)
+	done, err := settleAs(r.home, r.req.Domain, &settling{keep: keep, now: r.now, noVolume: r.req.NoVolume, noRoot: r.req.NoReleaseRoot}, protect...)
 	if done != nil {
 		r.resp.Removed = append(r.resp.Removed, done.Removed...)
 		r.settled = r.settled || done.cleared

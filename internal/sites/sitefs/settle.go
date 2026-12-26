@@ -67,6 +67,8 @@ type settling struct {
 	protect []string
 	// noVolume is Request.NoVolume.
 	noVolume bool
+	// noRoot is Request.NoReleaseRoot.
+	noRoot bool
 	// sparing gives up nothing on a full quota: no history goes and the
 	// version replaced stays until all of it is kept.
 	sparing bool
@@ -144,6 +146,15 @@ func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Se
 	if s.badAssets != nil {
 		return nil, s.badAssets
 	}
+	if r.noRoot && s.previous.managed {
+		if err := removeFile(s.dir, linkPrevious); err != nil {
+			return nil, err
+		}
+		if err := syncDirectory(s.dir, "."); err != nil {
+			return nil, fmt.Errorf("sync %s: %w", s.path, err)
+		}
+		s.previous = link{}
+	}
 	if !s.current.exists {
 		// Nothing leads to these, and they count in the quota.
 		if err := r.clearing(s.clearOldAssets()); err != nil {
@@ -156,7 +167,7 @@ func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Se
 	if s.previous.present && !s.previous.managed && s.previous.id != s.current.id {
 		r.old, r.cleared = s.previous.id, true
 		r.history = newRoom(home, domain, append(protect, r.old)...)
-		r.history.note, r.history.noVolume = r.note, r.noVolume
+		r.history.note, r.history.noVolume, r.history.noRoot = r.note, r.noVolume, r.noRoot
 		if r.folder, err = openFolder(s.releases, r.old, s.path+"/releases/"+r.old); err != nil {
 			return nil, err
 		}

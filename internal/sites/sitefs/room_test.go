@@ -1212,11 +1212,13 @@ func TestRoomWithALeftoverLink(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		noVolume, uses bool
+		noRoot         bool
 		goes           bool
 	}{
-		{"nothing there", true, false, true},
-		{"not known", false, false, false},
-		{"still used", true, true, false},
+		{"nothing there", true, false, false, true},
+		{"not known", false, false, false, false},
+		{"still used", true, true, false, false},
+		{"used, and no release root", true, true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := twoSites(t)
@@ -1231,7 +1233,7 @@ func TestRoomWithALeftoverLink(t *testing.T) {
 			})
 			onEveryWrite(t, func(bool) error { return syscall.EDQUOT })
 			keep := 5
-			resp, err := Run(openHome(t, home), Request{Op: OpExtract, Domain: testDomain, ReleaseID: rid(5), Keep: &keep, NoVolume: tc.noVolume},
+			resp, err := Run(openHome(t, home), Request{Op: OpExtract, Domain: testDomain, ReleaseID: rid(5), Keep: &keep, NoVolume: tc.noVolume, NoReleaseRoot: tc.noRoot},
 				archiveFile(t, zipOf(t, withIndex(big(5))...)), at(20))
 			require.NoError(t, err)
 			require.NotNil(t, resp.Error)

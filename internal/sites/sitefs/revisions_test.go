@@ -1197,3 +1197,18 @@ func TestRestoreCountsHTMLFiles(t *testing.T) {
 	// The folder of the live version is taken as it is.
 	assert.Equal(t, 1, finished(t, home, 5, at(3), Request{Op: OpRestore, ReleaseID: rid(1)}).Extracted.HTMLFiles)
 }
+
+// Without a release volume the link is removed also where nothing is live, and
+// nothing waits for it.
+func TestSettleWithoutAReleaseRoot(t *testing.T) {
+	home := t.TempDir()
+	candidate(t, home, 2, numbered(2))
+	setLink(t, home, linkPrevious, "managed/"+rid(2))
+	req := Request{Op: OpSettle, NoVolume: true}
+	assert.True(t, answered(t, home, 5, at(3), req, nil).Managed)
+	require.NotEmpty(t, linkOf(t, home, linkPrevious))
+	req.NoReleaseRoot = true
+	assert.Equal(t, &Response{Done: true}, answered(t, home, 5, at(3), req, nil))
+	assert.Empty(t, linkOf(t, home, linkPrevious))
+	assert.DirExists(t, inVersion(home, 2, ""))
+}

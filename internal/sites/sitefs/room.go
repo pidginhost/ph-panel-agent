@@ -39,7 +39,9 @@ type room struct {
 	quotaFree *uint64
 	// noVolume is Request.NoVolume.
 	noVolume bool
-	note     func(error) // takes what a step goes on without
+	// noRoot is Request.NoReleaseRoot.
+	noRoot bool
+	note   func(error) // takes what a step goes on without
 
 	planned plannedSites
 	steps   []roomStep // still to be taken
@@ -249,7 +251,11 @@ func (r *room) keptAssets(domain string) []string {
 // in releases/ as live or as the one to settle is about to be removed or
 // written again, and says nothing about history.
 func (r *room) keptRevisions(s *site, domain string) []string {
-	return append([]string{s.current.id, s.previous.id}, r.keptAssets(domain)...)
+	kept := append([]string{s.current.id}, r.keptAssets(domain)...)
+	if s.previous.managed {
+		return kept // it is not in releases/
+	}
+	return append(kept, s.previous.id)
 }
 
 // take carries out one step. It reports false when there was nothing to
@@ -277,7 +283,7 @@ func (r *room) take(step roomStep) (done bool, freed uint64, err error) {
 // it can be left over where no adoption can run any more. Then it counts only
 // with a version that is there.
 func (r *room) onVolume(s *site) (bool, error) {
-	if r.noVolume && !s.current.managed && !s.previous.managed {
+	if r.noVolume && !s.current.managed && (r.noRoot || !s.previous.managed) {
 		return false, nil
 	}
 	info, err := s.dir.Lstat(managedLink)

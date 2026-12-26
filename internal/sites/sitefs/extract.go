@@ -71,6 +71,10 @@ type Request struct {
 	// NoVolume says that the account has nothing on a release volume. Then a
 	// link to it that was left in the home tells of no unfinished move.
 	NoVolume bool `json:"no_volume,omitempty"`
+	// NoReleaseRoot says that the node has no release volume at all, which
+	// goes further than NoVolume: a previous that leads there came with an old
+	// backup of the home, and counts as gone.
+	NoReleaseRoot bool `json:"no_release_root,omitempty"`
 	// Accept lets OpRestore bring back a version whose content is partly gone.
 	Accept bool `json:"accept,omitempty"`
 	// QuotaFree is how many bytes the account may still write, nil when that
@@ -274,6 +278,12 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 		for _, link := range []string{linkCurrent, linkPrevious} {
 			target, err := home.Readlink("sites/" + req.Domain + "/" + link)
 			if err == nil && strings.HasPrefix(target, "managed/") {
+				if req.Keep != nil && req.NoReleaseRoot {
+					if link == linkPrevious || req.Op == OpRemove {
+						continue
+					}
+					return &Response{Error: refuse(CodePathConflict, "The live version of this site is not in its folder: the backup it was restored from does not hold it. Remove the link %s and publish the site again.", quote("sites/"+req.Domain+"/"+link))}, nil
+				}
 				if req.Keep != nil {
 					// Such an account moves off the volume site by site.
 					return &Response{Done: true, Managed: true}, nil

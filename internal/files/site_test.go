@@ -826,6 +826,8 @@ func TestSiteRequestChecks(t *testing.T) {
 		{"adopt for a version", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: keep(5)}, true},
 		{"adopt for a bad id", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ReleaseID: "../x", ManagedRoot: "/releases/1", Keep: keep(5)}, false},
 		{"nothing on the volume", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(5), NoVolume: true}, true},
+		{"no release root", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(5), NoVolume: true, NoReleaseRoot: true}, true},
+		{"no release root and something on it", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(5), NoReleaseRoot: true}, false},
 		{"nothing on the volume without revisions", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, NoVolume: true}, false},
 		{"nothing on the volume that is used", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5), NoVolume: true}, false},
 		{"purge", sitefs.Request{Op: sitefs.OpPurge, Keep: keep(0)}, true},

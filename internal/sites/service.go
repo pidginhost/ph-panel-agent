@@ -421,6 +421,7 @@ func (s *Service) run(ctx context.Context, home *tenantHome, req sitefs.Request,
 		}
 	}
 	req.NoVolume = home.keeps() && s.nothingOnVolume(home)
+	req.NoReleaseRoot = req.NoVolume && s.releaseRoot == ""
 	if home.keeps() && (req.Op == sitefs.OpExtract || req.Op == sitefs.OpRestore) || req.Op == sitefs.OpMakeRoom {
 		req.QuotaFree = s.freeQuota(ctx, home)
 	}
