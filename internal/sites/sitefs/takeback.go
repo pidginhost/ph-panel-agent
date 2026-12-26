@@ -163,11 +163,16 @@ func (m managedSite) leadBack(s *site) error {
 // after the version was deleted, or was live and changed. Without a trace of
 // one it changes nothing: what lies there is the customer's.
 //
-// It gives space back before it needs any for the links. The manifest goes
-// last: until then a run that is stopped here is repeated.
+// On a full quota it gives space back before it needs any for the links. The
+// manifest goes last: until then a run that is stopped here is repeated.
 func (m managedSite) takeBack(s *site, was before) error {
 	id, err := m.stopped(s)
 	if err != nil || id == "" {
+		return err
+	}
+	// Open pages find their assets on the volume before those here go. Without
+	// room for a link that has to wait until something is gone.
+	if err := m.leadBack(s); err != nil && !outOfQuota(err) && !errors.Is(err, syscall.ENOSPC) {
 		return err
 	}
 	if err := s.freeAdopted(id, was); err != nil {
@@ -251,6 +256,9 @@ func (s *site) freeAdopted(id string, was before) error {
 		if _, _, err := s.collectObjects(id); err != nil {
 			return err
 		}
+	}
+	if err := s.leadToVersion(); err != nil {
+		return err
 	}
 	if err := settleStep("undo assets"); err != nil {
 		return err

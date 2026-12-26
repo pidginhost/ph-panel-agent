@@ -814,8 +814,7 @@ func TestAdoptInterrupted(t *testing.T) {
 					require.ErrorIs(t, err, errStopped)
 					settleStep = func(string) error { return nil }
 					assert.Equal(t, "a2", bodyOf(t, filepath.Join(siteDir(home), "current", "a.css")))
-					if name != "plain" && (name != "home" || point != "link") {
-						// Settling takes that one aside an instant before.
+					if name != "plain" {
 						assert.Equal(t, "js1", readable(filepath.Join(siteDir(home), "previous", onlyJS)))
 					}
 					return home, volume

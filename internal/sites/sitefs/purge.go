@@ -94,6 +94,13 @@ func (s *site) purge() error {
 	if err != nil && !errors.As(err, &notOurs) {
 		return err
 	}
+	if previous.ready && previous.exists {
+		// The version waits in the home until one is live again.
+		s.previous = previous
+		if err := s.leadToVersion(); err != nil {
+			return err
+		}
+	}
 	if previous.assets {
 		// First, as when the assets expire: it must not lead nowhere.
 		if err := removeFile(s.dir, linkPrevious); err != nil {

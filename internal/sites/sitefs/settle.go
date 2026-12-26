@@ -78,9 +78,9 @@ type settling struct {
 }
 
 // settleSteps is the order that lets a run be stopped anywhere and repeated.
-// Until aside the version replaced stays whole: it serves the assets of open
-// pages, may be made live again, and a repeat can make anew what the steps
-// before made of it. From aside on nothing needs it any more.
+// Until aside the version replaced stays whole: it may be made live again, and a
+// repeat can make anew what the steps before made of it. From aside on nothing
+// needs it any more: ready has led previous from it to the assets of open pages.
 //
 // Every step can run twice, as it does after a step of freeing on a full quota.
 // without is how to go on when that did not help: a version replaced must not
@@ -100,6 +100,7 @@ var settleSteps = []struct {
 	{"move", (*settling).move, (*settling).drop, false},
 	{"assets", (*settling).keepAssets, nil, false},
 	{"sync", (*settling).sync, nil, false},
+	{"ready", (*settling).ready, (*settling).unready, false},
 	{"aside", (*settling).aside, nil, false},
 	{"link", (*settling).link, (*settling).unlink, false},
 	{"old", (*settling).removeOld, nil, false},
@@ -698,9 +699,42 @@ func (r *settling) sync() error {
 	return nil
 }
 
+// ready leads previous to the assets of the version replaced while its folder
+// is still there, so that open pages find them at any moment. The link goes on
+// saying that the version is not settled. Without assets no page needs it.
+func (r *settling) ready() error {
+	s := r.s
+	if r.folder == nil {
+		return nil
+	}
+	exists, err := s.hasAssets(r.old)
+	if err != nil || !exists {
+		return err
+	}
+	// A try on a full quota may have left one.
+	if _, err := s.clearTempLinks(); err != nil {
+		return err
+	}
+	if err := s.pointTo(linkPrevious, readyAssets+r.old); err != nil {
+		return err
+	}
+	s.previous.ready = true
+	return syncDirectory(s.dir, ".")
+}
+
+// unready goes on without when nothing is left to free, so that the version
+// replaced no longer shares its files. link needs as much room, and gives the
+// assets up if it has none either.
+func (r *settling) unready(cause error) error {
+	if r.sparing {
+		return cause
+	}
+	return nil
+}
+
 // aside takes the version replaced out of the versions while previous still
-// says it was one. Once previous leads elsewhere, a folder of that name can
-// only be a candidate.
+// says it was one. Once it no longer does, a folder of that name can only be a
+// candidate.
 func (r *settling) aside() error {
 	if r.folder == nil {
 		return nil

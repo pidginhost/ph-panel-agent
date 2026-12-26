@@ -15,6 +15,28 @@ import (
 // assets of the version before that the live one lacks, as assets/<id>.
 const assetsFolder = "assets"
 
+// readyAssets is how previous names assets/<id> while version id is not
+// settled yet. The way there is the same, so open pages load, and the other
+// spelling keeps telling that the version was replaced: with "assets/<id>" its
+// folder would pass for one built anew to go back to.
+const readyAssets = "./" + assetsFolder + "/"
+
+// leadToVersion makes previous name the folder of a version replaced again,
+// before the assets it leads to are made anew or removed.
+func (s *site) leadToVersion() error {
+	if !s.previous.ready || !s.previous.exists {
+		return nil
+	}
+	if _, err := s.clearTempLinks(); err != nil {
+		return err
+	}
+	if err := s.point(linkPrevious, s.previous.id); err != nil {
+		return err
+	}
+	s.previous.ready = false
+	return syncDirectory(s.dir, ".")
+}
+
 // hashedAsset is staticBroadHash of the nginx provisioner. A test there
 // compares the two.
 var hashedAsset = regexp.MustCompile(`^/(?:(?:_next/static|_astro|_nuxt|_app/immutable)/.*[^/]\z|assets/(?:[^/]*/)*[^/]*-[A-Za-z0-9_-]{8}\.[A-Za-z0-9]+\z)`)
@@ -68,6 +90,12 @@ func (s *site) removeAssets(keep ...string) (int, error) {
 // is worth more than the assets of open pages, so only older assets make room
 // for these: nothing leads to those any more.
 func (r *settling) keepAssets() error {
+	if err := r.s.leadToVersion(); outOfQuota(err) {
+		// Those a stopped run finished are still good.
+		return nil
+	} else if err != nil {
+		return err
+	}
 	err := r.buildAssets()
 	if r.sparing || !outOfQuota(err) {
 		return err

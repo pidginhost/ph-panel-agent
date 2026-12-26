@@ -75,6 +75,9 @@ type link struct {
 	id      string // the release id in the link, "" when there is no link
 	present bool
 	exists  bool // whether that version is there
+	// ready is a version replaced that is not settled yet, as any previous
+	// names, but the link leads to its finished assets already.
+	ready bool
 }
 
 func openSite(home *os.Root, domain string) (*site, error) {
@@ -164,7 +167,8 @@ func openFolder(parent *os.Root, name, shown string) (*os.Root, error) {
 // readLink reads current or previous. A link must be relative and name a
 // version, "releases/<id>": nginx follows it only when the link and its
 // target have one owner, and anything else may lead out of the site. Only
-// previous may also name the assets of a settled version, "assets/<id>".
+// previous may also name the assets of a settled version, "assets/<id>", or
+// of one that is being settled, readyAssets+"<id>".
 func (s *site) readLink(name string) (link, error) {
 	if s.dir == nil {
 		return link{}, nil
@@ -200,6 +204,11 @@ func (s *site) readLink(name string) (link, error) {
 		return link{id: id, present: true, assets: true, exists: exists}, nil
 	}
 	id, ok := strings.CutPrefix(target, "releases/")
+	ready := false
+	if !ok && (name == linkPrevious || name == managedPrior) {
+		id, ok = strings.CutPrefix(target, readyAssets)
+		ready = ok
+	}
 	if !ok || !ValidReleaseID(id) {
 		return link{}, refuse(CodePathConflict, "%s points to %s, which is not a version of this site; remove the link and try again.", quote(shown), quote(target))
 	}
@@ -207,7 +216,7 @@ func (s *site) readLink(name string) (link, error) {
 	if err != nil {
 		return link{}, err
 	}
-	return link{id: id, present: true, exists: exists}, nil
+	return link{id: id, present: true, exists: exists, ready: ready}, nil
 }
 
 func notALink(name string) error {
@@ -283,6 +292,9 @@ func (s *site) links() Links {
 	}
 	if s.previous.exists {
 		l.Previous = s.previous.id
+	} else if s.previous.ready {
+		// Set aside by a settling that was stopped. Only its assets are left.
+		l.PreviousAssets = s.previous.id
 	}
 	if s.keptAssets.exists || s.badAssets != nil {
 		// Also when they cannot be used, so that an undo puts the link back.

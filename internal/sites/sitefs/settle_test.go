@@ -481,7 +481,7 @@ func TestSettleResumes(t *testing.T) {
 						require.ErrorIs(t, err, errStopped)
 						assert.Equal(t, served, snapshot(t, filepath.Join(siteDir(home), linkOf(t, home, "current"))))
 						settleStep = func(string) error { return nil }
-						if name == "published" && i <= slices.Index(points[first], "aside") {
+						if name == "published" {
 							// Pages opened before the switch still load.
 							assert.Equal(t, "js2", readable(filepath.Join(siteDir(home), "previous", hashedJS)))
 						}

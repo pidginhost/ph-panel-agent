@@ -580,7 +580,7 @@ func TestRestoreAsksAndAccepts(t *testing.T) {
 
 // A stopped settling leaves the version replaced both a folder and a revision.
 func TestListWhileNotSettled(t *testing.T) {
-	for _, step := range []string{"move", "aside", "link", "old"} {
+	for _, step := range []string{"move", "ready", "aside", "link", "old"} {
 		t.Run(step, func(t *testing.T) {
 			home := t.TempDir()
 			publish(t, home, 5, 1, numbered(1))

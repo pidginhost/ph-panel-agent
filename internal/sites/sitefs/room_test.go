@@ -216,7 +216,7 @@ func TestRoomLeavesWhatIsNoHistory(t *testing.T) {
 		asOther(t, home, func() { assert.Equal(t, before, snapshot(t, siteDir(home))) })
 	})
 	t.Run("a version not settled yet", func(t *testing.T) {
-		for _, stop := range []string{"history", "aside", "link"} {
+		for _, stop := range []string{"history", "ready", "aside", "link"} {
 			home := twoSites(t)
 			var before map[string]string
 			asOther(t, home, func() {
@@ -791,7 +791,7 @@ func TestSettleOnAQuotaFullForEver(t *testing.T) {
 				t.Cleanup(func() { settleStep = func(string) error { return nil } })
 				done, err := settle(openHome(t, home), testDomain, keep, at(4))
 				switch name {
-				case "history", "manifest", "move", "move file", "assets file", "link", "mark":
+				case "history", "manifest", "move", "move file", "assets file", "ready", "link", "mark":
 					require.NoError(t, err)
 				case "trim revision":
 					// Making room left nothing to trim.

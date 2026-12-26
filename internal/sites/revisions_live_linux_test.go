@@ -29,7 +29,7 @@ const mib = 1 << 20
 // TestKillStepsAreAllOfThem compares them with the source.
 var killSteps = []string{
 	// settle
-	"begin", "forget", "history", "manifest", "promote", "move", "assets", "sync", "aside", "link", "old", "mark", "trim", "expire",
+	"begin", "forget", "history", "manifest", "promote", "move", "assets", "sync", "ready", "aside", "link", "old", "mark", "trim", "expire",
 	"promote object", "move file", "assets file", "old assets", "mark revision", "trim revision", "trim objects",
 	"expire assets", "expire candidate", "collect object",
 	// restore

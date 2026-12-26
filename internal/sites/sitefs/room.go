@@ -336,11 +336,21 @@ func (l lastNames) bytes() uint64 {
 	return sum
 }
 
+// neededAssets adds to keep the version of which previous leads to the assets
+// while it is not settled. They are for the settling to end.
+func (s *site) neededAssets(keep []string) []string {
+	if s.previous.ready {
+		return append(slices.Clone(keep), s.previous.id)
+	}
+	return keep
+}
+
 // assetsToFree looks for assets kept of versions other than keep. gone follows
 // their files as all those names go, and is nil when there are none or when
 // they cannot be listed. at is when the newest were made. An error beside gone
 // tells of a folder that counts for nothing.
 func (s *site) assetsToFree(keep []string) (gone lastNames, at time.Time, err error) {
+	keep = s.neededAssets(keep)
 	shown := s.path + "/" + assetsFolder
 	assets, err := ourFolder(s.dir, assetsFolder, shown)
 	if err != nil || assets == nil {
@@ -399,7 +409,7 @@ func (s *site) freeAssets(keep []string) (done bool, freed uint64, err error) {
 	if err := settleStep("free assets"); err != nil {
 		return false, 0, err
 	}
-	if _, err := s.removeAssets(keep...); err != nil {
+	if _, err := s.removeAssets(s.neededAssets(keep)...); err != nil {
 		return false, 0, errors.Join(err, unread)
 	}
 	return true, gone.bytes(), unread
