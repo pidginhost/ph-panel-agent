@@ -100,6 +100,9 @@ type scenario struct {
 	name   string
 	volume bool // the node has a release volume
 	full   bool // the quota is full: needs quotas
+	// wide is a site with so many files that several wait for their names at a
+	// time. It is killed at a sample of the steps.
+	wide   bool
 	build  func(b *bench)
 	keep   *uint32 // the setting at the call
 	lived  []int   // the versions that were live, the live one last
@@ -126,6 +129,8 @@ type bench struct {
 	crowd   *crowd
 	saved   string // copies of the sites of the scenario
 	kib     int    // see small
+	wide    int    // see files
+	waiting int    // the most files a killed worker left without a name
 	allowed uint64 // the quota of a full scenario
 	caller  context.Context
 	steps   map[string]int // kills by step
@@ -151,7 +156,19 @@ func (b *bench) set(keep *uint32) {
 }
 
 func (b *bench) publish(site string, v int) error {
-	return b.lab.publish(alice, site, releaseID(v), zipOf(b.t, small(v, b.kib)))(b.ctx())
+	return b.lab.publish(alice, site, releaseID(v), zipOf(b.t, b.files(v)))(b.ctx())
+}
+
+// files is version v of the site of the scenario. A wide one has as many more
+// plain files and hashed scripts, none of them as in another version.
+func (b *bench) files(v int) map[string]string {
+	files := small(v, b.kib)
+	for i := range b.wide {
+		body := fmt.Sprintf("file %d of version %d", i, v)
+		files[fmt.Sprintf("many/%d.txt", i)] = body
+		files[fmt.Sprintf("assets/many/%d-%x.js", i, sum([]byte(body))[:4])] = body
+	}
+	return files
 }
 
 func (b *bench) back(v int) error {
@@ -320,6 +337,14 @@ func scenarios() []scenario {
 			call: (*bench).apply,
 		},
 		{
+			name: "publish of many files", wide: true, keep: keeping(5), build: three(5), lived: []int{1, 2, 3},
+			call: func(b *bench) error { return b.publish(host, 4) }, makes: 4,
+		},
+		{
+			name: "going back in many files", wide: true, keep: keeping(5), build: three(5), lived: []int{1, 2, 3},
+			call: func(b *bench) error { return b.back(1) }, makes: 1,
+		},
+		{
 			name: "publish on a full quota", full: true, keep: keeping(5), lived: []int{3}, asIs: true,
 			build: func(b *bench) {
 				three(5)(b)
@@ -412,7 +437,7 @@ func (b *bench) versionAt(link string) int {
 }
 
 func (b *bench) content(sc *scenario, v int) map[string]string {
-	files := small(v, b.kib)
+	files := b.files(v)
 	if change := sc.changed[v]; change != nil {
 		change(files)
 	}
@@ -434,13 +459,24 @@ func (b *bench) checkLive(sc *scenario) int {
 	return live
 }
 
-// checkSettled is checkSite that knows of candidates: a version that never went
-// live may share files with the live one until it goes.
-func (b *bench) checkSettled(sc *scenario) {
+// checkSettled is checkSite that knows of a candidate, 0 for none: a version
+// built to go live that did not. It may share files with the live one until it
+// goes. Any other version beside the live one is one that was replaced and not
+// settled: nothing would settle it any more.
+func (b *bench) checkSettled(sc *scenario, candidate int) {
 	b.t.Helper()
 	live := releaseID(b.versionAt("current"))
 	if previous := linkAt(b.t, b.site("previous")); previous != "" {
-		assert.True(b.t, strings.HasPrefix(previous, "assets/"), "previous leads to %s", previous)
+		id, ok := strings.CutPrefix(previous, "assets/")
+		assert.True(b.t, ok && id != live, "previous leads to %s, live is %s", previous, live)
+		assert.DirExists(b.t, b.site("assets", id), "previous leads nowhere")
+	}
+	versions, err := os.ReadDir(b.site("releases"))
+	require.NoError(b.t, err)
+	for _, e := range versions {
+		id, _, _ := strings.Cut(e.Name(), ".")
+		assert.True(b.t, id == live || candidate != 0 && id == releaseID(candidate),
+			"releases/%s stays, live is %s and version %d the candidate", e.Name(), live, candidate)
 	}
 	names := map[uint64]int{} // of each file, among the versions
 	require.NoError(b.t, filepath.WalkDir(b.site("releases"), func(p string, e fs.DirEntry, err error) error {
@@ -501,6 +537,41 @@ func (a attempt) onVolume() bool {
 	return ok && !slices.Contains([]string{"adopt managed link", "adopt sign", "answer"}, step)
 }
 
+// died makes sure that the kill was where the attempt says, as what is allowed
+// and counted for it rests on that: the steps are of an earlier call, and this
+// one could have gone another way.
+func (b *bench) died(a attempt) {
+	b.t.Helper()
+	runs := b.worker.seen()
+	if a.kill == 0 {
+		require.GreaterOrEqual(b.t, len(runs), a.run, "there was no worker %d: %v", a.run, runs)
+		return
+	}
+	steps := noted(b.t, "steps")
+	require.GreaterOrEqual(b.t, len(steps), a.kill, "no worker came to the step")
+	require.Equal(b.t, a.step, steps[a.kill-1], "killed at another step")
+	op, _, _ := strings.Cut(a.step, ": ")
+	var killed []string
+	for _, r := range runs {
+		if r.killed() {
+			killed = append(killed, r.op)
+		}
+	}
+	require.Equal(b.t, []string{op}, killed, "the workers that were killed, of %v", runs)
+}
+
+// countWaiting notes how many files wait for their names in the site.
+func (b *bench) countWaiting() {
+	waiting := 0
+	_ = filepath.WalkDir(b.site(), func(_ string, e fs.DirEntry, err error) error {
+		if err == nil && strings.HasPrefix(e.Name(), ".tmp-copy-") {
+			waiting++
+		}
+		return nil // a worker is at work, so any may be gone
+	})
+	b.waiting = max(b.waiting, waiting)
+}
+
 func (b *bench) try(sc *scenario, a attempt) {
 	b.t.Helper()
 	b.calls++
@@ -510,6 +581,12 @@ func (b *bench) try(sc *scenario, a attempt) {
 	ctx, cancel := context.WithCancel(b.ctx())
 	defer cancel()
 	give(b.t, a.kill)
+	if sc.wide && a.kill > 0 {
+		b.worker.watch(func(int) error {
+			b.countWaiting()
+			return nil
+		})
+	}
 	if a.run > 0 {
 		b.worker.watch(func(n int) error {
 			switch {
@@ -527,15 +604,22 @@ func (b *bench) try(sc *scenario, a attempt) {
 		// The agent undoes this switch. Who loaded the new page in between
 		// finds its script nowhere, as before there were revisions. Only the
 		// script of that version may be missing, only in this call.
-		undone := fmt.Sprintf("version(%d)", sc.makes)
-		b.crowd.undone.Store(&undone)
+		b.crowd.undone.Store(&undoneSwitch{
+			version: fmt.Sprintf("version(%d)", sc.makes),
+			live: func() bool {
+				target, err := os.Readlink(b.site("current"))
+				return err != nil || filepath.Base(target) == releaseID(sc.makes)
+			},
+		})
 	}
 	tolerated := b.crowd.tolerated.Load()
 	_ = b.with(ctx, func() error { return sc.call(b) })
+	b.died(a)
 	if b.crowd.undone.Load() != nil {
 		b.crowd.pause(func() { b.crowd.undone.Store(nil) })
-		if b.crowd.tolerated.Load() > tolerated {
+		if missing := b.crowd.tolerated.Load() - tolerated; missing > 0 {
 			require.NotEqual(b.t, sc.makes, b.versionAt("current"), "a script was missing and the switch was not undone")
+			require.LessOrEqual(b.t, missing, int64(len(b.crowd.rounds)), "more scripts were missing than there are visitors")
 		}
 	}
 	if a.agent {
@@ -554,6 +638,10 @@ func (b *bench) try(sc *scenario, a attempt) {
 	require.Contains(b.t, []int{lived[len(lived)-1], sc.makes}, live)
 	lived = livedThen(lived, live)
 	b.crowd.look()
+	candidate := 0
+	if !a.repeat && live != sc.makes {
+		candidate = sc.makes
+	}
 
 	if a.repeat {
 		require.NoError(b.t, sc.call(b), "the same call again")
@@ -579,8 +667,8 @@ func (b *bench) try(sc *scenario, a attempt) {
 	}
 	b.crowd.pause(func() {})
 	require.Equal(b.t, lived[len(lived)-1], b.checkLive(sc))
-	b.checkSettled(sc)
-	b.checkRevisions(sc, lived, a)
+	b.checkSettled(sc, candidate)
+	b.checkRevisions(sc, lived, candidate, a)
 	b.crowd.look()
 }
 
@@ -593,13 +681,14 @@ func (b *bench) with(ctx context.Context, call func() error) error {
 
 // checkRevisions makes sure that no version that was live is lost, and brings
 // each back byte for byte.
-func (b *bench) checkRevisions(sc *scenario, lived []int, a attempt) {
+func (b *bench) checkRevisions(sc *scenario, lived []int, candidate int, a attempt) {
 	b.t.Helper()
 	listed := map[int]*agentv1.SiteRelease{}
 	for _, r := range b.list(host) {
 		var v int
 		_, err := fmt.Sscanf(r.GetId(), "%08x-", &v)
 		require.NoError(b.t, err)
+		require.NotContains(b.t, listed, v, "a version is listed twice")
 		listed[v] = r
 	}
 	want := slices.DeleteFunc(slices.Clone(lived[:len(lived)-1]), func(v int) bool { return v == sc.delete })
@@ -611,7 +700,7 @@ func (b *bench) checkRevisions(sc *scenario, lived []int, a attempt) {
 	if sc.full {
 		// Any may have gone for space, but what is listed is whole.
 		want = slices.DeleteFunc([]int{1, 2, 3, 4, 90}, func(v int) bool { return listed[v] == nil || listed[v].GetLive() })
-		require.Equal(b.t, expected(small(13, b.kib)), digests(b.t, b.path(second, "current")), "the other site")
+		require.Equal(b.t, expected(b.files(13)), digests(b.t, b.path(second, "current")), "the other site")
 	}
 	if sc.delete != 0 && a.repeat {
 		require.NotContains(b.t, listed, sc.delete, "deleted")
@@ -631,7 +720,10 @@ func (b *bench) checkRevisions(sc *scenario, lived []int, a attempt) {
 		}
 		require.NoError(b.t, err, "going back to %d", v)
 		require.Equal(b.t, v, b.checkLive(sc))
-		b.checkSettled(sc)
+		if v == candidate {
+			candidate = 0 // it went live now
+		}
+		b.checkSettled(sc, candidate)
 	}
 }
 
@@ -680,6 +772,8 @@ func TestKilledWorkerLive(t *testing.T) {
 		t.Logf("killed %4d times at %s", b.steps[step], step)
 		kills += b.steps[step]
 	}
+	assert.Greater(t, b.waiting, 1, "no worker was killed while several files waited for their names")
+	t.Logf("a killed worker left up to %d files waiting for their names", b.waiting)
 	t.Logf("%d scripts were missing after an undone switch", b.crowd.tolerated.Load())
 	t.Logf("%d kills at a step and %d between workers in %s, %d requests, %d failures",
 		kills, b.between, time.Since(start).Round(time.Second), b.crowd.requests.Load(), b.crowd.failures.Load())
@@ -688,9 +782,12 @@ func TestKilledWorkerLive(t *testing.T) {
 
 func (b *bench) scenario(sc *scenario) {
 	t := b.t
-	b.kib = 16
+	b.kib, b.wide = 16, 0
 	if sc.full {
 		b.kib = 256
+	}
+	if sc.wide {
+		b.wide = 80
 	}
 	b.crowd.pause(func() {
 		require.NoError(t, os.RemoveAll(b.home("alice")+"/sites"))
@@ -714,7 +811,7 @@ func (b *bench) scenario(sc *scenario) {
 	require.NotEmpty(t, steps)
 	for i, line := range steps {
 		// The last time a step is passed is after the switch, if there is one.
-		if testing.Short() && slices.Contains(steps[i+1:], line) {
+		if (testing.Short() || sc.wide && i%23 != 0) && slices.Contains(steps[i+1:], line) {
 			continue
 		}
 		for _, repeat := range []bool{true, false} {
@@ -1125,3 +1222,85 @@ func TestGoingBackTimeLive(t *testing.T) {
 }
 
 func (l *lab) phase(op string) time.Duration { return l.worker.took(op).Round(time.Millisecond) }
+
+// maxRounds is how many hourly rounds a move off the release volume may take
+// in the test below.
+const maxRounds = 12
+
+// TestAdoptionTimeLive moves a site of 50,000 files, all of which differ from
+// the live ones, off the release volume as the hourly round does. That gives
+// one call two minutes. Then it gives each only a quarter of what the move
+// took, as on a slower disk: every round has to go on from the one before.
+func TestAdoptionTimeLive(t *testing.T) {
+	l, parent := newLab(t, 4<<30), t
+	entries := sitefs.MaxEntries - 204 // see TestGoingBackTimeLive
+	one := newBigSite(entries, 4<<10)
+	two := one.with(1, 0, entries)
+	for _, keep := range []uint32{5, 0} {
+		took := time.Duration(0)
+		for _, slow := range []bool{false, true} {
+			t.Run(fmt.Sprintf("keep %d, slow %t", keep, slow), func(t *testing.T) {
+				l.t = t
+				defer func() { l.t = parent }()
+				limit := idleAdoptTimeout
+				if slow {
+					if took == 0 {
+						t.Skip("the move did not end above")
+					}
+					limit = took / 4
+				}
+				require.NoError(t, os.RemoveAll(l.home("alice")+"/sites"))
+				require.NoError(t, os.RemoveAll(filepath.Join(l.volume.dir, alice)))
+				l.useVolume(true)
+				l.change(alice, func(a *agentv1.Tenant) { a.StaticRevisions = nil })
+				l.deployed(host, 1, one.archive(t, nil, ""))
+				l.deployed(host, 2, two.archive(t, nil, ""))
+				require.Equal(t, "managed/"+releaseID(1), linkAt(t, l.path(host, "previous")))
+				l.change(alice, func(a *agentv1.Tenant) { a.StaticRevisions = &agentv1.StaticRevisions{Keep: keep} })
+				l.homes.cool()
+				l.volume.cool()
+
+				start, done := time.Now(), false
+				for round := 1; !done && round <= maxRounds; round++ {
+					l.worker.watch(nil)
+					began := time.Now()
+					var err error
+					done, err = l.svc.settleSite(t.Context(), alice, host, l.svc.idleWait, limit)
+					t.Logf("keep %d, round %d of at most %s: %s, done %t, error %v; adopt %s, settle %s; %d objects, %d assets%s",
+						keep, round, limit.Round(time.Millisecond), time.Since(began).Round(time.Millisecond), done, err,
+						l.phase(sitefs.OpAdopt), l.phase(sitefs.OpSettle),
+						filesIn(t, l.path(host, "revisions", "objects")), filesIn(t, l.path(host, "assets")), uncounted())
+				}
+				require.True(t, done, "the site is still on the release volume after %d rounds", maxRounds)
+				if !slow {
+					took = time.Since(start)
+				}
+				assert.NoDirExists(t, filepath.Join(l.volume.dir, alice, "sites", host))
+				assert.Equal(t, two.digests(t), digests(t, l.path(host, "current")))
+				checkSite(t, l.node, host)
+				if keep > 0 {
+					require.Equal(t, []int{1}, l.versions(host))
+					require.NoError(t, l.wentBack(host, 1))
+					assert.Equal(t, one.digests(t), digests(t, l.path(host, "current")))
+					checkSite(t, l.node, host)
+				}
+			})
+		}
+	}
+}
+
+// filesIn is how many files are below dir, which need not be there.
+func filesIn(t *testing.T, dir string) int {
+	t.Helper()
+	n := 0
+	err := filepath.WalkDir(dir, func(_ string, e fs.DirEntry, err error) error {
+		if err == nil && e.Type().IsRegular() {
+			n++
+		}
+		return err
+	})
+	if !errors.Is(err, fs.ErrNotExist) {
+		require.NoError(t, err)
+	}
+	return n
+}

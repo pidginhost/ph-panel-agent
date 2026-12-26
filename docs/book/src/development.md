@@ -189,25 +189,25 @@ expected.
 
 Without such a machine, use an emulated Debian guest inside a container:
 
-1. In a container with `qemu-system-arm`, `mmdebstrap` and Go, make the root
+1. A privileged container shares the kernel of the host. Before anything is
+   installed in it, run `mount --bind /proc/sys /proc/sys` and
+   `mount -o remount,bind,ro /proc/sys` there: `procps` applies its own sysctl
+   settings to that kernel otherwise.
+2. In that container, with `qemu-system-arm`, `mmdebstrap` and Go, make the root
    file system of Debian with `linux-image-arm64` (the `cloud` kernel has no
    `quota_v2`), `initramfs-tools`, `nginx-light`, `quota`, `e2fsprogs`,
    `iproute2`, `kmod` and `util-linux`. Put it in an ext4 image with
    `mkfs.ext4 -d`, and copy its kernel and initrd out.
-2. Add a script as `init=` that mounts `/proc`, `/sys`, `/dev`, `/run` and
+3. Add a script as `init=` that mounts `/proc`, `/sys`, `/dev`, `/run` and
    `/tmp`, sets `lo` up, loads `loop`, `quota_v2` and `9pnet_virtio`, mounts a
    9p share, runs a job from it and powers off.
-3. Build the test with `CGO_ENABLED=0 go test -c -o sites.test ./internal/sites`
+4. Build the test with `CGO_ENABLED=0 go test -c -o sites.test ./internal/sites`
    and put it in the share.
-4. Start `qemu-system-aarch64 -machine virt -cpu max -m 3072 -smp 6` with that
+5. Start `qemu-system-aarch64 -machine virt -cpu max -m 2048 -smp 6` with that
    kernel, the image as a snapshot, a second sparse disk of 9 GB and no network.
    The job copies `sites.test` to the second disk, sets `TMPDIR` there and runs
    it with `PH_TEST_REVISIONS=1 PH_TEST_REVISIONS_QUOTA=1
    PH_TEST_REVISIONS_EMULATED=1`. The last one marks times as not counting.
-
-A privileged container shares the kernel of the host. Mount `/proc/sys`
-read-only in it before installing packages: `procps` applies its own sysctl
-settings to that kernel otherwise.
 
 **Testing conventions:**
 

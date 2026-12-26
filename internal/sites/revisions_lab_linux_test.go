@@ -177,6 +177,17 @@ func written(t *testing.T) uint64 {
 type workerRun struct {
 	op   string
 	took time.Duration
+	err  error
+}
+
+// killed says that the worker ended by SIGKILL.
+func (r workerRun) killed() bool {
+	var exit *exec.ExitError
+	if !errors.As(r.err, &exit) {
+		return false
+	}
+	status, ok := exit.Sys().(syscall.WaitStatus)
+	return ok && status.Signaled() && status.Signal() == syscall.SIGKILL
 }
 
 // watchedWorker is the agent's client of the worker, with a look at each run.
@@ -201,7 +212,7 @@ func (w *watchedWorker) Site(ctx context.Context, t *files.TenantInfo, req sitef
 	resp, err := w.Worker.Site(ctx, t, req, archive)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.runs = append(w.runs, workerRun{req.Op, time.Since(start)})
+	w.runs = append(w.runs, workerRun{req.Op, time.Since(start), err})
 	if w.after != nil {
 		if w.gone = w.after(len(w.runs)); w.gone != nil {
 			return nil, w.gone
@@ -468,7 +479,7 @@ func (d *loopDisk) sectors() uint64 {
 // crowd are visitors who load the page and then the script it names, over and
 // over. Each answer must be of one version.
 type crowd struct {
-	t    *testing.T
+	t    testing.TB
 	host string
 	// between is read-locked for each round, so who holds it has no visitor
 	// with a page of an earlier version open.
@@ -477,10 +488,18 @@ type crowd struct {
 	wg                 sync.WaitGroup
 	rounds             [6]atomic.Int64
 	requests, failures atomic.Int64
-	// undone, if set, is the version of a page whose script may be missing.
-	// tolerated counts those.
-	undone    atomic.Pointer[string]
+	// undone, if set, is the switch that the agent is about to undo. tolerated
+	// counts the scripts that were missing for it.
+	undone    atomic.Pointer[undoneSwitch]
 	tolerated atomic.Int64
+}
+
+// undoneSwitch is the version of a page whose script may be missing once the
+// version is not live any more. No page of it is served after that, so each
+// visitor can miss one script and no more.
+type undoneSwitch struct {
+	version string
+	live    func() bool
 }
 
 func (l *lab) newCrowd(host string) *crowd {
@@ -520,17 +539,31 @@ func (c *crowd) round(v visitor) {
 		return
 	}
 	time.Sleep(time.Duration(rand.IntN(30)) * time.Millisecond) // #nosec G404 -- spreads the requests
-	if undone := c.undone.Load(); undone != nil && *undone == version {
-		c.requests.Add(1)
-		if status, _, _, err := v.get(c.host, m[1]); err == nil && status == http.StatusNotFound {
-			c.tolerated.Add(1)
-			return
-		}
+	c.requests.Add(1)
+	a := ask(v, c.host, m[1])
+	if undone := c.undone.Load(); undone != nil && undone.version == version && a.missing() && !undone.live() {
+		c.tolerated.Add(1)
+		return
 	}
-	if script, ok := c.get(v, m[1]); ok && script != version {
+	if script, ok := c.judge(m[1], a); ok && script != version {
 		c.fail("the script of %s is %q", version, script)
 	}
 }
+
+// answer is what a visitor got.
+type answer struct {
+	status int
+	body   string
+	header http.Header
+	err    error
+}
+
+func ask(v visitor, host, path string) (a answer) {
+	a.status, a.body, a.header, a.err = v.get(host, path)
+	return a
+}
+
+func (a answer) missing() bool { return a.err == nil && a.status == http.StatusNotFound }
 
 // open loads the page and returns the script it names and its version, as a
 // visitor does who then waits.
@@ -545,12 +578,16 @@ func (c *crowd) open(v visitor) (script, version string) {
 
 func (c *crowd) get(v visitor, path string) (string, bool) {
 	c.requests.Add(1)
-	status, body, header, err := v.get(c.host, path)
-	if err != nil || status != http.StatusOK || header.Get("X-Site") != "1" {
-		c.fail("%s: status %d, body %.60q, error %v", path, status, body, err)
+	return c.judge(path, ask(v, c.host, path))
+}
+
+// judge counts an answer that is not a file of the site as a failure.
+func (c *crowd) judge(path string, a answer) (string, bool) {
+	if a.err != nil || a.status != http.StatusOK || a.header.Get("X-Site") != "1" {
+		c.fail("%s: status %d, body %.60q, error %v", path, a.status, a.body, a.err)
 		return "", false
 	}
-	return body, true
+	return a.body, true
 }
 
 func (c *crowd) fail(format string, args ...any) {
@@ -770,4 +807,59 @@ func (l *lab) deployFile(domain, id, archive string) (*agentv1.DeploySiteRespons
 	return l.client.Deploy(l.t.Context(), &agentv1.DeploySiteRequest{
 		TenantId: alice, Domain: domain, ReleaseId: id, StagingId: slot.GetStagingId(), Sha256: h.Sum(nil),
 	})
+}
+
+// silent is a test in which a visitor's complaint is no failure.
+type silent struct{ testing.TB }
+
+func (silent) Errorf(string, ...any) {}
+
+type answers func(*http.Request) (*http.Response, error)
+
+func (a answers) RoundTrip(r *http.Request) (*http.Response, error) { return a(r) }
+
+// After a switch that was undone the first answer for a script may be that it
+// is missing, and nothing else is let through.
+func TestVisitorsOfAnUndoneSwitch(t *testing.T) {
+	const missing = http.StatusNotFound
+	for name, c := range map[string]struct {
+		undone       string // the version, "" for no such switch
+		live         bool
+		status       int
+		body, header string
+		err          error
+		tolerated    int64
+		failures     int64
+	}{
+		"missing after the undo":      {undone: "version(4)", status: missing, header: "1", tolerated: 1},
+		"found":                       {undone: "version(4)", status: http.StatusOK, header: "1", body: "version(4)"},
+		"missing while it is live":    {undone: "version(4)", live: true, status: missing, header: "1", failures: 1},
+		"missing of another version":  {undone: "version(3)", status: missing, header: "1", failures: 1},
+		"missing without such switch": {status: missing, header: "1", failures: 1},
+		"of another version":          {undone: "version(4)", status: http.StatusOK, header: "1", body: "version(3)", failures: 1},
+		"without the site's headers":  {undone: "version(4)", status: http.StatusOK, body: "version(4)", failures: 1},
+		"an error of the server":      {undone: "version(4)", status: http.StatusBadGateway, header: "1", failures: 1},
+		"no answer":                   {undone: "version(4)", err: errors.New("reset"), failures: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			asked := 0
+			v := visitor{&http.Client{Transport: answers(func(r *http.Request) (*http.Response, error) {
+				status, body, header := c.status, c.body, c.header
+				if r.URL.Path == "/" {
+					status, body, header = http.StatusOK, `<script src="/assets/app-00000000.js"></script><p>version(4)</p>`, "1"
+				} else if asked++; c.err != nil {
+					return nil, c.err
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"X-Site": {header}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})}}
+			visitors := &crowd{t: silent{t}, host: "example.com"}
+			if c.undone != "" {
+				visitors.undone.Store(&undoneSwitch{c.undone, func() bool { return c.live }})
+			}
+			visitors.round(v)
+			assert.Equal(t, 1, asked, "the first answer counts")
+			assert.Equal(t, c.tolerated, visitors.tolerated.Load())
+			assert.Equal(t, c.failures, visitors.failures.Load())
+		})
+	}
 }
