@@ -140,6 +140,9 @@ type Service struct {
 	// name. Only the hourly round uses it.
 	skipped map[string]int
 	applied turns
+	// unreachable has the sites of which the log told that a version is out of
+	// reach.
+	unreachable sync.Map
 	// removeLimit bounds the worker of one removal.
 	removeLimit time.Duration
 	// extractions has a place for each archive unpacked at the same time,

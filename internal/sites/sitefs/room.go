@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -365,7 +366,10 @@ func (s *site) assetsToFree(keep []string) (gone lastNames, at time.Time, err er
 	defer assets.Close() //nolint:errcheck // read-only
 	var unread error
 	err = visitFolder(assets, ".", maxScanned, func(e fs.DirEntry) error {
-		if !e.IsDir() || !ValidReleaseID(e.Name()) || slices.Contains(keep, e.Name()) {
+		// What a killed run was removing goes too: nobody settles the site of a
+		// domain that left the account.
+		id, tmp := strings.CutPrefix(e.Name(), tmpPrefix)
+		if !e.IsDir() || !ValidReleaseID(id) || !tmp && slices.Contains(keep, id) {
 			return nil
 		}
 		info, err := e.Info()

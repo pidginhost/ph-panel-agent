@@ -1,8 +1,12 @@
 package sites
 
 import (
+	"bytes"
+	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,6 +15,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
 )
 
@@ -110,7 +115,7 @@ func TestRestoredBackupFromBeforeTheMove(t *testing.T) {
 			t.Run(kind+"/ApplyRevisions", func(t *testing.T) {
 				n := restoredNode(t, keep, kind)
 				assert.True(t, n.apply().GetSettled())
-				assert.Empty(t, linkIn(t, n, "previous"))
+				assert.Equal(t, "managed/"+releaseOne, linkIn(t, n, "previous"), "for a volume that comes back")
 				assert.Equal(t, "two", n.live())
 				n.deploy(releaseThree, site(t, "three"))
 				assert.Equal(t, "three", n.live())
@@ -188,7 +193,6 @@ func TestRestoredBackupWithoutTheLiveVersion(t *testing.T) {
 		require.NoError(t, os.Remove(n.path("example.com", "current")))
 		n.deploy(releaseFour, site(t, "four"))
 		assert.Equal(t, "four", n.live())
-		assert.Empty(t, linkIn(t, n, "previous"))
 
 		n = setup(t)
 		_, err := n.client.RemoveSite(ctxOf(t), &agentv1.RemoveSiteRequest{TenantId: alice, Domain: "example.com"})
@@ -205,4 +209,90 @@ func TestRemoveARestoredBackup(t *testing.T) {
 		assert.Empty(t, linkIn(t, n, "current"), kind)
 		assert.Empty(t, linkIn(t, n, "previous"), kind)
 	}
+}
+
+// rootTakenAway is a node whose operator took the release root out of the
+// configuration too early. back undoes that.
+func rootTakenAway(t *testing.T, keep uint32) (n *node, back func()) {
+	t.Helper()
+	n = managedNode(t, 1<<20)
+	n.deploy(releaseOne, site(t, "one"))
+	n.deploy(releaseTwo, site(t, "two"))
+	n.keep(keep)
+	root := n.managedRoot
+	n.managedRoot = ""
+	n.restart()
+	return n, func() {
+		n.managedRoot = root
+		n.restart()
+	}
+}
+
+// The version that previous leads to is still on the volume, and only that link
+// tells the move that it was live.
+func TestReleaseRootTakenAwayTooEarly(t *testing.T) {
+	refuse := func(t *testing.T, n *node) {
+		n.web.reload = func(nginx.StaticActivation) error { return errors.New("nginx did not take it") }
+		resp, err := n.client.Deploy(ctxOf(t), n.request(releaseThree, site(t, "three")))
+		require.Error(t, answerOf(resp.GetError(), err))
+		n.web.reload = nil
+	}
+	for name, call := range map[string]func(t *testing.T, n *node){
+		"round": func(t *testing.T, n *node) {
+			n.change(alice, func(a *agentv1.Tenant) { a.Domains[0] = static("example.com", "example.com", "") })
+			n.svc.pruneAll(ctxOf(t))
+			assert.NotEmpty(t, n.worker.requests(sitefs.OpSettle))
+		},
+		"ApplyRevisions": func(t *testing.T, n *node) {
+			assert.True(t, n.apply().GetSettled())
+		},
+		"a publish that is undone": refuse,
+		"RemoveSite of another": func(t *testing.T, n *node) {
+			_, err := n.client.RemoveSite(ctxOf(t), &agentv1.RemoveSiteRequest{TenantId: alice, Domain: second})
+			require.NoError(t, err)
+		},
+		"calls": func(t *testing.T, n *node) {
+			for name, do := range siteCalls(t) {
+				if name != "Deploy" && name != "DeleteRelease" {
+					require.NoError(t, do(n), name)
+				}
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n, back := rootTakenAway(t, 5)
+			call(t, n)
+			assert.Equal(t, "managed/"+releaseOne, linkIn(t, n, "previous"))
+			assert.Equal(t, "two", n.live())
+			back()
+			state := n.apply()
+			assert.True(t, state.GetSettled())
+			assert.EqualValues(t, 1, state.GetRevisions())
+			assertList(t, n, map[string]string{releaseTwo: "live", releaseOne: "previous"})
+			require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
+			assert.Equal(t, "one", n.live())
+		})
+	}
+	t.Run("the customer deletes it", func(t *testing.T) {
+		n, back := rootTakenAway(t, 5)
+		require.NoError(t, siteCalls(t)["DeleteRelease"](n))
+		assert.Empty(t, linkIn(t, n, "previous"))
+		back()
+		assert.True(t, n.apply().GetSettled())
+		assertList(t, n, map[string]string{releaseTwo: "live"})
+	})
+}
+
+// The round looks at every site each hour, and nothing changes meanwhile.
+func TestAPreviousOutOfReachIsLoggedOnce(t *testing.T) {
+	n, _ := rootTakenAway(t, 5)
+	var logs bytes.Buffer
+	n.logs = slog.NewTextHandler(&logs, nil)
+	n.restart()
+	for range 3 {
+		n.apply()
+	}
+	n.stop()
+	assert.Equal(t, 1, strings.Count(logs.String(), "the version before the live one is out of reach"))
+	assert.Contains(t, logs.String(), "release="+releaseOne)
 }

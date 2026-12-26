@@ -479,6 +479,7 @@ func TestWorkerClientSiteChecksNamesBeforeStarting(t *testing.T) {
 		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{Current: "../../x"}},
 		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{Previous: strings.ToUpper(siteTestRelease)}},
 		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{PreviousAssets: "../../x"}},
+		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{PreviousManaged: "../../x"}},
 	}
 	for _, op := range []string{sitefs.OpExtract, sitefs.OpInspect, sitefs.OpActivate, sitefs.OpSetLinks,
 		sitefs.OpList, sitefs.OpPrune, sitefs.OpDeleteRelease, sitefs.OpRemove} {
@@ -1041,4 +1042,30 @@ func TestManagedRestoreAndEdit(t *testing.T) {
 	data, err = os.ReadFile(filepath.Join(dir, "sites", siteTestDomain, "previous", "index.html"))
 	require.NoError(t, err)
 	require.Equal(t, "restored", string(data))
+}
+
+// Only a node without a release root has a previous out of reach.
+func TestAnswerOfAVersionOutOfReach(t *testing.T) {
+	keep := 5
+	for _, tc := range []struct {
+		name   string
+		id     string
+		noRoot bool
+		ok     bool
+	}{
+		{"no release root", siteTestRelease, true, true},
+		{"a release root", siteTestRelease, false, false},
+		{"no id", "../x", true, false},
+	} {
+		for _, req := range []sitefs.Request{
+			{Op: sitefs.OpSettle, Domain: siteTestDomain}, {Op: sitefs.OpActivate, Domain: siteTestDomain, ReleaseID: siteTestRelease},
+		} {
+			req.Keep, req.NoVolume, req.NoReleaseRoot = &keep, true, tc.noRoot
+			resp := &sitefs.Response{Done: true, Unreachable: tc.id}
+			if req.Op == sitefs.OpActivate {
+				resp = &sitefs.Response{Done: true, Links: &sitefs.Links{PreviousManaged: tc.id}}
+			}
+			assert.Equal(t, tc.ok, CheckSiteResponse(req, resp) == nil, "%s, %s", tc.name, req.Op)
+		}
+	}
 }

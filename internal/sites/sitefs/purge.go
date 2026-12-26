@@ -127,7 +127,7 @@ func (r *revisionRun) waits() (bool, error) {
 		return false, err
 	}
 	defer s.close()
-	if s.current.exists || !s.previous.present || s.releases == nil {
+	if s.current.exists || !s.previous.present || s.previous.managed || s.releases == nil {
 		return false, nil
 	}
 	for _, name := range []string{s.previous.id, tmpPrefix + s.previous.id} {

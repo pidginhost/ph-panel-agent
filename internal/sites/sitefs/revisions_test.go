@@ -1198,17 +1198,60 @@ func TestRestoreCountsHTMLFiles(t *testing.T) {
 	assert.Equal(t, 1, finished(t, home, 5, at(3), Request{Op: OpRestore, ReleaseID: rid(1)}).Extracted.HTMLFiles)
 }
 
-// Without a release volume the link is removed also where nothing is live, and
-// nothing waits for it.
-func TestSettleWithoutAReleaseRoot(t *testing.T) {
-	home := t.TempDir()
-	candidate(t, home, 2, numbered(2))
-	setLink(t, home, linkPrevious, "managed/"+rid(2))
-	req := Request{Op: OpSettle, NoVolume: true}
-	assert.True(t, answered(t, home, 5, at(3), req, nil).Managed)
-	require.NotEmpty(t, linkOf(t, home, linkPrevious))
-	req.NoReleaseRoot = true
-	assert.Equal(t, &Response{Done: true}, answered(t, home, 5, at(3), req, nil))
-	assert.Empty(t, linkOf(t, home, linkPrevious))
-	assert.DirExists(t, inVersion(home, 2, ""))
+// Without a release volume a previous that leads there counts as none and
+// stays, as the volume may only be missing from the configuration.
+func TestPreviousWithoutAReleaseRoot(t *testing.T) {
+	req := func(op string, id int) Request {
+		r := Request{Op: op, NoVolume: true, NoReleaseRoot: true}
+		if id != 0 {
+			r.ReleaseID = rid(id)
+		}
+		return r
+	}
+	t.Run("no live version", func(t *testing.T) {
+		home := t.TempDir()
+		candidate(t, home, 2, numbered(2))
+		setLink(t, home, linkPrevious, "managed/"+rid(2))
+		assert.True(t, answered(t, home, 5, at(3), Request{Op: OpSettle, NoVolume: true}, nil).Managed)
+		assert.Equal(t, &Response{Done: true, Unreachable: rid(2)}, answered(t, home, 5, at(3), req(OpSettle, 0), nil))
+		assert.Equal(t, "managed/"+rid(2), linkOf(t, home, linkPrevious))
+		finished(t, home, 5, at(3), req(OpDiscard, 2))
+		assert.NoDirExists(t, inVersion(home, 2, ""), "the one in the home is another")
+	})
+	setup := func(t *testing.T, on int) string {
+		home := t.TempDir()
+		publish(t, home, 5, 1, numbered(1))
+		setLink(t, home, linkPrevious, "managed/"+rid(on))
+		candidate(t, home, 2, numbered(2))
+		return home
+	}
+	t.Run("a switch and its undo", func(t *testing.T) {
+		home := setup(t, 9)
+		resp := finished(t, home, 5, at(3), req(OpActivate, 2))
+		assert.Equal(t, &Links{Current: rid(1), PreviousManaged: rid(9)}, resp.Links)
+		assert.Equal(t, "releases/"+rid(1), linkOf(t, home, linkPrevious))
+		undo := req(OpSetLinks, 0)
+		undo.Links = resp.Links
+		for range 2 {
+			finished(t, home, 5, at(3), undo)
+			assert.Equal(t, "releases/"+rid(1), linkOf(t, home, linkCurrent))
+			assert.Equal(t, "managed/"+rid(9), linkOf(t, home, linkPrevious))
+		}
+		// A caller that could not read the links does not name it.
+		undo.Links = &Links{Current: rid(1)}
+		finished(t, home, 5, at(3), undo)
+		assert.Equal(t, "managed/"+rid(9), linkOf(t, home, linkPrevious))
+	})
+	t.Run("the live version has the same id", func(t *testing.T) {
+		home := setup(t, 1)
+		finished(t, home, 5, at(3), req(OpActivate, 2))
+		assert.Equal(t, "releases/"+rid(1), linkOf(t, home, linkPrevious))
+	})
+	t.Run("an undo to the same id in the home", func(t *testing.T) {
+		home := setup(t, 1)
+		undo := req(OpSetLinks, 0)
+		undo.Links = &Links{Current: rid(2), Previous: rid(1)}
+		finished(t, home, 5, at(3), undo)
+		assert.Equal(t, "releases/"+rid(1), linkOf(t, home, linkPrevious))
+	})
 }

@@ -72,8 +72,9 @@ type Request struct {
 	// link to it that was left in the home tells of no unfinished move.
 	NoVolume bool `json:"no_volume,omitempty"`
 	// NoReleaseRoot says that the node has no release volume at all, which
-	// goes further than NoVolume: a previous that leads there came with an old
-	// backup of the home, and counts as gone.
+	// goes further than NoVolume: a previous that leads there counts as none.
+	// It came with an old backup of the home, or the configuration lost the
+	// volume too early, so the link stays.
 	NoReleaseRoot bool `json:"no_release_root,omitempty"`
 	// Accept lets OpRestore bring back a version whose content is partly gone.
 	Accept bool `json:"accept,omitempty"`
@@ -116,8 +117,11 @@ type Response struct {
 	// Managed says that the site is on the release volume. It answers an adopt
 	// that could not move it, with the reason in Unfinished, and any operation
 	// with Request.Keep that was asked for without the volume and did nothing.
-	Managed bool   `json:"managed,omitempty"`
-	Usage   *Usage `json:"usage,omitempty"`
+	Managed bool `json:"managed,omitempty"`
+	// Unreachable is the version previous leads to on a release volume, with
+	// Request.NoReleaseRoot. It is for the log.
+	Unreachable string `json:"unreachable,omitempty"`
+	Usage       *Usage `json:"usage,omitempty"`
 }
 
 // MaxUnfinishedBytes bounds Response.Unfinished.
@@ -130,6 +134,10 @@ type Links struct {
 	// PreviousAssets is set instead of Previous when that version is settled
 	// and previous leads to the assets kept of it.
 	PreviousAssets string `json:"previous_assets,omitempty"`
+	// PreviousManaged is set instead of both when previous leads to a release
+	// volume that the node does not have. Then it counts as no version, but an
+	// undo puts it back.
+	PreviousManaged string `json:"previous_managed,omitempty"`
 }
 
 // Release describes one kept version.
@@ -282,7 +290,7 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 					if link == linkPrevious || req.Op == OpRemove {
 						continue
 					}
-					return &Response{Error: refuse(CodePathConflict, "The live version of this site is not in its folder: the backup it was restored from does not hold it. Remove the link %s and publish the site again.", quote("sites/"+req.Domain+"/"+link))}, nil
+					return &Response{Error: refuse(CodePathConflict, "The live version of this site is on separate storage that the server is not set up to use now. Ask the administrator of the server to check that first. Only if the version is gone for good, as after a restore of an old backup, remove the link %s and publish the site again.", quote("sites/"+req.Domain+"/"+link))}, nil
 				}
 				if req.Keep != nil {
 					// Such an account moves off the volume site by site.

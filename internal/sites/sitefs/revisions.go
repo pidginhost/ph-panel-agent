@@ -178,6 +178,9 @@ func (r *revisionRun) activate() error {
 	return r.withHistory(func(history *room) error {
 		return history.retry(func() error {
 			before, err := s.activate(r.req.ReleaseID)
+			if s.previous.managed {
+				before.PreviousManaged = s.previous.id
+			}
 			r.resp.Links = &before
 			return err
 		})
@@ -245,6 +248,7 @@ func (r *revisionRun) settle(keep int, protect ...string) error {
 	if done != nil {
 		r.resp.Removed = append(r.resp.Removed, done.Removed...)
 		r.settled = r.settled || done.cleared
+		r.resp.Unreachable = done.unreachable
 		for _, n := range done.notes {
 			r.note(n)
 		}
@@ -601,7 +605,7 @@ func (r *revisionRun) discard() error {
 	switch {
 	case s.current.exists && id == s.current.id:
 		return releaseLive(id)
-	case s.releases == nil, s.previous.present && id == s.previous.id:
+	case s.releases == nil, s.previous.present && !s.previous.managed && id == s.previous.id:
 		return nil
 	}
 	exists, err := s.version(id)

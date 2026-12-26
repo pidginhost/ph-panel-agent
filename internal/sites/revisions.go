@@ -303,6 +303,12 @@ func (s *Service) logNotes(home *tenantHome, req sitefs.Request, resp *sitefs.Re
 	} else if resp.Unfinished != "" {
 		log.Warn("static sites: operation went on without something", "release", req.ReleaseID, "reason", resp.Unfinished)
 	}
+	if resp.Unreachable != "" {
+		// Nothing changes until the configuration does, which takes a restart.
+		if _, told := s.unreachable.LoadOrStore(home.TenantID+"/"+req.Domain, true); !told {
+			log.Warn("static sites: the version before the live one is out of reach, as it is on a release volume and the configuration names none", "release", resp.Unreachable)
+		}
+	}
 	if len(resp.Removed) > 0 {
 		log.Info("static sites: revisions removed", "count", len(resp.Removed), "releases", resp.Removed)
 	}

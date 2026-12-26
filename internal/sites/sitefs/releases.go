@@ -391,7 +391,7 @@ func (s *site) activate(releaseID string) (before Links, err error) {
 	if _, err := s.clearTempLinks(); err != nil {
 		return Links{}, err
 	}
-	if before.Current != "" && s.previous.id != before.Current {
+	if before.Current != "" && (s.previous.id != before.Current || s.previous.managed) {
 		if err := s.point(linkPrevious, before.Current); err != nil {
 			return Links{}, err
 		}
@@ -418,13 +418,17 @@ func SetLinks(home *os.Root, domain string, l Links) error {
 }
 
 func (l Links) check() error {
-	for _, id := range []string{l.Current, l.Previous, l.PreviousAssets} {
+	leads := 0
+	for i, id := range []string{l.Current, l.Previous, l.PreviousAssets, l.PreviousManaged} {
 		if id != "" && !ValidReleaseID(id) {
 			return fmt.Errorf("release id %q is not a lower-case UUID", id)
 		}
+		if id != "" && i > 0 {
+			leads++
+		}
 	}
-	if l.Previous != "" && l.PreviousAssets != "" {
-		return errors.New("previous cannot lead to a version and to assets")
+	if leads > 1 {
+		return errors.New("previous cannot lead to more than one place")
 	}
 	return nil
 }
@@ -467,8 +471,15 @@ func (s *site) setLinks(l Links) error {
 		// Assets that are gone must not keep the served version from
 		// coming back.
 	}
+	if l.PreviousManaged != "" {
+		return s.pointTo(linkPrevious, managedLink+"/"+l.PreviousManaged)
+	}
 	was := s.previous
-	if s.keptAssets.present {
+	if was.managed && l.Previous == "" {
+		// No switch leaves it there, so none has to be undone.
+		return nil
+	}
+	if s.keptAssets.present || was.managed {
 		was = link{present: true}
 	}
 	return s.setLink(linkPrevious, l.Previous, was)

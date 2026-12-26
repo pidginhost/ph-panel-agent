@@ -1257,3 +1257,32 @@ func TestRoomWithALeftoverLink(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, resp.Removed, otherDomain+"/"+rid(11))
 }
+
+// Nobody settles the site of a domain that left the account, so only making
+// room gets to what a killed run was removing there.
+func TestRoomTakesHalfRemovedAssets(t *testing.T) {
+	home := twoSites(t)
+	var left string
+	asOther(t, home, func() {
+		require.NoError(t, os.RemoveAll(filepath.Join(siteDir(home), assetsFolder)))
+		require.NoError(t, os.RemoveAll(filepath.Join(siteDir(home), linkPrevious)))
+		left = filepath.Join(siteDir(home), assetsFolder, tmpPrefix+rid(12))
+		require.NoError(t, os.MkdirAll(left, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(left, "a.css"), make([]byte, 64<<10), 0o644))
+	})
+	r := newRoom(openHome(t, home), testDomain)
+	require.NoError(t, r.plan(plannedAll))
+	var freed uint64
+	for _, step := range r.steps {
+		if step.domain != otherDomain || step.id != "" {
+			continue
+		}
+		done, n, err := r.take(step)
+		require.NoError(t, err)
+		assert.True(t, done)
+		freed += n
+	}
+	assert.GreaterOrEqual(t, freed, uint64(64<<10))
+	assert.NoDirExists(t, left)
+	asOther(t, home, func() { checkSite(t, home, 5) })
+}

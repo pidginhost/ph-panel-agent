@@ -31,6 +31,8 @@ type Settled struct {
 	// cleared says that it wrote or removed more than small files, so what
 	// the account may still write is another number now.
 	cleared bool
+	// unreachable is Response.Unreachable.
+	unreachable string
 }
 
 // settleStep runs as each step begins and between the parts of one, of a
@@ -69,6 +71,8 @@ type settling struct {
 	noVolume bool
 	// noRoot is Request.NoReleaseRoot.
 	noRoot bool
+	// unreachable is Response.Unreachable.
+	unreachable string
 	// sparing gives up nothing on a full quota: no history goes and the
 	// version replaced stays until all of it is kept.
 	sparing bool
@@ -147,13 +151,10 @@ func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Se
 		return nil, s.badAssets
 	}
 	if r.noRoot && s.previous.managed {
-		if err := removeFile(s.dir, linkPrevious); err != nil {
-			return nil, err
-		}
-		if err := syncDirectory(s.dir, "."); err != nil {
-			return nil, fmt.Errorf("sync %s: %w", s.path, err)
-		}
-		s.previous = link{}
+		// It counts as none. The link stays: the volume may only be missing
+		// from the configuration, and then nothing else tells that the version
+		// was live.
+		r.unreachable, s.previous = s.previous.id, link{}
 	}
 	if !s.current.exists {
 		// Nothing leads to these, and they count in the quota.
@@ -205,7 +206,7 @@ func (r *settling) result(err error) *Settled {
 	return &Settled{
 		Removed:    append(removed, r.removed...),
 		Unfinished: unfinished(errors.Join(append(r.notes, err)...)),
-		notes:      r.notes, cleared: r.cleared,
+		notes:      r.notes, cleared: r.cleared, unreachable: r.unreachable,
 	}
 }
 

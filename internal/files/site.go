@@ -175,7 +175,7 @@ func CheckSiteRequest(req sitefs.Request, archive *os.File) error {
 			return errors.New("site operation set-links needs the links")
 		}
 		// An empty id removes that link.
-		for _, id := range []string{req.Links.Current, req.Links.Previous, req.Links.PreviousAssets} {
+		for _, id := range []string{req.Links.Current, req.Links.Previous, req.Links.PreviousAssets, req.Links.PreviousManaged} {
 			if id != "" {
 				ids = append(ids, id)
 			}
@@ -267,6 +267,9 @@ func CheckSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if resp.Pending && (!revisions || req.Op != sitefs.OpSettle && req.Op != sitefs.OpPrune) {
 		return errors.New("its answer has a pending version that nobody asked for")
 	}
+	if id := resp.Unreachable; id != "" && (!revisions || !req.NoReleaseRoot || !sitefs.ValidReleaseID(id)) {
+		return fmt.Errorf("its answer has version %q out of reach", id)
+	}
 	if resp.Retired && (req.Keep == nil || req.Op != sitefs.OpInspect || req.ReleaseID == "" || resp.Release != nil) {
 		return errors.New("its answer has a retired version that nobody asked for")
 	}
@@ -294,10 +297,13 @@ func CheckSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		if resp.Links == nil {
 			return errors.New("its answer has no links")
 		}
-		for _, id := range []string{resp.Links.Current, resp.Links.Previous, resp.Links.PreviousAssets} {
+		for _, id := range []string{resp.Links.Current, resp.Links.Previous, resp.Links.PreviousAssets, resp.Links.PreviousManaged} {
 			if id != "" && !sitefs.ValidReleaseID(id) {
 				return fmt.Errorf("its answer has a link to %q", id)
 			}
+		}
+		if resp.Links.PreviousManaged != "" && !req.NoReleaseRoot {
+			return errors.New("its answer has a link to the release volume")
 		}
 	case sitefs.OpList:
 		seen := make(map[string]bool, len(resp.Releases))

@@ -183,11 +183,13 @@ PH_TEST_REVISIONS=1 go test -count=1 -timeout 30m -run TestGoingBackTimeLive ./i
 They need about 12 GB of disk. Only times without `-race` count. `TestKilledWorkerLive`
 takes hours: it kills a worker at every step of each scenario. Its whole time has not been
 measured, so the limit of 12 hours is a guess on the safe side. `-short` kills
-a worker at each different step only the last time that step is passed. To run one
-scenario, name it with underscores for spaces, as in
-`-run 'TestKilledWorkerLive/^going_back$'`. The test then still ends as failed, with
-`no kill at step` for the steps that only other scenarios reach; the result of the
-scenario itself is the one that counts.
+a worker at each different step only the last time that step is passed.
+
+To split the kill test, run its scenarios one by one. Name them with underscores for
+spaces, as in `-run 'TestKilledWorkerLive/^going_back$'`; `scenarios()` in
+`revisions_live_linux_test.go` has the names. Only a run of all scenarios also checks that
+a worker was killed at every step there is. For parts, add up the lines `killed N times at`
+of their logs (`-v`): each step needs one that is not 0.
 Parts that need disk quotas are skipped, with the reason, where the kernel has
 none, as that of Docker Desktop (`CONFIG_QFMT_V2`). With
 `PH_TEST_REVISIONS_QUOTA=1` they fail instead, so use it wherever quotas are

@@ -746,8 +746,10 @@ func TestKilledWorkerLive(t *testing.T) {
 	b.crowd = l.newCrowd(host)
 
 	start := time.Now()
-	for _, sc := range scenarios() {
+	all, ran := scenarios(), 0
+	for _, sc := range all {
 		t.Run(sc.name, func(t *testing.T) {
+			ran++
 			l.t = t
 			defer func() { l.t = parent }()
 			if sc.full {
@@ -757,22 +759,27 @@ func TestKilledWorkerLive(t *testing.T) {
 		})
 	}
 	b.crowd.end()
-	for _, step := range killSteps {
-		assert.Positive(t, b.steps[step], "no kill at step %q", step)
-	}
-	for _, step := range quotaSteps {
-		if l.quota != nil {
+	// With -run only some of them run, and no scenario reaches every step.
+	if ran == len(all) {
+		for _, step := range killSteps {
 			assert.Positive(t, b.steps[step], "no kill at step %q", step)
-		} else {
-			t.Logf("NOT PROVEN HERE: no kill at step %q, which only a full quota leads to", step)
 		}
+		for _, step := range quotaSteps {
+			if l.quota != nil {
+				assert.Positive(t, b.steps[step], "no kill at step %q", step)
+			} else {
+				t.Logf("NOT PROVEN HERE: no kill at step %q, which only a full quota leads to", step)
+			}
+		}
+		assert.Greater(t, b.waiting, 1, "no worker was killed while several files waited for their names")
+	} else {
+		t.Logf("%d of %d scenarios ran, so nothing says that a worker was killed at every step", ran, len(all))
 	}
 	kills := 0
 	for _, step := range slices.Concat(killSteps, quotaSteps, []string{"answer"}) {
 		t.Logf("killed %4d times at %s", b.steps[step], step)
 		kills += b.steps[step]
 	}
-	assert.Greater(t, b.waiting, 1, "no worker was killed while several files waited for their names")
 	t.Logf("a killed worker left up to %d files waiting for their names", b.waiting)
 	t.Logf("%d scripts were missing after an undone switch", b.crowd.tolerated.Load())
 	t.Logf("%d kills at a step and %d between workers in %s, %d requests, %d failures",

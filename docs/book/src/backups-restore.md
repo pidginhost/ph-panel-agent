@@ -143,9 +143,11 @@ its home holds everything, also the
 [earlier versions](provisioners.md#earlier-versions) of its sites. A home backup from
 before the move can still have a `previous` link that leads to `managed/`. If you restore
 it after the release settings are gone from the configuration, the agent counts that version
-as gone and the next settling removes the link. The version comes back only from a backup of
-the volume. If `current` leads to `managed/`, the backup lacks the live version: calls for
-the site answer `path_conflict` or `FAILED_PRECONDITION` until you remove that link and
+as gone. The link does no harm, and the next publish replaces it. The version comes back only
+from a backup of the volume. If `current` leads to `managed/`, the backup lacks the live
+version, and calls for the site answer `path_conflict` or `FAILED_PRECONDITION`. First make
+sure that this is why: a node whose release settings were removed too early answers the same,
+and there the live version is still on the volume. After a restore, remove that link and
 publish again. Use a new release ID for that, as a repeat of the refused deploy gets the
 same answer again. This is about accounts that have the setting for earlier versions, also
 with 0. For the others, calls for a site with either link answer `INTERNAL`: have the panel
