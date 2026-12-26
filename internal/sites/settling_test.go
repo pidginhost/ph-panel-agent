@@ -781,9 +781,19 @@ func TestWorkerKnowsThatNothingIsOnTheVolume(t *testing.T) {
 			noFolder(t, n)
 			n.device = nil // all of the test is on one
 		}, false},
-		"no device of the root": {unread(func(n *node) string { return n.managedRoot }), false},
-		"no device of the home": {unread(func(n *node) string { return n.home("alice") }), false},
-		"a folder there":        {func(*testing.T, *node) {}, false},
+		"not mounted and the homes on their own": {func(t *testing.T, n *node) {
+			noFolder(t, n)
+			n.device = func(dir string) (uint64, error) {
+				if strings.HasPrefix(dir, filepath.Dir(n.home("alice"))) {
+					return 3, nil
+				}
+				return 1, nil
+			}
+		}, false},
+		"no device above the root": {unread(func(n *node) string { return filepath.Dir(n.managedRoot) }), false},
+		"no device of the root":    {unread(func(n *node) string { return n.managedRoot }), false},
+		"no device of the home":    {unread(func(n *node) string { return n.home("alice") }), false},
+		"a folder there":           {func(*testing.T, *node) {}, false},
 		"the volume is gone": {func(t *testing.T, n *node) {
 			require.NoError(t, os.RemoveAll(n.managedRoot))
 		}, false},

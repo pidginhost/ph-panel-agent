@@ -91,6 +91,12 @@ func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time
 		r.Releases, err = m.list()
 	case OpInspect:
 		r.Release, err = m.inspect(id)
+		if m.keeps && releaseGone(err) {
+			var was bool
+			if was, err = m.onlyRevision(id, err); was {
+				r.Retired = true
+			}
+		}
 	case OpPrepare:
 		if q.Spare != nil {
 			used, e := siteBytes(m.home, d, "", MaxEntries, m.keeps)
@@ -122,7 +128,9 @@ func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time
 	case OpPrune:
 		r.Removed, err = m.prune()
 	case OpDeleteRelease:
-		err = m.delete(id)
+		err = m.deleteAsked(id)
+	case OpDiscard:
+		err = m.discard(id)
 	case OpRemove:
 		if q.Keep != nil {
 			// A stopped adoption may have left revisions.
@@ -195,6 +203,39 @@ func (m managedSite) inspect(id string) (*Release, error) {
 	r.Live = s.current.managed && s.current.id == id
 	r.Previous = m.isPrevious(s, id)
 	return r, nil
+}
+
+func releaseGone(err error) bool {
+	var mistake *Error
+	return errors.As(err, &mistake) && mistake.Code == CodeReleaseMissing
+}
+
+// onlyRevision reports whether version id, which is missing says is in neither
+// place, is a revision in the home. Then it was live, and a repeated deploy
+// must not build it on the volume: there it would look like a version half
+// adopted, and what tells of that is taken back. Folders that cannot be read
+// stop no publish, and nothing is taken from them either.
+func (m managedSite) onlyRevision(id string, missing error) (bool, error) {
+	s, err := m.open()
+	if err != nil {
+		return false, err
+	}
+	defer s.close()
+	if s.dir == nil {
+		return false, missing
+	}
+	err = s.openOurRevisions()
+	listed := false
+	if err == nil {
+		listed, err = s.hasManifest(id)
+	}
+	switch {
+	case listed:
+		return true, nil
+	case err == nil, errors.Is(err, fs.ErrPermission):
+		return false, missing
+	}
+	return false, err
 }
 
 func (m managedSite) prepare() (*site, error) {
@@ -443,7 +484,37 @@ func (m managedSite) exchange(s *site, old, id string, prepare bool) error {
 	return nil
 }
 
-func (m managedSite) delete(id string) error {
+// deleteAsked deletes a version the customer names, with all that is kept of
+// it. Only his request may cost him a revision, never a prune.
+func (m managedSite) deleteAsked(id string) error {
+	return m.delete(id, func(s *site) error {
+		if err := m.forget(s, id); err != nil || !m.keeps {
+			return err
+		}
+		return s.dropAdopted(id)
+	})
+}
+
+// discard is OpDiscard. The version before is not what a deploy takes back.
+func (m managedSite) discard(id string) error {
+	if !m.keeps {
+		return errors.New("site operation discard is for accounts with revisions")
+	}
+	s, err := m.open()
+	if err != nil {
+		return err
+	}
+	before := id != s.current.id && (s.previous.present && s.previous.id == id || m.isPrevious(s, id))
+	s.close()
+	if before {
+		return nil
+	}
+	return m.delete(id, nil)
+}
+
+// delete removes the folders of a version that is not live. first, if any,
+// runs before that and can still refuse.
+func (m managedSite) delete(id string, first func(*site) error) error {
 	if !ValidReleaseID(id) {
 		return errors.New("invalid release")
 	}
@@ -455,11 +526,8 @@ func (m managedSite) delete(id string) error {
 	if s.current.id == id {
 		return refuse(CodeReleaseLive, "That release is live.")
 	}
-	if err := m.forget(s, id); err != nil {
-		return err
-	}
-	if m.keeps {
-		if err := s.dropAdopted(id); err != nil {
+	if first != nil {
+		if err := first(s); err != nil {
 			return err
 		}
 	}
@@ -492,7 +560,7 @@ func (m managedSite) prune() ([]string, error) {
 			}
 			continue
 		}
-		if err := m.delete(v.ID); err != nil {
+		if err := m.delete(v.ID, nil); err != nil {
 			return removed, err
 		}
 		removed = append(removed, v.ID)

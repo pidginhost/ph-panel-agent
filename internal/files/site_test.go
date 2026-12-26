@@ -766,6 +766,10 @@ func TestSiteResponseChecks(t *testing.T) {
 			} {
 				c.req.Op, c.req.Domain, c.req.ReleaseID = tc.op, siteTestDomain, siteTestRelease
 				resp := tc.resp
+				if resp.Retired && c.req.ManagedRoot != "" {
+					// The home can have it although the site is on the volume.
+					c.failure = tc.failure
+				}
 				err := CheckSiteResponse(c.req, &resp)
 				if c.failure == "" {
 					require.NoError(t, err)
@@ -836,6 +840,8 @@ func TestSiteRequestChecks(t *testing.T) {
 		{"make room for no version", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
 		{"make room in the home", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, Keep: keep(5)}, false},
 		{"make room without the setting", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1"}, false},
+		{"discard on a managed volume", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: keep(5)}, true},
+		{"discard on a managed volume without the setting", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1"}, false},
 		{"discard of a bad id", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: "../x", Keep: keep(5)}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -856,15 +862,17 @@ func TestSiteAdoptResponse(t *testing.T) {
 		resp sitefs.Response
 		good bool
 	}{
-		"adopted":        {sitefs.Response{Done: true}, true},
-		"trimmed":        {sitefs.Response{Done: true, Removed: []string{siteTestRelease}, Unfinished: "x"}, true},
-		"held":           {sitefs.Response{Done: true, Managed: true, Unfinished: "no room"}, true},
-		"not done":       {sitefs.Response{Managed: true}, false},
-		"other site":     {sitefs.Response{Done: true, Removed: []string{"other.example/" + siteTestRelease}}, false},
-		"long note":      {sitefs.Response{Done: true, Unfinished: strings.Repeat("x", sitefs.MaxUnfinishedBytes+1)}, false},
-		"another result": {sitefs.Response{Done: true, Links: &sitefs.Links{}}, false},
-		"full node":      {sitefs.Response{NodeFull: true, Managed: true}, false},
-		"mistake":        {sitefs.Response{Managed: true, Error: &sitefs.Error{Code: sitefs.CodePathConflict, Message: "x"}}, false},
+		"adopted":         {sitefs.Response{Done: true}, true},
+		"trimmed":         {sitefs.Response{Done: true, Removed: []string{siteTestRelease}, Unfinished: "x"}, true},
+		"held":            {sitefs.Response{Done: true, Managed: true, Unfinished: "no room"}, true},
+		"not done":        {sitefs.Response{Managed: true}, false},
+		"other site":      {sitefs.Response{Done: true, Removed: []string{"other.example/" + siteTestRelease}}, false},
+		"long note":       {sitefs.Response{Done: true, Unfinished: strings.Repeat("x", sitefs.MaxUnfinishedBytes+1)}, false},
+		"another result":  {sitefs.Response{Done: true, Links: &sitefs.Links{}}, false},
+		"full node":       {sitefs.Response{NodeFull: true, Managed: true}, false},
+		"failed":          {sitefs.Response{Unfinished: "x", Error: &sitefs.Error{Code: sitefs.CodePathConflict, Message: "x"}}, true},
+		"failed, trimmed": {sitefs.Response{NodeFull: true, Unfinished: "x", Removed: []string{siteTestRelease}}, true},
+		"mistake":         {sitefs.Response{Managed: true, Error: &sitefs.Error{Code: sitefs.CodePathConflict, Message: "x"}}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := CheckSiteResponse(adopt, &tc.resp)

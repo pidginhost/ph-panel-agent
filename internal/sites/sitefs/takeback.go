@@ -82,7 +82,7 @@ func (s *site) adopting(volume *site) ([]string, error) {
 			continue
 		}
 		listed, err := s.hasManifest(v.name)
-		if err != nil {
+		if err != nil && !errors.Is(err, fs.ErrPermission) {
 			return nil, err
 		}
 		if listed {
@@ -100,7 +100,7 @@ func (s *site) hasManifest(id string) (bool, error) {
 	}
 	for _, name := range []string{id + manifestSuffix, tmpPrefix + id + manifestSuffix} {
 		info, err := lstatFile(s.revisions, name)
-		if err != nil && !errors.Is(err, fs.ErrPermission) {
+		if err != nil {
 			return false, err
 		}
 		if info != nil {
@@ -121,7 +121,7 @@ func (m managedSite) stopped(s *site) (string, error) {
 		return "", err
 	}
 	listed, err := s.hasManifest(id)
-	if err != nil {
+	if err != nil && !errors.Is(err, fs.ErrPermission) {
 		return "", err
 	}
 	if listed {
@@ -217,9 +217,10 @@ func (m managedSite) forget(s *site, id string) error {
 
 // dropAdopted removes the revision of version id that an adoption finished and
 // then stopped, with the version gone from the volume and the site not yet. The
-// manifest goes last, so a repeat finds what is left.
+// manifest goes last, so a repeat finds what is left. Folders that cannot be
+// read are an error here: a revision in them would come back.
 func (s *site) dropAdopted(id string) error {
-	if err := s.openOurRevisions(); err != nil && !errors.Is(err, fs.ErrPermission) {
+	if err := s.openOurRevisions(); err != nil {
 		return err
 	}
 	listed, err := s.hasManifest(id)

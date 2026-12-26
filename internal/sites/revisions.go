@@ -74,8 +74,9 @@ func (s *Service) hasVolume(home *tenantHome) (bool, error) {
 
 // nothingOnVolume reports whether the agent knows that the account has nothing on
 // a release volume. With a volume that is not there or cannot be read it does
-// not know, and neither with a root on the device of the home: then the volume
-// is not mounted, or each account has its own below the root.
+// not know, and neither with a root on the device of the home or of the folder
+// it is in: then the volume is not mounted, or each account has its own below
+// the root.
 func (s *Service) nothingOnVolume(home *tenantHome) bool {
 	if s.releaseRoot == "" {
 		return true
@@ -84,8 +85,10 @@ func (s *Service) nothingOnVolume(home *tenantHome) bool {
 	if err != nil {
 		return false
 	}
-	if disk, err := s.device(home.HomeDir); err != nil || disk == volume {
-		return false
+	for _, dir := range []string{filepath.Dir(s.releaseRoot), home.HomeDir} {
+		if other, err := s.device(dir); err != nil || other == volume {
+			return false
+		}
 	}
 	has, err := s.hasVolume(home)
 	return err == nil && !has

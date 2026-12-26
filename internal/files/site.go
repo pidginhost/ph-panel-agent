@@ -131,7 +131,11 @@ func CheckSiteRequest(req sitefs.Request, archive *os.File) error {
 		if req.Keep == nil || *req.Keep != 0 {
 			return errors.New("site operation purge is for accounts that keep no revisions")
 		}
-	case sitefs.OpSettle, sitefs.OpRestore, sitefs.OpDiscard, sitefs.OpUsage:
+	case sitefs.OpDiscard:
+		if req.Keep == nil {
+			return errors.New("site operation discard is for accounts with revisions")
+		}
+	case sitefs.OpSettle, sitefs.OpRestore, sitefs.OpUsage:
 		if !revisions {
 			return fmt.Errorf("site operation %s is for accounts with revisions", req.Op)
 		}
@@ -195,7 +199,7 @@ func CheckSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		}
 	}
 	revisions := hasRevisions(req)
-	noted := revisions || req.Op == sitefs.OpMakeRoom
+	noted := revisions || req.Op == sitefs.OpMakeRoom || req.Op == sitefs.OpAdopt
 	if mistake := resp.Error; mistake != nil {
 		switch {
 		case resp.Done || resp.NodeFull || resp.Extracted != nil || resp.Release != nil || resp.Releases != nil || resp.Links != nil ||
@@ -260,7 +264,7 @@ func CheckSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 	if resp.Pending && (!revisions || req.Op != sitefs.OpSettle && req.Op != sitefs.OpPrune) {
 		return errors.New("its answer has a pending version that nobody asked for")
 	}
-	if resp.Retired && (!revisions || req.Op != sitefs.OpInspect || req.ReleaseID == "" || resp.Release != nil) {
+	if resp.Retired && (req.Keep == nil || req.Op != sitefs.OpInspect || req.ReleaseID == "" || resp.Release != nil) {
 		return errors.New("its answer has a retired version that nobody asked for")
 	}
 	if req.Op == sitefs.OpUsage || resp.Usage != nil {

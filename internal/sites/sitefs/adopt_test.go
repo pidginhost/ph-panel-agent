@@ -206,6 +206,17 @@ func adoptLocal(t *testing.T) (home, volume string) {
 	return home, volume
 }
 
+// backToLocal goes back to version 1 of adoptLocal and compares it.
+func backToLocal(t *testing.T, home string) {
+	t.Helper()
+	goBackTo(t, home, 5, 1, at(6))
+	for name, body := range adoptedOne {
+		if !strings.HasPrefix(body, "-> ") {
+			assert.Equal(t, body, bodyOf(t, inVersion(home, 1, name)), name)
+		}
+	}
+}
+
 func TestAdoptVersionInTheHome(t *testing.T) {
 	home, volume := adoptLocal(t)
 	adopted(t, home, volume, 5)
@@ -215,9 +226,106 @@ func TestAdoptVersionInTheHome(t *testing.T) {
 		home, volume = adoptLocal(t)
 		was := writeBody
 		writeBody = func(*os.File, []byte) (int, error) { return 0, errno }
-		heldBack(t, home, volume, 5, errno.Error())
+		notHeld(t, home, volume, 5)
+		assert.Equal(t, "one", bodyOf(t, inVersion(home, 1, "index.html")), "not given up")
 		writeBody = was
 		adopted(t, home, volume, 5)
+		backToLocal(t, home)
+	}
+}
+
+// notHeld adopts a site that fails to settle and has nothing on the volume. The
+// answer is a failure, never that the site needs the volume.
+func notHeld(t *testing.T, home, volume string, keep int) {
+	t.Helper()
+	resp, err := tryAdopt(t, home, volume, keep)
+	if err != nil {
+		return
+	}
+	assert.False(t, resp.Managed, resp.Unfinished)
+	assert.False(t, resp.Done)
+}
+
+// Whatever ties a site to the volume holds it there, and nothing else does.
+func TestAdoptHoldsOnlyWhatNeedsTheVolume(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(t *testing.T, home, volume string)
+		held   bool
+	}{
+		"nothing": {func(*testing.T, string, string) {}, false},
+		"another site there": {func(t *testing.T, _, volume string) {
+			require.NoError(t, os.MkdirAll(filepath.Join(volume, "sites", "other.example"), 0o755))
+		}, false},
+		"a file named like the link": {func(t *testing.T, home, _ string) {
+			require.NoError(t, os.WriteFile(filepath.Join(siteDir(home), "managed"), nil, 0o644))
+		}, false},
+		"the link": {func(t *testing.T, home, volume string) {
+			setLink(t, home, "managed", filepath.Join(volume, "sites", testDomain, "releases"))
+		}, true},
+		"a folder there": {func(t *testing.T, _, volume string) {
+			require.NoError(t, os.MkdirAll(releasesDir(volume), 0o755))
+		}, true},
+		"previous leads there": {func(t *testing.T, home, _ string) {
+			require.NoError(t, os.Remove(filepath.Join(siteDir(home), "previous")))
+			setLink(t, home, "previous", "managed/"+rid(1))
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, volume := adoptLocal(t)
+			tc.change(t, home, volume)
+			was := writeBody
+			writeBody = func(*os.File, []byte) (int, error) { return 0, syscall.EDQUOT }
+			t.Cleanup(func() { writeBody = was })
+			if tc.held {
+				assert.True(t, adoptResponse(t, home, volume, 5).Managed)
+				return
+			}
+			notHeld(t, home, volume, 5)
+		})
+	}
+}
+
+// The history is not what a prune of the volume is for, also when a folder of
+// one of its versions is left.
+func TestManagedPruneLeavesRevisions(t *testing.T) {
+	files := func(n int) map[string]string {
+		return map[string]string{"page.html": fmt.Sprint("page ", n), "assets/app-3f9a1c2" + fmt.Sprint(n) + ".js": fmt.Sprint("js", n)}
+	}
+	keep := 5
+	for name, leave := range map[string]func(t *testing.T, home, volume string){
+		"in the home": func(t *testing.T, home, _ string) {
+			// Killed between the restore and the switch.
+			finished(t, home, keep, at(4), Request{Op: OpRestore, ReleaseID: rid(1)})
+			require.FileExists(t, inVersion(home, 1, "index.html"))
+		},
+		"on the volume": func(t *testing.T, _, volume string) {
+			addVersionFiles(t, volume, rid(1), at(1), "", files(1))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, volume := t.TempDir(), t.TempDir()
+			for n := 1; n <= 3; n++ {
+				publish(t, home, keep, n, files(n))
+			}
+			leave(t, home, volume)
+			deployed(t, home, 4, files(4))
+			want := snapshotOfRevision(t, home, 1)
+			resp := onVolume(t, home, volume, Request{Op: OpPrune, Keep: &keep})
+			assert.Equal(t, []string{rid(1)}, resp.Removed)
+			assert.NoDirExists(t, inVersion(home, 1, ""))
+			assert.NoDirExists(t, inVersion(volume, 1, ""))
+			assert.Equal(t, []string{rid(1), rid(2)}, revisionIDs(t, home))
+			assert.Equal(t, want, snapshotOfRevision(t, home, 1))
+
+			adopted(t, home, volume, keep)
+			assert.Equal(t, []string{rid(1), rid(2), rid(3)}, revisionIDs(t, home))
+			for n := 1; n <= 3; n++ {
+				goBackTo(t, home, keep, n, at(5+n))
+				for file, body := range files(n) {
+					assert.Equal(t, body, bodyOf(t, inVersion(home, n, file)))
+				}
+			}
+		})
 	}
 }
 
@@ -471,22 +579,29 @@ func TestAdoptWithoutRoomAnywhere(t *testing.T) {
 // there until its revision is.
 func TestAdoptVersionInTheHomeWithoutRoomAnywhere(t *testing.T) {
 	unsynced(t)
-	aside := 0
+	aside, stopped := 0, 0
 	for n := 0; ; n++ {
 		require.Less(t, n, 200)
 		home, volume := adoptLocal(t)
 		more := true
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
-			before := snapshot(t, home)
 			t.Run("full", func(t *testing.T) {
 				failed := everyWrite(t, home, n)
-				resp := adoptResponse(t, home, volume, 5)
+				resp, err := tryAdopt(t, home, volume, 5)
 				more = failed()
-				if !resp.Managed {
+				if err == nil {
+					assert.False(t, resp.Managed, resp.Unfinished)
+				}
+				if err == nil && resp.Done {
 					return
 				}
+				stopped++
 				if _, err := os.Stat(inVersion(home, 1, "")); err == nil {
-					assert.Equal(t, before, snapshot(t, home))
+					for name, body := range adoptedOne {
+						if !strings.HasPrefix(body, "-> ") {
+							assert.Equal(t, body, bodyOf(t, inVersion(home, 1, name)), name)
+						}
+					}
 					return
 				}
 				aside++
@@ -497,12 +612,14 @@ func TestAdoptVersionInTheHomeWithoutRoomAnywhere(t *testing.T) {
 			})
 			adopted(t, home, volume, 5)
 			assert.Equal(t, []string{rid(1)}, revisionIDs(t, home))
+			backToLocal(t, home)
 		})
 		if !more {
 			break
 		}
 	}
 	assert.Positive(t, aside)
+	assert.Greater(t, stopped, 5)
 }
 
 func TestAdoptPendingSwitchWithoutRoom(t *testing.T) {
@@ -1080,6 +1197,56 @@ func TestAdoptWithoutRemovingTheLink(t *testing.T) {
 
 // Killed inside the removal the version can be gone from the volume and the
 // site not yet, so the volume's worker is still the one to delete it.
+// A version that only the home has, as a revision, was live: a repeated deploy
+// must not build it on the volume, where it would look like one half adopted.
+func TestManagedInspectOfARevision(t *testing.T) {
+	keep := 5
+	home, volume := managedPair(t)
+	stopAdoptAt(t, home, volume, "adopt managed link")
+	assert.True(t, onVolume(t, home, volume, Request{Op: OpInspect, ReleaseID: rid(1), Keep: &keep}).Retired)
+	for _, req := range []Request{{Op: OpInspect, ReleaseID: rid(3), Keep: &keep}, {Op: OpInspect, ReleaseID: rid(1)}} {
+		req.Domain = testDomain
+		resp, err := RunManaged(openHome(t, home), openHome(t, volume), req, nil, at(5))
+		require.NoError(t, err)
+		require.NotNil(t, resp.Error)
+		assert.Equal(t, CodeReleaseMissing, resp.Error.Code)
+	}
+	if os.Geteuid() == 0 {
+		return
+	}
+	closeFolder(t, revisionsDir(home), 0)
+	resp, err := RunManaged(openHome(t, home), openHome(t, volume), Request{Op: OpInspect, Domain: testDomain, ReleaseID: rid(1), Keep: &keep}, nil, at(5))
+	require.NoError(t, err)
+	require.NotNil(t, resp.Error, "history stops no publish")
+}
+
+// A deploy that was refused takes back its folder and nothing else.
+func TestManagedDiscard(t *testing.T) {
+	keep := 5
+	home, volume := managedPair(t)
+	stopAdoptAt(t, home, volume, "adopt managed link")
+	addVersionFiles(t, volume, rid(1), at(5), "", numbered(1))
+	addVersionFiles(t, volume, rid(3), at(3), "", numbered(3))
+	require.NoError(t, os.Remove(filepath.Join(siteDir(home), linkPrevious)))
+	setLink(t, home, linkPrevious, "managed/"+rid(3))
+	want := snapshotOfRevision(t, home, 1)
+	discard := func(n int) {
+		onVolume(t, home, volume, Request{Op: OpDiscard, ReleaseID: rid(n), Keep: &keep})
+	}
+	discard(1)
+	assert.NoDirExists(t, inVersion(volume, 1, ""))
+	assert.Equal(t, want, snapshotOfRevision(t, home, 1))
+	discard(1)
+	discard(3)
+	assert.DirExists(t, inVersion(volume, 3, ""), "the version before is not what a deploy takes back")
+	resp, err := RunManaged(openHome(t, home), openHome(t, volume), Request{Op: OpDiscard, Domain: testDomain, ReleaseID: rid(2), Keep: &keep}, nil, at(5))
+	require.NoError(t, err)
+	require.NotNil(t, resp.Error)
+	assert.Equal(t, CodeReleaseLive, resp.Error.Code)
+	_, err = RunManaged(openHome(t, home), openHome(t, volume), Request{Op: OpDiscard, Domain: testDomain, ReleaseID: rid(3)}, nil, at(5))
+	require.Error(t, err, "only with the setting")
+}
+
 func TestManagedDeleteOfAnAdoptedVersion(t *testing.T) {
 	for kind, one := range kindsOfSite {
 		t.Run(kind, func(t *testing.T) {
@@ -1107,6 +1274,11 @@ func TestManagedDeleteOfAnAdoptedVersion(t *testing.T) {
 			closeFolder(t, revisionsDir(home), 0o555)
 			_, err := RunManaged(openHome(t, home), openHome(t, volume), Request{Op: OpDeleteRelease, Domain: testDomain, ReleaseID: rid(1), Keep: &keep}, nil, at(5))
 			require.Error(t, err)
+			for _, mode := range []os.FileMode{0, 0o400} {
+				require.NoError(t, os.Chmod(revisionsDir(home), mode))
+				_, err = RunManaged(openHome(t, home), openHome(t, volume), Request{Op: OpDeleteRelease, Domain: testDomain, ReleaseID: rid(1), Keep: &keep}, nil, at(5))
+				require.ErrorIs(t, err, os.ErrPermission, "mode %o", mode)
+			}
 			require.NoError(t, os.Chmod(revisionsDir(home), 0o755))
 			onVolume(t, home, volume, Request{Op: OpDeleteRelease, ReleaseID: rid(1), Keep: &keep})
 			assert.Empty(t, revisionIDs(t, home))

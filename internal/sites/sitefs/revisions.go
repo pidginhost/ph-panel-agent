@@ -30,7 +30,7 @@ const (
 	// by OpActivate.
 	OpRestore = "restore"
 	// OpDiscard removes the folder of a version that did not go live after
-	// all, and leaves its revision.
+	// all, and leaves its revision. It may have Request.ManagedRoot.
 	OpDiscard = "discard"
 	// OpUsage counts what the revisions of all sites of the home take. It has
 	// no domain.

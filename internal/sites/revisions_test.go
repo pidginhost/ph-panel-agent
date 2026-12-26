@@ -691,6 +691,57 @@ func TestAdoptFailure(t *testing.T) {
 	checkSite(t, n, "example.com")
 }
 
+// A site that has nothing on the volume works in the home when settling it
+// fails, although the account has a folder there: a publish goes on, going back
+// stops, and nothing is pruned.
+func TestAdoptFailureOfASiteInTheHome(t *testing.T) {
+	n := mixedNode(t)
+	n.deploy(releaseThree, site(t, "three"))
+	require.NoDirExists(t, filepath.Join(n.managedRoot, alice, "sites", "example.com"))
+	pruned := len(n.worker.requests(sitefs.OpPrune))
+	n.worker.set(failOp(sitefs.OpAdopt), nil)
+	_, err := n.client.Activate(ctxOf(t), &agentv1.ActivateSiteRequest{TenantId: alice, Domain: "example.com", ReleaseId: releaseOne})
+	assert.Equal(t, codes.Internal, status.Code(err))
+	n.deploy(releaseFour, site(t, "four"))
+	assert.Equal(t, "four", n.live())
+	n.worker.set(nil, nil)
+	assert.Len(t, n.worker.requests(sitefs.OpPrune), pruned)
+	assertList(t, n, map[string]string{releaseFour: "live", releaseThree: "previous", releaseTwo: "kept", releaseOne: "kept"})
+	require.Nil(t, n.activate("example.com", releaseOne, false).GetError())
+	assert.Equal(t, "one", n.live())
+	checkSite(t, n, "example.com")
+}
+
+// The repeat of a deploy whose version the home has as a revision, while the
+// site is on the volume, changes nothing.
+func TestRepeatedManagedDeployKeepsTheRevision(t *testing.T) {
+	n := mixedNode(t)
+	n.deploy(releaseThree, site(t, "three"))
+	require.NoError(t, os.MkdirAll(filepath.Join(n.managedRoot, alice, "sites", "example.com", "releases"), 0o755))
+	manifest := n.path("example.com", "revisions", releaseOne+".manifest")
+	want := read(t, manifest)
+	objects := tree(t, n.path("example.com", "revisions", "objects"))
+	n.worker.set(failOp(sitefs.OpAdopt), nil)
+	n.web.on(nil, func(nginx.StaticActivation) error { return nginx.ErrRulesRejected })
+	// One that is refused takes back only what it made.
+	resp, err := n.client.Deploy(ctxOf(t), n.request(releaseFour, site(t, "four")))
+	require.NoError(t, err)
+	assert.Equal(t, "rules_rejected", resp.GetError().GetCode())
+	assert.NoDirExists(t, n.onVolume("example.com", releaseFour))
+	assert.Empty(t, n.worker.requests(sitefs.OpDeleteRelease))
+	assert.NotEmpty(t, n.worker.requests(sitefs.OpDiscard))
+	n.restart()
+	resp, err = n.client.Deploy(ctxOf(t), n.request(releaseOne, site(t, "one")))
+	require.NoError(t, err)
+	require.Nil(t, resp.GetError())
+	assert.Equal(t, releaseOne, resp.GetRelease().GetId())
+	assert.False(t, resp.GetRelease().GetLive())
+	assert.Equal(t, "three", n.live())
+	assert.NoDirExists(t, n.onVolume("example.com", releaseOne))
+	assert.Equal(t, want, read(t, manifest))
+	assert.Equal(t, objects, tree(t, n.path("example.com", "revisions", "objects")))
+}
+
 // An account that got the setting before it published anything has no folder
 // on the volume, and the worker cannot open one.
 func TestNoFolderOnTheVolume(t *testing.T) {

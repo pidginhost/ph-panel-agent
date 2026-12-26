@@ -103,7 +103,8 @@ type Response struct {
 	// Request.Keep it says what an operation went on without, or beside Error
 	// what caused that. It is for the log, never for the customer.
 	Unfinished string `json:"unfinished,omitempty"`
-	// Retired answers an inspect: the version was live before and is gone.
+	// Retired answers an inspect: the version was live before and is gone, or
+	// with Request.ManagedRoot is only a revision in the home.
 	Retired bool `json:"retired,omitempty"`
 	// Pending answers a settling that left the version replaced as it is,
 	// because the site has no live version.

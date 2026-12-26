@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -123,9 +124,32 @@ func holdable(err error) bool {
 		errors.Is(err, syscall.ENOSPC) || errors.Is(err, fs.ErrPermission)
 }
 
+// needsVolume reports whether anything ties the site to the volume: a folder
+// of it there, the link to that, or a version that is served from it. What
+// cannot be read counts, as the only copy of a version may be there.
+func (m managedSite) needsVolume() bool {
+	dir := "sites/" + m.domain
+	if _, err := m.store.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	info, err := m.home.Lstat(dir + "/" + managedLink)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) || err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return true
+	}
+	for _, name := range []string{linkCurrent, linkPrevious} {
+		target, err := m.home.Readlink(dir + "/" + name)
+		if err == nil && strings.HasPrefix(target, managedLink+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // hold answers that the site still needs the volume when that is what err says.
+// A site that has nothing there works in the home whatever failed, and err is
+// its failure: the managed way would prune what the home keeps.
 func (a *adoption) hold(err error) error {
-	if err == nil || !holdable(err) {
+	if err == nil || !holdable(err) || !a.m.needsVolume() {
 		return err
 	}
 	a.run.resp.Managed = true
@@ -165,9 +189,10 @@ func (a *adoption) look() (before, error) {
 }
 
 // undo is hold that also takes out of the home what adopting added to what the
-// site had. After a failure all stays for the repeat.
+// site had. After a failure all stays for the repeat, or for the settling of a
+// site that does not need the volume.
 func (a *adoption) undo(cause error, was before) error {
-	if !holdable(cause) {
+	if !holdable(cause) || !a.m.needsVolume() {
 		return cause
 	}
 	// First, so that a long failure of the undoing does not push it out.

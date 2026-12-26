@@ -525,7 +525,8 @@ func (s *Service) takeBack(ctx context.Context, home *tenantHome, key resultKey,
 		return
 	}
 	op := sitefs.OpDeleteRelease
-	if home.keeps() {
+	if home.Revisions != nil {
+		// Also on the volume: the home can have the version as a revision.
 		op = sitefs.OpDiscard
 	}
 	if s.cleanUp(ctx, home, op, key) {
