@@ -455,7 +455,7 @@ func (r *settling) copyFile(from, to string, size int64) error {
 	}
 	defer src.Close() //nolint:errcheck // read-only
 	// A file that lost its other names meanwhile may be linked after all.
-	_, err = linkOrCopy(r.s.dir, from, to, src, size, nil, r.now)
+	_, err = linkOrCopy(r.s.dir, from, to, src, size, 1, nil, r.now)
 	return err
 }
 

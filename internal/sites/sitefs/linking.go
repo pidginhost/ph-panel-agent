@@ -97,7 +97,7 @@ func (l *linking) reference(ref *referenceReader, rel string, room *uint64, now 
 	if !ref.verified() {
 		return baseChanged()
 	}
-	linked, err := linkOrCopy(l.site, l.from+"/"+rel, l.to+"/"+rel, ref.file, ref.size, room, now)
+	linked, err := linkOrCopy(l.site, l.from+"/"+rel, l.to+"/"+rel, ref.file, ref.size, 1, room, now)
 	if err != nil {
 		return err
 	}
@@ -155,7 +155,7 @@ func (l *linking) share(rel string, size int64, key string) error {
 		return nil //nolint:nilerr // publishing again also repairs a live file that cannot be read
 	}
 	tmp := l.to + "/" + linkName
-	linked, err := tryLink(l.site, l.from+"/"+rel, tmp, f)
+	linked, err := tryLink(l.site, l.from+"/"+rel, tmp, f, 1)
 	var changed *Error
 	if errors.As(err, &changed) {
 		return nil
@@ -187,9 +187,13 @@ func (p *plan) keepManifest(releases *os.Root, l *linking, id string, now time.T
 // linkable reports whether a file may get a second name: a plain file of the
 // tenant, readable by nginx, that has no other name. The customer may write
 // to another name of it at any time.
-func linkable(info fs.FileInfo) bool {
+func linkable(info fs.FileInfo) bool { return linkableAs(info, 1) }
+
+// linkableAs is linkable of a file that may have that many names already,
+// all of them ours.
+func linkableAs(info fs.FileInfo, names uint64) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
-	return ok && info.Mode() == 0o644 && st.Nlink == 1 && int64(st.Uid) == int64(os.Geteuid())
+	return ok && info.Mode() == 0o644 && uint64(st.Nlink) <= names && int64(st.Uid) == int64(os.Geteuid())
 }
 
 // unchanged reports whether f still is as before says. The time shows an
@@ -207,12 +211,13 @@ var hardLink = (*os.Root).Link
 
 // linkOrCopy makes to from the verified file at from, which src has open and
 // which had size bytes when it was verified. Both are paths in site, the
-// folder of the site. When the file may not have a second name, to is a copy
-// with mode 0644 and time now. A copy takes its blocks from room, nil for no
-// bound, and is refused as on a full disk when they do not fit. It reads src
-// again: the caller checks its content. After an error to is not there.
-func linkOrCopy(site *os.Root, from, to string, src *os.File, size int64, room *uint64, now time.Time) (linked bool, err error) {
-	linked, err = tryLink(site, from, to, src)
+// folder of the site. to is another name of the file, unless that one may not
+// get one or has more than names already: then to is a copy with mode 0644 and
+// time now. A copy takes its blocks from room, nil for no bound, and is
+// refused as on a full disk when they do not fit. It reads src again: the
+// caller checks its content. After an error to is not there.
+func linkOrCopy(site *os.Root, from, to string, src *os.File, size int64, names uint64, room *uint64, now time.Time) (linked bool, err error) {
+	linked, err = tryLink(site, from, to, src, names)
 	if err != nil || linked {
 		return linked, err
 	}
@@ -257,14 +262,14 @@ func linkOrCopy(site *os.Root, from, to string, src *os.File, size int64, room *
 	return false, removeMade(site, to, err)
 }
 
-// tryLink makes to a second name of the file at from, which src has open. It
-// reports false when that file may not have one.
-func tryLink(site *os.Root, from, to string, src *os.File) (bool, error) {
+// tryLink makes to another name of the file at from, which src has open. It
+// reports false when that file may not have one, as with more than names.
+func tryLink(site *os.Root, from, to string, src *os.File, names uint64) (bool, error) {
 	info, err := src.Stat()
 	if err != nil {
 		return false, fmt.Errorf("inspect %s: %w", from, err)
 	}
-	if !linkable(info) {
+	if !linkableAs(info, names) {
 		return false, nil
 	}
 	err = hardLink(site, from, to)

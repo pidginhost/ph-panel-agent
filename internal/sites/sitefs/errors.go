@@ -27,6 +27,8 @@ const (
 	CodeReleaseLive      Code = "release_live"
 	CodeUploadLost       Code = "upload_lost"
 	CodePathConflict     Code = "path_conflict"
+	// CodeRevisionIncomplete comes with Error.Paths and Error.Count.
+	CodeRevisionIncomplete Code = "revision_incomplete"
 )
 
 // Known reports whether c is one of the codes above.
@@ -34,7 +36,7 @@ func (c Code) Known() bool {
 	switch c {
 	case CodeBadArchive, CodeChecksumMismatch, CodeMissingIndex, CodeLimitExceeded,
 		CodeQuotaExceeded, CodeConfigInvalid, CodeRulesRejected, CodeReleaseMissing,
-		CodeReleaseLive, CodeUploadLost, CodePathConflict:
+		CodeReleaseLive, CodeUploadLost, CodePathConflict, CodeRevisionIncomplete:
 		return true
 	}
 	return false
@@ -47,6 +49,34 @@ type Error struct {
 	Message string `json:"message"`
 	// Line is the line of pidgin.toml the mistake is on, 0 when none.
 	Line int `json:"line,omitempty"`
+	// Paths are the first files, sorted, whose content an incomplete revision
+	// lacks, at most maxErrorPaths, and Count is how many there are.
+	Paths []string `json:"paths,omitempty"`
+	Count int      `json:"count,omitempty"`
+}
+
+const maxErrorPaths = 20
+
+// CheckPaths refuses paths and a count that no run of ours answers, for the
+// agent, which does not trust the worker.
+func (e *Error) CheckPaths() error {
+	if e.Code != CodeRevisionIncomplete {
+		if len(e.Paths) > 0 || e.Count != 0 {
+			return fmt.Errorf("code %s with paths", e.Code)
+		}
+		return nil
+	}
+	if len(e.Paths) == 0 || e.Count > MaxEntries || len(e.Paths) != min(e.Count, maxErrorPaths) {
+		return fmt.Errorf("%d paths of %d files", len(e.Paths), e.Count)
+	}
+	last := ""
+	for _, p := range e.Paths {
+		if clean, err := cleanPath(p); err != nil || clean != p || p <= last {
+			return fmt.Errorf("path %s", quote(p))
+		}
+		last = p
+	}
+	return nil
 }
 
 func (e *Error) Error() string {

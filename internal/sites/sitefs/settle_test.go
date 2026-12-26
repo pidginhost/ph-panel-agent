@@ -385,26 +385,11 @@ func TestCandidateIsNeverARevision(t *testing.T) {
 	}
 }
 
-// goBack does by hand what a restore does: version n is built from objects
-// and live files, as links, and made live.
+// goBack makes version n live again from its revision, and does not settle.
 func goBack(t *testing.T, home string, n int, now time.Time) {
 	t.Helper()
-	m := revisionOf(t, home, n)
-	live := filepath.Join(siteDir(home), linkOf(t, home, "current"))
-	for _, e := range m.Entries {
-		p := inVersion(home, n, e.Path)
-		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0o755))
-		if os.Link(filepath.Join(objectsDir(home), e.Key), p) != nil {
-			require.NoError(t, os.Link(filepath.Join(live, e.Path), p))
-		}
-	}
-	m.Created, m.Replaced = now, time.Time{}
-	releases, err := os.OpenRoot(releasesDir(home))
-	require.NoError(t, err)
-	defer releases.Close() //nolint:errcheck // a handle of the test
-	require.NoError(t, writeManifest(releases, rid(n)+manifestSuffix, m))
-	require.NoError(t, os.Chtimes(inVersion(home, n, ""), now, now))
-	_, err = Activate(openHome(t, home), testDomain, rid(n))
+	restored(t, home, n, false, now)
+	_, err := Activate(openHome(t, home), testDomain, rid(n))
 	require.NoError(t, err)
 }
 

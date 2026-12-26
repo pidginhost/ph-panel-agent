@@ -494,13 +494,13 @@ func TestLinkOrCopyFromAnObject(t *testing.T) {
 	defer src.Close() //nolint:errcheck // read-only
 	from := "revisions/objects/" + keyOf("a.css", "css")
 
-	linked, err := linkOrCopy(s.dir, from, "releases/"+rid(1)+"/a.css", src, 3, nil, deployTime)
+	linked, err := linkOrCopy(s.dir, from, "releases/"+rid(1)+"/a.css", src, 3, 1, nil, deployTime)
 	require.NoError(t, err)
 	assert.True(t, linked)
 	assert.True(t, os.SameFile(statOf(t, object), statOf(t, inVersion(home, 1, "a.css"))))
 
 	// It has two names now.
-	linked, err = linkOrCopy(s.dir, from, "releases/"+rid(1)+"/b.css", src, 3, nil, deployTime)
+	linked, err = linkOrCopy(s.dir, from, "releases/"+rid(1)+"/b.css", src, 3, 1, nil, deployTime)
 	require.NoError(t, err)
 	assert.False(t, linked)
 	assert.Equal(t, "css", bodyOf(t, inVersion(home, 1, "b.css")))
@@ -520,7 +520,7 @@ func TestCopyOfAFileThatGrew(t *testing.T) {
 	defer src.Close() //nolint:errcheck // read-only
 	for _, size := range []int64{4, 1 << 40} {
 		require.NoError(t, os.Truncate(live, size))
-		_, err = linkOrCopy(openTestSite(t, home).dir, "releases/"+rid(1)+"/a.css", "copy", src, 3, nil, deployTime)
+		_, err = linkOrCopy(openTestSite(t, home).dir, "releases/"+rid(1)+"/a.css", "copy", src, 3, 1, nil, deployTime)
 		requireCode(t, err, CodeChecksumMismatch)
 		assert.NoFileExists(t, filepath.Join(siteDir(home), "copy"))
 	}

@@ -391,6 +391,11 @@ func TestWorkerClientSiteChecksTheWorkersAnswer(t *testing.T) {
 		{"node full and done", remove, `{"node_full":true,"done":true}`, "both"},
 		{"node full and mistake", extractRequest(), `{"node_full":true,"error":{"code":"bad_archive","message":"x"}}`, "both"},
 		{"unknown code", extractRequest(), `{"error":{"code":"made_up","message":"x"}}`, `"made_up"`},
+		{"incomplete revision", activate, `{"error":{"code":"revision_incomplete","message":"x","paths":["a.css","d/b.css"],"count":2}}`, ""},
+		{"incomplete revision without paths", activate, `{"error":{"code":"revision_incomplete","message":"x"}}`, "0 paths"},
+		{"incomplete revision with a bad path", activate, `{"error":{"code":"revision_incomplete","message":"x","paths":["../x"],"count":1}}`, `"../x"`},
+		{"incomplete revision with a bad count", activate, `{"error":{"code":"revision_incomplete","message":"x","paths":["a"],"count":50001}}`, "50001"},
+		{"paths with another code", activate, `{"error":{"code":"release_missing","message":"x","paths":["a"],"count":1}}`, "release_missing"},
 		{"negative line", extractRequest(), `{"error":{"code":"config_invalid","message":"x","line":-1}}`, "line"},
 		{"empty message", extractRequest(), `{"error":{"code":"bad_archive","message":""}}`, "message"},
 

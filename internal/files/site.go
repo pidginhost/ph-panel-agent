@@ -156,6 +156,9 @@ func checkSiteResponse(req sitefs.Request, resp *sitefs.Response) error {
 		case mistake.Line < 0:
 			return fmt.Errorf("its answer has the line %d", mistake.Line)
 		}
+		if err := mistake.CheckPaths(); err != nil {
+			return fmt.Errorf("its answer has a mistake with bad details: %w", err)
+		}
 		return nil
 	}
 	if resp.NodeFull {
