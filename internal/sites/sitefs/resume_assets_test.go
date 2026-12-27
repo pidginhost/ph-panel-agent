@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -166,6 +167,10 @@ func TestAdoptMakesChangedAssetsAgain(t *testing.T) {
 			}
 			leftover(t, home, "assets/"+rid(1)+"/_astro/"+copyName, 9)
 		}, 0},
+		"a pipe": {func(t *testing.T, _, asset string) {
+			require.NoError(t, os.Remove(asset))
+			require.NoError(t, syscall.Mkfifo(asset, 0o644))
+		}, 1},
 		"a file for the folder": {func(t *testing.T, home, _ string) {
 			require.NoError(t, os.RemoveAll(assetsDir(home)))
 			require.NoError(t, os.WriteFile(assetsDir(home), nil, 0o644))
@@ -189,6 +194,94 @@ func TestAdoptMakesChangedAssetsAgain(t *testing.T) {
 		})
 	}
 	assert.Equal(t, "css 10", bodyOf(t, outside))
+}
+
+// changesLate adopts a site of which a killed run made 11 of the 12 assets.
+// change gets one of the 11 once it was found and before it is read.
+func changesLate(t *testing.T, change func(t *testing.T, home, asset string)) (home string, began int) {
+	t.Helper()
+	home, volume := assetsPair(t)
+	_, err := adoptAssets(t, home, volume, 11)
+	require.ErrorIs(t, err, errStopped)
+	asset := ""
+	for p := range assetFiles(t, home) {
+		asset = max(asset, p)
+	}
+	w := watchFlushes(t, nil)
+	settleStep = func(name string) error {
+		switch name {
+		case "assets file":
+			if began++; began == 1 {
+				change(t, home, asset)
+			}
+		case "adopt link":
+			// All is on disk before anything leads to it.
+			for p := range assetFiles(t, home) {
+				assert.True(t, w.onDisk(t, p), "%s is not on disk", p)
+			}
+		}
+		return nil
+	}
+	defer func() { settleStep = func(string) error { return nil } }()
+	adopted(t, home, volume, 0)
+	return home, began
+}
+
+// Copying the missing files takes long, and the customer can change those that
+// were found meanwhile.
+func TestAdoptWhileTheCustomerChangesAssets(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(t *testing.T, home, asset string)
+		again  int
+	}{
+		"the same bytes": {func(t *testing.T, _, asset string) {
+			body := bodyOf(t, asset)
+			require.NoError(t, os.Remove(asset))
+			require.NoError(t, os.WriteFile(asset, []byte(body), 0o644))
+		}, 0},
+		"other bytes": {func(t *testing.T, _, asset string) {
+			require.NoError(t, os.WriteFile(asset, []byte("CSS 99"), 0o644))
+		}, 1},
+		"another mode": {func(t *testing.T, _, asset string) {
+			require.NoError(t, os.Chmod(asset, 0o600))
+		}, 1},
+		"another name of it": {func(t *testing.T, home, asset string) {
+			require.NoError(t, os.Link(asset, filepath.Join(home, "mine")))
+		}, 1},
+		"gone": {func(t *testing.T, _, asset string) {
+			require.NoError(t, os.Remove(asset))
+		}, 1},
+		"a folder": {func(t *testing.T, _, asset string) {
+			require.NoError(t, os.Remove(asset))
+			require.NoError(t, os.MkdirAll(filepath.Join(asset, "x"), 0o755))
+		}, 1},
+		"a pipe": {func(t *testing.T, _, asset string) {
+			require.NoError(t, os.Remove(asset))
+			require.NoError(t, syscall.Mkfifo(asset, 0o644))
+		}, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home, began := changesLate(t, tc.change)
+			assert.Equal(t, 1+tc.again, began)
+			sameAssets(t, home)
+		})
+	}
+}
+
+// With more names than a version can have all goes, and is made anew.
+func TestAdoptWithTooManyNamesInTheAssets(t *testing.T) {
+	home, volume := assetsPair(t)
+	_, err := adoptAssets(t, home, volume, 11)
+	require.ErrorIs(t, err, errStopped)
+	for i := range MaxEntries {
+		f, err := os.Create(filepath.Join(assetsDir(home), "_astro", fmt.Sprint(i)))
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+	}
+	began, err := adoptAssets(t, home, volume, -1)
+	require.NoError(t, err)
+	assert.Equal(t, 12, began)
+	sameAssets(t, home)
 }
 
 // A kill can come between the name of a file and the sync of its folder. So the

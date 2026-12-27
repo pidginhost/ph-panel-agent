@@ -1149,8 +1149,16 @@ The first call for a site also moves it, so it can take longer. Moving copies on
 file at a time, and the time for a large site has not been measured. A move that is
 stopped, for example by the 2 minutes of the hourly round, goes on at the next try: the
 files it already copied are read and compared, and only missing or changed ones are
-copied. This also holds for the assets with `keep` 0. A publish on the volume in between
-makes the move start over. Run `ApplyRevisions` for the account first.
+copied. This also holds for the assets with `keep` 0. Run `ApplyRevisions` for the
+account first.
+
+The move starts over when what it copied is taken back:
+
+- when a call makes a version live on the volume in between: a publish, or going back to a
+  version that only the volume has;
+- when a provisioning pass reads the live version of the site;
+- when the move itself finds that the site has to stay for now, for example on a full
+  quota or because a file cannot be read.
 
 To take a node off the volume:
 

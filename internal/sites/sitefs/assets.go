@@ -240,8 +240,9 @@ func (r *settling) buildAssets() error {
 		}
 		// Last, so that every run makes some more, however slowly it reads.
 		for _, e := range r.wrongAssets(assets, found) {
-			if err := removeFile(assets, r.old+"/"+e.Path); err != nil {
-				return err
+			// By now the customer can have put a folder there.
+			if err := removeTree(assets, r.old+"/"+e.Path); err != nil {
+				return fmt.Errorf("remove wrong asset %s: %w", e.Path, err)
 			}
 			if err := makeAsset(e); err != nil {
 				return err
@@ -351,13 +352,13 @@ func (r *settling) wrongAssets(assets *os.Root, found map[string]ManifestEntry) 
 	return wrong
 }
 
-// holdsAsset reads file e in assets/<old> and reports whether it is e, and sees
-// to its time. Without a revision nothing has the key of e, so the file on the
-// volume is read too. One of ours was on disk before it got its name.
+// holdsAsset reads file e in assets/<old> and reports whether it is e, with the
+// right time and on disk: the customer can have written it anew. Without a
+// revision nothing has the key of e, so the file on the volume is read too.
 func (r *settling) holdsAsset(assets *os.Root, e ManifestEntry) bool {
 	name := r.old + "/" + e.Path
 	info, err := lstatFile(assets, name)
-	if err != nil || info == nil {
+	if err != nil || info == nil || !linkable(info) {
 		return false
 	}
 	from, err := lstatFile(r.folder, e.Path)
@@ -372,7 +373,10 @@ func (r *settling) holdsAsset(assets *os.Root, e ManifestEntry) bool {
 	if err != nil || key != want {
 		return false
 	}
-	return info.ModTime().Equal(from.ModTime()) || assets.Chtimes(name, from.ModTime(), from.ModTime()) == nil
+	if !info.ModTime().Equal(from.ModTime()) && assets.Chtimes(name, from.ModTime(), from.ModTime()) != nil {
+		return false
+	}
+	return syncFile(assets, name) == nil
 }
 
 // wantedAssets lists the hashed assets of the version replaced that the live
