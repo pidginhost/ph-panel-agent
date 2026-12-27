@@ -473,15 +473,27 @@ next call that changes the site, by `ApplyRevisions` and by the hourly round. A
 publish does not fail because of it. A version that never went live is no earlier
 version, and goes after two hours.
 
+A deploy holds the lock of the account on every node, so a suspension or a password
+change of that account waits until the deploy is done.
+
 **Going back.** `Activate` finds every file of the earlier version and checks its
 content, builds the version from links, switches to it and settles the one that was
 live. If files were edited or deleted since, it changes nothing and answers
 [`revision_incomplete`](grpc-services.md#siteservice). The caller can accept that:
 changed files stay as they are now, and files that are gone stay out.
 
-The panel allows 40 seconds for the call. The slowest measured took 17.7 seconds,
-for a site of 50,000 files that had all changed. Sites of 2 GiB took less. This was
-measured on the Linux kernel of Docker on a Mac, not on a server.
+The panel allows 40 seconds for the call. Measured on Linux servers with nothing in the
+cache:
+
+| Site | Time of the call |
+|------|------------------|
+| 50,000 files, all changed, 8 processors | 33.8 s at worst |
+| 50,000 files, all changed, 2 processors and 4 GB of memory | 36.2 s at worst |
+| 50,000 files, 500 changed | 15.8 s |
+| 2 GiB | 3.4 to 9.7 s |
+
+In the slowest, visitors get the other version after about 13 seconds; the rest is
+settling, which can also be done later.
 
 **Pages that are open.** `previous` leads to the
 [hashed assets](#static-sites) that the live version no longer has. With earlier
@@ -542,9 +554,24 @@ A manifest that was damaged is listed as `incomplete`, and `Activate` answers
 `DeleteRelease` removes it. A link or a file in place of one of the folders answers
 `path_conflict` or stops the settling, and does not touch the live site.
 
+- A file or a link of the customer named `assets` or `revisions` in the folder of a site
+  stops all settling of that site. The agent never removes or renames it. Publishing goes
+  on, but no new earlier version is kept: a version replaced stays complete until the next
+  publish, and goes when it is over two hours old. The agent's log names the file, when
+  settling fails and once when the versions are listed. Ask the customer to rename it. The
+  next publish or the hourly round then settles the site.
+- A customer who deletes the link `current` and then publishes loses the version that was
+  live: without the link nothing says which one it was, so it does not become an earlier
+  version. Its folder goes after two hours. To keep it, put the link back before
+  publishing.
+- A folder that the agent may not read is left out of the numbers of `GetRevisions` and
+  `ApplyRevisions`. The log names it, and `ApplyRevisions` answers `settled=false` until it
+  can be read again.
+
 **No downgrade.** Once an account has the setting, do not install an agent that does
 not report [`static_revisions_v1`](control-channel.md#node-capabilities). It does not
-know this layout.
+know this layout. If it happened, install the new agent again and remove nothing in the
+homes or on the release volume by hand: the new agent settles what it finds.
 
 ## SSL
 
@@ -1146,7 +1173,8 @@ Until such a site is moved:
   is moved.
 
 The first call for a site also moves it, so it can take longer. Moving copies one
-file at a time, and the time for a large site has not been measured. A move that is
+file at a time. A site of 50,000 files took 134 seconds with `keep` 5 and 55 seconds with
+`keep` 0, so the 2 minutes of one hourly round can be too short for it. A move that is
 stopped, for example by the 2 minutes of the hourly round, goes on at the next try: the
 files it already copied are read and compared, and only missing or changed ones are
 copied. This also holds for the assets with `keep` 0. Run `ApplyRevisions` for the
@@ -1172,7 +1200,9 @@ To take a node off the volume:
    node, also those that keep nothing. An account with a published site needs `keep` of
    at least 1 to keep its rollback. With `keep` 0 the move deletes the version before the
    live one for good. Send 0 only where the customer chose that.
-4. Repeat `ApplyRevisions` for each account until it answers `settled=true`. A site
+4. Repeat `ApplyRevisions` for each account until it answers `settled=true`. Allow 15
+   minutes for each call: only one that gets through all sites of the account can answer
+   that, see [the figures](grpc-services.md#siteservice). A site
    whose move failed counts as not settled until a later call, even when the rest of the
    work was done. Where the root is a plain folder with a mount for each account, an account
    that never had a mount there answers `settled=false` for ever. You can leave it out if the

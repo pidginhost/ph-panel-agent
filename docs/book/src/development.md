@@ -180,10 +180,21 @@ PH_TEST_REVISIONS=1 go test -race -count=1 -timeout 12h -run 'Live$' ./internal/
 PH_TEST_REVISIONS=1 go test -count=1 -timeout 30m -run TestGoingBackTimeLive ./internal/sites
 ```
 
-They need about 12 GB of disk. Only times without `-race` count. `TestKilledWorkerLive`
-takes hours: it kills a worker at every step of each scenario. Its whole time has not been
-measured, so the limit of 12 hours is a guess on the safe side. `-short` kills
-a worker at each different step only the last time that step is passed.
+They need about 12 GB of disk. Only times without `-race` count. `TestGoingBackTimeLive`
+took at worst 33.8 seconds for one call on 8 processors and 36.2 seconds on 2 processors
+with 4 GB of memory; the limit is 40. `TestKilledWorkerLive` kills a worker at every step
+of each scenario. One scenario after the other takes hours, which the limit of 12 hours
+allows for. `-short` kills a worker at each different step only the last time that step is
+passed.
+
+All 16 scenarios at the same time took about 13 minutes on 8 processors. For that each
+one ran in a network, mount and process namespace of its own (`unshare`), with
+
+- its own copy of the nginx binary, as the lock for port 80 belongs to the binary;
+- a private `/etc`, as each makes the users `alice` and `bob`;
+- its disks in memory, on a `tmpfs`.
+
+An account of 1,000 sites needs `ulimit -n 65536`.
 
 To split the kill test, run its scenarios one by one. Name them with underscores for
 spaces, as in `-run 'TestKilledWorkerLive/^going_back$'`; `scenarios()` in
