@@ -525,6 +525,15 @@ func (r *revisionRun) list() error {
 		return err
 	}
 	defer s.close()
+	if s.badAssets == nil {
+		// No link leads there after a publish, but it stops the settling.
+		assets, err := openFolder(s.dir, assetsFolder, s.path+"/"+assetsFolder)
+		if err != nil {
+			r.note(err)
+		} else if assets != nil {
+			_ = assets.Close() // read-only
+		}
+	}
 	all, err := s.readRevisions()
 	if err != nil {
 		r.note(err)

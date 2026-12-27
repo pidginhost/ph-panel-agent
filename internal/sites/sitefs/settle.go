@@ -142,8 +142,10 @@ func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Se
 		return nil, err
 	}
 	defer s.close()
+	r.s, r.protect = s, protect
 	if s.badAssets != nil {
-		return nil, s.badAssets
+		r.expireBlocked(s.badAssets)
+		return r.result(s.badAssets), s.badAssets
 	}
 	if r.noRoot && s.previous.managed {
 		// It counts as none. The link stays: the volume may only be missing
@@ -158,7 +160,6 @@ func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Se
 		}
 		return r.result(nil), nil
 	}
-	r.s, r.protect = s, protect
 	defer r.close()
 	if s.previous.present && !s.previous.managed && s.previous.id != s.current.id {
 		r.old, r.cleared = s.previous.id, true
@@ -184,6 +185,7 @@ func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Se
 		}
 		if err != nil {
 			err = fmt.Errorf("settle %s, step %s: %w", s.path, step.name, err)
+			r.expireBlocked(err)
 			return r.result(err), err
 		}
 	}
@@ -988,6 +990,27 @@ func (r *settling) expire() error {
 			}
 		}
 	}
+	return r.expireVersions()
+}
+
+// expireBlocked is expireVersions after a settling that the customer's files
+// stopped, as a file named like a folder of ours does. That can last, and each
+// publish would leave one more version. The one replaced last stays: it can
+// still be settled.
+func (r *settling) expireBlocked(cause error) {
+	var mistake *Error
+	if r.sparing || r.s.current.managed || !r.s.current.exists || !errors.As(cause, &mistake) && !errors.Is(cause, fs.ErrPermission) {
+		return
+	}
+	if err := r.expireVersions(); err != nil {
+		r.note(err)
+	}
+}
+
+// expireVersions removes the old versions that are neither live nor waiting to
+// be settled.
+func (r *settling) expireVersions() error {
+	s := r.s
 	c, err := s.scan()
 	if err != nil {
 		return err
