@@ -473,8 +473,12 @@ next call that changes the site, by `ApplyRevisions` and by the hourly round. A
 publish does not fail because of it. A version that never went live is no earlier
 version, and goes after two hours.
 
-A deploy holds the lock of the account on every node, so a suspension or a password
-change of that account waits until the deploy is done.
+A deploy for an account with the setting holds the lock of that account, so a suspension or
+a password change of it waits until the deploy is done. On a node with a release volume this
+is so for every account.
+
+The first publish of a site also waits until all its files are on disk: 11 to 16 s for
+50,000 files on 2 processors, against 3 s without that.
 
 **Going back.** `Activate` finds every file of the earlier version and checks its
 content, builds the version from links, switches to it and settles the one that was
@@ -562,8 +566,8 @@ A manifest that was damaged is listed as `incomplete`, and `Activate` answers
   next publish or the hourly round then settles the site.
 - A customer who deletes the link `current` and then publishes loses the version that was
   live: without the link nothing says which one it was, so it does not become an earlier
-  version. Its folder goes after two hours. To keep it, put the link back before
-  publishing.
+  version. Its folder goes with that publish, or once it was published over two hours ago. To
+  keep it, put the link back before publishing.
 - A folder that the agent may not read is left out of the numbers of `GetRevisions` and
   `ApplyRevisions`. The log names it, and `ApplyRevisions` answers `settled=false` until it
   can be read again.
