@@ -721,7 +721,8 @@ func syncFile(dir *os.Root, name string) error {
 }
 
 // sync puts on disk what replaces the old version before that one goes: the
-// objects, and the files an extraction wrote and did not sync.
+// objects, and the files an extraction wrote and did not sync. Those the live
+// version shares with the old one are there already: see build.sync.
 func (r *settling) sync() error {
 	if r.folder == nil {
 		return nil
@@ -741,25 +742,7 @@ func (r *settling) sync() error {
 			written = append(written, p)
 		}
 	}
-	err := atOnce(written, func(p string) error {
-		err := syncFile(r.live.folder, p)
-		// The customer removed it or took the right to read it meanwhile,
-		// which is no reason to keep the old version.
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-			return nil
-		}
-		return err
-	})
-	if err != nil {
-		return err
-	}
-	err = atOnce(r.live.dirs, func(d string) error {
-		if err := syncDirectory(r.live.folder, d); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("sync live folder %s: %w", d, err)
-		}
-		return nil
-	})
-	if err != nil {
+	if err := syncVersion(r.live.folder, written, r.live.dirs); err != nil {
 		return err
 	}
 	for _, dir := range []*os.Root{r.s.objects, r.s.revisions, r.s.releases, r.s.dir} {

@@ -483,3 +483,88 @@ func TestRemoveCopiesGoesOn(t *testing.T) {
 	require.ErrorContains(t, err, "remove "+copyNames[0]+":")
 	require.ErrorContains(t, err, "remove "+copyNames[5]+":")
 }
+
+// versionOnDisk asserts that all of version n is on disk.
+func versionOnDisk(t *testing.T, w *flushes, home string, n int) {
+	t.Helper()
+	files := 0
+	require.NoError(t, filepath.WalkDir(inVersion(home, n, ""), func(p string, d fs.DirEntry, err error) error {
+		require.NoError(t, err)
+		if d.Type().IsRegular() {
+			files++
+		}
+		assert.True(t, w.onDisk(t, p), "%s is not on disk", p)
+		return nil
+	}))
+	assert.Positive(t, files)
+}
+
+// Settling takes a file that two versions share for one that is on disk. So the
+// first of them has to put it there, whatever became of its own settling.
+func TestSharedFilesAreOnDisk(t *testing.T) {
+	same := map[string]string{"same.css": "same", "d/e/same.css": "same"}
+	for _, keep := range []int{0, 5} {
+		t.Run(fmt.Sprint("first publish ", keep), func(t *testing.T) {
+			home := t.TempDir()
+			w := watchFlushes(t, nil)
+			named := false
+			onRename(t, func(from, to string) error {
+				if to == rid(1) {
+					named = true
+					assert.True(t, w.onDisk(t, filepath.Join(releasesDir(home), from, "same.css")), "named too early")
+				}
+				return nil
+			})
+			publish(t, home, keep, 1, same)
+			assert.True(t, named)
+			versionOnDisk(t, w, home, 1)
+			publish(t, home, keep, 2, map[string]string{"same.css": "same", "d/e/same.css": "same", "a.css": "a"})
+			versionOnDisk(t, w, home, 2)
+		})
+	}
+	t.Run("settling fails", func(t *testing.T) {
+		home := t.TempDir()
+		publish(t, home, 5, 1, map[string]string{"a.css": "a"})
+		w := watchFlushes(t, nil)
+		require.NoError(t, os.WriteFile(revisionsDir(home), nil, 0o644))
+		for n := 2; n <= 3; n++ {
+			require.Nil(t, publishing(t, home, 5, n, at(n), same).Error)
+			finished(t, home, 5, at(n), Request{Op: OpActivate, ReleaseID: rid(n)})
+			require.NotEmpty(t, answered(t, home, 5, at(n), Request{Op: OpSettle}, nil).Error)
+		}
+		require.True(t, os.SameFile(statOf(t, inVersion(home, 2, "same.css")), statOf(t, inVersion(home, 3, "same.css"))))
+		require.NoError(t, os.Remove(revisionsDir(home)))
+		finished(t, home, 5, at(4), Request{Op: OpSettle})
+		versionOnDisk(t, w, home, 3)
+	})
+	t.Run("published before the setting", func(t *testing.T) {
+		home := liveSite(t, same)
+		w := watchFlushes(t, nil)
+		publish(t, home, 5, 2, same)
+		versionOnDisk(t, w, home, 2)
+	})
+	// The next ones cost what changed.
+	t.Run("not twice", func(t *testing.T) {
+		home := t.TempDir()
+		publish(t, home, 5, 1, same)
+		w := watchFlushes(t, nil)
+		require.Nil(t, publishing(t, home, 5, 2, at(2), same).Error)
+		assert.False(t, w.onDisk(t, inVersion(home, 2, "same.css")))
+	})
+	t.Run("without the setting", func(t *testing.T) {
+		w := watchFlushes(t, nil)
+		home := t.TempDir()
+		_, err := Extract(openHome(t, home), archiveFile(t, zipOf(t, withIndex(same)...)), testDomain, rid(1), Limits{}, at(1))
+		require.NoError(t, err)
+		files, _, _ := w.counts()
+		assert.Zero(t, files)
+	})
+	t.Run("broken disk", func(t *testing.T) {
+		home := t.TempDir()
+		watchFlushes(t, func(int) error { return syscall.EIO })
+		keep := 5
+		_, err := Run(openHome(t, home), Request{Op: OpExtract, Domain: testDomain, ReleaseID: rid(1), Keep: &keep}, archiveFile(t, zipOf(t, withIndex(same)...)), at(1))
+		require.ErrorIs(t, err, syscall.EIO)
+		assert.NoDirExists(t, inVersion(home, 1, ""))
+	})
+}

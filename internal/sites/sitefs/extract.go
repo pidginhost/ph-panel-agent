@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path"
@@ -881,6 +882,15 @@ func (p *plan) write(home *os.Root, releasesDir, id string, now time.Time) (*Ext
 	}
 	if links != nil {
 		if err := p.keepManifest(releases, links, id, now); err != nil {
+			return nil, discard(home, releases, created, id, kept, err)
+		}
+	}
+	if p.how.sync {
+		files, dirs, err := regularFiles(links.version)
+		if err == nil {
+			err = history.retry(func() error { return syncVersion(links.version, slices.Collect(maps.Keys(files)), dirs) })
+		}
+		if err != nil {
 			return nil, discard(home, releases, created, id, kept, err)
 		}
 	}

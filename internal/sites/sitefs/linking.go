@@ -17,6 +17,10 @@ import (
 type build struct {
 	link bool   // link unchanged files to the live version, keep a manifest
 	base string // live release id, "" without one
+	// sync puts the whole version on disk before it gets its name. Settling
+	// does it later, but only for what the version before did not have: what
+	// two versions share it takes for flushed with the first of them.
+	sync bool
 	// history makes room on a full quota, nil when nothing may go for it.
 	history *room
 }
@@ -32,8 +36,23 @@ func extractLinked(home *os.Root, archive *os.File, domain, releaseID string, li
 		return nil, err
 	}
 	how := build{link: true, base: s.links().Current, history: history}
+	how.sync, err = s.unsynced()
 	s.close()
+	if err != nil {
+		return nil, err
+	}
 	return extractFrom(home, home, archive, domain, releaseID, lim, spare, how, now)
+}
+
+// unsynced reports whether files of the live version may not be on disk: its
+// settling failed, or it was made without the setting, and then it has no list
+// of its files. Without a live version nothing will be settled after the switch.
+func (s *site) unsynced() (bool, error) {
+	if !s.current.exists || s.pending() != "" {
+		return true, nil
+	}
+	list, err := lstatFile(s.releases, s.current.id+manifestSuffix)
+	return list == nil, err
 }
 
 // linkName is where a link waits before it replaces a written file. No

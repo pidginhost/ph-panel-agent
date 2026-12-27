@@ -3,6 +3,8 @@ package sitefs
 import (
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -29,6 +31,26 @@ var copyNames = func() []string {
 	}
 	return names
 }()
+
+// syncVersion puts these files and folders of a version on disk. One that the
+// customer removed or took the right to read meanwhile is no reason to stop.
+func syncVersion(v *os.Root, files, dirs []string) error {
+	err := atOnce(files, func(p string) error {
+		if err := syncFile(v, p); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrPermission) {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return atOnce(dirs, func(d string) error {
+		if err := syncDirectory(v, d); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("sync folder %s of the version: %w", d, err)
+		}
+		return nil
+	})
+}
 
 // waitingFile is a new file that is to get the name to once it is on disk.
 // Both are paths in the folder of the site. No two wait for the same name: the
