@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -300,8 +301,8 @@ func (s *Service) logNotes(home *tenantHome, req sitefs.Request, resp *sitefs.Re
 	log := s.log.With("operation", req.Op, "tenant", home.TenantID, "site", req.Domain)
 	if resp.Managed {
 		log.Warn("static sites: the site stays on the release volume", "reason", resp.Unfinished)
-	} else if resp.Unfinished != "" {
-		log.Warn("static sites: operation went on without something", "release", req.ReleaseID, "reason", resp.Unfinished)
+	} else if reason := s.toTell(home, req, resp.Unfinished); reason != "" {
+		log.Warn("static sites: operation went on without something", "release", req.ReleaseID, "reason", reason)
 	}
 	if resp.Unreachable != "" {
 		// Nothing changes until the configuration does, which takes a restart.
@@ -312,6 +313,29 @@ func (s *Service) logNotes(home *tenantHome, req sitefs.Request, resp *sitefs.Re
 	if len(resp.Removed) > 0 {
 		log.Info("static sites: revisions removed", "count", len(resp.Removed), "releases", resp.Removed)
 	}
+}
+
+// maxReadNote is how much of a note a call that only reads puts in the log.
+const maxReadNote = 300
+
+// toTell is what the log gets of a note, "" for nothing. The panel reads a site
+// each time somebody opens its page, so of those calls the log has one note for
+// each site, and not all the file names the customer chose.
+func (s *Service) toTell(home *tenantHome, req sitefs.Request, note string) string {
+	if note == "" || req.Op != sitefs.OpInspect && req.Op != sitefs.OpList {
+		return note
+	}
+	if _, told := s.readNotes.LoadOrStore(home.TenantID+"/"+req.Domain, true); told {
+		return ""
+	}
+	return shortNote(note)
+}
+
+func shortNote(note string) string {
+	if len(note) <= maxReadNote {
+		return note
+	}
+	return strings.ToValidUTF8(note[:maxReadNote], "") + "..."
 }
 
 // restore builds a version again from its revision, so it can be made live,
@@ -388,6 +412,8 @@ func (s *Service) settleIdle(ctx context.Context, account *agentv1.Tenant, domai
 	log := s.log.With("tenant", account.GetId(), "site", domain)
 	switch {
 	case err == nil || ctx.Err() != nil:
+	case status.Code(err) == codes.NotFound:
+		// The account or its domain was removed since the round began.
 	case !errors.Is(err, errSiteBusy):
 		log.Warn("static sites: the hourly round could not settle a site", "error", err)
 	default:
@@ -406,7 +432,7 @@ func (s *Service) GetRevisions(ctx context.Context, req *agentv1.GetRevisionsReq
 	if err != nil {
 		return nil, s.failure(ctx, "read the earlier versions", err)
 	}
-	state, err := s.revisions(ctx, account)
+	state, _, err := s.revisions(ctx, account)
 	if err != nil {
 		return nil, s.failure(ctx, "read the earlier versions", err)
 	}
@@ -480,12 +506,12 @@ func (s *Service) ApplyRevisions(ctx context.Context, req *agentv1.ApplyRevision
 	if account, err = s.account(req.GetTenantId()); err != nil {
 		return nil, s.failure(ctx, "apply the setting for earlier versions", err)
 	}
-	state, err := s.revisions(ctx, account)
+	state, complete, err := s.revisions(ctx, account)
 	if err != nil {
 		return nil, s.failure(ctx, "apply the setting for earlier versions", err)
 	}
 	// The setting can have changed on the way.
-	state.Settled = settled && state.GetKeep() == count(*keep) && (*keep > 0 || state.GetRevisions() == 0)
+	state.Settled = settled && complete && state.GetKeep() == count(*keep) && (*keep > 0 || state.GetRevisions() == 0)
 	return state, nil
 }
 
@@ -562,23 +588,24 @@ func (s *Service) makeRoom(ctx context.Context, home *tenantHome, t *target, rel
 	return err == nil
 }
 
-// revisions reads what the revisions of the account's sites take.
-func (s *Service) revisions(ctx context.Context, account *agentv1.Tenant) (*agentv1.RevisionsState, error) {
+// revisions reads what the revisions of the account's sites take. The numbers
+// are not complete when the worker could not read all of them.
+func (s *Service) revisions(ctx context.Context, account *agentv1.Tenant) (state *agentv1.RevisionsState, complete bool, err error) {
 	info, err := s.tenants.Info(account)
 	if err != nil {
-		return nil, fmt.Errorf("resolve the account's home: %w", err)
+		return nil, false, fmt.Errorf("resolve the account's home: %w", err)
 	}
 	keep := orchestrator.StaticRevisions(account)
 	if keep == nil {
-		return &agentv1.RevisionsState{}, nil
+		return &agentv1.RevisionsState{}, true, nil
 	}
 	info.Revisions = keep
 	resp, err := s.run(ctx, s.homeOf(info), sitefs.Request{Op: sitefs.OpUsage}, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if resp.Usage == nil {
-		return nil, errors.New("the worker did not say what the revisions take")
+		return nil, false, errors.New("the worker did not say what the revisions take")
 	}
-	return &agentv1.RevisionsState{Set: true, Keep: count(*keep), Revisions: count(resp.Usage.Revisions), Bytes: resp.Usage.Bytes}, nil
+	return &agentv1.RevisionsState{Set: true, Keep: count(*keep), Revisions: count(resp.Usage.Revisions), Bytes: resp.Usage.Bytes}, resp.Unfinished == "", nil
 }

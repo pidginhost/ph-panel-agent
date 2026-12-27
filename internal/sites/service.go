@@ -143,6 +143,9 @@ type Service struct {
 	// unreachable has the sites of which the log told that a version is out of
 	// reach.
 	unreachable sync.Map
+	// readNotes has the sites of which the log told what a call that only
+	// reads went on without.
+	readNotes sync.Map
 	// removeLimit bounds the worker of one removal.
 	removeLimit time.Duration
 	// extractions has a place for each archive unpacked at the same time,
@@ -433,10 +436,10 @@ func (s *Service) run(ctx context.Context, home *tenantHome, req sitefs.Request,
 	case err != nil:
 		return nil, err
 	case resp.Error != nil:
-		if resp.Unfinished != "" || len(resp.Removed) > 0 {
+		if reason := s.toTell(home, req, resp.Unfinished); reason != "" || len(resp.Removed) > 0 {
 			// The caller gets only the message meant for the customer.
 			s.log.Warn("static sites: operation refused", "operation", req.Op, "tenant", home.TenantID, "site", req.Domain,
-				"release", req.ReleaseID, "error", resp.Error, "reason", resp.Unfinished, "removed", resp.Removed)
+				"release", req.ReleaseID, "error", resp.Error, "reason", reason, "removed", resp.Removed)
 		}
 		return nil, resp.Error
 	case resp.NodeFull:
