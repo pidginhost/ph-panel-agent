@@ -347,7 +347,7 @@ func mayBeUnfinished(req sitefs.Request) bool {
 	}
 	switch req.Op {
 	case sitefs.OpExtract, sitefs.OpRestore, sitefs.OpActivate, sitefs.OpSetLinks, sitefs.OpSettle, sitefs.OpPrune,
-		sitefs.OpInspect, sitefs.OpList, sitefs.OpDeleteRelease, sitefs.OpPurge:
+		sitefs.OpInspect, sitefs.OpList, sitefs.OpDeleteRelease, sitefs.OpPurge, sitefs.OpUsage:
 		return true
 	}
 	return false
@@ -401,13 +401,13 @@ func checkRemoved(req sitefs.Request, removed []string) error {
 	return nil
 }
 
-// checkUsage checks an answer with a usage, which stands alone.
+// checkUsage checks an answer with a usage, which stands alone but for a note.
 func checkUsage(req sitefs.Request, resp *sitefs.Response) error {
 	u := resp.Usage
 	switch {
 	case u == nil:
 		return errors.New("its answer has no usage")
-	case req.Op != sitefs.OpUsage || !hasRevisions(req) || !reflect.DeepEqual(resp, &sitefs.Response{Done: true, Usage: u}):
+	case req.Op != sitefs.OpUsage || !hasRevisions(req) || !reflect.DeepEqual(resp, &sitefs.Response{Done: true, Usage: u, Unfinished: resp.Unfinished}):
 		return errors.New("its answer has a usage beside another result")
 	case u.Revisions < 0 || u.Revisions > sitefs.MaxUsageRevisions || u.Bytes > sitefs.MaxUsageBytes:
 		return fmt.Errorf("its answer has a usage of %d revisions and %d bytes", u.Revisions, u.Bytes)

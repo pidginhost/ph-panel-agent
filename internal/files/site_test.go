@@ -688,6 +688,7 @@ func TestSiteResponseChecks(t *testing.T) {
 		{"retired and a mistake", sitefs.OpInspect, sitefs.Response{Error: mistake, Retired: true}, "both", "both"},
 
 		{"usage", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{Revisions: 3, Bytes: 9}}, "", "usage"},
+		{"usage in part", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{Revisions: 3}, Unfinished: "x"}, "", "unfinished"},
 		{"no usage", sitefs.OpUsage, sitefs.Response{Done: true}, "usage", "usage"},
 		{"usage on a list", sitefs.OpList, sitefs.Response{Done: true, Usage: &sitefs.Usage{}}, "usage", "usage"},
 		{"negative usage", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{Revisions: -1}}, "usage", "usage"},

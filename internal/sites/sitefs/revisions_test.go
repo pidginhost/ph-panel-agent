@@ -358,6 +358,41 @@ func TestRemoveWithRevisions(t *testing.T) {
 	})
 }
 
+// The customer can close any folder. What can be read counts all the same.
+func TestUsageGoesPastClosedFolders(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every folder")
+	}
+	open := t.TempDir()
+	publish(t, open, 5, 1, map[string]string{"a.css": "a1", hashedJS: "js"})
+	publish(t, open, 5, 2, map[string]string{"a.css": "a2"})
+	other := filepath.Join(open, "sites", "other.example")
+	require.NoError(t, os.CopyFS(other, os.DirFS(siteDir(open))))
+	all := finished(t, open, 5, at(9), Request{Op: OpUsage}).Usage
+	require.Equal(t, 2, all.Revisions)
+	for name, tc := range map[string]struct {
+		path      string
+		revisions int
+	}{
+		"site":      {"sites/other.example", 1},
+		"revisions": {"sites/other.example/revisions", 1},
+		"objects":   {"sites/other.example/revisions/objects", 2},
+		"assets":    {"sites/other.example/assets", 2},
+		"in assets": {"sites/other.example/assets/" + rid(1), 2},
+		"sites":     {"sites", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			closeFolder(t, filepath.Join(open, tc.path), 0)
+			resp := finished(t, open, 5, at(9), Request{Op: OpUsage})
+			require.NotNil(t, resp.Usage)
+			assert.Equal(t, tc.revisions, resp.Usage.Revisions)
+			assert.Less(t, resp.Usage.Bytes, all.Bytes)
+			assert.Contains(t, resp.Unfinished, tc.path)
+			assert.Contains(t, resp.Unfinished, "permission denied")
+		})
+	}
+}
+
 func TestUsageCountsInodesOnce(t *testing.T) {
 	home := t.TempDir()
 	usage := func() *Usage {

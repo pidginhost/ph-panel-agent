@@ -843,21 +843,28 @@ func (s *site) removeKeptAssets() error {
 	return err
 }
 
-// usage reads no manifest, so it is quick for an account with many sites.
+// usage reads no manifest, so it is quick for an account with many sites. The
+// customer can close any folder: what cannot be read is noted and not counted.
 func (r *revisionRun) usage() error {
 	if r.req.Domain != "" {
 		return errors.New("site operation usage is for the whole account")
 	}
 	r.resp.Usage = &Usage{}
-	return eachSite(r.home, func(s *site, err error) error {
-		if err != nil || s.dir == nil {
-			return err
+	err := eachSite(r.home, func(s *site, err error) error {
+		if err == nil && s.dir != nil {
+			err = s.addUsage(r.resp.Usage)
 		}
-		if err := s.addUsage(r.resp.Usage); err != nil {
-			return fmt.Errorf("usage of %s: %w", s.path, err)
+		if err != nil {
+			r.note(fmt.Errorf("usage of %s: %w", s.path, err))
 		}
 		return nil
 	})
+	var conflict *Error
+	if errors.As(err, &conflict) || errors.Is(err, fs.ErrPermission) {
+		r.note(fmt.Errorf("usage of sites: %w", err))
+		return nil
+	}
+	return err
 }
 
 // eachSite calls visit with every folder of sites/ that can be a site, whether
@@ -881,8 +888,8 @@ func eachSite(home *os.Root, visit func(s *site, err error) error) error {
 	})
 }
 
-// addUsage adds what the site holds to u. No file is shared between sites, so
-// each remembers only its own.
+// addUsage adds what the site holds to u, and goes on past what it cannot
+// read. No file is shared between sites, so each remembers only its own.
 func (s *site) addUsage(u *Usage) error {
 	seen := map[node]bool{}
 	add := func(info fs.FileInfo) error {
@@ -895,15 +902,19 @@ func (s *site) addUsage(u *Usage) error {
 		u.Bytes += min(size, MaxUsageBytes-u.Bytes)
 		return nil
 	}
-	if err := s.openOurRevisions(); err != nil {
-		return err
-	}
-	// files adds the files of dir that ours picks.
-	files := func(dir *os.Root, limit int, ours func(name string) bool) (count int, err error) {
-		if dir == nil {
-			return 0, nil
+	var errs []error
+	failed := func(err error) {
+		if err != nil {
+			errs = append(errs, err)
 		}
-		err = visitFolder(dir, ".", limit, func(e fs.DirEntry) error {
+	}
+	failed(s.openOurRevisions())
+	// files adds the files of dir that ours picks.
+	files := func(dir *os.Root, limit int, ours func(name string) bool) (count int) {
+		if dir == nil {
+			return 0
+		}
+		failed(visitFolder(dir, ".", limit, func(e fs.DirEntry) error {
 			if !e.Type().IsRegular() || !ours(e.Name()) {
 				return nil
 			}
@@ -916,38 +927,33 @@ func (s *site) addUsage(u *Usage) error {
 			}
 			count++
 			return add(info)
-		})
-		return count, err
+		}))
+		return count
 	}
-	revisions, err := files(s.revisions, maxScanned, func(name string) bool {
+	revisions := files(s.revisions, maxScanned, func(name string) bool {
 		id, ok := strings.CutSuffix(name, manifestSuffix)
 		return ok && ValidReleaseID(id)
 	})
-	if err != nil {
-		return err
-	}
 	u.Revisions += min(revisions, MaxUsageRevisions-u.Revisions)
-	if _, err := files(s.objects, maxObjects, validKey); err != nil {
-		return err
-	}
+	files(s.objects, maxObjects, validKey)
 	assets, err := ourFolder(s.dir, assetsFolder, s.path+"/"+assetsFolder)
-	if err != nil || assets == nil {
-		return err
+	failed(err)
+	if assets == nil {
+		return errors.Join(errs...)
 	}
 	defer assets.Close() //nolint:errcheck // read-only
-	return visitFolder(assets, ".", maxScanned, func(e fs.DirEntry) error {
+	failed(visitFolder(assets, ".", maxScanned, func(e fs.DirEntry) error {
 		if !e.IsDir() || !ValidReleaseID(e.Name()) {
 			return nil
 		}
 		kept, err := filesIn(assets, e.Name(), s.path+"/"+assetsFolder+"/"+e.Name())
-		if err != nil {
-			return err
-		}
+		failed(err)
 		for _, info := range kept {
 			if err := add(info); err != nil {
 				return err
 			}
 		}
 		return nil
-	})
+	}))
+	return errors.Join(errs...)
 }
