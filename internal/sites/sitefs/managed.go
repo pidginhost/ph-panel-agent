@@ -365,21 +365,35 @@ func (m managedSite) switchTo(id string, limit uint64, undo *Links, prepare bool
 }
 
 func (m managedSite) previous(s *site, id string) error {
+	target, err := m.whereIs(s, id)
+	if err != nil {
+		return err
+	}
+	return s.leadPrevious(target)
+}
+
+// whereIs returns what a link to version id has to name, "" for no version.
+func (m managedSite) whereIs(s *site, id string) (string, error) {
 	if id == "" {
-		if err := s.dir.Remove(linkPrevious); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		return nil
+		return "", nil
 	}
 	if ok, err := s.version(id); err != nil {
-		return err
+		return "", err
 	} else if ok {
-		return s.point(linkPrevious, id)
+		return "releases/" + id, nil
 	}
 	if _, err := m.store.Lstat(s.path + "/releases/" + id); err != nil {
-		return err
+		return "", err
 	}
-	return s.pointTo(linkPrevious, "managed/"+id)
+	return managedLink + "/" + id, nil
+}
+
+// leadPrevious makes previous name target, or removes it for "".
+func (s *site) leadPrevious(target string) error {
+	if target == "" {
+		return removeFile(s.dir, linkPrevious)
+	}
+	return s.pointTo(linkPrevious, target)
 }
 
 func (m managedSite) checkCandidate(s *site, id string, limit uint64) error {
@@ -607,26 +621,30 @@ func (m managedSite) move(id string, undo *Links, reverting bool) (Links, error)
 		if e != nil {
 			return Links{}, e
 		}
-		if undo.Previous != "" && pending.id == undo.Previous {
-			err = s.pointTo(linkPrevious, "managed/"+undo.Previous)
-		} else {
-			err = m.previous(s, undo.Previous)
+		if undo.Current != "" && !ValidReleaseID(undo.Current) {
+			return Links{}, errors.New("invalid old release")
+		}
+		// The candidate in the home is a copy that recovery removes.
+		target := managedLink + "/" + undo.Previous
+		if undo.Previous == "" || pending.id != undo.Previous {
+			if target, err = m.whereIs(s, undo.Previous); err != nil {
+				return Links{}, err
+			}
+		}
+		// current first: until previous follows it names the same version, or
+		// is gone, and recovery finds what it was in managedPrior. The other
+		// way round the refused version would be live and nothing would name
+		// the good one.
+		switch {
+		case undo.Current == "":
+			err = removeFile(s.dir, linkCurrent)
+		case undo.Current != s.current.id:
+			err = s.pointTo(linkCurrent, managedLink+"/"+undo.Current)
 		}
 		if err != nil {
 			return Links{}, err
 		}
-		switch {
-		case undo.Current == "":
-			err = s.dir.Remove(linkCurrent)
-			if errors.Is(err, fs.ErrNotExist) {
-				err = nil
-			}
-		case !ValidReleaseID(undo.Current):
-			return Links{}, errors.New("invalid old release")
-		case undo.Current != s.current.id:
-			err = s.pointTo(linkCurrent, "managed/"+undo.Current)
-		}
-		return before, err
+		return before, s.leadPrevious(target)
 	}
 	if !ValidReleaseID(id) {
 		return Links{}, errors.New("invalid commit release")
@@ -684,9 +702,11 @@ func (m managedSite) recoverSwitch(adopting bool) error {
 	if err != nil {
 		return err
 	}
-	// A crash can split the two atomic link renames. If current
-	// never switched, restore the previous link saved before the move.
-	if (prior.present || pending.present) && s.current.managed && s.previous.id == s.current.id {
+	// A crash can split the two link changes of a commit or an undo. Then
+	// both name the live version, or without a live one previous is gone.
+	// Restore the previous link saved before the move.
+	same := s.current.managed && s.previous.present && s.previous.id == s.current.id
+	if same || prior.present && !s.current.present {
 		if prior.present {
 			target, e := s.dir.Readlink(managedPrior)
 			if e != nil {
