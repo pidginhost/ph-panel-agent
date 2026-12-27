@@ -185,8 +185,8 @@ func TestTakeBackRepeatedAfterAKillInTheAssets(t *testing.T) {
 	}
 }
 
-// Assets on their way out are nobody's: they are neither counted nor kept, and
-// go with whatever cleans the site next.
+// Assets on their way out are nobody's: the usage does not count them, they go
+// when room is needed, and with whatever cleans the site next.
 func TestAssetsOnTheirWayOut(t *testing.T) {
 	home := resumeSite(t)
 	settled(t, home, 5, at(4))
@@ -199,7 +199,8 @@ func TestAssetsOnTheirWayOut(t *testing.T) {
 	s := openTestSite(t, home)
 	gone, _, err := s.assetsToFree([]string{rid(2)})
 	require.NoError(t, err)
-	assert.Nil(t, gone)
+	assert.Len(t, gone, 1, "only the leftover, as the assets of 2 are kept")
+	assert.Positive(t, gone.bytes())
 	require.DirExists(t, left)
 
 	for name, clean := range map[string]func(){
