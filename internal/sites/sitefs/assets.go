@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 )
 
@@ -172,8 +173,8 @@ func (r *settling) keepAssets() error {
 }
 
 // buildAssets makes assets/<old>. The files are links to objects or to the
-// version replaced, which stays whole. Without that version the assets were
-// finished before it was set aside.
+// version replaced, which stays whole, or copies of one on the volume. Without
+// that version the assets were finished before it was set aside.
 func (r *settling) buildAssets() error {
 	if r.folder == nil {
 		return nil
@@ -201,24 +202,49 @@ func (r *settling) buildAssets() error {
 		}
 	}
 	defer assets.Close() //nolint:errcheck // every write through it is checked
-	// Nothing leads here yet, so what a stopped run made is made anew.
-	if err := removeTree(assets, r.old); err != nil {
+	// Nothing leads here yet, so what a stopped run made is made anew. Only
+	// copies take so long that it has to go on from there: made are the folders
+	// and found the files that are there.
+	made, found := map[string]bool{}, map[string]ManifestEntry{}
+	if r.copiesAssets() && len(wanted) > 0 {
+		err = r.findAssets(assets, wanted, made, found)
+	} else {
+		err = removeTree(assets, r.old)
+	}
+	if err != nil {
 		return fmt.Errorf("remove unfinished assets: %w", err)
 	}
 	if len(wanted) == 0 {
 		return nil
 	}
-	made := map[string]bool{}
+	makeAsset := func(e ManifestEntry) error {
+		if err := settleStep("assets file"); err != nil {
+			return err
+		}
+		if err := makeFolders(assets, path.Dir(r.old+"/"+e.Path), made); err != nil {
+			return err
+		}
+		if err := r.keepAsset(e); err != nil {
+			return fmt.Errorf("keep asset %s: %w", e.Path, err)
+		}
+		return nil
+	}
 	err = r.together(func() error {
 		for _, e := range wanted {
-			if err := settleStep("assets file"); err != nil {
+			if _, there := found[e.Path]; there {
+				continue
+			}
+			if err := makeAsset(e); err != nil {
 				return err
 			}
-			if err := makeFolders(assets, path.Dir(r.old+"/"+e.Path), made); err != nil {
+		}
+		// Last, so that every run makes some more, however slowly it reads.
+		for _, e := range r.wrongAssets(assets, found) {
+			if err := removeFile(assets, r.old+"/"+e.Path); err != nil {
 				return err
 			}
-			if err := r.keepAsset(e); err != nil {
-				return fmt.Errorf("keep asset %s: %w", e.Path, err)
+			if err := makeAsset(e); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -235,6 +261,118 @@ func (r *settling) buildAssets() error {
 		return fmt.Errorf("sync kept assets: %w", err)
 	}
 	return syncDirectory(assets, ".")
+}
+
+// copiesAssets reports whether the assets are copied from the volume. A
+// revision has them as objects to link to.
+func (r *settling) copiesAssets() bool { return r.fetch != nil && r.manifest == nil }
+
+// findAssets removes what a stopped run or the customer left in assets/<old>
+// but the folders of the wanted files, noted in made, and the files that can be
+// wanted ones, noted in found. Their content is not looked at.
+func (r *settling) findAssets(assets *os.Root, wanted []ManifestEntry, made map[string]bool, found map[string]ManifestEntry) error {
+	info, err := assets.Lstat(r.old)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case !info.IsDir():
+		return removeTree(assets, r.old)
+	}
+	files, folders := map[string]ManifestEntry{}, map[string]bool{".": true}
+	for _, e := range wanted {
+		files[e.Path] = e
+		for d := path.Dir(e.Path); !folders[d]; d = path.Dir(d) {
+			folders[d] = true
+		}
+	}
+	left := MaxEntries
+	dirs := []string{"."}
+	for i := 0; i < len(dirs); i++ {
+		dir := path.Join(r.old, dirs[i])
+		var others []string
+		look := func(e fs.DirEntry) error {
+			left--
+			p := path.Join(dirs[i], e.Name())
+			if e.IsDir() && folders[p] {
+				dirs = append(dirs, p)
+				return nil
+			}
+			if want, ok := files[p]; ok && e.Type().IsRegular() {
+				info, err := e.Info()
+				if err != nil {
+					return err
+				}
+				if info.Size() == want.Size && linkable(info) {
+					found[p] = want
+					return nil
+				}
+			}
+			others = append(others, e.Name())
+			return nil
+		}
+		// The customer can have changed the mode.
+		err := assets.Chmod(dir, 0o755)
+		if err == nil {
+			err = visitFolder(assets, dir, left, look)
+		}
+		if err != nil {
+			// Too much of the customer's to look through, or it changes
+			// meanwhile.
+			clear(made)
+			clear(found)
+			return removeTree(assets, r.old)
+		}
+		made[dir] = true
+		for _, name := range others {
+			if err := removeTree(assets, dir+"/"+name); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// wrongAssets returns those of the files found in assets/<old> that are not
+// what the version on the volume holds.
+func (r *settling) wrongAssets(assets *os.Root, found map[string]ManifestEntry) []ManifestEntry {
+	var mu sync.Mutex
+	var wrong []ManifestEntry
+	// It cannot fail: what cannot be read is copied again, and that says why.
+	_ = atOnce(slices.Collect(maps.Keys(found)), func(p string) error {
+		if !r.holdsAsset(assets, found[p]) {
+			mu.Lock()
+			defer mu.Unlock()
+			wrong = append(wrong, found[p])
+		}
+		return nil
+	})
+	return wrong
+}
+
+// holdsAsset reads file e in assets/<old> and reports whether it is e, and sees
+// to its time. Without a revision nothing has the key of e, so the file on the
+// volume is read too. One of ours was on disk before it got its name.
+func (r *settling) holdsAsset(assets *os.Root, e ManifestEntry) bool {
+	name := r.old + "/" + e.Path
+	info, err := lstatFile(assets, name)
+	if err != nil || info == nil {
+		return false
+	}
+	from, err := lstatFile(r.folder, e.Path)
+	if err != nil || from == nil {
+		return false
+	}
+	want, err := fileKey(r.folder, e.Path, from)
+	if err != nil {
+		return false
+	}
+	key, err := keyAs(assets, name, e.Path, info)
+	if err != nil || key != want {
+		return false
+	}
+	return info.ModTime().Equal(from.ModTime()) || assets.Chtimes(name, from.ModTime(), from.ModTime()) == nil
 }
 
 // wantedAssets lists the hashed assets of the version replaced that the live

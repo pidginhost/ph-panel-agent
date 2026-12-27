@@ -1146,8 +1146,11 @@ Until such a site is moved:
   is moved.
 
 The first call for a site also moves it, so it can take longer. Moving copies one
-file at a time, and the time for a large site has not been measured. Run
-`ApplyRevisions` for the account first.
+file at a time, and the time for a large site has not been measured. A move that is
+stopped, for example by the 2 minutes of the hourly round, goes on at the next try: the
+files it already copied are read and compared, and only missing or changed ones are
+copied. This also holds for the assets with `keep` 0. A publish on the volume in between
+makes the move start over. Run `ApplyRevisions` for the account first.
 
 To take a node off the volume:
 

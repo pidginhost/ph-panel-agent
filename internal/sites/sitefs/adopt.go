@@ -33,8 +33,8 @@ func held(format string, args ...any) error {
 // adoption is one run of OpAdopt. The volume has the only copy of the version
 // before, so nothing goes there until the home has all of it on disk. Until
 // then the managed worker can go on with the site: what a stopped run left in
-// the home is taken back by its next operation, or made anew by the next
-// adoption.
+// the home is taken back by its next operation. The next adoption makes it anew
+// but for the files it finds whole.
 //
 // A version that is whole on the volume and has a manifest in the home, also a
 // temporary one, is such an unfinished one. The links do not tell: previous
