@@ -16,8 +16,10 @@ import (
 // waits for a writer that never comes.
 func TestSwappedPipeHoldsNothing(t *testing.T) {
 	for name, open := range map[string]func(dir *os.Root, name string) error{
-		"sync":  syncDirectory,
-		"visit": func(dir *os.Root, name string) error { return visitFolder(dir, name, 9, func(fs.DirEntry) error { return nil }) },
+		"sync": syncDirectory,
+		"visit": func(dir *os.Root, name string) error {
+			return visitFolder(dir, name, 9, func(fs.DirEntry) error { return nil })
+		},
 		"count": func(dir *os.Root, name string) error { return new(tally).walk(dir, name) },
 	} {
 		t.Run(name, func(t *testing.T) {

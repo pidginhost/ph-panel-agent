@@ -40,7 +40,7 @@ type Settled struct {
 // run there.
 var settleStep = func(string) error { return nil }
 
-// settling is one run of settle.
+// settling is one run of settleAs, and says how to go about it.
 type settling struct {
 	s    *site
 	keep int
@@ -119,7 +119,7 @@ var settleSteps = []struct {
 	{"expire", (*settling).expire, nil, false},
 }
 
-// settle follows a switch of versions. It turns the version replaced into a
+// settleAs follows a switch of versions. It turns the version replaced into a
 // revision, or with keep 0 only into the assets open pages may still ask for,
 // and ends the sharing of files with the live version. Then it removes the
 // revisions past keep and what is too old. It may be stopped at any point and
@@ -133,11 +133,6 @@ var settleSteps = []struct {
 //
 // The caller holds the lock of the account: every temporary name of the site
 // is taken for a leftover.
-func settle(home *os.Root, domain string, keep int, now time.Time, protect ...string) (*Settled, error) {
-	return settleAs(home, domain, &settling{keep: keep, now: now}, protect...)
-}
-
-// settleAs is settle for r, which says how to go about it.
 func settleAs(home *os.Root, domain string, r *settling, protect ...string) (*Settled, error) {
 	if r.keep < 0 {
 		return nil, fmt.Errorf("cannot keep %d revisions", r.keep)

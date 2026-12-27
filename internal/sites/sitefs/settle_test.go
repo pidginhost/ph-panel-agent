@@ -47,6 +47,11 @@ func candidate(t *testing.T, home string, n int, files map[string]string) {
 	require.NoError(t, err)
 }
 
+// settle is settleAs with nothing special.
+func settle(home *os.Root, domain string, keep int, now time.Time, protect ...string) (*Settled, error) {
+	return settleAs(home, domain, &settling{keep: keep, now: now}, protect...)
+}
+
 func settled(t *testing.T, home string, keep int, now time.Time) *Settled {
 	t.Helper()
 	r, err := settle(openHome(t, home), testDomain, keep, now)

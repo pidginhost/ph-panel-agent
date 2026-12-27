@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -46,6 +47,8 @@ type adoption struct {
 	// manifest its revision, nil when none is kept.
 	old      string
 	manifest *Manifest
+	// repeated says that a stopped run had begun to make that revision.
+	repeated bool
 }
 
 func adopt(home, store *os.Root, req Request, now time.Time) (*Response, error) {
@@ -478,6 +481,7 @@ func (a *adoption) start(r *settling) error {
 		name, other = other, name
 	}
 	info, err := s.revisions.Lstat(name)
+	a.repeated = err == nil
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		if a.manifest == nil {
@@ -503,39 +507,79 @@ func (a *adoption) start(r *settling) error {
 	return removeFile(s.revisions, other)
 }
 
+// keepFiles stores what the revision needs. An object that a stopped run left
+// may not be on disk, or the customer wrote it anew since.
 func (a *adoption) keepFiles(r *settling) error {
-	_, err := a.storeMissing(r)
-	return err
+	_, found, err := a.storeMissing(r)
+	if err != nil || !a.repeated {
+		return err
+	}
+	keys := make([]string, 0, len(found))
+	for key := range found {
+		keys = append(keys, key)
+	}
+	var mu sync.Mutex
+	var lost []string
+	// It cannot fail: what cannot be put on disk is copied again.
+	_ = atOnce(keys, func(key string) error {
+		if syncFile(r.s.objects, key) != nil {
+			mu.Lock()
+			defer mu.Unlock()
+			lost = append(lost, key)
+		}
+		return nil
+	})
+	for _, key := range lost {
+		if err := removeTree(r.s.objects, key); err != nil {
+			return fmt.Errorf("remove object %s: %w", key, err)
+		}
+		if err := a.storeFile(r, found[key]); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // storeMissing stores the files of the revision that are neither an object nor
-// in the live version at the same path, and returns how many. It reads them
-// all: the customer can change either at any time.
-func (a *adoption) storeMissing(r *settling) (int, error) {
+// in the live version at the same path. It returns how many, and by key those it
+// found as objects. It reads them all: the customer can change either at any
+// time.
+func (a *adoption) storeMissing(r *settling) (stored int, found map[string]ManifestEntry, err error) {
 	if err := r.readLive(); err != nil || a.manifest == nil {
-		return 0, err
+		return 0, nil, err
 	}
-	stored := 0
+	found = map[string]ManifestEntry{}
 	for _, e := range a.manifest.Entries {
-		if e.Key == "" || r.live.holds(e) || r.s.holdsObject(e) {
+		if e.Key == "" || r.live.holds(e) {
 			continue
 		}
-		info, err := lstatFile(r.folder, e.Path)
-		if err != nil {
-			return stored, held("read %s: %w", e.Path, err)
+		if r.s.holdsObject(e) {
+			found[e.Key] = e
+			continue
 		}
-		if info == nil || info.Size() != e.Size {
-			return stored, held("%s changed on the volume", e.Path)
-		}
-		if err := settleStep("adopt file"); err != nil {
-			return stored, err
-		}
-		if err := r.store(e, info); err != nil {
-			return stored, fmt.Errorf("store %s: %w", e.Path, err)
+		if err := a.storeFile(r, e); err != nil {
+			return stored, nil, err
 		}
 		stored++
 	}
-	return stored, nil
+	return stored, found, nil
+}
+
+func (a *adoption) storeFile(r *settling, e ManifestEntry) error {
+	info, err := lstatFile(r.folder, e.Path)
+	if err != nil {
+		return held("read %s: %w", e.Path, err)
+	}
+	if info == nil || info.Size() != e.Size {
+		return held("%s changed on the volume", e.Path)
+	}
+	if err := settleStep("adopt file"); err != nil {
+		return err
+	}
+	if err := r.store(e, info); err != nil {
+		return fmt.Errorf("store %s: %w", e.Path, err)
+	}
+	return nil
 }
 
 // maxChecks bounds how often a customer who changes files meanwhile makes
@@ -559,7 +603,7 @@ func (a *adoption) check() error {
 	}
 	name := a.old + manifestSuffix
 	for range maxChecks {
-		stored, err := a.storeMissing(r)
+		stored, _, err := a.storeMissing(r)
 		if err != nil {
 			return err
 		}

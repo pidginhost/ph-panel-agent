@@ -330,3 +330,74 @@ func TestAdoptWithARevisionLinksTheAssetsAnew(t *testing.T) {
 		assert.Equal(t, uint64(2), linksOf(t, p), p)
 	}
 }
+
+// A killed run can leave an object that is not on disk, or the customer wrote
+// it anew since. The repeat puts it there before the volume loses its copy.
+func TestAdoptPutsFoundObjectsOnDisk(t *testing.T) {
+	stopped := func(t *testing.T) (home, volume string, objects []string) {
+		home, volume = assetsPair(t)
+		settleStep = func(name string) error {
+			if name == "adopt manifest" {
+				return errStopped
+			}
+			return nil
+		}
+		t.Cleanup(func() { settleStep = func(string) error { return nil } })
+		_, err := tryAdopt(t, home, volume, 5)
+		require.ErrorIs(t, err, errStopped)
+		settleStep = func(string) error { return nil }
+		objects = objectNames(t, home)
+		require.Len(t, objects, 13)
+		return home, volume, objects
+	}
+	t.Run("flushed", func(t *testing.T) {
+		home, volume, objects := stopped(t)
+		w := watchFlushes(t, nil)
+		seen := false
+		settleStep = func(name string) error {
+			if name == "adopt assets" {
+				seen = true
+				for _, key := range objects {
+					assert.True(t, w.onDisk(t, filepath.Join(objectsDir(home), key)), "%s is not on disk", key)
+				}
+			}
+			assert.NotEqual(t, "adopt file", name, "copied again")
+			return nil
+		}
+		adopted(t, home, volume, 5)
+		assert.True(t, seen)
+		_, _, most := w.counts()
+		assert.Greater(t, most, 1, "one at a time")
+	})
+	t.Run("copied again when that fails", func(t *testing.T) {
+		home, volume, objects := stopped(t)
+		bad := filepath.Join(objectsDir(home), objects[4])
+		was := statOf(t, bad)
+		watchFlushes(t, nil)
+		counting := flush
+		flush = func(f *os.File) error {
+			if info, err := f.Stat(); err != nil || os.SameFile(info, was) {
+				return syscall.EIO
+			}
+			return counting(f)
+		}
+		adopted(t, home, volume, 5)
+		assert.False(t, os.SameFile(was, statOf(t, bad)))
+		assert.False(t, revisionOf(t, home, 1).Incomplete)
+	})
+	// Flushing them all would cost a wait for each and win nothing.
+	t.Run("not without a stopped run", func(t *testing.T) {
+		home, volume, objects := stopped(t)
+		require.NoError(t, os.Remove(filepath.Join(revisionsDir(home), rid(1)+manifestSuffix)))
+		w := watchFlushes(t, nil)
+		settleStep = func(name string) error {
+			if name == "adopt assets" {
+				for _, key := range objects {
+					assert.False(t, w.onDisk(t, filepath.Join(objectsDir(home), key)))
+				}
+			}
+			return nil
+		}
+		adopted(t, home, volume, 5)
+	})
+}
