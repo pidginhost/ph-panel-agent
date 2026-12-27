@@ -472,6 +472,9 @@ func (s *site) setLinks(l Links) error {
 		// coming back.
 	}
 	if l.PreviousManaged != "" {
+		if s.previous.managed && s.previous.id == l.PreviousManaged {
+			return nil
+		}
 		return s.pointTo(linkPrevious, managedLink+"/"+l.PreviousManaged)
 	}
 	was := s.previous

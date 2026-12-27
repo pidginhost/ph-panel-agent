@@ -1242,6 +1242,20 @@ func TestPreviousWithoutAReleaseRoot(t *testing.T) {
 		finished(t, home, 5, at(3), undo)
 		assert.Equal(t, "managed/"+rid(9), linkOf(t, home, linkPrevious))
 	})
+	t.Run("a switch refused on a full quota and its undo", func(t *testing.T) {
+		home := setup(t, 9)
+		was := makeLink
+		t.Cleanup(func() { makeLink = was })
+		makeLink = func(*os.Root, string, string) error { return syscall.EDQUOT }
+		resp := answered(t, home, 5, at(3), req(OpActivate, 2), nil)
+		require.NotNil(t, resp.Error)
+		assert.Equal(t, CodeQuotaExceeded, resp.Error.Code)
+		undo := req(OpSetLinks, 0)
+		undo.Links = &Links{Current: rid(1), PreviousManaged: rid(9)}
+		finished(t, home, 5, at(3), undo)
+		assert.Equal(t, "releases/"+rid(1), linkOf(t, home, linkCurrent))
+		assert.Equal(t, "managed/"+rid(9), linkOf(t, home, linkPrevious))
+	})
 	t.Run("the live version has the same id", func(t *testing.T) {
 		home := setup(t, 1)
 		finished(t, home, 5, at(3), req(OpActivate, 2))
