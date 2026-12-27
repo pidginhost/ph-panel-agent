@@ -91,12 +91,8 @@ func copyVersion(from, to *os.Root, domain, id string) (result error) {
 		}
 	}
 	if config != nil {
-		f, e := releases.Open(id + ".toml")
-		if e != nil {
-			return e
-		}
-		if e = errors.Join(f.Sync(), f.Close()); e != nil {
-			return e
+		if err := syncFile(releases, id+".toml"); err != nil {
+			return err
 		}
 	}
 	if err := releases.Rename(tmp, id); err != nil {
@@ -114,7 +110,7 @@ func (s *site) removeVersionCopy(id string) error {
 }
 
 func syncDirectory(root *os.Root, name string) error {
-	d, err := root.Open(name)
+	d, err := openDir(root, name)
 	if err != nil {
 		return err
 	}

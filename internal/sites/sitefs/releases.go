@@ -661,7 +661,7 @@ func (t *tally) walk(v *os.Root, dir string) error {
 	if name == "" {
 		name = "."
 	}
-	f, err := v.Open(name)
+	f, err := openDir(v, name)
 	if errors.Is(err, fs.ErrNotExist) {
 		// Removed meanwhile.
 		if t.inventory != nil {
@@ -784,7 +784,7 @@ func (s *site) scan() (*contents, error) {
 	if s.releases == nil {
 		return c, nil
 	}
-	f, err := s.releases.Open(".")
+	f, err := openDir(s.releases, ".")
 	if err != nil {
 		return nil, fmt.Errorf("open %s/releases: %w", s.path, err)
 	}
