@@ -373,6 +373,10 @@ func TestAdoptPutsFoundObjectsOnDisk(t *testing.T) {
 		home, volume, objects := stopped(t)
 		bad := filepath.Join(objectsDir(home), objects[4])
 		was := statOf(t, bad)
+		// While it is open, ext4 gives its number to no other file.
+		held, err := os.Open(bad)
+		require.NoError(t, err)
+		defer held.Close() //nolint:errcheck // read-only
 		watchFlushes(t, nil)
 		counting := flush
 		flush = func(f *os.File) error {
