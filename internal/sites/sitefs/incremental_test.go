@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 
@@ -15,19 +17,31 @@ import (
 
 func deltaFile(t *testing.T, base, name, body string) *os.File {
 	t.Helper()
+	return deltaOf(t, base, map[string]string{"index.html": "next"}, map[string]string{name: body})
+}
+
+// deltaOf is an incremental upload that holds the files of written and names
+// those of reused by their digest.
+func deltaOf(t *testing.T, base string, written, reused map[string]string) *os.File {
+	t.Helper()
 	f, err := os.CreateTemp(t.TempDir(), "delta")
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, f.Close()) })
 	_, err = f.WriteString("PHD1" + base)
 	require.NoError(t, err)
 	z := zip.NewWriter(f)
-	w, err := z.Create("index.html")
-	require.NoError(t, err)
-	_, err = w.Write([]byte("next"))
-	require.NoError(t, err)
-	sum := sha256.Sum256([]byte(name + "\x00" + body))
-	_, err = z.CreateHeader(&zip.FileHeader{Name: name, Comment: fmt.Sprintf("%x:%d", sum, len(body))})
-	require.NoError(t, err)
+	for _, name := range slices.Sorted(maps.Keys(written)) {
+		w, err := z.Create(name)
+		require.NoError(t, err)
+		_, err = w.Write([]byte(written[name]))
+		require.NoError(t, err)
+	}
+	for _, name := range slices.Sorted(maps.Keys(reused)) {
+		body := reused[name]
+		sum := sha256.Sum256([]byte(name + "\x00" + body))
+		_, err = z.CreateHeader(&zip.FileHeader{Name: name, Comment: fmt.Sprintf("%x:%d", sum, len(body))})
+		require.NoError(t, err)
+	}
 	require.NoError(t, z.Close())
 	return f
 }

@@ -409,6 +409,7 @@ func TestInspectSettingsFile(t *testing.T) {
 // A version the tenant filled by hand is counted only up to the entry limit
 // of an archive, here and where an extraction finds the version in place.
 func TestCountStopsAtTheEntryLimit(t *testing.T) {
+	t.Parallel()
 	home := t.TempDir()
 	root := openHome(t, home)
 	dir := filepath.Join(releasesDir(home), testRelease)

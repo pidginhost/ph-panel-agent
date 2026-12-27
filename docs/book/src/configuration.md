@@ -528,9 +528,16 @@ must be different directories: each area's periodic sweep removes every slot
 directory it did not open itself, so the agent refuses to start with one
 directory for both.
 
-For a dedicated static node, `tenants.static_release_root` opts into
-[managed releases](provisioners.md#managed-release-storage). Leave it unset
-unless a separate volume is ready for all tenants.
+`tenants.static_release_root` and `tenants.static_release_quotas` are deprecated.
+They are still accepted, for dedicated static nodes that already keep releases
+on a separate volume. Leave both unset on a new node: accounts with the setting for
+[earlier versions](provisioners.md#earlier-versions) keep everything in their home.
+Remove them only after the steps in
+[Move off the release volume](provisioners.md#move-off-the-release-volume): every
+account has answered `settled`, and the volume is mounted and holds no files.
+
+`tenants.static_release_root` opts into
+[managed releases](provisioners.md#managed-release-storage).
 
 Set `tenants.static_release_quotas: true` to let the agent create the release
 directory and enforce a per-UID quota for each account on that volume.

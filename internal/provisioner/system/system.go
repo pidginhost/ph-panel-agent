@@ -44,7 +44,7 @@ type Provisioner struct {
 	platform      platform.Platform
 	homeBase      string
 	quota         quota.Backend
-	releases      *quota.ReleaseStore
+	releases      releaseStore
 	identity      IdentityStore
 	// checkIDs is the tenant id floor, platform.CheckTenantIDs outside
 	// tests. Tests that must chown to the test process's own ids replace
@@ -224,6 +224,13 @@ func (p *Provisioner) Provision(ctx context.Context, tenant *provisioner.TenantI
 	return result, nil
 }
 
+// releaseStore is the quota.ReleaseStore of the node.
+type releaseStore interface {
+	Exists(ctx context.Context, id string, t quota.TenantRef) (bool, error)
+	Ensure(ctx context.Context, id string, t quota.TenantRef, disk, files uint64) (bool, error)
+	Remove(ctx context.Context, id string, t quota.TenantRef, accountExists bool) error
+}
+
 // WithReleaseQuotas opts a dedicated static node into automatic caps.
 func (p *Provisioner) WithReleaseQuotas(root string) *Provisioner {
 	p.releases = quota.NewReleaseStore(root)
@@ -233,6 +240,17 @@ func (p *Provisioner) WithReleaseQuotas(root string) *Provisioner {
 func (p *Provisioner) ensureReleases(ctx context.Context, t *provisioner.TenantInfo, r *provisioner.Result) error {
 	if p.releases == nil {
 		return nil
+	}
+	if t.Revisions != nil {
+		// Such an account keeps nothing on the volume. One with a folder
+		// there still has sites to move into its home.
+		exists, err := p.releases.Exists(ctx, t.ID, p.ref(t))
+		if err != nil {
+			return fmt.Errorf("look for static release storage: %w", err)
+		}
+		if !exists {
+			return nil
+		}
 	}
 	changed, err := p.releases.Ensure(ctx, t.ID, p.ref(t), t.Limits.DiskQuotaBytes, t.Limits.InodesHard)
 	if err != nil {

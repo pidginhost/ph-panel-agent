@@ -142,3 +142,21 @@ func TestReleasesLive(t *testing.T) {
 		assert.Equal(t, "two", n.live())
 	})
 }
+
+// A pass builds the account for the worker from its own, so the setting has
+// to travel with it.
+func TestReleasesLiveCarriesStaticRevisions(t *testing.T) {
+	none, five := 0, 5
+	for name, keep := range map[string]*int{"absent": nil, "keeps none": &none, "keeps five": &five} {
+		t.Run(name, func(t *testing.T) {
+			n := newNode(t)
+			tenant := &provisioner.TenantInfo{ID: alice, Username: "alice", HomeDir: n.home("alice"), UID: 1001, GID: 1001, Revisions: keep}
+			_, err := n.svc.Releases().Live(ctxOf(t), tenant, "example.com", "")
+			require.NoError(t, err)
+			require.NotEmpty(t, n.worker.homes)
+			for _, home := range n.worker.homes {
+				assert.Equal(t, keep, home.Revisions)
+			}
+		})
+	}
+}

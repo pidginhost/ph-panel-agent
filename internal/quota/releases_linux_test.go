@@ -37,6 +37,9 @@ func TestReleaseLoopback(t *testing.T) {
 	_, err = ensure(25 << 30)
 	require.ErrorContains(t, err, "insufficient")
 	require.NoDirExists(t, path)
+	exists, err := s.Exists(ctx, id, ref)
+	require.NoError(t, err)
+	require.False(t, exists)
 	for _, tc := range []struct {
 		mib     uint64
 		changed bool
@@ -49,6 +52,9 @@ func TestReleaseLoopback(t *testing.T) {
 		require.Equal(t, tc.mib*4096, got.blockHardKB)
 		require.Equal(t, uint64(200000), got.inodeHard)
 	}
+	exists, err = s.Exists(ctx, id, ref)
+	require.NoError(t, err)
+	require.True(t, exists)
 	require.NoError(t, s.vfs.writeLimits(ctx, root, ref, quotaLimits{blockHardKB: 2048, inodeHard: 100}))
 	changed, err := ensure(512 << 20)
 	require.NoError(t, err)

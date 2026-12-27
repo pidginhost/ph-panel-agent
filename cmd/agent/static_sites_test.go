@@ -20,6 +20,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
+	"github.com/pidginhost/ph-panel-agent/internal/quota"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
 	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
@@ -34,6 +35,12 @@ func (homeWorker) Site(_ context.Context, t *files.TenantInfo, req sitefs.Reques
 	}
 	defer home.Close() //nolint:errcheck // a test's read handle
 	return sitefs.Run(home, req, archive, time.Now())
+}
+
+func TestQuotaFree(t *testing.T) {
+	exec := platform.NewMockExecutor()
+	assert.NotNil(t, quotaFree(quota.NewVFSQuota(exec, "/home")))
+	assert.Nil(t, quotaFree(quota.NewZFSQuota(exec, "tank/home")), "it cannot tell")
 }
 
 func TestStartStaticSites(t *testing.T) {
@@ -88,7 +95,7 @@ func TestStartStaticSites(t *testing.T) {
 	queue := provisioner.NewIssueQueue(4)
 	workers := startAgentWorkers(context.Background(), nil, "", 0)
 	defer workers.Stop()
-	svc := startStaticSites(workers, cfg, store, web, homeWorker{}, queue, nil)
+	svc := startStaticSites(workers, cfg, store, web, homeWorker{}, queue, quota.NewVFSQuota(exec, cfg.Tenants.HomeBase))
 	require.NotNil(t, svc)
 
 	require.Eventually(t, func() bool {

@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -22,6 +22,10 @@ const (
 	OpUndo = "undo-managed"
 	// OpRecover settles a pending or interrupted switch outside nginx.
 	OpRecover = "recover-managed"
+	// OpMakeRoom removes revisions and kept assets of the account's other
+	// sites until the version, which waits on the volume, fits in the home. It
+	// removes nothing when all of them would not be enough.
+	OpMakeRoom = "make-room"
 )
 
 // RunManaged is the two-volume worker. Both roots belong to one tenant.
@@ -29,11 +33,24 @@ const (
 // independently capped volume holds candidates and the rollback copy.
 // The agent serializes switches and all other mutations of these roots.
 func RunManaged(home, store *os.Root, req Request, archive *os.File, now time.Time) (*Response, error) {
+	if req.Op == OpPurge && home != nil && store != nil && req.Keep != nil {
+		r := &revisionRun{home: home, req: req, keep: *req.Keep, now: now}
+		return r.finish(r.purge(store))
+	}
 	if home == nil || store == nil || !ValidDomain(req.Domain) || req.ReleaseID != "" && !ValidReleaseID(req.ReleaseID) {
 		return nil, errors.New("invalid managed site operation")
 	}
-	m := managedSite{home: home, store: store, domain: req.Domain}
+	switch req.Op {
+	case OpAdopt:
+		return adopt(home, store, req, now)
+	case OpMakeRoom:
+		return makeRoom(home, store, req, now)
+	}
 	r := &Response{}
+	m := managedSite{home: home, store: store, domain: req.Domain, keeps: req.Keep != nil}
+	if m.keeps {
+		m.note = func(err error) { r.Unfinished = cut(strings.ToValidUTF8(err.Error(), "?"), MaxUnfinishedBytes) }
+	}
 	err := m.run(req, r, archive, now)
 	return finishOperation(r, err)
 }
@@ -41,6 +58,20 @@ func RunManaged(home, store *os.Root, req Request, archive *os.File, now time.Ti
 type managedSite struct {
 	home, store *os.Root
 	domain      string
+	// keeps says that the account has revisions, so its other sites may be in
+	// the home already. note then takes what an operation goes on without.
+	keeps bool
+	note  func(error)
+}
+
+// isPrevious reports whether version id, which the volume has, is the one
+// before the live one. In an account with revisions it is so too when the link
+// to it was lost halfway through an adoption: the volume has the only copy.
+func (m managedSite) isPrevious(s *site, id string) bool {
+	if s.previous.managed || !m.keeps {
+		return s.previous.managed && s.previous.id == id
+	}
+	return s.previous.present && !s.previous.exists && s.previous.id == id || s.keptAssets.present && s.keptAssets.id == id
 }
 
 func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time) error {
@@ -49,7 +80,7 @@ func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time
 	var err error
 	switch q.Op {
 	case OpExtract:
-		r.Extracted, err = extractFrom(m.store, m.home, archive, d, id, q.Limits, q.Spare, now)
+		r.Extracted, err = extractFrom(m.store, m.home, archive, d, id, q.Limits, q.Spare, build{}, now)
 		var problem *Error
 		if quotaFull(err) || errors.As(err, &problem) && problem.Code == CodeQuotaExceeded {
 			return syscall.ENOSPC
@@ -60,9 +91,15 @@ func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time
 		r.Releases, err = m.list()
 	case OpInspect:
 		r.Release, err = m.inspect(id)
+		if m.keeps && releaseGone(err) {
+			var was bool
+			if was, err = m.onlyRevision(id, err); was {
+				r.Retired = true
+			}
+		}
 	case OpPrepare:
 		if q.Spare != nil {
-			used, e := siteBytes(m.home, d, "", MaxEntries)
+			used, e := siteBytes(m.home, d, "", MaxEntries, m.keeps)
 			if e != nil {
 				return e
 			}
@@ -91,9 +128,17 @@ func (m managedSite) run(q Request, r *Response, archive *os.File, now time.Time
 	case OpPrune:
 		r.Removed, err = m.prune()
 	case OpDeleteRelease:
-		err = m.delete(id)
+		err = m.deleteAsked(id)
+	case OpDiscard:
+		err = m.discard(id)
 	case OpRemove:
-		if err = Remove(m.home, d); err == nil {
+		if q.Keep != nil {
+			// A stopped adoption may have left revisions.
+			err = (&revisionRun{home: m.home, req: q, keep: *q.Keep, now: now}).remove()
+		} else {
+			err = Remove(m.home, d)
+		}
+		if err == nil {
 			err = Remove(m.store, d)
 		}
 	default:
@@ -111,7 +156,7 @@ func (m managedSite) list() ([]Release, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err := openSite(m.home, m.domain)
+	s, err := m.open()
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +170,7 @@ func (m managedSite) list() ([]Release, error) {
 			continue
 		}
 		v.Live = s.current.managed && v.ID == s.current.id
-		v.Previous = s.previous.managed && v.ID == s.previous.id
+		v.Previous = m.isPrevious(s, v.ID)
 		local = append(local, v)
 	}
 	if len(local) > maxListed {
@@ -135,7 +180,7 @@ func (m managedSite) list() ([]Release, error) {
 }
 
 func (m managedSite) inspect(id string) (*Release, error) {
-	s, err := openSite(m.home, m.domain)
+	s, err := m.open()
 	if err != nil {
 		return nil, err
 	}
@@ -156,21 +201,58 @@ func (m managedSite) inspect(id string) (*Release, error) {
 		return nil, err
 	}
 	r.Live = s.current.managed && s.current.id == id
-	r.Previous = s.previous.managed && s.previous.id == id
+	r.Previous = m.isPrevious(s, id)
 	return r, nil
+}
+
+func releaseGone(err error) bool {
+	var mistake *Error
+	return errors.As(err, &mistake) && mistake.Code == CodeReleaseMissing
+}
+
+// onlyRevision reports whether version id, which is missing says is in neither
+// place, is a revision in the home. Then it was live, and a repeated deploy
+// must not build it on the volume: there it would look like a version half
+// adopted, and what tells of that is taken back. Folders that cannot be read
+// stop no publish, and nothing is taken from them either.
+func (m managedSite) onlyRevision(id string, missing error) (bool, error) {
+	s, err := m.open()
+	if err != nil {
+		return false, err
+	}
+	defer s.close()
+	if s.dir == nil {
+		return false, missing
+	}
+	err = s.openOurRevisions()
+	listed := false
+	if err == nil {
+		listed, err = s.hasManifest(id)
+	}
+	switch {
+	case listed:
+		return true, nil
+	case err == nil, errors.Is(err, fs.ErrPermission):
+		return false, missing
+	}
+	return false, err
 }
 
 func (m managedSite) prepare() (*site, error) {
 	for _, root := range []*os.Root{m.home, m.store} {
-		if _, err := ensureFolders(root, "sites/"+m.domain+"/releases"); err != nil {
+		if _, err := ensureFolders(root, "sites/"+m.domain+"/releases", nil); err != nil {
 			return nil, err
 		}
 	}
-	s, err := openSite(m.home, m.domain)
+	s, err := m.open()
 	if err != nil {
 		return nil, err
 	}
-	if err = m.prepareLinks(s); err != nil {
+	// Taking back gives room for the links.
+	if err = m.takeBack(s, before{}); err == nil {
+		err = m.prepareLinks(s)
+	}
+	if err != nil {
 		s.close()
 		return nil, err
 	}
@@ -178,14 +260,14 @@ func (m managedSite) prepare() (*site, error) {
 }
 
 func (m managedSite) prepareLinks(s *site) error {
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return err
 	}
-	target := filepath.Join(m.store.Name(), s.path, "releases")
+	target := m.linkTarget(s)
 	old, err := s.dir.Readlink("managed")
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		return s.dir.Symlink(target, "managed")
+		return makeLink(s.dir, target, "managed")
 	case err != nil || old != target:
 		return pathConflict(s.path + "/managed")
 	}
@@ -283,21 +365,35 @@ func (m managedSite) switchTo(id string, limit uint64, undo *Links, prepare bool
 }
 
 func (m managedSite) previous(s *site, id string) error {
+	target, err := m.whereIs(s, id)
+	if err != nil {
+		return err
+	}
+	return s.leadPrevious(target)
+}
+
+// whereIs returns what a link to version id has to name, "" for no version.
+func (m managedSite) whereIs(s *site, id string) (string, error) {
 	if id == "" {
-		if err := s.dir.Remove(linkPrevious); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		return nil
+		return "", nil
 	}
 	if ok, err := s.version(id); err != nil {
-		return err
+		return "", err
 	} else if ok {
-		return s.point(linkPrevious, id)
+		return "releases/" + id, nil
 	}
 	if _, err := m.store.Lstat(s.path + "/releases/" + id); err != nil {
-		return err
+		return "", err
 	}
-	return s.pointTo(linkPrevious, "managed/"+id)
+	return managedLink + "/" + id, nil
+}
+
+// leadPrevious makes previous name target, or removes it for "".
+func (s *site) leadPrevious(target string) error {
+	if target == "" {
+		return removeFile(s.dir, linkPrevious)
+	}
+	return s.pointTo(linkPrevious, target)
 }
 
 func (m managedSite) checkCandidate(s *site, id string, limit uint64) error {
@@ -307,18 +403,18 @@ func (m managedSite) checkCandidate(s *site, id string, limit uint64) error {
 	} else if local {
 		src = m.home
 	}
-	n, err := siteBytes(src, m.domain, id, MaxEntries)
+	n, err := siteBytes(src, m.domain, id, MaxEntries, m.keeps)
 	if err != nil {
 		return err
 	}
 	if limit == 0 {
 		return nil
 	}
-	used, err := LiveBytes(m.home, "", "")
+	used, err := liveBytes(m.home, "", "", MaxEntries, m.keeps)
 	if err != nil {
 		return err
 	}
-	current, err := siteBytes(m.home, m.domain, "", MaxEntries)
+	current, err := siteBytes(m.home, m.domain, "", MaxEntries, m.keeps)
 	if err != nil {
 		return err
 	}
@@ -402,17 +498,52 @@ func (m managedSite) exchange(s *site, old, id string, prepare bool) error {
 	return nil
 }
 
-func (m managedSite) delete(id string) error {
+// deleteAsked deletes a version the customer names, with all that is kept of
+// it. Only his request may cost him a revision, never a prune.
+func (m managedSite) deleteAsked(id string) error {
+	return m.delete(id, func(s *site) error {
+		if err := m.forget(s, id); err != nil || !m.keeps {
+			return err
+		}
+		return s.dropAdopted(id)
+	})
+}
+
+// discard is OpDiscard. The version before is not what a deploy takes back.
+func (m managedSite) discard(id string) error {
+	if !m.keeps {
+		return errors.New("site operation discard is for accounts with revisions")
+	}
+	s, err := m.open()
+	if err != nil {
+		return err
+	}
+	before := id != s.current.id && (s.previous.present && s.previous.id == id || m.isPrevious(s, id))
+	s.close()
+	if before {
+		return nil
+	}
+	return m.delete(id, nil)
+}
+
+// delete removes the folders of a version that is not live. first, if any,
+// runs before that and can still refuse.
+func (m managedSite) delete(id string, first func(*site) error) error {
 	if !ValidReleaseID(id) {
 		return errors.New("invalid release")
 	}
-	s, err := openSite(m.home, m.domain)
+	s, err := m.open()
 	if err != nil {
 		return err
 	}
 	defer s.close()
 	if s.current.id == id {
 		return refuse(CodeReleaseLive, "That release is live.")
+	}
+	if first != nil {
+		if err := first(s); err != nil {
+			return err
+		}
 	}
 	if err := DeleteRelease(m.home, m.domain, id); err != nil {
 		return err
@@ -443,7 +574,7 @@ func (m managedSite) prune() ([]string, error) {
 			}
 			continue
 		}
-		if err := m.delete(v.ID); err != nil {
+		if err := m.delete(v.ID, nil); err != nil {
 			return removed, err
 		}
 		removed = append(removed, v.ID)
@@ -478,7 +609,7 @@ func (m managedSite) move(id string, undo *Links, reverting bool) (Links, error)
 	if s.dir == nil {
 		return Links{}, releaseMissing(id)
 	}
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return Links{}, err
 	}
 	before := Links{Current: s.current.id, Previous: s.previous.id}
@@ -490,26 +621,30 @@ func (m managedSite) move(id string, undo *Links, reverting bool) (Links, error)
 		if e != nil {
 			return Links{}, e
 		}
-		if undo.Previous != "" && pending.id == undo.Previous {
-			err = s.pointTo(linkPrevious, "managed/"+undo.Previous)
-		} else {
-			err = m.previous(s, undo.Previous)
+		if undo.Current != "" && !ValidReleaseID(undo.Current) {
+			return Links{}, errors.New("invalid old release")
+		}
+		// The candidate in the home is a copy that recovery removes.
+		target := managedLink + "/" + undo.Previous
+		if undo.Previous == "" || pending.id != undo.Previous {
+			if target, err = m.whereIs(s, undo.Previous); err != nil {
+				return Links{}, err
+			}
+		}
+		// current first: until previous follows it names the same version, or
+		// is gone, and recovery finds what it was in managedPrior. The other
+		// way round the refused version would be live and nothing would name
+		// the good one.
+		switch {
+		case undo.Current == "":
+			err = removeFile(s.dir, linkCurrent)
+		case undo.Current != s.current.id:
+			err = s.pointTo(linkCurrent, managedLink+"/"+undo.Current)
 		}
 		if err != nil {
 			return Links{}, err
 		}
-		switch {
-		case undo.Current == "":
-			err = s.dir.Remove(linkCurrent)
-			if errors.Is(err, fs.ErrNotExist) {
-				err = nil
-			}
-		case !ValidReleaseID(undo.Current):
-			return Links{}, errors.New("invalid old release")
-		case undo.Current != s.current.id:
-			err = s.pointTo(linkCurrent, "managed/"+undo.Current)
-		}
-		return before, err
+		return before, s.leadPrevious(target)
 	}
 	if !ValidReleaseID(id) {
 		return Links{}, errors.New("invalid commit release")
@@ -534,8 +669,12 @@ func (m managedSite) move(id string, undo *Links, reverting bool) (Links, error)
 	return before, syncDirectory(s.dir, ".")
 }
 
-func (m managedSite) recover() error {
-	s, err := openSite(m.home, m.domain)
+func (m managedSite) recover() error { return m.recoverSwitch(false) }
+
+// recoverSwitch is recover that, when the site is to be adopted, leaves what a
+// stopped adoption made to the next one.
+func (m managedSite) recoverSwitch(adopting bool) error {
+	s, err := m.open()
 	if err != nil {
 		return err
 	}
@@ -543,7 +682,7 @@ func (m managedSite) recover() error {
 	if s.dir == nil {
 		return nil
 	}
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return err
 	}
 	for _, name := range []string{tmpPrefix + managedPending, tmpPrefix + managedPrior} {
@@ -563,9 +702,11 @@ func (m managedSite) recover() error {
 	if err != nil {
 		return err
 	}
-	// A crash can split the two atomic link renames. If current
-	// never switched, restore the previous link saved before the move.
-	if (prior.present || pending.present) && s.current.managed && s.previous.id == s.current.id {
+	// A crash can split the two link changes of a commit or an undo. Then
+	// both name the live version, or without a live one previous is gone.
+	// Restore the previous link saved before the move.
+	same := s.current.managed && s.previous.present && s.previous.id == s.current.id
+	if same || prior.present && !s.current.present {
 		if prior.present {
 			target, e := s.dir.Readlink(managedPrior)
 			if e != nil {
@@ -597,6 +738,14 @@ func (m managedSite) recover() error {
 		if err := s.dir.Remove(managedPrior); err != nil {
 			return err
 		}
+	}
+	if adopting {
+		err = m.leadBack(s)
+	} else {
+		err = m.takeBack(s, before{})
+	}
+	if err != nil {
+		return err
 	}
 	if err := s.checkManagedPrevious(); err != nil {
 		return err

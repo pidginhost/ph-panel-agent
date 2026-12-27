@@ -170,6 +170,65 @@ site is requested while fifty sites change their rules. Both listen on port 80,
 so use a disposable Debian or Ubuntu container or VM with nothing on that port.
 CI does not run them.
 
+The tests for revisions of static sites use ext4 disks in files of their own,
+which they make, mount and remove. Run them as root on a disposable Linux
+machine with nginx, `quota` and `e2fsprogs`; they refuse to start where an agent,
+a user `alice` or `bob`, or something on port 80 is found:
+
+```bash
+PH_TEST_REVISIONS=1 go test -race -count=1 -timeout 12h -run 'Live$' ./internal/sites
+PH_TEST_REVISIONS=1 go test -count=1 -timeout 30m -run TestGoingBackTimeLive ./internal/sites
+```
+
+They need about 12 GB of disk. Only times without `-race` count. `TestGoingBackTimeLive`
+took at worst 33.8 seconds for one call on 8 processors and 36.2 seconds on 2 processors
+with 4 GB of memory; the limit is 40. `TestKilledWorkerLive` kills a worker at every step
+of each scenario. One scenario after the other takes hours, which the limit of 12 hours
+allows for. `-short` kills a worker at each different step only the last time that step is
+passed.
+
+All 16 scenarios at the same time took about 13 minutes on 8 processors. For that each
+one ran in a network, mount and process namespace of its own (`unshare`), with
+
+- its own copy of the nginx binary, as the lock for port 80 belongs to the binary;
+- a private `/etc`, as each makes the users `alice` and `bob`;
+- its disks in memory, on a `tmpfs`.
+
+An account of 1,000 sites needs `ulimit -n 65536`.
+
+To split the kill test, run its scenarios one by one. Name them with underscores for
+spaces, as in `-run 'TestKilledWorkerLive/^going_back$'`; `scenarios()` in
+`revisions_live_linux_test.go` has the names. Only a run of all scenarios also checks that
+a worker was killed at every step there is. For parts, add up the lines `killed N times at`
+of their logs (`-v`): each step needs one that is not 0.
+At least one of the logs must also say `a killed worker left up to N files`, with N above 1.
+Parts that need disk quotas are skipped, with the reason, where the kernel has
+none, as that of Docker Desktop (`CONFIG_QFMT_V2`). With
+`PH_TEST_REVISIONS_QUOTA=1` they fail instead, so use it wherever quotas are
+expected.
+
+Without such a machine, use an emulated Debian guest inside a container:
+
+1. A privileged container shares the kernel of the host. Before anything is
+   installed in it, run `mount --bind /proc/sys /proc/sys` and
+   `mount -o remount,bind,ro /proc/sys` there: `procps` applies its own sysctl
+   settings to that kernel otherwise.
+2. In that container, with `qemu-system-arm`, `mmdebstrap` and Go, make the root
+   file system of Debian with `linux-image-arm64` (the `cloud` kernel has no
+   `quota_v2`), `initramfs-tools`, `nginx-light`, `quota`, `e2fsprogs`,
+   `iproute2`, `kmod` and `util-linux`. Put it in an ext4 image with
+   `mkfs.ext4 -d`, and copy its kernel and initrd out.
+3. Add a script as `init=` that mounts `/proc`, `/sys`, `/dev`, `/run` and
+   `/tmp`, sets `lo` up, loads `loop`, `quota_v2` and `9pnet_virtio`, mounts a
+   9p share, runs a job from it and powers off.
+4. Build the test with `CGO_ENABLED=0 go test -c -o sites.test ./internal/sites`
+   and put it in the share.
+5. Start `qemu-system-aarch64 -machine virt -cpu max -m 2048 -smp 6` with that
+   kernel, the image as a snapshot, a second sparse disk of 9 GB and no network.
+   The job copies `sites.test` to the second disk, sets `TMPDIR` there and runs
+   it with `PH_TEST_REVISIONS=1 PH_TEST_REVISIONS_QUOTA=1
+   PH_TEST_REVISIONS_EMULATED=1`. The last one marks times as not counting.
+
 **Testing conventions:**
 
 - Framework: `github.com/stretchr/testify` (`assert` + `require`).

@@ -391,6 +391,12 @@ func TestWorkerClientSiteChecksTheWorkersAnswer(t *testing.T) {
 		{"node full and done", remove, `{"node_full":true,"done":true}`, "both"},
 		{"node full and mistake", extractRequest(), `{"node_full":true,"error":{"code":"bad_archive","message":"x"}}`, "both"},
 		{"unknown code", extractRequest(), `{"error":{"code":"made_up","message":"x"}}`, `"made_up"`},
+		{"incomplete revision", activate, `{"error":{"code":"revision_incomplete","message":"x","paths":["a.css","d/b.css"],"count":2}}`, ""},
+		{"incomplete revision without paths", activate, `{"error":{"code":"revision_incomplete","message":"x"}}`, ""},
+		{"incomplete revision with only a count", activate, `{"error":{"code":"revision_incomplete","message":"x","count":3}}`, "0 paths"},
+		{"incomplete revision with a bad path", activate, `{"error":{"code":"revision_incomplete","message":"x","paths":["../x"],"count":1}}`, `"../x"`},
+		{"incomplete revision with a bad count", activate, `{"error":{"code":"revision_incomplete","message":"x","paths":["a"],"count":50001}}`, "50001"},
+		{"paths with another code", activate, `{"error":{"code":"release_missing","message":"x","paths":["a"],"count":1}}`, "release_missing"},
 		{"negative line", extractRequest(), `{"error":{"code":"config_invalid","message":"x","line":-1}}`, "line"},
 		{"empty message", extractRequest(), `{"error":{"code":"bad_archive","message":""}}`, "message"},
 
@@ -409,6 +415,8 @@ func TestWorkerClientSiteChecksTheWorkersAnswer(t *testing.T) {
 		{"first activation", activate, `{"done":true,"links":{}}`, ""},
 		{"activation without links", activate, `{"done":true}`, "links"},
 		{"link with a bad id", activate, `{"done":true,"links":{"previous":"releases"}}`, `"releases"`},
+		{"assets before", activate, `{"done":true,"links":{"current":"` + other + `","previous_assets":"` + other + `"}}`, ""},
+		{"assets with a bad id", activate, `{"done":true,"links":{"previous_assets":"assets"}}`, `"assets"`},
 
 		{"no versions", list, `{"done":true}`, ""},
 		{"versions", list, `{"done":true,"releases":[` + release(siteTestRelease, `,"live":true`) + `,` + release(other, "") + `]}`, ""},
@@ -470,6 +478,8 @@ func TestWorkerClientSiteChecksNamesBeforeStarting(t *testing.T) {
 		{Op: sitefs.OpSetLinks, Domain: siteTestDomain},
 		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{Current: "../../x"}},
 		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{Previous: strings.ToUpper(siteTestRelease)}},
+		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{PreviousAssets: "../../x"}},
+		{Op: sitefs.OpSetLinks, Domain: siteTestDomain, Links: &sitefs.Links{PreviousManaged: "../../x"}},
 	}
 	for _, op := range []string{sitefs.OpExtract, sitefs.OpInspect, sitefs.OpActivate, sitefs.OpSetLinks,
 		sitefs.OpList, sitefs.OpPrune, sitefs.OpDeleteRelease, sitefs.OpRemove} {
@@ -644,16 +654,346 @@ func TestWorkerClientSiteBoundsAnOrphanAfterCancel(t *testing.T) {
 	require.FileExists(t, orphanFile, "the worker left no child behind")
 }
 
+// Accounts with revisions get answers no other account may get.
+func TestSiteResponseChecks(t *testing.T) {
+	const other = "9a41aaaa-0000-4000-8000-000000000000"
+	keep := 5
+	version := func(id string, change func(*sitefs.Release)) sitefs.Release {
+		r := sitefs.Release{ID: id, Files: 1}
+		if change != nil {
+			change(&r)
+		}
+		return r
+	}
+	live := func(r *sitefs.Release) { r.Live = true }
+	previous := func(r *sitefs.Release) { r.Previous = true }
+	one := version(siteTestRelease, nil)
+	list := func(l ...sitefs.Release) sitefs.Response { return sitefs.Response{Done: true, Releases: l} }
+	extracted := &sitefs.Extracted{Files: 1}
+	mistake := &sitefs.Error{Code: sitefs.CodePathConflict, Message: "x"}
+	long := strings.Repeat("x", sitefs.MaxUnfinishedBytes+1)
+	for _, tc := range []struct {
+		name string
+		op   string
+		resp sitefs.Response
+		// failure is part of the error; empty when the answer is accepted.
+		failure string
+		// plain is the same for an account without revisions.
+		plain string
+	}{
+		{"retired", sitefs.OpInspect, sitefs.Response{Done: true, Retired: true}, "", "retired"},
+		{"retired with a release", sitefs.OpInspect, sitefs.Response{Done: true, Retired: true, Release: &one}, "retired", "retired"},
+		{"retired on a list", sitefs.OpList, sitefs.Response{Done: true, Retired: true}, "retired", "retired"},
+		{"neither retired nor a release", sitefs.OpInspect, sitefs.Response{Done: true}, "no version", "no version"},
+		{"retired and a mistake", sitefs.OpInspect, sitefs.Response{Error: mistake, Retired: true}, "both", "both"},
+
+		{"usage", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{Revisions: 3, Bytes: 9}}, "", "usage"},
+		{"usage in part", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{Revisions: 3}, Unfinished: "x"}, "", "unfinished"},
+		{"no usage", sitefs.OpUsage, sitefs.Response{Done: true}, "usage", "usage"},
+		{"usage on a list", sitefs.OpList, sitefs.Response{Done: true, Usage: &sitefs.Usage{}}, "usage", "usage"},
+		{"negative usage", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{Revisions: -1}}, "usage", "usage"},
+		{"too many revisions", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{Revisions: sitefs.MaxUsageRevisions + 1}}, "usage", "usage"},
+		{"too many bytes", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{Bytes: sitefs.MaxUsageBytes + 1}}, "usage", "usage"},
+		{"usage and more", sitefs.OpUsage, sitefs.Response{Done: true, Usage: &sitefs.Usage{}, Release: &one}, "usage", "usage"},
+		{"usage and a mistake", sitefs.OpUsage, sitefs.Response{Error: mistake, Usage: &sitefs.Usage{}}, "both", "both"},
+
+		{"pending", sitefs.OpSettle, sitefs.Response{Done: true, Pending: true}, "", "pending"},
+		{"pending on a list", sitefs.OpList, sitefs.Response{Done: true, Pending: true}, "pending", "pending"},
+		{"pending and a mistake", sitefs.OpSettle, sitefs.Response{Error: mistake, Pending: true}, "both", "both"},
+
+		{"removed by a settling", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{other}}, "", "removed"},
+		{"removed by a publish", sitefs.OpExtract, sitefs.Response{Done: true, Extracted: extracted, Removed: []string{other}}, "", "removed"},
+		{"removed before a restore", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: extracted, Removed: []string{other}}, "", "removed"},
+		{"removed by a switch", sitefs.OpActivate, sitefs.Response{Done: true, Links: &sitefs.Links{}, Removed: []string{other}}, "", "removed"},
+		{"removed by a prune", sitefs.OpPrune, sitefs.Response{Done: true, Removed: []string{other}}, "", ""},
+		{"removed of other sites", sitefs.OpExtract, sitefs.Response{Error: mistake, Removed: []string{other, "a.example/" + other, "b.example/" + other}}, "", "both"},
+		{"removed of another site by a prune", sitefs.OpPrune, sitefs.Response{Done: true, Removed: []string{"a.example/" + other}}, "", "a.example/"},
+		{"removed twice of another site", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{"a.example/" + other, "a.example/" + other}}, "twice", "removed"},
+		{"removed of this site by its name", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{siteTestDomain + "/" + other}}, siteTestDomain, "removed"},
+		{"removed of a bad domain", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{"../" + other}}, `"../`, "removed"},
+		{"removed of no domain", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{"/" + other}}, `"/`, "removed"},
+		{"removed a bad id of another site", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{"a.example/x"}}, "a.example/x", "removed"},
+		{"removed a path of another site", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{"a.example/b/" + other}}, "a.example/b", "removed"},
+		{"removed too many", sitefs.OpSettle, sitefs.Response{Done: true, Removed: make([]string, sitefs.MaxEntries+1)}, "50001", "removed"},
+		{"removed on a list", sitefs.OpList, sitefs.Response{Done: true, Removed: []string{other}}, "removed", "removed"},
+		{"removed a bad id", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{"../x"}}, `"../x"`, "removed"},
+		{"removed twice", sitefs.OpSettle, sitefs.Response{Done: true, Removed: []string{other, other}}, "twice", "removed"},
+		{"removed and a mistake", sitefs.OpSettle, sitefs.Response{Error: mistake, Removed: []string{other}}, "", "both"},
+		{"removed a bad id and a mistake", sitefs.OpSettle, sitefs.Response{Error: mistake, Removed: []string{"x"}}, `"x"`, "both"},
+		{"removed on a refused list", sitefs.OpList, sitefs.Response{Error: mistake, Removed: []string{other}}, "removed", "both"},
+
+		{"unfinished publish", sitefs.OpExtract, sitefs.Response{Done: true, Extracted: extracted, Unfinished: "x"}, "", "unfinished"},
+		{"unfinished list", sitefs.OpList, sitefs.Response{Done: true, Unfinished: "x"}, "", "unfinished"},
+		{"unfinished switch", sitefs.OpActivate, sitefs.Response{Done: true, Links: &sitefs.Links{}, Unfinished: "x"}, "", "unfinished"},
+		{"unfinished discard", sitefs.OpDiscard, sitefs.Response{Done: true, Unfinished: "x"}, "unfinished", "unfinished"},
+		{"unfinished restore", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: extracted, Unfinished: "x"}, "", "unfinished"},
+		{"long unfinished publish", sitefs.OpExtract, sitefs.Response{Done: true, Extracted: extracted, Unfinished: long}, "unfinished note", "unfinished"},
+		{"mistake and its cause", sitefs.OpRestore, sitefs.Response{Error: mistake, Unfinished: "x"}, "", "both"},
+		{"mistake and a long cause", sitefs.OpRestore, sitefs.Response{Error: mistake, Unfinished: long}, "unfinished note", "both"},
+		{"full node with a note", sitefs.OpExtract, sitefs.Response{NodeFull: true, Unfinished: "x", Removed: []string{other}}, "", "both"},
+		{"full node with a long note", sitefs.OpExtract, sitefs.Response{NodeFull: true, Unfinished: long}, "unfinished note", "both"},
+		{"full node with a bad id", sitefs.OpExtract, sitefs.Response{NodeFull: true, Removed: []string{"x"}}, `"x"`, "both"},
+		{"full node and removed on a list", sitefs.OpList, sitefs.Response{NodeFull: true, Removed: []string{other}}, "removed", "both"},
+		{"full node and a result", sitefs.OpExtract, sitefs.Response{NodeFull: true, Unfinished: "x", Extracted: extracted}, "both", "both"},
+
+		{"restored", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: extracted}, "", ""},
+		{"restored nothing", sitefs.OpRestore, sitefs.Response{Done: true}, "extracted", "extracted"},
+		{"discarded", sitefs.OpDiscard, sitefs.Response{Done: true}, "", ""},
+
+		{"revisions", sitefs.OpList, list(version(other, live), version(siteTestRelease, func(r *sitefs.Release) {
+			r.Previous, r.Incomplete, r.Stored = true, true, 7
+		})), "", "revision"},
+		{"an old version of a small site", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Revision = true })), "", "revision"},
+		{"live revision", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Live, r.Revision = true, true })), "live", "revision"},
+		{"HTML files of a restore", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: &sitefs.Extracted{Files: 3, HTMLFiles: 2}}, "", ""},
+		{"too many HTML files", sitefs.OpRestore, sitefs.Response{Done: true, Extracted: &sitefs.Extracted{Files: 3, HTMLFiles: 3}}, "HTML", "HTML"},
+		{"HTML files of a publish", sitefs.OpExtract, sitefs.Response{Done: true, Extracted: &sitefs.Extracted{Files: 3, HTMLFiles: 1}}, "HTML", "HTML"},
+		{"still on the volume", sitefs.OpList, sitefs.Response{Done: true, Managed: true}, "", "volume"},
+		{"on the volume with a list", sitefs.OpList, sitefs.Response{Done: true, Managed: true, Releases: []sitefs.Release{one}}, "volume", "volume"},
+		{"stored of the live version", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Live, r.Stored = true, 1 })), "live", "revision"},
+		{"incomplete live version", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Live, r.Incomplete = true, true })), "live", "revision"},
+		{"live and previous", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Live, r.Previous = true, true })), "live", ""},
+		{"two previous", sitefs.OpList, list(version(other, previous), version(siteTestRelease, previous)), "previous", ""},
+		{"two live", sitefs.OpList, list(version(other, live), version(siteTestRelease, live)), "live", ""},
+		{"too much stored", sitefs.OpList, list(version(other, func(r *sitefs.Release) { r.Stored = sitefs.MaxUsageBytes + 1 })), "stored", "revision"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, c := range []struct {
+				req     sitefs.Request
+				failure string
+			}{
+				{sitefs.Request{Keep: &keep}, tc.failure},
+				{sitefs.Request{}, tc.plain},
+				{sitefs.Request{Keep: &keep, ManagedRoot: "/releases/1"}, tc.plain},
+			} {
+				c.req.Op, c.req.Domain, c.req.ReleaseID = tc.op, siteTestDomain, siteTestRelease
+				resp := tc.resp
+				if resp.Retired && c.req.ManagedRoot != "" {
+					// The home can have it although the site is on the volume.
+					c.failure = tc.failure
+				}
+				err := CheckSiteResponse(c.req, &resp)
+				if c.failure == "" {
+					require.NoError(t, err)
+					continue
+				}
+				require.ErrorContains(t, err, c.failure)
+			}
+		})
+	}
+	// Only a version asked for by its id can be retired.
+	require.ErrorContains(t, CheckSiteResponse(sitefs.Request{Op: sitefs.OpInspect, Domain: siteTestDomain, Keep: &keep},
+		&sitefs.Response{Done: true, Retired: true}), "retired")
+}
+
+func TestSiteRequestChecks(t *testing.T) {
+	keep := func(n int) *int { return &n }
+	free := uint64(sitefs.MaxUsageBytes)
+	huge := free + 1
+	for _, tc := range []struct {
+		name string
+		req  sitefs.Request
+		good bool
+	}{
+		{"none", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(0)}, true},
+		{"five", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(5), QuotaFree: &free}, true},
+		{"six", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(6)}, false},
+		{"negative", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, Keep: keep(-1)}, false},
+		{"six on a managed volume", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(6)}, false},
+		{"huge quota", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(5), QuotaFree: &huge}, false},
+		{"quota without revisions", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, QuotaFree: &free}, false},
+		{"accept on a list", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, Keep: keep(5), Accept: true}, false},
+		{"accept without revisions", sitefs.Request{Op: sitefs.OpActivate, Domain: siteTestDomain, ReleaseID: siteTestRelease, Accept: true}, false},
+		{"accept on a managed volume", sitefs.Request{Op: sitefs.OpActivate, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: keep(5), Accept: true}, false},
+		{"settle without revisions", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain}, false},
+		{"settle of a managed volume", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
+		{"restore without revisions", sitefs.Request{Op: sitefs.OpRestore, Domain: siteTestDomain, ReleaseID: siteTestRelease}, false},
+		{"discard without revisions", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: siteTestRelease}, false},
+		{"usage of a site without revisions", sitefs.Request{Op: sitefs.OpUsage, Domain: siteTestDomain}, false},
+		{"list of a managed volume", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5)}, true},
+		{"usage", sitefs.Request{Op: sitefs.OpUsage, Keep: keep(5)}, true},
+		{"usage of a site", sitefs.Request{Op: sitefs.OpUsage, Domain: siteTestDomain, Keep: keep(5)}, false},
+		{"usage without revisions", sitefs.Request{Op: sitefs.OpUsage}, false},
+		{"usage of a managed volume", sitefs.Request{Op: sitefs.OpUsage, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
+		{"settle without a site", sitefs.Request{Op: sitefs.OpSettle, Keep: keep(5)}, false},
+		{"restore", sitefs.Request{Op: sitefs.OpRestore, Domain: siteTestDomain, ReleaseID: siteTestRelease, Keep: keep(5), Accept: true}, true},
+		{"restore of nothing", sitefs.Request{Op: sitefs.OpRestore, Domain: siteTestDomain, Keep: keep(5)}, false},
+		{"adopt", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(0)}, true},
+		{"adopt without the volume", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, Keep: keep(5)}, false},
+		{"adopt without the setting", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1"}, false},
+		{"adopt nothing", sitefs.Request{Op: sitefs.OpAdopt, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
+		{"adopt six", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(6)}, false},
+		{"settle for a version", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, ReleaseID: siteTestRelease, Keep: keep(5)}, true},
+		{"settle for a bad id", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, ReleaseID: "../x", Keep: keep(5)}, false},
+		{"adopt for a version", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: keep(5)}, true},
+		{"adopt for a bad id", sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ReleaseID: "../x", ManagedRoot: "/releases/1", Keep: keep(5)}, false},
+		{"nothing on the volume", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(5), NoVolume: true}, true},
+		{"no release root", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(5), NoVolume: true, NoReleaseRoot: true}, true},
+		{"no release root and something on it", sitefs.Request{Op: sitefs.OpSettle, Domain: siteTestDomain, Keep: keep(5), NoReleaseRoot: true}, false},
+		{"nothing on the volume without revisions", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, NoVolume: true}, false},
+		{"nothing on the volume that is used", sitefs.Request{Op: sitefs.OpList, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5), NoVolume: true}, false},
+		{"purge", sitefs.Request{Op: sitefs.OpPurge, Keep: keep(0)}, true},
+		{"purge with revisions to keep", sitefs.Request{Op: sitefs.OpPurge, Keep: keep(1)}, false},
+		{"purge without the setting", sitefs.Request{Op: sitefs.OpPurge}, false},
+		{"purge of a site", sitefs.Request{Op: sitefs.OpPurge, Domain: siteTestDomain, Keep: keep(0)}, false},
+		{"purge beside a managed volume", sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1", Keep: keep(0)}, true},
+		{"purge beside a managed volume with revisions", sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1", Keep: keep(1)}, false},
+		{"purge of a site on a managed volume", sitefs.Request{Op: sitefs.OpPurge, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(0)}, false},
+		{"purge of a managed volume without the setting", sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1"}, false},
+		{"make room", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: keep(5), QuotaFree: &free}, true},
+		{"make room for no version", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: keep(5)}, false},
+		{"make room in the home", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, Keep: keep(5)}, false},
+		{"make room without the setting", sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1"}, false},
+		{"discard on a managed volume", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: keep(5)}, true},
+		{"discard on a managed volume without the setting", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1"}, false},
+		{"discard of a bad id", sitefs.Request{Op: sitefs.OpDiscard, Domain: siteTestDomain, ReleaseID: "../x", Keep: keep(5)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckSiteRequest(tc.req, nil)
+			if tc.good {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestSiteAdoptResponse(t *testing.T) {
+	keep := 5
+	adopt := sitefs.Request{Op: sitefs.OpAdopt, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: &keep}
+	for name, tc := range map[string]struct {
+		resp sitefs.Response
+		good bool
+	}{
+		"adopted":         {sitefs.Response{Done: true}, true},
+		"trimmed":         {sitefs.Response{Done: true, Removed: []string{siteTestRelease}, Unfinished: "x"}, true},
+		"held":            {sitefs.Response{Done: true, Managed: true, Unfinished: "no room"}, true},
+		"not done":        {sitefs.Response{Managed: true}, false},
+		"other site":      {sitefs.Response{Done: true, Removed: []string{"other.example/" + siteTestRelease}}, false},
+		"long note":       {sitefs.Response{Done: true, Unfinished: strings.Repeat("x", sitefs.MaxUnfinishedBytes+1)}, false},
+		"another result":  {sitefs.Response{Done: true, Links: &sitefs.Links{}}, false},
+		"full node":       {sitefs.Response{NodeFull: true, Managed: true}, false},
+		"failed":          {sitefs.Response{Unfinished: "x", Error: &sitefs.Error{Code: sitefs.CodePathConflict, Message: "x"}}, true},
+		"failed, trimmed": {sitefs.Response{NodeFull: true, Unfinished: "x", Removed: []string{siteTestRelease}}, true},
+		"mistake":         {sitefs.Response{Managed: true, Error: &sitefs.Error{Code: sitefs.CodePathConflict, Message: "x"}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := CheckSiteResponse(adopt, &tc.resp)
+			if tc.good {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+	for _, req := range []sitefs.Request{
+		{Op: sitefs.OpPrune, Domain: siteTestDomain},
+		{Op: sitefs.OpUsage, Keep: &keep},
+		{Op: sitefs.OpPrune, Domain: siteTestDomain, ManagedRoot: "/releases/1", Keep: &keep},
+	} {
+		require.ErrorContains(t, CheckSiteResponse(req, &sitefs.Response{Done: true, Managed: true}), "volume")
+	}
+}
+
+func TestSitePurgeAndRoomResponses(t *testing.T) {
+	none, keep := 0, 5
+	purge := sitefs.Request{Op: sitefs.OpPurge, Keep: &none}
+	beside := sitefs.Request{Op: sitefs.OpPurge, ManagedRoot: "/releases/1", Keep: &none}
+	room := sitefs.Request{Op: sitefs.OpMakeRoom, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: &keep}
+	mistake := &sitefs.Error{Code: sitefs.CodeQuotaExceeded, Message: "x"}
+	for _, tc := range []struct {
+		name string
+		req  sitefs.Request
+		resp sitefs.Response
+		good bool
+	}{
+		{"purged", purge, sitefs.Response{Done: true}, true},
+		{"purged in part", purge, sitefs.Response{Done: true, Unfinished: "x"}, true},
+		{"purged and named", purge, sitefs.Response{Done: true, Removed: []string{siteTestRelease}}, false},
+		{"purged and a release", purge, sitefs.Response{Done: true, Release: &sitefs.Release{ID: siteTestRelease, Live: true}}, false},
+		{"purged with links", purge, sitefs.Response{Done: true, Links: &sitefs.Links{}}, false},
+		{"purged on the volume", purge, sitefs.Response{Done: true, Managed: true}, false},
+		{"purged in part beside the volume", beside, sitefs.Response{Done: true, Unfinished: "x"}, true},
+		{"purged beside the volume and named", beside, sitefs.Response{Done: true, Removed: []string{siteTestRelease}}, false},
+		{"room made", room, sitefs.Response{Done: true, Removed: []string{"other.example/" + siteTestRelease}, Unfinished: "x"}, true},
+		{"no room", room, sitefs.Response{Error: mistake, Unfinished: "x"}, true},
+		{"room of a bad site", room, sitefs.Response{Done: true, Removed: []string{"../" + siteTestRelease}}, false},
+		{"room of the site itself", room, sitefs.Response{Done: true, Removed: []string{siteTestDomain + "/" + siteTestRelease}}, false},
+		{"room and links", room, sitefs.Response{Done: true, Links: &sitefs.Links{}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckSiteResponse(tc.req, &tc.resp)
+			if tc.good {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+// What takes a stopped adoption back goes on without the history.
+func TestSiteManagedNotes(t *testing.T) {
+	keep := 5
+	for op, noted := range map[string]sitefs.Response{
+		sitefs.OpDeleteRelease: {Done: true, Unfinished: "no history"},
+		sitefs.OpRecover:       {Done: true, Unfinished: "no history"},
+		sitefs.OpPrepare:       {Done: true, Links: &sitefs.Links{}, Unfinished: "no history"},
+	} {
+		req := sitefs.Request{Op: op, Domain: siteTestDomain, ReleaseID: siteTestRelease, ManagedRoot: "/releases/1", Keep: &keep}
+		require.NoError(t, CheckSiteResponse(req, &noted), op)
+		req.Keep = nil
+		require.ErrorContains(t, CheckSiteResponse(req, &noted), "unfinished", op)
+	}
+}
+
+// The new fields cross to the real worker and back.
+func TestWorkerClientSiteRevisions(t *testing.T) {
+	worker, base := siteWorker(t)
+	tenant := siteTenant(t, base, "home")
+	const next = "11111111-2222-4333-8444-555555555555"
+	keep, free := 5, uint64(1<<30)
+	site := func(op, id string, archive *os.File) *sitefs.Response {
+		t.Helper()
+		req := sitefs.Request{Op: op, Domain: siteTestDomain, ReleaseID: id, Keep: &keep, QuotaFree: &free, Accept: op == sitefs.OpRestore}
+		if op == sitefs.OpUsage {
+			req.Domain = ""
+		}
+		resp, err := worker.Site(t.Context(), tenant, req, archive)
+		require.NoError(t, err)
+		return resp
+	}
+	for _, id := range []string{siteTestRelease, next} {
+		require.NotNil(t, site(sitefs.OpExtract, id, siteZip(t, siteFile{name: "index.html", body: id})).Extracted)
+		site(sitefs.OpActivate, id, nil)
+	}
+	site(sitefs.OpSettle, "", nil)
+	list := site(sitefs.OpList, "", nil).Releases
+	require.Len(t, list, 2)
+	assert.True(t, list[1].Previous)
+	assert.Equal(t, uint64(len(siteTestRelease)), list[1].Stored)
+	usage := site(sitefs.OpUsage, "", nil).Usage
+	assert.Equal(t, 1, usage.Revisions)
+	assert.Greater(t, usage.Bytes, uint64(len(siteTestRelease)))
+
+	manifest := filepath.Join(tenant.HomeDir, "sites", siteTestDomain, "revisions", siteTestRelease+".manifest")
+	require.NoError(t, os.WriteFile(manifest, []byte("junk"), 0o644))
+	refused := site(sitefs.OpRestore, siteTestRelease, nil)
+	require.NotNil(t, refused.Error)
+	assert.Contains(t, refused.Unfinished, "damaged revision manifest", "the cause crosses to the agent")
+}
+
 func TestSiteInventoryResponse(t *testing.T) {
 	r := sitefs.Request{Op: sitefs.OpInventory, Domain: siteTestDomain}
 	for _, inv := range []*sitefs.Inventory{nil, {Base: "bad"}, {Hashes: make([]byte, 32)}, {Base: siteTestRelease, Hashes: make([]byte, 1)}, {Base: siteTestRelease, Hashes: make([]byte, 32*(sitefs.MaxEntries+1))}} {
-		require.Error(t, checkSiteResponse(r, &sitefs.Response{Done: true, Inventory: inv}))
+		require.Error(t, CheckSiteResponse(r, &sitefs.Response{Done: true, Inventory: inv}))
 	}
 	resp := &sitefs.Response{Done: true, Inventory: &sitefs.Inventory{Base: siteTestRelease, Hashes: make([]byte, 32)}}
-	require.NoError(t, checkSiteResponse(r, resp))
-	require.Error(t, checkSiteResponse(extractRequest(), resp))
+	require.NoError(t, CheckSiteResponse(r, resp))
+	require.Error(t, CheckSiteResponse(extractRequest(), resp))
 	resp.Release = &sitefs.Release{}
-	require.Error(t, checkSiteResponse(r, resp))
+	require.Error(t, CheckSiteResponse(r, resp))
 }
 
 func TestManagedVolumeFailsClosed(t *testing.T) {
@@ -703,4 +1043,30 @@ func TestManagedRestoreAndEdit(t *testing.T) {
 	data, err = os.ReadFile(filepath.Join(dir, "sites", siteTestDomain, "previous", "index.html"))
 	require.NoError(t, err)
 	require.Equal(t, "restored", string(data))
+}
+
+// Only a node without a release root has a previous out of reach.
+func TestAnswerOfAVersionOutOfReach(t *testing.T) {
+	keep := 5
+	for _, tc := range []struct {
+		name   string
+		id     string
+		noRoot bool
+		ok     bool
+	}{
+		{"no release root", siteTestRelease, true, true},
+		{"a release root", siteTestRelease, false, false},
+		{"no id", "../x", true, false},
+	} {
+		for _, req := range []sitefs.Request{
+			{Op: sitefs.OpSettle, Domain: siteTestDomain}, {Op: sitefs.OpActivate, Domain: siteTestDomain, ReleaseID: siteTestRelease},
+		} {
+			req.Keep, req.NoVolume, req.NoReleaseRoot = &keep, true, tc.noRoot
+			resp := &sitefs.Response{Done: true, Unreachable: tc.id}
+			if req.Op == sitefs.OpActivate {
+				resp = &sitefs.Response{Done: true, Links: &sitefs.Links{PreviousManaged: tc.id}}
+			}
+			assert.Equal(t, tc.ok, CheckSiteResponse(req, resp) == nil, "%s, %s", tc.name, req.Op)
+		}
+	}
 }

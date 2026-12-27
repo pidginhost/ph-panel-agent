@@ -15,7 +15,6 @@ import (
 	"google.golang.org/grpc/status"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/ph-panel-agent/internal/files"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/sitefs"
@@ -47,6 +46,7 @@ func (s *Service) Deploy(ctx context.Context, req *agentv1.DeploySiteRequest) (*
 	if err != nil {
 		return nil, s.failure(ctx, "deploy the version", err)
 	}
+	s.noted(t, s.begin(ctx, home, t, req.GetReleaseId()))
 	key := resultKey{t.tenantID, t.site, req.GetReleaseId()}
 	if resp := s.finished(ctx, home, key); resp != nil {
 		s.discardUpload(req)
@@ -68,7 +68,7 @@ func (s *Service) Deploy(ctx context.Context, req *agentv1.DeploySiteRequest) (*
 // finished returns the answer an earlier call with the same release id got,
 // or nil. It makes nothing live: another version can be live since, and
 // which one is is read again.
-func (s *Service) finished(ctx context.Context, home *files.TenantInfo, key resultKey) *agentv1.DeploySiteResponse {
+func (s *Service) finished(ctx context.Context, home *tenantHome, key resultKey) *agentv1.DeploySiteResponse {
 	resp := s.results.get(key).finished()
 	if resp == nil || resp.GetError() != nil {
 		return resp
@@ -79,6 +79,9 @@ func (s *Service) finished(ctx context.Context, home *files.TenantInfo, key resu
 		s.results.drop(key)
 		return nil
 	}
+	if errors.Is(err, errRetired) {
+		now, err = &sitefs.Release{ID: key.releaseID}, nil
+	}
 	if err != nil {
 		// What the earlier call did stands all the same.
 		return resp
@@ -86,7 +89,7 @@ func (s *Service) finished(ctx context.Context, home *files.TenantInfo, key resu
 	return &agentv1.DeploySiteResponse{Release: release(now), Skipped: resp.GetSkipped(), Notices: resp.GetNotices()}
 }
 
-func (s *Service) deploy(ctx context.Context, home *files.TenantInfo, t *target, req *agentv1.DeploySiteRequest) (*agentv1.DeploySiteResponse, error) {
+func (s *Service) deploy(ctx context.Context, home *tenantHome, t *target, req *agentv1.DeploySiteRequest) (*agentv1.DeploySiteResponse, error) {
 	if err := t.publishable(); err != nil {
 		return nil, err
 	}
@@ -105,9 +108,16 @@ func (s *Service) deploy(ctx context.Context, home *files.TenantInfo, t *target,
 			s.takeBack(ctx, home, key, err)
 			return nil, err
 		}
+	case errors.Is(err, errRetired):
+		// The repeat of a deploy whose answer was lost, and later ones
+		// followed. All that is known of the version is that it was live.
+		return &agentv1.DeploySiteResponse{Release: release(&sitefs.Release{ID: req.GetReleaseId()})}, nil
 	case err != nil:
 		return nil, err
-	case unpacked == nil && !version.Live:
+	case version.Revision || home.keeps() && version.Previous:
+		return &agentv1.DeploySiteResponse{Release: release(version)}, nil
+	case unpacked == nil && !version.Live && !home.keeps():
+		// With revisions the cases above know every version that was live.
 		replaced, err := s.replaced(ctx, home, t.site, version)
 		if err != nil {
 			return nil, err
@@ -118,6 +128,11 @@ func (s *Service) deploy(ctx context.Context, home *files.TenantInfo, t *target,
 	}
 
 	notices, err := s.activate(ctx, home, t, version)
+	var mistake *sitefs.Error
+	if home.managed && home.Revisions != nil && errors.As(err, &mistake) && mistake.Code == sitefs.CodeQuotaExceeded && s.makeRoom(ctx, home, t, version.ID) {
+		// The volume's worker does not know the history of the other sites.
+		notices, err = s.activate(ctx, home, t, version)
+	}
 	if err != nil {
 		if unpacked != nil {
 			s.takeBack(ctx, home, key, err)
@@ -131,7 +146,7 @@ func (s *Service) deploy(ctx context.Context, home *files.TenantInfo, t *target,
 		resp.Notices = append(resp.Notices, notices...)
 	}
 	if ctx.Err() == nil {
-		s.prune(ctx, home, t)
+		s.tidy(ctx, home, t)
 	}
 	return resp, nil
 }
@@ -141,7 +156,7 @@ func (s *Service) deploy(ctx context.Context, home *files.TenantInfo, t *target,
 // not put it over what came after. Only a version that was live becomes
 // previous, and the deploys of a site run one after the other, so one that a
 // later version followed was done.
-func (s *Service) replaced(ctx context.Context, home *files.TenantInfo, site string, version *sitefs.Release) (bool, error) {
+func (s *Service) replaced(ctx context.Context, home *tenantHome, site string, version *sitefs.Release) (bool, error) {
 	if version.Previous {
 		return true, nil
 	}
@@ -153,7 +168,7 @@ func (s *Service) replaced(ctx context.Context, home *files.TenantInfo, site str
 }
 
 // unpack checks the upload and extracts it into a version that is not live.
-func (s *Service) unpack(ctx context.Context, home *files.TenantInfo, t *target, req *agentv1.DeploySiteRequest) (*sitefs.Extracted, error) {
+func (s *Service) unpack(ctx context.Context, home *tenantHome, t *target, req *agentv1.DeploySiteRequest) (*sitefs.Extracted, error) {
 	slot, release, err := s.staging.Acquire(req.GetStagingId())
 	if uploadGone(err) {
 		return nil, uploadLost()
@@ -189,7 +204,7 @@ func (s *Service) unpack(ctx context.Context, home *files.TenantInfo, t *target,
 	// Of the folder of the homes: below a home the disk may report the
 	// account's share.
 	volume := filepath.Dir(home.HomeDir)
-	if s.releaseRoot != "" {
+	if home.managed {
 		volume = s.releaseRoot
 	}
 	spare, err := s.spare(volume)
@@ -294,19 +309,49 @@ func (s *Service) goBack(ctx context.Context, req *agentv1.ActivateSiteRequest) 
 	if err != nil {
 		return nil, err
 	}
+	if err := s.beginBack(ctx, home, t, req.GetReleaseId()); err != nil {
+		return nil, err
+	}
 	version, err := s.inspect(ctx, home, t.site, req.GetReleaseId())
+	if errors.Is(err, errRetired) {
+		if home.managed {
+			// The home still has it as a revision.
+			return nil, status.Error(codes.Unavailable, "the site is still being moved off the release volume; try again later")
+		}
+		return nil, &sitefs.Error{Code: sitefs.CodeReleaseMissing, Message: fmt.Sprintf("The version %q is not kept on the server.", req.GetReleaseId())}
+	}
 	if err != nil {
 		return nil, err
 	}
-	wasLive := version.Live
+	if home.keeps() && !version.Live && !version.Previous && !version.Revision {
+		// One that never was live. The switch to it would take the link from a
+		// version not settled yet, which then is no revision. A restore settles
+		// by itself.
+		if _, err := s.settle(ctx, home, t, version.ID); err != nil {
+			return nil, err
+		}
+	}
+	wasLive, restored := version.Live, version.Revision
+	if restored {
+		if err := s.restore(ctx, home, t, version, req.GetAcceptIncomplete()); err != nil {
+			return nil, err
+		}
+	}
 	notices, err := s.activate(ctx, home, t, version)
 	if err != nil {
+		if restored && !errors.Is(err, errLinksUnsure) {
+			s.cleanUp(ctx, home, sitefs.OpDiscard, resultKey{t.tenantID, t.site, version.ID})
+		}
 		return nil, err
 	}
+	if restored {
+		version = s.refresh(ctx, home, t, version)
+	}
 	// A manual switch also leaves only the release we switched away from.
-	// Retrying an already completed switch does not initiate another prune.
-	if !wasLive && ctx.Err() == nil {
-		s.prune(ctx, home, t)
+	// Retrying an already completed switch does not initiate another prune, but
+	// a settling: the move off the volume left one revision more.
+	if (!wasLive || home.keeps()) && ctx.Err() == nil {
+		s.tidy(ctx, home, t)
 	}
 	return &agentv1.ActivateSiteResponse{Release: release(version), Notices: notices}, nil
 }
@@ -318,7 +363,7 @@ var errLinksUnsure = errors.New("the links could not be put back")
 // activate makes version live and marks it so. On an error the version that
 // was live still is, unless the error is errLinksUnsure. The caller holds the
 // site's lock.
-func (s *Service) activate(ctx context.Context, home *files.TenantInfo, t *target, version *sitefs.Release) (notices []string, err error) {
+func (s *Service) activate(ctx context.Context, home *tenantHome, t *target, version *sitefs.Release) (notices []string, err error) {
 	live := liveRelease(version)
 	if live.ConfigErr != nil {
 		return nil, customerMistake(live.ConfigErr)
@@ -339,7 +384,7 @@ func (s *Service) activate(ctx context.Context, home *files.TenantInfo, t *targe
 	}
 	mode := t.mode()
 	move, undo := sitefs.OpActivate, sitefs.OpSetLinks
-	if s.releaseRoot != "" {
+	if home.managed {
 		move, undo = sitefs.OpCommit, sitefs.OpUndo
 		defer func() {
 			clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.extractLimit)
@@ -425,7 +470,7 @@ func (s *Service) activate(ctx context.Context, home *files.TenantInfo, t *targe
 }
 
 // links reads which versions the site's links lead to.
-func (s *Service) links(ctx context.Context, home *files.TenantInfo, site string) (sitefs.Links, error) {
+func (s *Service) links(ctx context.Context, home *tenantHome, site string) (sitefs.Links, error) {
 	resp, err := s.run(ctx, home, sitefs.Request{Op: sitefs.OpList, Domain: site}, nil)
 	if err != nil {
 		return sitefs.Links{}, err
@@ -435,11 +480,24 @@ func (s *Service) links(ctx context.Context, home *files.TenantInfo, site string
 		if r.Live {
 			l.Current = r.ID
 		}
-		if r.Previous {
+		// No link leads to a revision, which can be the previous version too.
+		if r.Previous && !r.Revision {
 			l.Previous = r.ID
 		}
 	}
-	return l, nil
+	if !home.keeps() || l.Current == "" {
+		return l, nil
+	}
+	// The list does not tell of assets kept for open pages. Making the live
+	// version live changes nothing and answers all links.
+	resp, err = s.run(ctx, home, sitefs.Request{Op: sitefs.OpActivate, Domain: site, ReleaseID: l.Current}, nil)
+	if err != nil {
+		return sitefs.Links{}, err
+	}
+	if resp.Links == nil {
+		return sitefs.Links{}, errors.New("the worker did not say how the links are")
+	}
+	return *resp.Links, nil
 }
 
 // customerMistake returns the mistake behind an activation's error, or nil
@@ -466,19 +524,32 @@ func customerMistake(err error) error {
 // agent stops or the account's switches are paused: then nothing is wrong with
 // it, and the same call again goes on from it, even after a restart took the
 // upload. Without such a call it goes like any kept version.
-func (s *Service) takeBack(ctx context.Context, home *files.TenantInfo, key resultKey, cause error) {
+func (s *Service) takeBack(ctx context.Context, home *tenantHome, key resultKey, cause error) {
 	var mistake *sitefs.Error
 	if errors.Is(cause, errLinksUnsure) || errors.Is(cause, nginx.ErrSwitchesPaused) || ctx.Err() != nil && !errors.As(cause, &mistake) {
 		return
 	}
+	op := sitefs.OpDeleteRelease
+	if home.Revisions != nil {
+		// Also on the volume: the home can have the version as a revision.
+		op = sitefs.OpDiscard
+	}
+	if s.cleanUp(ctx, home, op, key) {
+		s.results.drop(key)
+	}
+}
+
+// cleanUp removes the folder of a version that did not go live, also when the
+// caller is gone. OpDiscard leaves the version's revision.
+func (s *Service) cleanUp(ctx context.Context, home *tenantHome, op string, key resultKey) bool {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
-	if _, err := s.run(cleanupCtx, home, sitefs.Request{Op: sitefs.OpDeleteRelease, Domain: key.site, ReleaseID: key.releaseID}, nil); err != nil {
+	if _, err := s.run(cleanupCtx, home, sitefs.Request{Op: op, Domain: key.site, ReleaseID: key.releaseID}, nil); err != nil {
 		s.log.Warn("static sites: a version that did not go live could not be removed",
 			"tenant", key.tenantID, "site", key.site, "release", key.releaseID, "error", err)
-		return
+		return false
 	}
-	s.results.drop(key)
+	return true
 }
 
 // discardUpload removes a finished deploy's upload. What stays is swept once

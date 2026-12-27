@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/csv"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -148,28 +147,31 @@ func (q *VFSQuota) currentLimits(ctx context.Context, fs, username string) (quot
 	if err != nil || res.ExitCode != 0 {
 		return quotaLimits{}, false
 	}
+	values, ok := quotaCSVRow(res.Stdout, username, "BlockSoftLimit", "BlockHardLimit", "FileSoftLimit", "FileHardLimit")
+	if !ok {
+		return quotaLimits{}, false
+	}
+	return quotaLimits{blockSoftKB: values[0], blockHardKB: values[1], inodeSoft: values[2], inodeHard: values[3]}, true
+}
 
-	reader := csv.NewReader(strings.NewReader(res.Stdout))
+// quotaCSVRow returns the named columns of the tenant's row in a CSV report.
+// ok=false when the report cannot be read or does not mention the tenant.
+func quotaCSVRow(report, username string, names ...string) (values []uint64, ok bool) {
+	reader := csv.NewReader(strings.NewReader(report))
 	reader.FieldsPerRecord = -1
 	reader.TrimLeadingSpace = true
 	var columns map[string]int
 	for {
-		fields, readErr := reader.Read()
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			return quotaLimits{}, false
+		fields, err := reader.Read()
+		if err != nil {
+			// The end of the report, or one that is damaged.
+			return nil, false
 		}
 		for i := range fields {
 			fields[i] = strings.TrimSpace(fields[i])
 		}
 		if columns == nil {
-			var ok bool
-			columns, ok = quotaCSVColumns(fields)
-			if !ok {
-				columns = nil
-			}
+			columns, _ = quotaCSVColumns(fields, names)
 			continue
 		}
 		userColumn := columns["User"]
@@ -180,35 +182,19 @@ func (q *VFSQuota) currentLimits(ctx context.Context, fs, username string) (quot
 		if strings.HasPrefix(user, "#") || user != username {
 			continue
 		}
-		value := func(name string) (string, bool) {
+		for _, name := range names {
 			column := columns[name]
 			if column >= len(fields) {
-				return "", false
+				return nil, false
 			}
-			return fields[column], true
+			value, ok := parseCSVLimit(fields[column])
+			if !ok {
+				return nil, false
+			}
+			values = append(values, value)
 		}
-		blockSoftRaw, hasBlockSoft := value("BlockSoftLimit")
-		blockHardRaw, hasBlockHard := value("BlockHardLimit")
-		inodeSoftRaw, hasInodeSoft := value("FileSoftLimit")
-		inodeHardRaw, hasInodeHard := value("FileHardLimit")
-		if !hasBlockSoft || !hasBlockHard || !hasInodeSoft || !hasInodeHard {
-			return quotaLimits{}, false
-		}
-		blockSoft, okBlockSoft := parseCSVLimit(blockSoftRaw)
-		blockHard, okBlockHard := parseCSVLimit(blockHardRaw)
-		inodeSoft, okInodeSoft := parseCSVLimit(inodeSoftRaw)
-		inodeHard, okInodeHard := parseCSVLimit(inodeHardRaw)
-		if !okBlockSoft || !okBlockHard || !okInodeSoft || !okInodeHard {
-			return quotaLimits{}, false
-		}
-		return quotaLimits{
-			blockSoftKB: blockSoft,
-			blockHardKB: blockHard,
-			inodeSoft:   inodeSoft,
-			inodeHard:   inodeHard,
-		}, true
+		return values, true
 	}
-	return quotaLimits{}, false
 }
 
 func (q *VFSQuota) runRepquotaCSV(ctx context.Context, fs string) (platform.CmdResult, error) {
@@ -219,10 +205,11 @@ func (q *VFSQuota) runRepquotaCSV(ctx context.Context, fs string) (platform.CmdR
 	return q.exec.Run(ctx, "repquota", args...)
 }
 
-func quotaCSVColumns(fields []string) (map[string]int, bool) {
-	required := map[string]struct{}{
-		"User": {}, "BlockSoftLimit": {}, "BlockHardLimit": {},
-		"FileSoftLimit": {}, "FileHardLimit": {},
+// quotaCSVColumns finds User and the named columns in the header row.
+func quotaCSVColumns(fields, names []string) (map[string]int, bool) {
+	required := map[string]struct{}{"User": {}}
+	for _, name := range names {
+		required[name] = struct{}{}
 	}
 	columns := make(map[string]int, len(required))
 	for i, field := range fields {

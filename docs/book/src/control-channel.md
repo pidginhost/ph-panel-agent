@@ -36,6 +36,7 @@ currently serve, as stable lowercase tokens:
 | `dns_cluster_v1` | The Knot DNS provisioner is configured, so the agent serves `ApplyDNSCluster`. It does not mean the node is ready for clustering; see [DNS cluster identity](#dns-cluster-identity). |
 | `node_profile_static_v1` | The agent is running the dedicated static profile. Check `static_sites_v1` too before placing accounts. |
 | `static_sites_v1` | The node serves static sites and `SiteService`: the web provisioner is nginx 1.21.1 or newer on the Debian family. |
+| `static_revisions_v1` | The agent understands `Tenant.static_revisions` and the calls for earlier versions of static sites. Sent with `static_sites_v1`, under the same conditions. |
 | `page_cache_v1` | The web provisioner is nginx and the node is not on the static profile, so it renders per-domain page caches and serves `CacheService`. |
 | `runtime-<name>-<version>` | The runtime version supports this platform and its selected binary is executable, or the definition needs no process. Names are lowercased and version dots become underscores: `runtime-php-8_5`, `runtime-python-3_14`. |
 | `php-ext-<version>-<extension>` | A reported PHP version has an FPM configuration entry for one of the default extensions (`gmp`, `igbinary`, `imagick`, `redis`, `soap`, `sqlite3`): `php-ext-8_4-imagick`. Debian family only. Sent after the runtime tokens. |
@@ -44,10 +45,10 @@ Capabilities are host state, not configuration, so they ride the heartbeat
 rather than enrollment: bootstrap installing packages, an operator removing
 the ModSecurity tree, or a distro that has no connector packages all change
 the answer without the agent restarting. Each token is re-probed on every
-beat with a cheap read-only check. `static_sites_v1` is the exception: the agent
-reads the nginx version once, when it starts. Restart the agent after an nginx
-upgrade that brings a node to 1.21.1 or newer. An nginx version that cannot be
-read counts as too old.
+beat with a cheap read-only check. `static_sites_v1` and `static_revisions_v1`
+are the exceptions: the agent reads the nginx version once, when it starts.
+Restart the agent after an nginx upgrade that brings a node to 1.21.1 or
+newer. An nginx version that cannot be read counts as too old.
 
 Runtime tokens use the current loaded definitions, including versions the
 panel pushed with `SetRuntimes`. As in provisioning, the first definition for

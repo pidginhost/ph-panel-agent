@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Static sites can keep up to 5 earlier versions in the customer's space, storing only files that changed: the per-account setting `Tenant.static_revisions`, the `static_revisions_v1` capability, the `GetRevisions` and `ApplyRevisions` calls and `accept_incomplete` on `Activate`. Sites with a version on the separate release volume move into the home as they are used. When the quota is full, earlier versions are removed to make room, the oldest first. Accounts without the setting work as before. Do not downgrade the agent once an account has the setting.
+
+### Fixed
+
+- On a release volume, undoing a switch puts the live version back before the previous one. An agent stopped in between no longer leaves the refused version live with the good one unprotected.
+
+### Deprecated
+
+- `tenants.static_release_root` and `tenants.static_release_quotas` are still accepted. Remove them only after every account on the node answered `settled` to `ApplyRevisions` and the mounted volume holds no files; the provisioners guide has the steps.
+
 ## [1.10.0] - 2026-12-26
 
 Paired with PH Panel 1.10.0.

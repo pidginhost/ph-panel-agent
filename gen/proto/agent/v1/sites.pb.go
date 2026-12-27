@@ -27,7 +27,9 @@ type SiteError struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Code          string                 `protobuf:"bytes,1,opt,name=code,proto3" json:"code,omitempty"`
 	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`
-	Line          uint32                 `protobuf:"varint,3,opt,name=line,proto3" json:"line,omitempty"` // line of pidgin.toml, or 0
+	Line          uint32                 `protobuf:"varint,3,opt,name=line,proto3" json:"line,omitempty"`   // line of pidgin.toml, or 0
+	Paths         []string               `protobuf:"bytes,4,rep,name=paths,proto3" json:"paths,omitempty"`  // some of the files an incomplete version lacks
+	Count         uint32                 `protobuf:"varint,5,opt,name=count,proto3" json:"count,omitempty"` // how many files it lacks
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -83,6 +85,20 @@ func (x *SiteError) GetLine() uint32 {
 	return 0
 }
 
+func (x *SiteError) GetPaths() []string {
+	if x != nil {
+		return x.Paths
+	}
+	return nil
+}
+
+func (x *SiteError) GetCount() uint32 {
+	if x != nil {
+		return x.Count
+	}
+	return 0
+}
+
 type SiteRelease struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Id            string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
@@ -91,6 +107,8 @@ type SiteRelease struct {
 	Bytes         uint64                 `protobuf:"varint,4,opt,name=bytes,proto3" json:"bytes,omitempty"`
 	Live          bool                   `protobuf:"varint,5,opt,name=live,proto3" json:"live,omitempty"`
 	Previous      bool                   `protobuf:"varint,6,opt,name=previous,proto3" json:"previous,omitempty"`
+	StoredBytes   uint64                 `protobuf:"varint,7,opt,name=stored_bytes,json=storedBytes,proto3" json:"stored_bytes,omitempty"` // space an earlier version takes by itself
+	Incomplete    bool                   `protobuf:"varint,8,opt,name=incomplete,proto3" json:"incomplete,omitempty"`                      // an earlier version that lacks files
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -163,6 +181,20 @@ func (x *SiteRelease) GetLive() bool {
 func (x *SiteRelease) GetPrevious() bool {
 	if x != nil {
 		return x.Previous
+	}
+	return false
+}
+
+func (x *SiteRelease) GetStoredBytes() uint64 {
+	if x != nil {
+		return x.StoredBytes
+	}
+	return 0
+}
+
+func (x *SiteRelease) GetIncomplete() bool {
+	if x != nil {
+		return x.Incomplete
 	}
 	return false
 }
@@ -1061,12 +1093,13 @@ func (x *ListSiteReleasesResponse) GetInventoryComplete() bool {
 }
 
 type ActivateSiteRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
-	Domain        string                 `protobuf:"bytes,2,opt,name=domain,proto3" json:"domain,omitempty"`
-	ReleaseId     string                 `protobuf:"bytes,3,opt,name=release_id,json=releaseId,proto3" json:"release_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	TenantId         string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	Domain           string                 `protobuf:"bytes,2,opt,name=domain,proto3" json:"domain,omitempty"`
+	ReleaseId        string                 `protobuf:"bytes,3,opt,name=release_id,json=releaseId,proto3" json:"release_id,omitempty"`
+	AcceptIncomplete bool                   `protobuf:"varint,4,opt,name=accept_incomplete,json=acceptIncomplete,proto3" json:"accept_incomplete,omitempty"` // go back even to a version that lacks files
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *ActivateSiteRequest) Reset() {
@@ -1118,6 +1151,13 @@ func (x *ActivateSiteRequest) GetReleaseId() string {
 		return x.ReleaseId
 	}
 	return ""
+}
+
+func (x *ActivateSiteRequest) GetAcceptIncomplete() bool {
+	if x != nil {
+		return x.AcceptIncomplete
+	}
+	return false
 }
 
 type ActivateSiteResponse struct {
@@ -1492,15 +1532,181 @@ func (x *GetAccountStateResponse) GetSites() []string {
 	return nil
 }
 
+type GetRevisionsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GetRevisionsRequest) Reset() {
+	*x = GetRevisionsRequest{}
+	mi := &file_agent_v1_sites_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GetRevisionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GetRevisionsRequest) ProtoMessage() {}
+
+func (x *GetRevisionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_sites_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GetRevisionsRequest.ProtoReflect.Descriptor instead.
+func (*GetRevisionsRequest) Descriptor() ([]byte, []int) {
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *GetRevisionsRequest) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
+type ApplyRevisionsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	TenantId      string                 `protobuf:"bytes,1,opt,name=tenant_id,json=tenantId,proto3" json:"tenant_id,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApplyRevisionsRequest) Reset() {
+	*x = ApplyRevisionsRequest{}
+	mi := &file_agent_v1_sites_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApplyRevisionsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApplyRevisionsRequest) ProtoMessage() {}
+
+func (x *ApplyRevisionsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_sites_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApplyRevisionsRequest.ProtoReflect.Descriptor instead.
+func (*ApplyRevisionsRequest) Descriptor() ([]byte, []int) {
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *ApplyRevisionsRequest) GetTenantId() string {
+	if x != nil {
+		return x.TenantId
+	}
+	return ""
+}
+
+type RevisionsState struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Set           bool                   `protobuf:"varint,1,opt,name=set,proto3" json:"set,omitempty"`             // false: the panel never sent the setting
+	Keep          uint32                 `protobuf:"varint,2,opt,name=keep,proto3" json:"keep,omitempty"`           // the stored setting
+	Revisions     uint32                 `protobuf:"varint,3,opt,name=revisions,proto3" json:"revisions,omitempty"` // earlier versions kept, over all sites
+	Bytes         uint64                 `protobuf:"varint,4,opt,name=bytes,proto3" json:"bytes,omitempty"`         // space they take
+	Settled       bool                   `protobuf:"varint,5,opt,name=settled,proto3" json:"settled,omitempty"`     // no site has work left for the setting
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RevisionsState) Reset() {
+	*x = RevisionsState{}
+	mi := &file_agent_v1_sites_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RevisionsState) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RevisionsState) ProtoMessage() {}
+
+func (x *RevisionsState) ProtoReflect() protoreflect.Message {
+	mi := &file_agent_v1_sites_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RevisionsState.ProtoReflect.Descriptor instead.
+func (*RevisionsState) Descriptor() ([]byte, []int) {
+	return file_agent_v1_sites_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *RevisionsState) GetSet() bool {
+	if x != nil {
+		return x.Set
+	}
+	return false
+}
+
+func (x *RevisionsState) GetKeep() uint32 {
+	if x != nil {
+		return x.Keep
+	}
+	return 0
+}
+
+func (x *RevisionsState) GetRevisions() uint32 {
+	if x != nil {
+		return x.Revisions
+	}
+	return 0
+}
+
+func (x *RevisionsState) GetBytes() uint64 {
+	if x != nil {
+		return x.Bytes
+	}
+	return 0
+}
+
+func (x *RevisionsState) GetSettled() bool {
+	if x != nil {
+		return x.Settled
+	}
+	return false
+}
+
 var File_agent_v1_sites_proto protoreflect.FileDescriptor
 
 const file_agent_v1_sites_proto_rawDesc = "" +
 	"\n" +
-	"\x14agent/v1/sites.proto\x12\bagent.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"M\n" +
+	"\x14agent/v1/sites.proto\x12\bagent.v1\x1a\x1fgoogle/protobuf/timestamp.proto\"y\n" +
 	"\tSiteError\x12\x12\n" +
 	"\x04code\x18\x01 \x01(\tR\x04code\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12\x12\n" +
-	"\x04line\x18\x03 \x01(\rR\x04line\"\xb4\x01\n" +
+	"\x04line\x18\x03 \x01(\rR\x04line\x12\x14\n" +
+	"\x05paths\x18\x04 \x03(\tR\x05paths\x12\x14\n" +
+	"\x05count\x18\x05 \x01(\rR\x05count\"\xf7\x01\n" +
 	"\vSiteRelease\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x129\n" +
 	"\n" +
@@ -1508,7 +1714,11 @@ const file_agent_v1_sites_proto_rawDesc = "" +
 	"\x05files\x18\x03 \x01(\rR\x05files\x12\x14\n" +
 	"\x05bytes\x18\x04 \x01(\x04R\x05bytes\x12\x12\n" +
 	"\x04live\x18\x05 \x01(\bR\x04live\x12\x1a\n" +
-	"\bprevious\x18\x06 \x01(\bR\bprevious\"\x9f\x01\n" +
+	"\bprevious\x18\x06 \x01(\bR\bprevious\x12!\n" +
+	"\fstored_bytes\x18\a \x01(\x04R\vstoredBytes\x12\x1e\n" +
+	"\n" +
+	"incomplete\x18\b \x01(\bR\n" +
+	"incomplete\"\x9f\x01\n" +
 	"\x18UploadSiteArchiveRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x1d\n" +
 	"\n" +
@@ -1579,12 +1789,13 @@ const file_agent_v1_sites_proto_rawDesc = "" +
 	"\x10inventory_format\x18\x02 \x01(\tR\x0finventoryFormat\x12%\n" +
 	"\x0einventory_base\x18\x03 \x01(\tR\rinventoryBase\x12)\n" +
 	"\x10inventory_hashes\x18\x04 \x01(\fR\x0finventoryHashes\x12-\n" +
-	"\x12inventory_complete\x18\x05 \x01(\bR\x11inventoryComplete\"i\n" +
+	"\x12inventory_complete\x18\x05 \x01(\bR\x11inventoryComplete\"\x96\x01\n" +
 	"\x13ActivateSiteRequest\x12\x1b\n" +
 	"\ttenant_id\x18\x01 \x01(\tR\btenantId\x12\x16\n" +
 	"\x06domain\x18\x02 \x01(\tR\x06domain\x12\x1d\n" +
 	"\n" +
-	"release_id\x18\x03 \x01(\tR\treleaseId\"\x8c\x01\n" +
+	"release_id\x18\x03 \x01(\tR\treleaseId\x12+\n" +
+	"\x11accept_incomplete\x18\x04 \x01(\bR\x10acceptIncomplete\"\x8c\x01\n" +
 	"\x14ActivateSiteResponse\x12)\n" +
 	"\x05error\x18\x01 \x01(\v2\x13.agent.v1.SiteErrorR\x05error\x12/\n" +
 	"\arelease\x18\x02 \x01(\v2\x15.agent.v1.SiteReleaseR\arelease\x12\x18\n" +
@@ -1607,7 +1818,17 @@ const file_agent_v1_sites_proto_rawDesc = "" +
 	"\aserving\x18\x02 \x01(\bR\aserving\x12\x1c\n" +
 	"\tsuspended\x18\x03 \x01(\bR\tsuspended\x12\"\n" +
 	"\rdisk_limit_mb\x18\x04 \x01(\x04R\vdiskLimitMb\x12\x14\n" +
-	"\x05sites\x18\x05 \x03(\tR\x05sites2\xc3\x06\n" +
+	"\x05sites\x18\x05 \x03(\tR\x05sites\"2\n" +
+	"\x13GetRevisionsRequest\x12\x1b\n" +
+	"\ttenant_id\x18\x01 \x01(\tR\btenantId\"4\n" +
+	"\x15ApplyRevisionsRequest\x12\x1b\n" +
+	"\ttenant_id\x18\x01 \x01(\tR\btenantId\"\x84\x01\n" +
+	"\x0eRevisionsState\x12\x10\n" +
+	"\x03set\x18\x01 \x01(\bR\x03set\x12\x12\n" +
+	"\x04keep\x18\x02 \x01(\rR\x04keep\x12\x1c\n" +
+	"\trevisions\x18\x03 \x01(\rR\trevisions\x12\x14\n" +
+	"\x05bytes\x18\x04 \x01(\x04R\x05bytes\x12\x18\n" +
+	"\asettled\x18\x05 \x01(\bR\asettled2\xd9\a\n" +
 	"\vSiteService\x12Z\n" +
 	"\rUploadArchive\x12\".agent.v1.UploadSiteArchiveRequest\x1a#.agent.v1.UploadSiteArchiveResponse(\x01\x12^\n" +
 	"\x0fGetUploadStatus\x12$.agent.v1.GetSiteUploadStatusRequest\x1a%.agent.v1.GetSiteUploadStatusResponse\x12C\n" +
@@ -1619,7 +1840,9 @@ const file_agent_v1_sites_proto_rawDesc = "" +
 	"\rDeleteRelease\x12\".agent.v1.DeleteSiteReleaseRequest\x1a#.agent.v1.DeleteSiteReleaseResponse\x12G\n" +
 	"\n" +
 	"RemoveSite\x12\x1b.agent.v1.RemoveSiteRequest\x1a\x1c.agent.v1.RemoveSiteResponse\x12V\n" +
-	"\x0fGetAccountState\x12 .agent.v1.GetAccountStateRequest\x1a!.agent.v1.GetAccountStateResponseBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
+	"\x0fGetAccountState\x12 .agent.v1.GetAccountStateRequest\x1a!.agent.v1.GetAccountStateResponse\x12G\n" +
+	"\fGetRevisions\x12\x1d.agent.v1.GetRevisionsRequest\x1a\x18.agent.v1.RevisionsState\x12K\n" +
+	"\x0eApplyRevisions\x12\x1f.agent.v1.ApplyRevisionsRequest\x1a\x18.agent.v1.RevisionsStateBAZ?github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1;agentv1b\x06proto3"
 
 var (
 	file_agent_v1_sites_proto_rawDescOnce sync.Once
@@ -1633,7 +1856,7 @@ func file_agent_v1_sites_proto_rawDescGZIP() []byte {
 	return file_agent_v1_sites_proto_rawDescData
 }
 
-var file_agent_v1_sites_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_agent_v1_sites_proto_msgTypes = make([]protoimpl.MessageInfo, 27)
 var file_agent_v1_sites_proto_goTypes = []any{
 	(*SiteError)(nil),                   // 0: agent.v1.SiteError
 	(*SiteRelease)(nil),                 // 1: agent.v1.SiteRelease
@@ -1659,10 +1882,13 @@ var file_agent_v1_sites_proto_goTypes = []any{
 	(*RemoveSiteResponse)(nil),          // 21: agent.v1.RemoveSiteResponse
 	(*GetAccountStateRequest)(nil),      // 22: agent.v1.GetAccountStateRequest
 	(*GetAccountStateResponse)(nil),     // 23: agent.v1.GetAccountStateResponse
-	(*timestamppb.Timestamp)(nil),       // 24: google.protobuf.Timestamp
+	(*GetRevisionsRequest)(nil),         // 24: agent.v1.GetRevisionsRequest
+	(*ApplyRevisionsRequest)(nil),       // 25: agent.v1.ApplyRevisionsRequest
+	(*RevisionsState)(nil),              // 26: agent.v1.RevisionsState
+	(*timestamppb.Timestamp)(nil),       // 27: google.protobuf.Timestamp
 }
 var file_agent_v1_sites_proto_depIdxs = []int32{
-	24, // 0: agent.v1.SiteRelease.created_at:type_name -> google.protobuf.Timestamp
+	27, // 0: agent.v1.SiteRelease.created_at:type_name -> google.protobuf.Timestamp
 	0,  // 1: agent.v1.DeploySiteResponse.error:type_name -> agent.v1.SiteError
 	1,  // 2: agent.v1.DeploySiteResponse.release:type_name -> agent.v1.SiteRelease
 	10, // 3: agent.v1.ListSiteRoutingResponse.sites:type_name -> agent.v1.SiteRouting
@@ -1682,18 +1908,22 @@ var file_agent_v1_sites_proto_depIdxs = []int32{
 	18, // 17: agent.v1.SiteService.DeleteRelease:input_type -> agent.v1.DeleteSiteReleaseRequest
 	20, // 18: agent.v1.SiteService.RemoveSite:input_type -> agent.v1.RemoveSiteRequest
 	22, // 19: agent.v1.SiteService.GetAccountState:input_type -> agent.v1.GetAccountStateRequest
-	3,  // 20: agent.v1.SiteService.UploadArchive:output_type -> agent.v1.UploadSiteArchiveResponse
-	5,  // 21: agent.v1.SiteService.GetUploadStatus:output_type -> agent.v1.GetSiteUploadStatusResponse
-	7,  // 22: agent.v1.SiteService.Deploy:output_type -> agent.v1.DeploySiteResponse
-	13, // 23: agent.v1.SiteService.GetSite:output_type -> agent.v1.GetSiteResponse
-	11, // 24: agent.v1.SiteService.ListSiteRouting:output_type -> agent.v1.ListSiteRoutingResponse
-	15, // 25: agent.v1.SiteService.ListReleases:output_type -> agent.v1.ListSiteReleasesResponse
-	17, // 26: agent.v1.SiteService.Activate:output_type -> agent.v1.ActivateSiteResponse
-	19, // 27: agent.v1.SiteService.DeleteRelease:output_type -> agent.v1.DeleteSiteReleaseResponse
-	21, // 28: agent.v1.SiteService.RemoveSite:output_type -> agent.v1.RemoveSiteResponse
-	23, // 29: agent.v1.SiteService.GetAccountState:output_type -> agent.v1.GetAccountStateResponse
-	20, // [20:30] is the sub-list for method output_type
-	10, // [10:20] is the sub-list for method input_type
+	24, // 20: agent.v1.SiteService.GetRevisions:input_type -> agent.v1.GetRevisionsRequest
+	25, // 21: agent.v1.SiteService.ApplyRevisions:input_type -> agent.v1.ApplyRevisionsRequest
+	3,  // 22: agent.v1.SiteService.UploadArchive:output_type -> agent.v1.UploadSiteArchiveResponse
+	5,  // 23: agent.v1.SiteService.GetUploadStatus:output_type -> agent.v1.GetSiteUploadStatusResponse
+	7,  // 24: agent.v1.SiteService.Deploy:output_type -> agent.v1.DeploySiteResponse
+	13, // 25: agent.v1.SiteService.GetSite:output_type -> agent.v1.GetSiteResponse
+	11, // 26: agent.v1.SiteService.ListSiteRouting:output_type -> agent.v1.ListSiteRoutingResponse
+	15, // 27: agent.v1.SiteService.ListReleases:output_type -> agent.v1.ListSiteReleasesResponse
+	17, // 28: agent.v1.SiteService.Activate:output_type -> agent.v1.ActivateSiteResponse
+	19, // 29: agent.v1.SiteService.DeleteRelease:output_type -> agent.v1.DeleteSiteReleaseResponse
+	21, // 30: agent.v1.SiteService.RemoveSite:output_type -> agent.v1.RemoveSiteResponse
+	23, // 31: agent.v1.SiteService.GetAccountState:output_type -> agent.v1.GetAccountStateResponse
+	26, // 32: agent.v1.SiteService.GetRevisions:output_type -> agent.v1.RevisionsState
+	26, // 33: agent.v1.SiteService.ApplyRevisions:output_type -> agent.v1.RevisionsState
+	22, // [22:34] is the sub-list for method output_type
+	10, // [10:22] is the sub-list for method input_type
 	10, // [10:10] is the sub-list for extension type_name
 	10, // [10:10] is the sub-list for extension extendee
 	0,  // [0:10] is the sub-list for field type_name
@@ -1710,7 +1940,7 @@ func file_agent_v1_sites_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_agent_v1_sites_proto_rawDesc), len(file_agent_v1_sites_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   24,
+			NumMessages:   27,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

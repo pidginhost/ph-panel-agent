@@ -125,6 +125,17 @@ func releaseExists(root *tenantfs.Dir, id string, t TenantRef) (bool, error) {
 	return true, nil
 }
 
+// Exists reports whether the account has a folder on the volume. A mount that
+// cannot be trusted is an error, never an account without one.
+func (s *ReleaseStore) Exists(ctx context.Context, id string, t TenantRef) (exists bool, err error) {
+	root, err := s.open(ctx, id, t)
+	if err != nil {
+		return false, err
+	}
+	defer func() { err = errors.Join(err, root.Close()) }()
+	return releaseExists(root, id, t)
+}
+
 // Managed deploys hold the tenant lock across extraction and activation.
 // Allow for retained versions and a snapshot of writable live files, plus
 // one new site. Even incremental archives count reused bytes and implicit

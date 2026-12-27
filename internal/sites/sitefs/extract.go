@@ -1,10 +1,12 @@
 package sitefs
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path"
@@ -63,6 +65,23 @@ type Request struct {
 	// sets it: what the disk reports below a home may be the account's
 	// share.
 	Spare *uint64 `json:"spare,omitempty"`
+	// Keep is how many revisions the account keeps of each site, 0 to
+	// MaxRevisions. Without it the site has no revisions and the fields below
+	// mean nothing.
+	Keep *int `json:"keep,omitempty"`
+	// NoVolume says that the account has nothing on a release volume. Then a
+	// link to it that was left in the home tells of no unfinished move.
+	NoVolume bool `json:"no_volume,omitempty"`
+	// NoReleaseRoot says that the node has no release volume at all, which
+	// goes further than NoVolume: a previous that leads there counts as none.
+	// It came with an old backup of the home, or the configuration lost the
+	// volume too early, so the link stays.
+	NoReleaseRoot bool `json:"no_release_root,omitempty"`
+	// Accept lets OpRestore bring back a version whose content is partly gone.
+	Accept bool `json:"accept,omitempty"`
+	// QuotaFree is how many bytes the account may still write, nil when that
+	// is not known.
+	QuotaFree *uint64 `json:"quota_free,omitempty"`
 }
 
 // Response is the worker's answer. A customer mistake is in Error; a
@@ -80,11 +99,30 @@ type Response struct {
 	Release   *Release   `json:"release,omitempty"`
 	Releases  []Release  `json:"releases,omitempty"`
 	Links     *Links     `json:"links,omitempty"`
-	// Removed are the versions a prune removed.
+	// Removed are the versions a prune removed. With Request.Keep they are the
+	// revisions that a settling removed or that made room on a full quota,
+	// also when the operation was refused; one of another site of the account
+	// is "<domain>/<id>".
 	Removed []string `json:"removed,omitempty"`
 	// Unfinished says what a prune could not remove, at most
-	// MaxUnfinishedBytes long; what it removed is in Removed all the same.
+	// MaxUnfinishedBytes long; what it removed is in Removed all the same. With
+	// Request.Keep it says what an operation went on without, or beside Error
+	// what caused that. It is for the log, never for the customer.
 	Unfinished string `json:"unfinished,omitempty"`
+	// Retired answers an inspect: the version was live before and is gone, or
+	// with Request.ManagedRoot is only a revision in the home.
+	Retired bool `json:"retired,omitempty"`
+	// Pending answers a settling that left the version replaced as it is,
+	// because the site has no live version.
+	Pending bool `json:"pending,omitempty"`
+	// Managed says that the site is on the release volume. It answers an adopt
+	// that could not move it, with the reason in Unfinished, and any operation
+	// with Request.Keep that was asked for without the volume and did nothing.
+	Managed bool `json:"managed,omitempty"`
+	// Unreachable is the version previous leads to on a release volume, with
+	// Request.NoReleaseRoot. It is for the log.
+	Unreachable string `json:"unreachable,omitempty"`
+	Usage       *Usage `json:"usage,omitempty"`
 }
 
 // MaxUnfinishedBytes bounds Response.Unfinished.
@@ -94,6 +132,13 @@ const MaxUnfinishedBytes = 4096
 type Links struct {
 	Current  string `json:"current,omitempty"` // release ids, "" when absent
 	Previous string `json:"previous,omitempty"`
+	// PreviousAssets is set instead of Previous when that version is settled
+	// and previous leads to the assets kept of it.
+	PreviousAssets string `json:"previous_assets,omitempty"`
+	// PreviousManaged is set instead of both when previous leads to a release
+	// volume that the node does not have. Then it counts as no version, but an
+	// undo puts it back.
+	PreviousManaged string `json:"previous_managed,omitempty"`
 }
 
 // Release describes one kept version.
@@ -108,6 +153,12 @@ type Release struct {
 	HTMLFiles int    `json:"html_files,omitempty"`
 	Live      bool   `json:"live,omitempty"`
 	Previous  bool   `json:"previous,omitempty"`
+	// Revision says that the version was live before and is kept as a revision.
+	Revision bool `json:"revision,omitempty"`
+	// Stored is how many bytes a revision alone holds.
+	Stored uint64 `json:"stored,omitempty"`
+	// Incomplete says that a revision may not come back exactly.
+	Incomplete bool `json:"incomplete,omitempty"`
 }
 
 // Limits of one extraction. Zero, or more than the upper bound, means the
@@ -134,10 +185,23 @@ type Extracted struct {
 	Bytes   uint64   `json:"bytes"`
 	Skipped int      `json:"skipped,omitempty"`
 	Notices []string `json:"notices,omitempty"`
+	// HTMLFiles counts the HTML files of a restored version, up to 2.
+	HTMLFiles int `json:"html_files,omitempty"`
 }
 
 // copyBody writes one file. Tests replace it to run out of space.
 var copyBody = io.Copy
+
+// makeDir makes one folder of a version. Tests replace it to run out of space.
+var makeDir = (*os.Root).Mkdir
+
+// The other calls a full quota can fail. Tests replace them likewise.
+var (
+	createFile = (*os.Root).OpenFile
+	closeFile  = (*os.File).Close
+	flush      = (*os.File).Sync
+	rename     = (*os.Root).Rename
+)
 
 // Extract unpacks archive, a .zip or .tar.gz, into
 // sites/<domain>/releases/<releaseID> of home, and keeps the archive's
@@ -160,10 +224,10 @@ func Extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limi
 // extract is Extract that writes nothing when the version needs more than
 // spare bytes, and fails as on a full disk.
 func extract(home *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
-	return extractFrom(home, home, archive, domain, releaseID, lim, spare, now)
+	return extractFrom(home, home, archive, domain, releaseID, lim, spare, build{}, now)
 }
 
-func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, now time.Time) (*Extracted, error) {
+func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string, lim Limits, spare *uint64, how build, now time.Time) (*Extracted, error) {
 	if home == nil || archive == nil {
 		return nil, errors.New("extract needs a home and an archive")
 	}
@@ -182,7 +246,7 @@ func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string
 	var src source
 	var members []member
 	if isIncremental(archive) {
-		delta, openErr := openIncremental(base, domain, archive, lim)
+		delta, openErr := openIncremental(base, domain, archive, lim, how.link)
 		if openErr != nil {
 			return nil, openErr
 		}
@@ -198,8 +262,17 @@ func extractFrom(home, base *os.Root, archive *os.File, domain, releaseID string
 	if err != nil {
 		return nil, err
 	}
-	if need := p.diskBytes(); spare != nil && need > *spare {
-		return nil, fmt.Errorf("the version needs %d bytes of disk and %d are to spare: %w", need, *spare, syscall.ENOSPC)
+	p.how = how
+	need := p.diskBytes()
+	if spare != nil {
+		if need > *spare {
+			return nil, fmt.Errorf("the version needs %d bytes of disk and %d are to spare: %w", need, *spare, syscall.ENOSPC)
+		}
+		room := *spare - need
+		p.room = &room
+	}
+	if err := p.makeRoom(need); err != nil {
+		return nil, err
 	}
 	return p.write(home, releasesDir, releaseID, now)
 }
@@ -214,9 +287,22 @@ func Run(home *os.Root, req Request, archive *os.File, now time.Time) (*Response
 		for _, link := range []string{linkCurrent, linkPrevious} {
 			target, err := home.Readlink("sites/" + req.Domain + "/" + link)
 			if err == nil && strings.HasPrefix(target, "managed/") {
+				if req.Keep != nil && req.NoReleaseRoot {
+					if link == linkPrevious || req.Op == OpRemove {
+						continue
+					}
+					return &Response{Error: refuse(CodePathConflict, "The live version of this site is on separate storage that the server is not set up to use now. Ask the administrator of the server to check that first. Only if the version is gone for good, as after a restore of an old backup, remove the link %s and publish the site again.", quote("sites/"+req.Domain+"/"+link))}, nil
+				}
+				if req.Keep != nil {
+					// Such an account moves off the volume site by site.
+					return &Response{Done: true, Managed: true}, nil
+				}
 				return nil, errors.New("managed release storage is required for this site")
 			}
 		}
+	}
+	if req.Keep != nil {
+		return RunRevisions(home, req, archive, now)
 	}
 	resp := &Response{}
 	var err error
@@ -397,16 +483,24 @@ func versionExists(home *os.Root, releasesDir, id string) (bool, error) {
 
 // countVersion counts a version already in place, up to the entry limit.
 func countVersion(home *os.Root, dir string) (*Extracted, error) {
+	t, err := countFolder(home, dir)
+	if err != nil {
+		return nil, err
+	}
+	return &Extracted{Files: t.files, Bytes: t.bytes}, nil
+}
+
+func countFolder(home *os.Root, dir string) (tally, error) {
 	v, err := home.OpenRoot(dir)
 	if err != nil {
-		return nil, fmt.Errorf("open %s: %w", dir, err)
+		return tally{}, fmt.Errorf("open %s: %w", dir, err)
 	}
 	defer v.Close() //nolint:errcheck // read-only
 	t, err := countTree(v)
 	if err != nil {
-		return nil, fmt.Errorf("count %s: %w", dir, err)
+		return tally{}, fmt.Errorf("count %s: %w", dir, err)
 	}
-	return &Extracted{Files: t.files, Bytes: t.bytes}, nil
+	return t, nil
 }
 
 // implicitDir marks a folder the archive holds only as part of other paths.
@@ -428,21 +522,60 @@ type plan struct {
 	settings []byte
 	skipped  int
 	notices  []string
+	how      build
+	// uncounted are the files diskBytes left out, by path. One that has to
+	// be copied after all takes its disk from room, nil for no bound.
+	uncounted map[string]bool
+	room      *uint64
+	// unsized says that only the writing shows what the version needs.
+	unsized bool
 }
 
 // diskBlock is the unit most file systems store files in.
 const diskBlock = 4 << 10
 
+func diskBlocks(size uint64) uint64 { return (size + diskBlock - 1) / diskBlock }
+
 // diskBytes is about what the version takes on disk: whole blocks for each
 // file, folder and link. newPlan bounds the sizes, so the sum does not wrap.
+// Files that should become links to the live version take nothing and are
+// noted in uncounted. In a full archive they are known only once written, so
+// there each file takes its disk from room for as long as it is one of its own.
 func (p *plan) diskBytes() uint64 {
+	delta, _ := p.src.(*incrementalSource)
+	p.uncounted = map[string]bool{}
+	p.unsized = p.how.link && p.how.base != "" && delta == nil
 	blocks := uint64(len(p.dirs) + len(p.links))
 	for i, m := range p.members {
 		if p.rel[i] != "" && m.kind == kindFile {
-			blocks += (m.size + diskBlock - 1) / diskBlock
+			if p.unsized || p.how.link && delta != nil && delta.links(i, p.rel[i]) {
+				p.uncounted[p.rel[i]] = true
+				continue
+			}
+			blocks += diskBlocks(m.size)
 		}
 	}
-	return (blocks + (uint64(len(p.settings))+diskBlock-1)/diskBlock) * diskBlock
+	return (blocks + diskBlocks(uint64(len(p.settings)))) * diskBlock
+}
+
+// manifestRoom is what the list of files of a version may take.
+const manifestRoom = 1 << 20
+
+// makeRoom removes history until the version, which needs that many bytes
+// beside its manifest, fits in what the account may still write. One that would
+// not fit without any history is refused and nothing removed. What is known
+// only while writing is left to the kernel, also when the numbers are old or
+// the sites cannot be listed.
+func (p *plan) makeRoom(need uint64) error {
+	h := p.how.history
+	if h == nil || h.quotaFree == nil || p.unsized {
+		return nil
+	}
+	need += manifestRoom
+	if need <= *h.quotaFree {
+		return nil
+	}
+	return h.cover(need - *h.quotaFree)
 }
 
 func newPlan(src source, members []member, lim Limits) (*plan, error) {
@@ -708,37 +841,69 @@ func escapingLink(name string) error {
 // write carries out the plan in a temporary folder beside the versions and
 // renames it into place.
 func (p *plan) write(home *os.Root, releasesDir, id string, now time.Time) (*Extracted, error) {
-	created, err := ensureFolders(home, releasesDir)
+	// A manifest under this name without the version is a leftover.
+	kept := keptFiles{manifest: p.how.link}
+	history := p.how.history
+	created, err := ensureFolders(home, releasesDir, history)
 	if err != nil {
-		return nil, discard(home, nil, created, id, false, err)
+		return nil, discard(home, nil, created, id, kept, err)
 	}
 	releases, err := home.OpenRoot(releasesDir)
 	if err != nil {
-		return nil, discard(home, nil, created, id, false, fmt.Errorf("open %s: %w", releasesDir, err))
+		return nil, discard(home, nil, created, id, kept, fmt.Errorf("open %s: %w", releasesDir, err))
 	}
 	defer releases.Close() //nolint:errcheck // nothing written through it is pending
 	tmp := ".tmp-" + id
 	// What an extraction that was killed left behind.
 	if err := removeTemporary(releases, id); err != nil {
-		return nil, discard(home, releases, created, id, false, err)
+		return nil, discard(home, releases, created, id, kept, err)
 	}
-	x, err := p.fill(releases, tmp, now)
+	var links *linking
+	if p.how.link {
+		if links, err = p.openLinking(home, releasesDir, tmp); err != nil {
+			return nil, discard(home, releases, created, id, kept, err)
+		}
+		defer links.close()
+	}
+	x, err := p.fill(releases, tmp, links, now)
 	if err != nil {
-		return nil, discard(home, releases, created, id, false, err)
+		return nil, discard(home, releases, created, id, kept, err)
 	}
-	keptConfig, err := p.keepSettings(releases, id, now)
+	err = history.retry(func() error {
+		var err error
+		kept.settings, err = p.keepSettings(releases, id, now)
+		if quotaFull(err) {
+			err = errors.Join(err, removeFile(releases, tmp+".toml"))
+		}
+		return err
+	})
 	if err != nil {
-		return nil, discard(home, releases, created, id, keptConfig, err)
+		return nil, discard(home, releases, created, id, kept, err)
 	}
-	if err := releases.Rename(tmp, id); err != nil {
-		return nil, discard(home, releases, created, id, keptConfig, fmt.Errorf("move version into place: %w", err))
+	if links != nil {
+		if err := p.keepManifest(releases, links, id, now); err != nil {
+			return nil, discard(home, releases, created, id, kept, err)
+		}
+	}
+	if p.how.sync {
+		files, dirs, err := regularFiles(links.version)
+		if err == nil {
+			err = history.retry(func() error { return syncVersion(links.version, slices.Collect(maps.Keys(files)), dirs) })
+		}
+		if err != nil {
+			return nil, discard(home, releases, created, id, kept, err)
+		}
+	}
+	if err := history.retry(func() error { return rename(releases, tmp, id) }); err != nil {
+		return nil, discard(home, releases, created, id, kept, fmt.Errorf("move version into place: %w", err))
 	}
 	return x, nil
 }
 
 // ensureFolders creates the folders above the versions that are missing,
-// with modes set exactly, and returns the ones it created.
-func ensureFolders(home *os.Root, releasesDir string) ([]string, error) {
+// with modes set exactly, and returns the ones it created. history is as in
+// build.
+func ensureFolders(home *os.Root, releasesDir string, history *room) ([]string, error) {
 	var created []string
 	for _, p := range siteFolders(releasesDir) {
 		info, err := home.Lstat(p)
@@ -750,7 +915,7 @@ func ensureFolders(home *os.Root, releasesDir string) ([]string, error) {
 		case !errors.Is(err, fs.ErrNotExist):
 			return created, fmt.Errorf("inspect %s: %w", p, err)
 		}
-		err = home.Mkdir(p, 0o755)
+		err = history.retry(func() error { return makeDir(home, p, 0o755) })
 		if errors.Is(err, fs.ErrExist) {
 			// A deploy of another domain of the account made it meanwhile.
 			if info, err := home.Lstat(p); err == nil && info.IsDir() {
@@ -781,9 +946,14 @@ func removeTemporary(releases *os.Root, id string) error {
 }
 
 // fill writes the version into releases/tmp: folders, then files in archive
-// order, then links, then the times of the folders.
-func (p *plan) fill(releases *os.Root, tmp string, now time.Time) (*Extracted, error) {
-	if err := releases.Mkdir(tmp, 0o755); err != nil {
+// order, then links, then the times of the folders. With links, unchanged
+// files are shared with the live version.
+func (p *plan) fill(releases *os.Root, tmp string, links *linking, now time.Time) (*Extracted, error) {
+	history := p.how.history
+	mkdir := func(dir *os.Root, name string) error {
+		return history.retry(func() error { return makeDir(dir, name, 0o755) })
+	}
+	if err := mkdir(releases, tmp); err != nil {
 		return nil, fmt.Errorf("create temporary version: %w", err)
 	}
 	if err := releases.Chmod(tmp, 0o755); err != nil {
@@ -793,9 +963,13 @@ func (p *plan) fill(releases *os.Root, tmp string, now time.Time) (*Extracted, e
 	if err != nil {
 		return nil, fmt.Errorf("open temporary version: %w", err)
 	}
-	defer v.Close() //nolint:errcheck // every file written through it is closed and checked
+	if links != nil {
+		links.version = v // closed with links, as the manifest is made from it
+	} else {
+		defer v.Close() //nolint:errcheck // every file written through it is closed and checked
+	}
 	for _, d := range p.dirs {
-		if err := v.Mkdir(d, 0o755); err != nil {
+		if err := mkdir(v, d); err != nil {
 			return nil, fmt.Errorf("create %s: %w", d, err)
 		}
 		if err := v.Chmod(d, 0o755); err != nil {
@@ -803,18 +977,30 @@ func (p *plan) fill(releases *os.Root, tmp string, now time.Time) (*Extracted, e
 		}
 	}
 	x := &Extracted{Skipped: p.skipped, Notices: p.notices}
-	wanted := func(i int) bool { return p.rel[i] != "" && p.members[i].kind == kindFile }
-	err = p.src.each(wanted, func(i int, body io.Reader) error {
-		n, err := p.writeFile(v, i, body, p.lim.ExtractedBytes-x.Bytes, now)
-		x.Bytes += n
-		x.Files++
-		return err
+	done := make([]bool, len(p.members))
+	wanted := func(i int) bool { return p.rel[i] != "" && p.members[i].kind == kindFile && !done[i] }
+	// After a step of freeing the archive is read again for the files that
+	// are still missing, the one that failed from its start.
+	err = history.retry(func() error {
+		return p.src.each(wanted, func(i int, body io.Reader) error {
+			n, err := p.writeFile(v, i, body, p.lim.ExtractedBytes-x.Bytes, links, now)
+			if err != nil {
+				if history != nil && quotaFull(err) {
+					err = errors.Join(err, links.takeBack(p.rel[i]))
+				}
+				return err
+			}
+			done[i] = true
+			x.Bytes += n
+			x.Files++
+			return nil
+		})
 	})
 	if err != nil {
 		return nil, err
 	}
 	for _, i := range p.links {
-		if err := v.Symlink(p.members[i].target, p.rel[i]); err != nil {
+		if err := history.retry(func() error { return makeLink(v, p.members[i].target, p.rel[i]) }); err != nil {
 			return nil, fmt.Errorf("create link %s: %w", p.rel[i], err)
 		}
 	}
@@ -849,18 +1035,42 @@ func (s *sourceReader) Read(b []byte) (int, error) {
 
 // writeFile writes member i with at most left bytes and returns how many it
 // wrote. The bytes are counted as written, whatever the header claims.
-func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, now time.Time) (uint64, error) {
+func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, links *linking, now time.Time) (uint64, error) {
 	rel := p.rel[i]
 	flags := os.O_WRONLY
 	ref, reuse := body.(*referenceReader)
+	if links != nil && reuse && rel == p.members[i].path {
+		size := uint64(ref.size) // #nosec G115 -- the size of a member is never negative
+		if size > left {
+			return 0, tooLarge(p.lim)
+		}
+		return size, links.reference(ref, rel, p.roomFor(rel), now)
+	}
 	if reuse {
 		flags = os.O_RDWR
 	}
-	f, err := v.OpenFile(rel, flags|os.O_CREATE|os.O_EXCL, 0o644)
+	own := false // whether the file stays one of its own
+	if room := p.roomFor(rel); room != nil {
+		need := diskBlocks(p.members[i].size) * diskBlock
+		if need > *room {
+			return 0, fmt.Errorf("%s needs %d bytes of disk and %d are to spare: %w", rel, need, *room, syscall.ENOSPC)
+		}
+		*room -= need
+		defer func() {
+			if !own {
+				*room += need
+			}
+		}()
+	}
+	f, err := createFile(v, rel, flags|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return 0, fmt.Errorf("create %s: %w", rel, err)
 	}
 	src := &sourceReader{r: io.LimitReader(body, int64(left)+1)} // #nosec G115 -- left is at most MaxExtractedBytes
+	h := fileHash(rel)
+	if links != nil {
+		src.r = io.TeeReader(src.r, h)
+	}
 	var n int64
 	if reuse && ref.size <= int64(left) && ref.clone(f) { // #nosec G115 -- left is bounded by MaxExtractedBytes
 		n, err = io.Copy(io.Discard, src)
@@ -873,7 +1083,7 @@ func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, now tim
 		// archive or the umask say.
 		err = f.Chmod(0o644)
 	}
-	if closeErr := f.Close(); err == nil && closeErr != nil {
+	if closeErr := closeFile(f); err == nil && closeErr != nil {
 		err = closeErr
 	}
 	switch {
@@ -888,6 +1098,11 @@ func (p *plan) writeFile(v *os.Root, i int, body io.Reader, left uint64, now tim
 	// constant time: the deploy time tells browsers the file changed.
 	if err := v.Chtimes(rel, now, now); err != nil {
 		return written, fmt.Errorf("set time of %s: %w", rel, err)
+	}
+	if links != nil {
+		shared, err := links.share(rel, n, hex.EncodeToString(h.Sum(nil)))
+		own = err == nil && !shared
+		return written, err
 	}
 	return written, nil
 }
@@ -921,15 +1136,15 @@ func (p *plan) keepSettings(releases *os.Root, id string, now time.Time) (bool, 
 		return false, nil
 	}
 	tmp := ".tmp-" + final
-	f, err := releases.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	f, err := createFile(releases, tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return false, fmt.Errorf("create settings file: %w", err)
 	}
-	_, err = f.Write(p.settings)
+	_, err = writeBody(f, p.settings)
 	if err == nil {
 		err = f.Chmod(0o644)
 	}
-	if closeErr := f.Close(); err == nil && closeErr != nil {
+	if closeErr := closeFile(f); err == nil && closeErr != nil {
 		err = closeErr
 	}
 	if err == nil {
@@ -938,22 +1153,30 @@ func (p *plan) keepSettings(releases *os.Root, id string, now time.Time) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("write settings file: %w", err)
 	}
-	if err := releases.Rename(tmp, final); err != nil {
+	if err := rename(releases, tmp, final); err != nil {
 		return false, fmt.Errorf("move settings file into place: %w", err)
 	}
 	return true, nil
 }
 
+// keptFiles says which files beside a version discard removes.
+type keptFiles struct{ settings, manifest bool }
+
 // discard removes what this extraction wrote and returns why it stopped.
 // A full quota is the customer's quota_exceeded. If the removal
 // fails too, the result is a failure, so a retry cleans up.
-func discard(home, releases *os.Root, created []string, id string, keptConfig bool, cause error) error {
+func discard(home, releases *os.Root, created []string, id string, kept keptFiles, cause error) error {
 	var errs []error
 	if releases != nil {
 		errs = append(errs, removeTemporary(releases, id))
-		if keptConfig {
+		if kept.settings {
 			if err := releases.Remove(id + ".toml"); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				errs = append(errs, fmt.Errorf("remove settings file: %w", err))
+			}
+		}
+		if kept.manifest {
+			if err := releases.Remove(id + manifestSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove manifest: %w", err))
 			}
 		}
 	}
@@ -964,7 +1187,7 @@ func discard(home, releases *os.Root, created []string, id string, keptConfig bo
 		}
 	}
 	if err := errors.Join(errs...); err != nil {
-		return fmt.Errorf("extraction stopped (%v) and what it wrote could not be removed: %w", cause, err)
+		return fmt.Errorf("making the version stopped (%v) and what it wrote could not be removed: %w", cause, err)
 	}
 	if quotaFull(cause) {
 		return refuse(CodeQuotaExceeded, "The account has no disk space or number of files left for this version.")

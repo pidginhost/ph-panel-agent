@@ -258,6 +258,13 @@ message Tenant {
   // Select a neutral pause page for a traffic-only suspension. This flag
   // travels with status and never authorizes or releases a suspension.
   bool traffic_paused = 16;
+  // Earlier versions of static sites. Absent: unknown to the panel. An
+  // UPDATE or a full sync without it keeps the stored one.
+  StaticRevisions static_revisions = 17;
+}
+
+message StaticRevisions {
+  uint32 keep = 1; // earlier versions per static site, 0 to 5
 }
 
 // TenantAddresses are the account's dedicated IPs. Every vhost of the

@@ -18,6 +18,7 @@ func managedNode(t *testing.T, limit uint64) *node {
 	n.change(alice, func(a *agentv1.Tenant) { a.Limits = &agentv1.ResourceLimits{DiskQuotaBytes: limit} })
 	n.managedRoot = filepath.Join(n.root, "provider")
 	require.NoError(t, os.MkdirAll(filepath.Join(n.managedRoot, alice), 0750))
+	n.device = ownDevice(n)
 	n.restart()
 	return n
 }

@@ -6,16 +6,20 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"syscall"
 )
 
 // LiveBytes sums published files and saved settings across this account.
 // A candidate replaces its own site in the sum. Aliases share a single
 // site directory. Never trust a cached size or a truncated listing.
 func LiveBytes(home *os.Root, domain, candidate string) (uint64, error) {
-	return liveBytes(home, domain, candidate, MaxEntries)
+	return liveBytes(home, domain, candidate, MaxEntries, false)
 }
 
-func liveBytes(home *os.Root, domain, candidate string, limit int) (uint64, error) {
+// liveBytes is LiveBytes with a limit on the entries of a site. With keeps, for
+// an account with revisions, the assets a site keeps for open pages count for
+// nothing, also when they cannot be used.
+func liveBytes(home *os.Root, domain, candidate string, limit int, keeps bool) (uint64, error) {
 	if domain != "" || candidate != "" {
 		if err := CheckSite(domain, candidate); err != nil {
 			return 0, err
@@ -43,7 +47,7 @@ func liveBytes(home *os.Root, domain, candidate string, limit int) (uint64, erro
 			id = candidate
 			found = true
 		}
-		n, err := siteBytes(home, e.Name(), id, limit)
+		n, err := siteBytes(home, e.Name(), id, limit, keeps)
 		if err != nil {
 			return err
 		}
@@ -59,8 +63,8 @@ func liveBytes(home *os.Root, domain, candidate string, limit int) (uint64, erro
 	return total, nil
 }
 
-func siteBytes(home *os.Root, domain, id string, limit int) (uint64, error) {
-	s, err := openSite(home, domain)
+func siteBytes(home *os.Root, domain, id string, limit int, keeps bool) (uint64, error) {
+	s, err := openSiteOf(home, domain, keeps)
 	if err != nil {
 		return 0, err
 	}
@@ -141,9 +145,15 @@ func linkStaysInside(root *os.Root, p string) bool {
 	return err == nil && (info.IsDir() || info.Mode().IsRegular())
 }
 
+// openDir opens a folder to read or flush it. The customer can swap it for a
+// pipe meanwhile, which fails at once and must not hang the worker.
+func openDir(root *os.Root, name string) (*os.File, error) {
+	return root.OpenFile(name, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+}
+
 // Read one entry beyond the bound so an exactly full release still fits.
 func visitFolder(root *os.Root, name string, left int, visit func(fs.DirEntry) error) error {
-	dir, err := root.Open(name)
+	dir, err := openDir(root, name)
 	if err != nil {
 		return fmt.Errorf("open %s for accounting: %w", name, err)
 	}

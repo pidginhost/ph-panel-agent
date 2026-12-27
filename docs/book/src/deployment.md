@@ -84,8 +84,8 @@ No existing files or directories are removed. General hosting keeps its PHP layo
 
 Back up existing releases before the first cleanup. Each site keeps its live
 release and one rollback. Leave `tenants.static_release_root` unset to keep
-using home storage. Moving rollback data to a separate volume requires the
-[managed storage migration](provisioners.md#managed-release-storage).
+using home storage. The separate volume for rollback data is now
+[deprecated](provisioners.md#managed-release-storage).
 
 After upgrading both components, check the node heartbeat and compare its
 storage readings with the mounted filesystems. On a disposable site, publish

@@ -29,6 +29,8 @@ const (
 	SiteService_DeleteRelease_FullMethodName   = "/agent.v1.SiteService/DeleteRelease"
 	SiteService_RemoveSite_FullMethodName      = "/agent.v1.SiteService/RemoveSite"
 	SiteService_GetAccountState_FullMethodName = "/agent.v1.SiteService/GetAccountState"
+	SiteService_GetRevisions_FullMethodName    = "/agent.v1.SiteService/GetRevisions"
+	SiteService_ApplyRevisions_FullMethodName  = "/agent.v1.SiteService/ApplyRevisions"
 )
 
 // SiteServiceClient is the client API for SiteService service.
@@ -61,6 +63,11 @@ type SiteServiceClient interface {
 	RemoveSite(ctx context.Context, in *RemoveSiteRequest, opts ...grpc.CallOption) (*RemoveSiteResponse, error)
 	// GetAccountState checks the host and the vhosts loaded by nginx.
 	GetAccountState(ctx context.Context, in *GetAccountStateRequest, opts ...grpc.CallOption) (*GetAccountStateResponse, error)
+	// GetRevisions reads what the earlier versions of an account's sites take.
+	GetRevisions(ctx context.Context, in *GetRevisionsRequest, opts ...grpc.CallOption) (*RevisionsState, error)
+	// ApplyRevisions settles every site of the account with the stored
+	// setting. It is safe to repeat.
+	ApplyRevisions(ctx context.Context, in *ApplyRevisionsRequest, opts ...grpc.CallOption) (*RevisionsState, error)
 }
 
 type siteServiceClient struct {
@@ -174,6 +181,26 @@ func (c *siteServiceClient) GetAccountState(ctx context.Context, in *GetAccountS
 	return out, nil
 }
 
+func (c *siteServiceClient) GetRevisions(ctx context.Context, in *GetRevisionsRequest, opts ...grpc.CallOption) (*RevisionsState, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RevisionsState)
+	err := c.cc.Invoke(ctx, SiteService_GetRevisions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *siteServiceClient) ApplyRevisions(ctx context.Context, in *ApplyRevisionsRequest, opts ...grpc.CallOption) (*RevisionsState, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RevisionsState)
+	err := c.cc.Invoke(ctx, SiteService_ApplyRevisions_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // SiteServiceServer is the server API for SiteService service.
 // All implementations must embed UnimplementedSiteServiceServer
 // for forward compatibility.
@@ -204,6 +231,11 @@ type SiteServiceServer interface {
 	RemoveSite(context.Context, *RemoveSiteRequest) (*RemoveSiteResponse, error)
 	// GetAccountState checks the host and the vhosts loaded by nginx.
 	GetAccountState(context.Context, *GetAccountStateRequest) (*GetAccountStateResponse, error)
+	// GetRevisions reads what the earlier versions of an account's sites take.
+	GetRevisions(context.Context, *GetRevisionsRequest) (*RevisionsState, error)
+	// ApplyRevisions settles every site of the account with the stored
+	// setting. It is safe to repeat.
+	ApplyRevisions(context.Context, *ApplyRevisionsRequest) (*RevisionsState, error)
 	mustEmbedUnimplementedSiteServiceServer()
 }
 
@@ -243,6 +275,12 @@ func (UnimplementedSiteServiceServer) RemoveSite(context.Context, *RemoveSiteReq
 }
 func (UnimplementedSiteServiceServer) GetAccountState(context.Context, *GetAccountStateRequest) (*GetAccountStateResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetAccountState not implemented")
+}
+func (UnimplementedSiteServiceServer) GetRevisions(context.Context, *GetRevisionsRequest) (*RevisionsState, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetRevisions not implemented")
+}
+func (UnimplementedSiteServiceServer) ApplyRevisions(context.Context, *ApplyRevisionsRequest) (*RevisionsState, error) {
+	return nil, status.Error(codes.Unimplemented, "method ApplyRevisions not implemented")
 }
 func (UnimplementedSiteServiceServer) mustEmbedUnimplementedSiteServiceServer() {}
 func (UnimplementedSiteServiceServer) testEmbeddedByValue()                     {}
@@ -434,6 +472,42 @@ func _SiteService_GetAccountState_Handler(srv interface{}, ctx context.Context, 
 	return interceptor(ctx, in, info, handler)
 }
 
+func _SiteService_GetRevisions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetRevisionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SiteServiceServer).GetRevisions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SiteService_GetRevisions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SiteServiceServer).GetRevisions(ctx, req.(*GetRevisionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SiteService_ApplyRevisions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApplyRevisionsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SiteServiceServer).ApplyRevisions(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SiteService_ApplyRevisions_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SiteServiceServer).ApplyRevisions(ctx, req.(*ApplyRevisionsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // SiteService_ServiceDesc is the grpc.ServiceDesc for SiteService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -476,6 +550,14 @@ var SiteService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetAccountState",
 			Handler:    _SiteService_GetAccountState_Handler,
+		},
+		{
+			MethodName: "GetRevisions",
+			Handler:    _SiteService_GetRevisions_Handler,
+		},
+		{
+			MethodName: "ApplyRevisions",
+			Handler:    _SiteService_ApplyRevisions_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

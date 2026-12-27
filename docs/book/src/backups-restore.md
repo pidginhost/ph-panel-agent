@@ -138,6 +138,23 @@ against the paired snapshots before retrying. While the current link
 points to managed storage, home-only quota checks cannot verify live
 usage. Complete recovery before publishing again.
 
+Once an account is [off that volume](provisioners.md#move-off-the-release-volume),
+its home holds everything, also the
+[earlier versions](provisioners.md#earlier-versions) of its sites. A home backup from
+before the move can still have a `previous` link that leads to `managed/`. If you restore
+it after the release settings are gone from the configuration, the agent counts that version
+as gone. The link does no harm, and the next publish replaces it if a version is live.
+Before you configure a release volume on this node again, remove that link, or publish
+the site if it has a live version. The version comes back only from a backup of the
+volume. If `current` leads to `managed/`, the backup lacks the live version, and calls
+for the site answer `path_conflict` or `FAILED_PRECONDITION`. First make sure that this
+is why: a node whose release settings were removed too early answers the same, and there
+the live version is still on the volume. After a restore, remove that link and publish
+again. Use a new release ID for that, as a repeat of the refused deploy gets the same
+answer again. This is about accounts that have the setting for earlier versions, also
+with 0. For the others, calls for a site with either link answer `INTERNAL`: have the
+panel send the setting first.
+
 With the default backend, the releases of a static site, their settings and the links `current` and
 `previous` are part of the home (see
 [Static sites](provisioners.md#static-sites)). The links are relative, and a

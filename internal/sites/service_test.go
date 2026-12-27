@@ -1,11 +1,9 @@
 package sites
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"math"
 	"os"
 	"path/filepath"
@@ -22,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
+	"github.com/pidginhost/ph-panel-agent/internal/files"
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/web/nginx"
 	"github.com/pidginhost/ph-panel-agent/internal/sites/siteconfig"
@@ -668,18 +667,6 @@ func TestLimitsAreLoweredToTheBounds(t *testing.T) {
 // INTERNAL sends the reader to the agent's log, and a full disk needs an
 // operator, who must see what did not fit.
 func TestFailuresAreLogged(t *testing.T) {
-	logged := func(t *testing.T, do func(n *node)) string {
-		t.Helper()
-		n := newNode(t)
-		var out bytes.Buffer
-		n.stop()
-		n.logs = slog.NewTextHandler(&out, nil)
-		n.start()
-		do(n)
-		n.stop() // nothing writes to the log any more
-		return out.String()
-	}
-
 	out := logged(t, func(n *node) {
 		// Staging's errors carry their code already.
 		n.svc.staging.WithAvailable(func(string) (uint64, error) { return 0, status.Error(codes.Internal, "statfs: not a directory") })
@@ -708,6 +695,36 @@ func TestFailuresAreLogged(t *testing.T) {
 	})
 	assert.Contains(t, out, "no disk space left")
 	assert.Contains(t, out, "site operation activate")
+
+	// The customer reads what is wrong, the log why.
+	out = logged(t, func(n *node) {
+		keep := 5
+		home := n.home("alice")
+		revisions := filepath.Join(home, "sites", "alice.example", "revisions")
+		require.NoError(t, os.MkdirAll(revisions, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(revisions, releaseOne+".manifest"), []byte("junk"), 0o644))
+		_, err := n.svc.run(t.Context(), n.svc.homeOf(&files.TenantInfo{TenantID: alice, HomeDir: home, Revisions: &keep}),
+			sitefs.Request{Op: sitefs.OpRestore, Domain: "alice.example", ReleaseID: releaseOne}, nil)
+		var mistake *sitefs.Error
+		require.ErrorAs(t, err, &mistake)
+		assert.NotContains(t, err.Error(), "revision manifest")
+	})
+	assert.Contains(t, out, "damaged revision manifest")
+	assert.Contains(t, out, releaseOne)
+
+	out = logged(t, func(n *node) {
+		n.svc.worker = answeringWorker{sitefs.Response{NodeFull: true, Unfinished: "settling stopped", Removed: []string{releaseTwo}}}
+		_, err := n.svc.run(t.Context(), n.svc.homeOf(&files.TenantInfo{TenantID: alice}), sitefs.Request{Op: sitefs.OpExtract, Domain: "alice.example"}, nil)
+		require.ErrorIs(t, err, errNodeFull)
+	})
+	assert.Contains(t, out, "settling stopped")
+	assert.Contains(t, out, releaseTwo)
+}
+
+type answeringWorker struct{ resp sitefs.Response }
+
+func (w answeringWorker) Site(context.Context, *files.TenantInfo, sitefs.Request, *os.File) (*sitefs.Response, error) {
+	return &w.resp, nil
 }
 
 func TestUploadLimits(t *testing.T) {

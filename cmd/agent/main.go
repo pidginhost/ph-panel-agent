@@ -1012,7 +1012,7 @@ func run(configPath string) (err error) {
 	})
 	svc := &server.Services{File: fileSvc, Log: logSvc, Update: updateSvc, DNS: dnsSvc, Database: dbSvc, Mail: mailSvc, DAV: davSvc, WebmailImport: importSvc, ClusterBootstrap: clusterBootstrapSvc, Migration: migrationSvc, CSM: csmSvc}
 	if nginxProv != nil {
-		svc.Site = startStaticSites(workers, cfg, store, nginxProv, fileWorker, issueQueue, quotaBackend.DiskLimitMB)
+		svc.Site = startStaticSites(workers, cfg, store, nginxProv, fileWorker, issueQueue, quotaBackend)
 		svc.Cache = server.NewCacheService(store, nginxProv)
 	}
 
@@ -1987,6 +1987,10 @@ const capabilityWAF = "waf"
 // vhosts, a wire contract like capabilityWAF.
 const capabilityStaticSites = "static_sites_v1"
 
+// capabilityStaticRevisions is the heartbeat token for Tenant.static_revisions
+// and its SiteService calls, a wire contract like capabilityWAF.
+const capabilityStaticRevisions = "static_revisions_v1"
+
 // capabilityPageCache is the heartbeat token for the per-domain page cache
 // and CacheService, a wire contract like capabilityWAF.
 const capabilityPageCache = "page_cache_v1"
@@ -2014,7 +2018,7 @@ func hostCapabilities(webProvider, dnsProvider, platformID string, staticProfile
 		caps = append(caps, capabilityWAF)
 	}
 	if isNginx && platformID == "debian" && staticSites() {
-		caps = append(caps, capabilityStaticSites)
+		caps = append(caps, capabilityStaticSites, capabilityStaticRevisions)
 	}
 	if strings.EqualFold(strings.TrimSpace(dnsProvider), "knot") {
 		caps = append(caps, capabilityDNSCluster)

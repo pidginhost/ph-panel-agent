@@ -50,3 +50,9 @@ func TestReleaseSpaceForManagedPlans(t *testing.T) {
 		})
 	}
 }
+
+func TestReleaseExistsNeedsTheMount(t *testing.T) {
+	s := NewReleaseStore(t.TempDir())
+	_, err := s.Exists(t.Context(), "00000000-1111-2222-3333-0123456789ab", TenantRef{Username: "alice", UID: 1001, GID: 1001, HomeDir: "/home/alice"})
+	require.Error(t, err, "a folder that is no mount of its own is not an account without a folder")
+}

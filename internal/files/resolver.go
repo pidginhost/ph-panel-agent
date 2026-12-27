@@ -22,6 +22,9 @@ type TenantInfo struct {
 	// desired state, zero when unlimited or unknown.
 	DiskQuotaBytes uint64
 	InodesHard     uint64
+	// Revisions is how many earlier versions of each static site the account
+	// keeps, nil from a panel that does not know the setting.
+	Revisions *int
 }
 
 type TenantResolver struct {
@@ -62,6 +65,7 @@ func (r *TenantResolver) Info(t *agentv1.Tenant) (*TenantInfo, error) {
 		Username:       t.GetUsername(),
 		DiskQuotaBytes: t.GetLimits().GetDiskQuotaBytes(),
 		InodesHard:     t.GetLimits().GetInodesHard(),
+		Revisions:      orchestrator.StaticRevisions(t),
 	}
 	// Try to look up UID/GID from system
 	u, err := user.Lookup(t.GetUsername())

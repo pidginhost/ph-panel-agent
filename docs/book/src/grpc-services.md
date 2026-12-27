@@ -104,6 +104,16 @@ them. An address that is not a canonical global unicast IP, a second address
 of one family, a name that is not a DNS name, or an address held by two
 accounts refuses the change (`success=false`) or the whole `SyncState`
 (`InvalidArgument`). See [Dedicated addresses](provisioners.md#dedicated-addresses).
+
+`Tenant.static_revisions.keep` is how many earlier versions of each static site
+the account keeps in its home, from 0 (off) to 5. A higher number refuses
+`SyncState` and `ApplyChange` with `InvalidArgument`. A message that is absent
+means the panel does not know the setting, which is not the same as 0. The agent
+then keeps what it has stored, on an UPDATE and on a full sync; an account that
+never had the message behaves as without the feature. Offer the setting only on
+nodes that report the
+[`static_revisions_v1`](control-channel.md#node-capabilities) capability.
+
 `Tenant.database_users` carries standalone database credentials plus explicit
 per-database grants. A grants-only `DatabaseUser` update may omit `password`;
 the agent preserves the stored credential while reconciling the new grants.
@@ -330,6 +340,52 @@ the sites are served, see [Static sites](provisioners.md#static-sites).
 | `Activate` | Unary | Makes an existing release live |
 | `DeleteRelease` | Unary | Removes a release that is not live |
 | `RemoveSite` | Unary | Removes every release of the site |
+| `GetRevisions` | Unary | Reads what the earlier versions of the account's sites take |
+| `ApplyRevisions` | Unary | Settles every site of the account with the stored setting; safe to repeat |
+
+**Earlier versions.** `GetRevisions` and `ApplyRevisions` take a `tenant_id` and
+return `RevisionsState`: `set` (the panel has sent the setting; without it the
+rest is empty and nothing is done), `keep`,
+`revisions` (earlier versions kept, over all sites, also of domains that left the
+account), `bytes` (the space they
+take) and `settled` (no site has work left for the setting). Only
+`ApplyRevisions` answers `settled`. It is false while a site is busy, failed or
+is still on the [release volume](provisioners.md#move-off-the-release-volume), and
+with `keep` above 0 while a replaced version waits on a site that has no live one; call
+again then. While a release volume is configured but not mounted, the call changes nothing
+and `settled` is false for every account; the agent's log says so. A
+site whose move off the volume failed counts as failed in that call, also when the
+settling after it worked. With `keep` 0 it also removes the earlier versions of sites
+without a live version and of domains the account no longer has; complete
+releases stay, and so do for an hour the assets that open pages of the version
+before still ask for. Both calls go past a folder they cannot read: the numbers are
+then too small, `settled` is false and the agent's log names it. With `keep` 0, while a domain that left the account has a
+version on the volume whose move was stopped, `settled` stays false until its
+[folder is cleared](provisioners.md#move-off-the-release-volume). `GetRevisions`
+only reads and waits for nobody. On a
+`SiteRelease`, `stored_bytes` is the space an earlier version takes by itself
+and `incomplete` marks one that lacks files, or whose list of files is damaged. The
+mark is set when a site is settled, so an edit made since does not show yet.
+How they are stored, and what is removed when the quota is full, is in
+[Earlier versions](provisioners.md#earlier-versions).
+
+**Time limit of `ApplyRevisions`.** `settled` comes only from a single call that gets
+through all sites of the account. A call that runs into its time limit keeps what it did,
+and the next one starts after the last site it got to, but calls do not add up to an
+answer: with a limit that is too short none ever says `settled`. In a test on a busy
+server with 8 processors an account of 1,000 sites took 15.2 seconds to remove 3,000
+versions and 10.3 seconds for the call after it, with nothing left to do. Moving one site
+of 50,000 files off the release volume took 134 seconds. Use a limit of 15 minutes while
+an account leaves the volume, and also otherwise more than the usual limit of a call.
+
+**Going back to one that lacks files.** `Activate` checks every file. When some were
+edited or deleted since, or the version is marked `incomplete`, it changes nothing
+and returns `revision_incomplete`. The `SiteError` then has `count`, the number of
+files it lacks, and `paths`, the first 20 of them at most. Both can be empty: the
+version then had something that could not be kept, or a mark that no longer matters.
+Show this to the customer. To go on, repeat the call with `accept_incomplete`: files
+that were changed stay as they are in the live version, and files that are gone are
+left out.
 
 **Incremental publishing.** Call `ListReleases` with `inventory_only` for the
 tenant and primary domain. A compatible node returns `inventory_format=phd1`,
@@ -348,11 +404,17 @@ and verifies the contents as it builds a separate version. Omitted entries
 are absent. The full tree counts toward extraction limits. A stale base or
 mismatched file aborts the operation. Ordinary ZIP comments have no effect.
 
-On Linux the worker attempts a bounded copy-on-write clone for references
+For an account without `static_revisions`, and for a site still on the release
+volume, the worker on Linux attempts a bounded copy-on-write clone for references
 and verifies the destination. Other filesystems can require a full copy.
-Tenant-writable releases never share a writable inode. Budget for the whole
+These releases never share a writable inode. Budget for the whole
 version even on a filesystem that supports clones. A failed incremental
 extraction leaves previous versions in place on quota exhaustion.
+
+With `static_revisions` a reference becomes a hard link to the live file until the
+version replaced is settled, right after the switch. A file that is not a plain one of
+mode 0644 with a single name is copied. Budget for the files that changed.
+[Earlier versions can go](provisioners.md#earlier-versions) to make room.
 
 **Upload.** ZIP, tar.gz and PHD1 uploads default to 512 MiB. The panel
 can explicitly allow up to 1,100 MiB per upload. Set
@@ -429,11 +491,12 @@ A `SiteError` is the customer's to solve; repeating the same call does not help.
 | `checksum_mismatch` | The upload does not have the announced SHA-256 |
 | `missing_index` | The published folder has no `index.html` |
 | `limit_exceeded` | Over one of the limits above: too many entries, too large once extracted, a path that is too deep, or too much besides the files |
-| `quota_exceeded` | The account's quota is full, for disk space or for the number of files, also after older versions were removed to make room. `Activate` can return it too, because switching versions needs a new link. A full disk of the node is `RESOURCE_EXHAUSTED` |
+| `quota_exceeded` | The account's quota is full, for disk space or for the number of files, also after older versions were removed to make room. At the limit on the number of files they are removed one by one, and the call can still end with this code when all that may go is gone. `Activate` can return it too, because switching versions needs a new link. A full disk of the node is `RESOURCE_EXHAUSTED` |
 | `config_invalid` | A mistake in `pidgin.toml` |
 | `rules_rejected` | nginx refused the redirects or headers of `pidgin.toml` |
-| `release_missing` | The release does not exist |
+| `release_missing` | The release does not exist, or it is an earlier version whose list of files is damaged |
 | `release_live` | The release is live, so it cannot be deleted |
+| `revision_incomplete` | The earlier version lacks files, listed in `paths` and counted in `count`. Nothing was changed; `Activate` it with `accept_incomplete` to go back anyway |
 | `upload_lost` | The upload expired or went with an agent restart; upload again |
 | `path_conflict` | Something else is in the way of the site's folder, or another account has a static site for the domain |
 
@@ -450,7 +513,7 @@ gRPC errors:
 | `ABORTED` | A later activation of the same site took its place; this release did not go live. A safeguard: the calls for one site run one after the other, so it is not expected | No |
 | `RESOURCE_EXHAUSTED` from `UploadArchive` | The node has no room for the upload | Later, or with the real `max_bytes` |
 | `RESOURCE_EXHAUSTED` from other calls | The node's disk is full, or the version does not fit with the reserve kept free, whatever the account's quota. The live release stays, and the upload is kept for its two hours | Later |
-| `UNAVAILABLE` | Another call is at work on the site, the node is busy unpacking other archives, unpacking took too long, a removal needs more time, the account has to wait after a [switch that hung](provisioners.md#static-sites), nginx was not reloaded since the agent started, or the connection was cut | Yes; for a cut upload see **Upload** above |
+| `UNAVAILABLE` | Another call is at work on the site, the node is busy unpacking other archives, unpacking took too long, a removal needs more time, the site is still being [moved off the release volume](provisioners.md#move-off-the-release-volume), the account has to wait after a [switch that hung](provisioners.md#static-sites), nginx was not reloaded since the agent started, or the connection was cut | Yes; for a cut upload see **Upload** above |
 | `INTERNAL` | A failure on the node; the agent's log has the reason | Yes |
 | `CANCELLED`, `DEADLINE_EXCEEDED` | The caller gave up | Yes |
 
@@ -458,7 +521,9 @@ gRPC errors:
 that was cut off goes on from what is already done. For two hours a finished one
 returns the same answer again and changes nothing. A repeated deploy does not put
 its release over a later one: it succeeds with `release.live = false`. Read that
-field instead of assuming that success means live.
+field instead of assuming that success means live. With `static_revisions` this also
+holds later and after a restart, for the last 50 versions that were replaced. Of one
+that is no longer kept, the answer has only the `id`.
 
 #### After a SiteError from Deploy
 

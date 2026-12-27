@@ -8,3 +8,10 @@ var ChownTarget = chownTarget
 func SetTenantIDCheck(p *Provisioner, check func(uid, gid int) error) {
 	p.checkIDs = check
 }
+
+// WithReleaseStoreForTest replaces the release volume, which needs a mount of
+// its own.
+func (p *Provisioner) WithReleaseStoreForTest(s releaseStore) *Provisioner {
+	p.releases = s
+	return p
+}

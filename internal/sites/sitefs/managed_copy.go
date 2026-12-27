@@ -15,7 +15,7 @@ func copyVersion(from, to *os.Root, domain, id string) (result error) {
 	if err := CheckSite(domain, id); err != nil {
 		return err
 	}
-	if _, err := siteBytes(from, domain, id, MaxEntries); err != nil {
+	if _, err := siteBytes(from, domain, id, MaxEntries, false); err != nil {
 		return err
 	}
 	s, err := openSite(from, domain)
@@ -91,12 +91,8 @@ func copyVersion(from, to *os.Root, domain, id string) (result error) {
 		}
 	}
 	if config != nil {
-		f, e := releases.Open(id + ".toml")
-		if e != nil {
-			return e
-		}
-		if e = errors.Join(f.Sync(), f.Close()); e != nil {
-			return e
+		if err := syncFile(releases, id+".toml"); err != nil {
+			return err
 		}
 	}
 	if err := releases.Rename(tmp, id); err != nil {
@@ -114,11 +110,11 @@ func (s *site) removeVersionCopy(id string) error {
 }
 
 func syncDirectory(root *os.Root, name string) error {
-	d, err := root.Open(name)
+	d, err := openDir(root, name)
 	if err != nil {
 		return err
 	}
-	return errors.Join(d.Sync(), d.Close())
+	return errors.Join(flush(d), d.Close())
 }
 
 func copyTree(src, dst *os.Root) error {
@@ -197,7 +193,7 @@ func copyRegular(src, dst *os.Root, p string, info fs.FileInfo) error {
 		err = out.Chmod(info.Mode().Perm())
 	}
 	if err == nil {
-		err = out.Sync()
+		err = flush(out)
 	}
 	if err = errors.Join(err, out.Close()); err != nil {
 		return err

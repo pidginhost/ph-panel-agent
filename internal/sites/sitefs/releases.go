@@ -48,24 +48,50 @@ type site struct {
 	top      *os.Root // sites
 	dir      *os.Root // sites/<domain>
 	releases *os.Root // sites/<domain>/releases
-	path     string   // sites/<domain>, as messages show it
-	current  link
-	previous link
+	// revisions and objects hold the earlier versions. openRevisions opens
+	// them, not openSite.
+	revisions *os.Root // sites/<domain>/revisions
+	objects   *os.Root // sites/<domain>/revisions/objects
+	path      string   // sites/<domain>, as messages show it
+	current   link
+	previous  link
+	// keptAssets is where previous leads once the version before is settled.
+	// It is no version, so previous is then empty.
+	keptAssets link
+	// keeps says that the account has revisions, badAssets why the assets
+	// previous leads to cannot be used then. Without revisions the site is
+	// not opened at all.
+	keeps     bool
+	badAssets error
+	// unfinished is the version on the release volume whose adoption was
+	// stopped. Only the managed worker looks for it.
+	unfinished string
 }
 
 // link is what current or previous names.
 type link struct {
 	managed bool
+	assets  bool   // leads to assets/<id>, not to a version
 	id      string // the release id in the link, "" when there is no link
 	present bool
 	exists  bool // whether that version is there
+	// ready is a version replaced that is not settled yet, as any previous
+	// names, but the link leads to its finished assets already.
+	ready bool
 }
 
 func openSite(home *os.Root, domain string) (*site, error) {
+	return openSiteOf(home, domain, false)
+}
+
+// openSiteOf is openSite for an account with revisions if keeps is set. The
+// assets kept for open pages must not stop its publishes, so there the caller
+// decides about badAssets.
+func openSiteOf(home *os.Root, domain string, keeps bool) (*site, error) {
 	if !ValidDomain(domain) {
 		return nil, fmt.Errorf("site %q is not a domain name", domain)
 	}
-	s := &site{path: "sites/" + domain}
+	s := &site{path: "sites/" + domain, keeps: keeps}
 	if err := s.open(home, domain); err != nil {
 		s.close()
 		return nil, err
@@ -87,12 +113,20 @@ func (s *site) open(home *os.Root, domain string) error {
 	if s.current, err = s.readLink(linkCurrent); err != nil {
 		return err
 	}
-	s.previous, err = s.readLink(linkPrevious)
-	return err
+	previous, err := s.readLink(linkPrevious)
+	if err != nil {
+		return err
+	}
+	if previous.assets {
+		s.keptAssets = previous
+	} else {
+		s.previous = previous
+	}
+	return nil
 }
 
 func (s *site) close() {
-	for _, r := range []*os.Root{s.releases, s.dir, s.top} {
+	for _, r := range []*os.Root{s.objects, s.revisions, s.releases, s.dir, s.top} {
 		if r != nil {
 			_ = r.Close() // read-only handles; every write through them is checked
 		}
@@ -132,7 +166,9 @@ func openFolder(parent *os.Root, name, shown string) (*os.Root, error) {
 
 // readLink reads current or previous. A link must be relative and name a
 // version, "releases/<id>": nginx follows it only when the link and its
-// target have one owner, and anything else may lead out of the site.
+// target have one owner, and anything else may lead out of the site. Only
+// previous may also name the assets of a settled version, "assets/<id>", or
+// of one that is being settled, readyAssets+"<id>".
 func (s *site) readLink(name string) (link, error) {
 	if s.dir == nil {
 		return link{}, nil
@@ -157,7 +193,22 @@ func (s *site) readLink(name string) (link, error) {
 	if id, ok := strings.CutPrefix(target, "managed/"); ok && ValidReleaseID(id) {
 		return link{id: id, present: true, managed: true}, nil
 	}
+	if id, ok := strings.CutPrefix(target, assetsFolder+"/"); ok && name == linkPrevious && ValidReleaseID(id) {
+		exists, err := s.hasAssets(id)
+		if err != nil {
+			if !s.keeps {
+				return link{}, err
+			}
+			s.badAssets = err
+		}
+		return link{id: id, present: true, assets: true, exists: exists}, nil
+	}
 	id, ok := strings.CutPrefix(target, "releases/")
+	ready := false
+	if !ok && (name == linkPrevious || name == managedPrior) {
+		id, ok = strings.CutPrefix(target, readyAssets)
+		ready = ok
+	}
 	if !ok || !ValidReleaseID(id) {
 		return link{}, refuse(CodePathConflict, "%s points to %s, which is not a version of this site; remove the link and try again.", quote(shown), quote(target))
 	}
@@ -165,7 +216,7 @@ func (s *site) readLink(name string) (link, error) {
 	if err != nil {
 		return link{}, err
 	}
-	return link{id: id, present: true, exists: exists}, nil
+	return link{id: id, present: true, exists: exists, ready: ready}, nil
 }
 
 func notALink(name string) error {
@@ -205,6 +256,10 @@ func (s *site) removeSettings(id string) error {
 	return nil
 }
 
+func releaseLive(id string) error {
+	return refuse(CodeReleaseLive, "The version %s is live; make another version live before deleting it.", quote(id))
+}
+
 func releaseMissing(id string) error {
 	return refuse(CodeReleaseMissing, "The version %s is not kept on the server.", quote(id))
 }
@@ -237,6 +292,13 @@ func (s *site) links() Links {
 	}
 	if s.previous.exists {
 		l.Previous = s.previous.id
+	} else if s.previous.ready {
+		// Set aside by a settling that was stopped. Only its assets are left.
+		l.PreviousAssets = s.previous.id
+	}
+	if s.keptAssets.exists || s.badAssets != nil {
+		// Also when they cannot be used, so that an undo puts the link back.
+		l.PreviousAssets = s.keptAssets.id
 	}
 	return l
 }
@@ -247,23 +309,24 @@ var tempLinks = []string{tmpPrefix + linkCurrent, tmpPrefix + linkPrevious}
 
 // clearTempLinks removes the temporary links a killed run left. Anything
 // else under their names is not ours to remove.
-func (s *site) clearTempLinks() error {
+func (s *site) clearTempLinks() (removed int, err error) {
 	for _, name := range tempLinks {
 		info, err := s.dir.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("inspect %s/%s: %w", s.path, name, err)
+			return removed, fmt.Errorf("inspect %s/%s: %w", s.path, name, err)
 		}
 		if info.Mode()&fs.ModeSymlink == 0 {
-			return notALink(s.path + "/" + name)
+			return removed, notALink(s.path + "/" + name)
 		}
 		if err := s.dir.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("remove %s/%s: %w", s.path, name, err)
+			return removed, fmt.Errorf("remove %s/%s: %w", s.path, name, err)
 		}
+		removed++
 	}
-	return nil
+	return removed, nil
 }
 
 // makeLink makes one link. Tests replace it to run out of space.
@@ -285,7 +348,7 @@ func (s *site) pointTo(name, target string) error {
 		}
 		return fmt.Errorf("create link %s: %w", tmp, err)
 	}
-	if err := s.dir.Rename(tmp, name); err != nil {
+	if err := rename(s.dir, tmp, name); err != nil {
 		return fmt.Errorf("replace %s: %w", name, err)
 	}
 	return nil
@@ -310,6 +373,10 @@ func Activate(home *os.Root, domain, releaseID string) (before Links, err error)
 		return Links{}, err
 	}
 	defer s.close()
+	return s.activate(releaseID)
+}
+
+func (s *site) activate(releaseID string) (before Links, err error) {
 	before = s.links()
 	exists, err := s.version(releaseID)
 	if err != nil {
@@ -321,10 +388,10 @@ func Activate(home *os.Root, domain, releaseID string) (before Links, err error)
 	if before.Current == releaseID {
 		return before, nil
 	}
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return Links{}, err
 	}
-	if before.Current != "" && s.previous.id != before.Current {
+	if before.Current != "" && (s.previous.id != before.Current || s.previous.managed) {
 		if err := s.point(linkPrevious, before.Current); err != nil {
 			return Links{}, err
 		}
@@ -339,16 +406,34 @@ func Activate(home *os.Root, domain, releaseID string) (before Links, err error)
 // It undoes an activation. Every version it names must exist, or nothing
 // changes.
 func SetLinks(home *os.Root, domain string, l Links) error {
-	for _, id := range []string{l.Current, l.Previous} {
-		if id != "" && !ValidReleaseID(id) {
-			return fmt.Errorf("release id %q is not a lower-case UUID", id)
-		}
+	if err := l.check(); err != nil {
+		return err
 	}
 	s, err := openSite(home, domain)
 	if err != nil {
 		return err
 	}
 	defer s.close()
+	return s.setLinks(l)
+}
+
+func (l Links) check() error {
+	leads := 0
+	for i, id := range []string{l.Current, l.Previous, l.PreviousAssets, l.PreviousManaged} {
+		if id != "" && !ValidReleaseID(id) {
+			return fmt.Errorf("release id %q is not a lower-case UUID", id)
+		}
+		if id != "" && i > 0 {
+			leads++
+		}
+	}
+	if leads > 1 {
+		return errors.New("previous cannot lead to more than one place")
+	}
+	return nil
+}
+
+func (s *site) setLinks(l Links) error {
 	for _, id := range []string{l.Current, l.Previous} {
 		if id == "" {
 			continue
@@ -365,14 +450,42 @@ func SetLinks(home *os.Root, domain string, l Links) error {
 		// No site and nothing to link.
 		return nil
 	}
-	if err := s.clearTempLinks(); err != nil {
+	if _, err := s.clearTempLinks(); err != nil {
 		return err
 	}
 	// current first: an undo puts the served version back soonest.
 	if err := s.setLink(linkCurrent, l.Current, s.current); err != nil {
 		return err
 	}
-	return s.setLink(linkPrevious, l.Previous, s.previous)
+	if l.PreviousAssets != "" {
+		exists, err := s.hasAssets(l.PreviousAssets)
+		if err != nil && !s.keeps {
+			return err
+		}
+		s.badAssets = err
+		if exists || err != nil {
+			// Assets that cannot be used may be mended, so their link
+			// comes back too.
+			return s.pointTo(linkPrevious, assetsFolder+"/"+l.PreviousAssets)
+		}
+		// Assets that are gone must not keep the served version from
+		// coming back.
+	}
+	if l.PreviousManaged != "" {
+		if s.previous.managed && s.previous.id == l.PreviousManaged {
+			return nil
+		}
+		return s.pointTo(linkPrevious, managedLink+"/"+l.PreviousManaged)
+	}
+	was := s.previous
+	if was.managed && l.Previous == "" {
+		// No switch leaves it there, so none has to be undone.
+		return nil
+	}
+	if s.keptAssets.present || was.managed {
+		was = link{present: true}
+	}
+	return s.setLink(linkPrevious, l.Previous, was)
 }
 
 func (s *site) setLink(name, id string, was link) error {
@@ -420,22 +533,35 @@ func Inspect(home *os.Root, domain, releaseID string) (*Release, error) {
 // release describes version id; full adds the settings file and the count
 // of HTML files.
 func (s *site) release(id string, full bool) (*Release, error) {
+	return s.releaseNoting(id, full, nil)
+}
+
+// releaseNoting is release that, with note, leaves out what the customer lets
+// nobody read and notes the first such failure.
+func (s *site) releaseNoting(id string, full bool, note func(error)) (*Release, error) {
 	shown := s.path + "/releases/" + id
 	info, err := s.releases.Lstat(id)
 	if err != nil {
 		return nil, fmt.Errorf("inspect %s: %w", shown, err)
 	}
+	var t tally
 	v, err := openFolder(s.releases, id, shown)
-	if err != nil {
+	switch {
+	case err != nil && note != nil && errors.Is(err, fs.ErrPermission):
+		note(err)
+	case err != nil:
 		return nil, err
-	}
-	if v == nil {
+	case v == nil:
 		return nil, fmt.Errorf("%s was removed meanwhile", shown)
-	}
-	defer v.Close() //nolint:errcheck // read-only
-	t, err := countTree(v)
-	if err != nil {
-		return nil, fmt.Errorf("count %s: %w", shown, err)
+	default:
+		defer v.Close() //nolint:errcheck // read-only
+		t.lenient = note != nil
+		if err := t.walk(v, ""); err != nil {
+			return nil, fmt.Errorf("count %s: %w", shown, err)
+		}
+		if t.unread != nil {
+			note(fmt.Errorf("count %s: %w", shown, t.unread))
+		}
 	}
 	r := &Release{
 		ID:        id,
@@ -499,6 +625,21 @@ type tally struct {
 	inventory            *Inventory
 	entries, files, html int
 	bytes                uint64
+	// lenient goes on past what cannot be read. unread is the first such
+	// failure: one says enough, and there may be one for every file.
+	lenient bool
+	unread  error
+}
+
+// failed returns err, or keeps it when the count goes on.
+func (t *tally) failed(err error) error {
+	if !t.lenient {
+		return err
+	}
+	if t.unread == nil {
+		t.unread = err
+	}
+	return nil
 }
 
 func countTree(v *os.Root) (tally, error) {
@@ -520,7 +661,7 @@ func (t *tally) walk(v *os.Root, dir string) error {
 	if name == "" {
 		name = "."
 	}
-	f, err := v.Open(name)
+	f, err := openDir(v, name)
 	if errors.Is(err, fs.ErrNotExist) {
 		// Removed meanwhile.
 		if t.inventory != nil {
@@ -529,7 +670,7 @@ func (t *tally) walk(v *os.Root, dir string) error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("open %s: %w", name, err)
+		return t.failed(fmt.Errorf("open %s: %w", name, err))
 	}
 	var subdirs []string
 	for !t.full() {
@@ -543,8 +684,11 @@ func (t *tally) walk(v *os.Root, dir string) error {
 			case e.Type().IsRegular():
 				info, err := e.Info()
 				if err != nil {
-					_ = f.Close() // read-only
-					return fmt.Errorf("inspect %s: %w", join(dir, e.Name()), err)
+					if err := t.failed(fmt.Errorf("inspect %s: %w", join(dir, e.Name()), err)); err != nil {
+						_ = f.Close() // read-only
+						return err
+					}
+					continue
 				}
 				if t.inventory != nil {
 					if !fitsBytes(info.Size(), MaxExtractedBytes-t.bytes) {
@@ -577,8 +721,11 @@ func (t *tally) walk(v *os.Root, dir string) error {
 			break
 		}
 		if err != nil {
-			_ = f.Close() // read-only
-			return fmt.Errorf("read %s: %w", name, err)
+			if err := t.failed(fmt.Errorf("read %s: %w", name, err)); err != nil {
+				_ = f.Close() // read-only
+				return err
+			}
+			break
 		}
 	}
 	if err := f.Close(); err != nil {
@@ -637,7 +784,7 @@ func (s *site) scan() (*contents, error) {
 	if s.releases == nil {
 		return c, nil
 	}
-	f, err := s.releases.Open(".")
+	f, err := openDir(s.releases, ".")
 	if err != nil {
 		return nil, fmt.Errorf("open %s/releases: %w", s.path, err)
 	}
@@ -825,7 +972,7 @@ func (s *site) removeVersion(id string) error {
 		return err
 	}
 	tmp := tmpPrefix + id
-	if err := s.releases.RemoveAll(tmp); err != nil {
+	if err := s.removeFolder(tmp); err != nil {
 		return fmt.Errorf("remove leftover %s: %w", tmp, err)
 	}
 	if err := s.releases.Rename(id, tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -834,10 +981,19 @@ func (s *site) removeVersion(id string) error {
 	if err := s.removeSettings(id); err != nil {
 		return err
 	}
-	if err := s.releases.RemoveAll(tmp); err != nil {
+	if err := s.removeFolder(tmp); err != nil {
 		return fmt.Errorf("remove version %s: %w", id, err)
 	}
 	return nil
+}
+
+// removeFolder removes a temporary folder of the versions. Without revisions
+// one that cannot be emptied stays, as ever.
+func (s *site) removeFolder(name string) error {
+	if s.keeps {
+		return removeTree(s.releases, name)
+	}
+	return s.releases.RemoveAll(name)
 }
 
 // removable lists the versions an extraction short of space may remove,
@@ -886,8 +1042,12 @@ func DeleteRelease(home *os.Root, domain, releaseID string) error {
 		return err
 	}
 	defer s.close()
+	return s.deleteRelease(releaseID)
+}
+
+func (s *site) deleteRelease(releaseID string) error {
 	if s.current.exists && s.current.id == releaseID {
-		return refuse(CodeReleaseLive, "The version %s is live; make another version live before deleting it.", quote(releaseID))
+		return releaseLive(releaseID)
 	}
 	exists, err := s.version(releaseID)
 	if err != nil {
@@ -924,6 +1084,10 @@ func Remove(home *os.Root, domain string) error {
 		return err
 	}
 	defer s.close()
+	return s.remove()
+}
+
+func (s *site) remove() error {
 	if s.dir == nil {
 		return nil
 	}
@@ -983,7 +1147,7 @@ func (s *site) emptyReleases() error {
 			}
 		}
 		for _, k := range c.leftovers {
-			if err := s.releases.RemoveAll(k.name); err != nil {
+			if err := s.removeFolder(k.name); err != nil {
 				return fmt.Errorf("remove %s: %w", k.name, err)
 			}
 		}

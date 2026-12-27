@@ -94,7 +94,7 @@ func TestManagedFailedRollbackKeepsBoth(t *testing.T) {
 	_, err := Activate(home, testDomain, rid(1))
 	require.NoError(t, err)
 	addVersion(t, external, rid(2), deployTime, "")
-	m := managedSite{home, store, testDomain}
+	m := managedSite{home: home, store: store, domain: testDomain}
 	_, err = m.switchTo(rid(2), 0, nil, false)
 	require.NoError(t, err)
 	_, err = m.prune()
@@ -137,7 +137,7 @@ func TestManagedRestartBeforePrune(t *testing.T) {
 	_, err := Activate(home, testDomain, rid(1))
 	require.NoError(t, err)
 	addVersion(t, external, rid(2), deployTime, "")
-	m := managedSite{home, store, testDomain}
+	m := managedSite{home: home, store: store, domain: testDomain}
 	_, err = m.switchTo(rid(2), 0, nil, true)
 	require.NoError(t, err)
 	_, err = m.prune()
@@ -183,7 +183,7 @@ func TestManagedCopyFailure(t *testing.T) {
 				require.NotNil(t, r.Error)
 				require.Equal(t, tc.want, r.Error.Code)
 			}
-			m := managedSite{home, store, testDomain}
+			m := managedSite{home: home, store: store, domain: testDomain}
 			require.NoError(t, m.recover())
 			data, err := os.ReadFile(filepath.Join(siteDir(dir), "current", "index.html"))
 			require.NoError(t, err)
@@ -201,7 +201,7 @@ func TestManagedInterruptedLinkReplacement(t *testing.T) {
 	_, err := Activate(home, testDomain, rid(1))
 	require.NoError(t, err)
 	addVersion(t, external, rid(2), deployTime, "")
-	m := managedSite{home, store, testDomain}
+	m := managedSite{home: home, store: store, domain: testDomain}
 	_, err = m.switchTo(rid(2), 0, nil, false)
 	require.NoError(t, err)
 	_, err = m.prune()
@@ -225,7 +225,7 @@ func TestManagedDisableWhileServing(t *testing.T) {
 	_, err := Activate(home, testDomain, rid(1))
 	require.NoError(t, err)
 	addVersion(t, external, rid(2), deployTime, "")
-	m := managedSite{home, store, testDomain}
+	m := managedSite{home: home, store: store, domain: testDomain}
 	_, err = m.switchTo(rid(2), 0, nil, true)
 	require.NoError(t, err)
 	_, err = Run(home, Request{Op: OpPrune, Domain: testDomain}, nil, deployTime)
@@ -275,7 +275,7 @@ func TestManagedReleaseRefusesLinksThatLeadOut(t *testing.T) {
 			version := filepath.Join(releasesDir(external), rid(1))
 			require.NoError(t, os.Symlink(".", filepath.Join(version, "up")))
 			require.NoError(t, os.Symlink(target, filepath.Join(version, "alias")))
-			_, err := siteBytes(store, testDomain, rid(1), MaxEntries)
+			_, err := siteBytes(store, testDomain, rid(1), MaxEntries, false)
 			require.Error(t, err)
 			resp, err := RunManaged(home, store, Request{Op: OpActivate, Domain: testDomain, ReleaseID: rid(1)}, nil, time.Now())
 			require.NoError(t, err)

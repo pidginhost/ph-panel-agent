@@ -1084,13 +1084,13 @@ func TestHostCapabilities(t *testing.T) {
 		{name: "no dns provisioner", webProvider: "nginx", dnsProvider: "", wafReady: true, want: []string{"waf", "page_cache_v1"}},
 		// Static sites need the nginx provisioner, a node of the Debian
 		// family and an nginx that refuses control bytes in an address.
-		{name: "static sites", webProvider: "nginx", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1", "page_cache_v1"}},
-		{name: "static sites, provider spelling", webProvider: " Nginx ", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1", "page_cache_v1"}},
+		{name: "static sites", webProvider: "nginx", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1", "static_revisions_v1", "page_cache_v1"}},
+		{name: "static sites, provider spelling", webProvider: " Nginx ", platformID: "debian", staticsReady: true, want: []string{"static_sites_v1", "static_revisions_v1", "page_cache_v1"}},
 		{name: "static sites on an old nginx", webProvider: "nginx", platformID: "debian", want: []string{"page_cache_v1"}},
 		{name: "static sites on rhel", webProvider: "nginx", platformID: "rhel", staticsReady: true, want: []string{"page_cache_v1"}},
 		{name: "static sites on an unknown platform", webProvider: "nginx", staticsReady: true, want: []string{"page_cache_v1"}},
 		{name: "static sites without nginx", webProvider: "none", platformID: "debian", staticsReady: true, want: nil},
-		{name: "everything", webProvider: "nginx", dnsProvider: "knot", platformID: "debian", wafReady: true, staticsReady: true, want: []string{"waf", "static_sites_v1", "dns_cluster_v1", "page_cache_v1"}},
+		{name: "everything", webProvider: "nginx", dnsProvider: "knot", platformID: "debian", wafReady: true, staticsReady: true, want: []string{"waf", "static_sites_v1", "static_revisions_v1", "dns_cluster_v1", "page_cache_v1"}},
 	}
 
 	for _, tt := range tests {
