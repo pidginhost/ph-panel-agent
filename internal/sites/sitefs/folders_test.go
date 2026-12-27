@@ -36,7 +36,7 @@ func TestSwappedPipeHoldsNothing(t *testing.T) {
 				assert.Fail(t, "held by the pipe")
 				f, err := os.OpenFile(pipe, os.O_WRONLY, 0) // lets it go
 				require.NoError(t, err)
-				<-ended
+				require.Error(t, <-ended)
 				require.NoError(t, f.Close())
 			}
 		})
