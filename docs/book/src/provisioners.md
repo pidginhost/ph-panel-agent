@@ -1195,9 +1195,10 @@ volume:
 
 - A version that `previous` leads to on the volume is not listed, and nobody can go back to
   it. The link stays, and the log names the version once for each site after a start of the
-  agent. If the settings come back, the site is moved with that version.
-- A publish or going back replaces that link. Then nothing tells any more that the version on
-  the volume was live.
+  agent. If the settings come back, the site is moved with that version, with `keep` at
+  least 1.
+- While a version is live, a publish or going back replaces that link. Then nothing tells
+  any more that the version on the volume was live.
 - If `current` leads to the volume, calls for the site answer `path_conflict` or
   `FAILED_PRECONDITION`. Do not remove that link: put the settings back.
 - Earlier versions in the home can go that tell which version on the volume is still

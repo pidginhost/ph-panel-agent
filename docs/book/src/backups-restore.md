@@ -143,8 +143,9 @@ its home holds everything, also the
 [earlier versions](provisioners.md#earlier-versions) of its sites. A home backup from
 before the move can still have a `previous` link that leads to `managed/`. If you restore
 it after the release settings are gone from the configuration, the agent counts that version
-as gone. The link does no harm, and the next publish replaces it. The version comes back only
-from a backup of the volume. If `current` leads to `managed/`, the backup lacks the live
+as gone. The link does no harm, and the next publish replaces it if a version is live.
+Before you configure a release volume on this node again, publish the site or remove that
+link. The version comes back only from a backup of the volume. If `current` leads to `managed/`, the backup lacks the live
 version, and calls for the site answer `path_conflict` or `FAILED_PRECONDITION`. First make
 sure that this is why: a node whose release settings were removed too early answers the same,
 and there the live version is still on the volume. After a restore, remove that link and

@@ -190,6 +190,7 @@ spaces, as in `-run 'TestKilledWorkerLive/^going_back$'`; `scenarios()` in
 `revisions_live_linux_test.go` has the names. Only a run of all scenarios also checks that
 a worker was killed at every step there is. For parts, add up the lines `killed N times at`
 of their logs (`-v`): each step needs one that is not 0.
+At least one of the logs must also say `a killed worker left up to N files`, with N above 1.
 Parts that need disk quotas are skipped, with the reason, where the kernel has
 none, as that of Docker Desktop (`CONFIG_QFMT_V2`). With
 `PH_TEST_REVISIONS_QUOTA=1` they fail instead, so use it wherever quotas are
