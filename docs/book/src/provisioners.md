@@ -1197,8 +1197,9 @@ To take a node off the volume:
 1. Check that the volume is mounted: `findmnt --mountpoint <root>` must print it. If
    instead each account has a mount of its own below the root, check each one with
    `findmnt --mountpoint <root>/<tenant-id>`; the root itself can then be a plain folder.
-   Stop if one is missing: a volume that is not mounted looks empty, and so would its
-   backup.
+   Stop if one that the node's configuration has is missing: a volume that is not
+   mounted looks empty, and so would its backup. An account that never had a mount has
+   none to check.
 2. Back up the homes and the volume together, outside the node.
 3. Upgrade the agent. Have the panel send the setting for every account of the
    node, also those that keep nothing. An account with a published site needs `keep` of
