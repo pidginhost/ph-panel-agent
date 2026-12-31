@@ -25,6 +25,20 @@ func (o *Orchestrator) WithZoneRecord(store *state.Store) *Orchestrator {
 	return o
 }
 
+// RecordedZones returns the names of the zones a static node was given,
+// lower-case without the trailing dot.
+func RecordedZones(store *state.Store) (map[string]bool, error) {
+	recorded := map[string]bool{}
+	err := store.ForEach(staticZoneBucket, func(name, _ []byte) error {
+		recorded[string(name)] = true
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read zone record: %w", err)
+	}
+	return recorded, nil
+}
+
 // staticDNSStage is fn as the dns stage of a static node runs it: on the
 // zones of that node only, keeping their record.
 func (o *Orchestrator) staticDNSStage(kind chainKind, fn provisionFunc) provisionFunc {

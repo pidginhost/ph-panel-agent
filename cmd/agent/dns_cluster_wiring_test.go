@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"net/netip"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -102,6 +105,133 @@ func TestTenantPrimaryZones(t *testing.T) {
 	require.Error(t, err)
 	_, err = isTenant("example.com")
 	require.Error(t, err, "an unreadable tenant list never allows a purge")
+}
+
+// staticZoneState is a static node holding a site without a zone, one whose
+// domain carries records and one the node only has on record.
+func staticZoneState(t *testing.T, profile string) *state.Store {
+	t.Helper()
+	db := openStateDB(t, nil)
+	require.NoError(t, db.SetNodeProfile(profile))
+	require.NoError(t, orchestrator.SaveDesiredState(db, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{
+		{Id: "t1", Domains: []*agentv1.Domain{
+			{Name: "zoneless.example"},
+			{Name: "records.example", DnsRecords: []*agentv1.DNSRecord{{Name: "@", Type: "NS", Data: "ns1.example."}}},
+		}},
+		{Id: "t2", Status: "suspended", Domains: []*agentv1.Domain{{Name: "Recorded.Example."}}},
+	}}))
+	require.NoError(t, db.Set("static_zones", "recorded.example", []byte("t2")))
+	return db
+}
+
+func TestStaticNodeTenantPrimaryZones(t *testing.T) {
+	for profile, want := range map[string][]string{
+		"static": {"recorded.example", "records.example"},
+		// Hosting and DNS-only nodes make a zone for every domain.
+		"": {"recorded.example", "records.example", "zoneless.example"},
+	} {
+		t.Run("profile "+profile, func(t *testing.T) {
+			db := staticZoneState(t, profile)
+			zones, err := tenantPrimaryZones(db)(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, want, zones)
+
+			held, err := tenantZoneCheck(tenantPrimaryZones(db))("zoneless.example")
+			require.NoError(t, err)
+			assert.Equal(t, profile == "", held)
+		})
+	}
+}
+
+// blankKnot is a knotc whose configuration holds only what it was told to set,
+// enough for one cluster apply to read its own work back.
+func blankKnot() *platform.MockExecutor {
+	var sets [][]string
+	run := func(args []string) (platform.CmdResult, error) {
+		switch args[0] {
+		case "conf-set":
+			sets = append(sets, args[1:])
+		case "conf-read":
+			var out strings.Builder
+			for _, set := range sets {
+				section, rest, ok := strings.Cut(set[0], "[")
+				if !ok {
+					if name, found := strings.CutPrefix(set[0], args[1]+"."); found {
+						fmt.Fprintf(&out, "%s.%s = %s\n", args[1], name, strings.Join(set[1:], " "))
+					}
+					continue
+				}
+				id, item, _ := strings.Cut(rest, "]")
+				id = strings.TrimSuffix(id, ".")
+				if section != args[1] {
+					continue
+				}
+				field := "id"
+				if section == "zone" || section == "key" {
+					id += "."
+				}
+				if section == "zone" {
+					field = "domain"
+				}
+				values := strings.Join(set[1:], " ")
+				switch item = strings.TrimPrefix(item, "."); item {
+				case "":
+					fmt.Fprintf(&out, "%s.%s = %s\n", section, field, id)
+					continue
+				case "key":
+					values += "."
+				}
+				fmt.Fprintf(&out, "%s[%s].%s = %s\n", section, id, item, values)
+			}
+			return platform.CmdResult{Stdout: out.String()}, nil
+		}
+		return platform.CmdResult{Stdout: "OK"}, nil
+	}
+	exec := platform.NewMockExecutor()
+	exec.RegisterFunc("knotc", run)
+	exec.RegisterInputFunc("knotc", func(stdin string, _ []string) (platform.CmdResult, error) {
+		var out strings.Builder
+		for line := range strings.Lines(stdin) {
+			if _, err := run(strings.Fields(line)); err != nil {
+				return platform.CmdResult{}, err
+			}
+			out.WriteString("OK\n")
+		}
+		return platform.CmdResult{Stdout: out.String()}, nil
+	})
+	return exec
+}
+
+// A zoneless site kept on a static node does not stop the node from serving
+// the zone its name has on another node.
+func TestStaticNodeClusterAcceptsSecondaryOfZonelessDomain(t *testing.T) {
+	const peer = "33333333-3333-4333-8333-333333333333"
+	key := "phc-" + strings.ReplaceAll(peer, "-", "") + "-g1"
+	db := staticZoneState(t, "static")
+	enc, err := state.NewEncryptor(db, state.KeyFiles{StateKey: filepath.Join(t.TempDir(), "state.key")})
+	require.NoError(t, err)
+	st, err := dnscluster.NewStore(db, enc)
+	require.NoError(t, err)
+	prov := knot.NewProvisioner(blankKnot()).WithOwnershipStore(st)
+	managed, err := tenantPrimaryZones(db)(t.Context())
+	require.NoError(t, err)
+
+	result, _, err := prov.ApplyCluster(t.Context(), &dnscluster.Snapshot{
+		NodeID:    "11111111-1111-4111-8111-111111111111",
+		Keys:      map[string][]byte{key: []byte("0123456789abcdef0123456789abcdef")},
+		Peers:     map[string]dnscluster.Peer{peer: {NodeID: peer, Addrs: []netip.Addr{netip.MustParseAddr("198.51.100.5")}, Pins: [][]byte{bytes.Repeat([]byte{1}, 32)}}},
+		Upstreams: map[string]string{peer: key},
+		Secondaries: map[string]string{
+			"zoneless.example": peer, "records.example": peer, "recorded.example": peer,
+		},
+		LocalAddrs: []netip.Addr{netip.MustParseAddr("192.0.2.10")},
+	}, managed, dnscluster.OwnedObjects{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"zoneless.example"}, result.Added)
+	assert.Equal(t, []dnscluster.Conflict{
+		{Zone: "recorded.example", Reason: dnscluster.ConflictLocalPrimary},
+		{Zone: "records.example", Reason: dnscluster.ConflictLocalPrimary},
+	}, result.Conflicts)
 }
 
 func TestRestartKnotReturnsOnceKnotdAnswers(t *testing.T) {
