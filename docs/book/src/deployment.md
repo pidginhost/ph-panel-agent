@@ -190,9 +190,11 @@ PH Panel Core can trigger a hot-patch update via the `UpdateService.TriggerUpdat
 ## Prerequisites
 
 The [static profile](configuration.md) requires nginx 1.21.1 or later.
-Publish the site's DNS records with an external DNS provider. Dedicated
-static nodes skip Knot DNS, databases, mail and nsjail. A node using this
-profile cannot roll back to an agent older than 1.6.0.
+Dedicated static nodes skip databases, mail and nsjail. They skip Knot DNS
+too unless `agent.yaml` asks for it; see
+[DNS on a static node](configuration.md#dns-on-a-static-node). Publish the DNS
+records of a site without a zone with an external DNS provider. A node using
+this profile cannot roll back to an agent older than 1.6.0.
 
 For regular hosting, the prerequisites depend on the enabled services.
 

@@ -355,9 +355,10 @@ The agent provisions Linux users, quotas, nginx and certificates. File access,
 versioned deployments, backups, usage reporting, WAF and CSM remain available.
 CSM uses its own Redis. Hosting features that run customer code are unavailable.
 The agent skips PHP packages and repositories, nsjail, WordPress tools,
-tenant cron, mail, DAV, database and DNS servers. It warns when it ignores an
-explicit setting for a disabled service. Accounts with another runtime, mail,
-databases or cron jobs are refused. An existing account can still be suspended
+tenant cron, mail, DAV and database servers. It warns when it ignores an
+explicit setting for a disabled service. It runs a DNS server only when you
+ask for one, as described [below](#dns-on-a-static-node). Accounts with
+another runtime, mail, databases or cron jobs are refused. An existing account can still be suspended
 or removed.
 
 Run `phpanel-agent --validate-bootstrap` to check the platform, nginx, quota
@@ -380,6 +381,77 @@ configuration or a stored static profile keeps that protection in place.
 If the agent is configured through `PHPANEL_PROFILE`, also set it in the
 environment of `phpanel-agent-rollback.service`. A systemd drop-in for one
 service does not apply to the other.
+
+#### DNS on a static node
+
+A static node serves DNS only when `agent.yaml` names it:
+
+```yaml
+profile: "static"
+provisioners:
+  dns: "knot"
+```
+
+`PHPANEL_PROVISIONERS__DNS=knot` does the same. A file that does not mention
+`provisioners.dns` leaves DNS off, unlike on other nodes, and so does `""`. Any
+other value stops the start. Write the key in lower case: `DNS:` also stops a
+static node from starting.
+
+With DNS on, the agent installs Knot, checks its service, answers `DNSService`
+and advertises `dns_cluster_v1`. Before you turn it on, set the CSM firewall
+ports explicitly and leave TCP 853 out:
+`firewall.tcp_in`, and `firewall.tcp6_in` if you use it, must list every TCP
+port the node serves, such as your SSH port, 53, 80 and 443. Keep UDP 53 open.
+Only the DNS cluster peers may reach 853; see
+[DNS clustering](dns-clustering.md#firewall).
+
+**Zones.** The node serves a zone only for a domain that has a zone in the
+panel. Such a domain arrives with DNS records. A site without a zone never
+depends on Knot: it is created, published and removed while Knot is down. If
+Knot fails, sites with a zone still get their web and certificate stages and
+the result reports the failed `dns` stage. The agent records in its state which
+zones it was given, and a removal calls Knot only for those.
+
+**Known gap.** Deleting an account that has a zone while Knot is down fails.
+The account stays in removal, and its username stays taken, until the deletion
+is sent again with Knot up. Hosting nodes behave the same.
+
+**Limits.** A DNS flood must leave room for the sites, so the agent sets these
+on a static node:
+
+| Limit | Value | Where |
+|-------|-------|-------|
+| UDP answers | 200 a second for each client address; wider networks get multiples of that (Knot 3.4 and later) | `mod-rrl/static`, `rate-limit` |
+| TCP, TLS and QUIC | no rate limit | `mod-rrl/static`, `time-rate-limit: 0` (Knot 3.4 and later) |
+| Memory | 1 GB | `knot.service.d/50-phpanel-static.conf` |
+| CPU | one CPU (`CPUQuota=100%`) | the same drop-in |
+| After an OOM kill or a crash | Knot restarts after 5 seconds | the same drop-in |
+
+The unit limits are sized for a node with 4 GB and 2 CPUs. Knot restarts once
+when they are first set, or when a new agent version changes them.
+
+To override them:
+
+- Unit limits: add a drop-in that sorts after `50-phpanel-static.conf`, for
+  example with `systemctl edit knot`, then restart Knot. The agent rewrites its
+  own file when it differs.
+- Rate limit: change the values in Knot's configuration database. The agent
+  sets only the items that are missing, so `rate-limit: 0` turns the UDP limit
+  off and stays.
+
+```bash
+knotc conf-begin
+knotc conf-set 'mod-rrl[static].rate-limit' 500
+knotc conf-commit
+```
+
+The limit applies through `template[default].global-module`. If you set another
+value there, the agent keeps it and warns that answers are not rate limited.
+Any value other than `mod-rrl/static` alone also keeps the node from the
+[DNS cluster](dns-clustering.md) primary role.
+
+Turning DNS off again leaves Knot, its limits and its zones on the host. The
+agent no longer updates them.
 
 **Sizing a static node.** The repository includes
 `scripts/load-static-node.sh`. With Python 3, preview the desired state

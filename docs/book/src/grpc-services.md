@@ -534,7 +534,9 @@ A new attempt therefore always needs a new upload and a new `release_id`.
 
 ### DNSService
 
-Manages Knot DNS zones, records, and cluster operations.
+Manages Knot DNS zones, records, and cluster operations. A node with the
+static profile refuses these calls unless it
+[runs DNS](configuration.md#dns-on-a-static-node).
 
 | RPC | Type | Description |
 |-----|------|-------------|
