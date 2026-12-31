@@ -185,9 +185,11 @@ default template back only if the agent bound it. A primary role is blocked,
 naming the items, while `template[default]` carries anything else (for
 example `dnssec-signing`, `dnssec-policy`, `module`, `zonefile-sync`,
 `zonefile-load` or `journal-max-usage`): tenant zones moved to `phc-primary`
-would lose it. Set such items on the zones instead. Nothing is rebound while
-the role is blocked, and signing settings are never copied into the
-secondary templates.
+would lose it. The one exception is `global-module` set to `mod-rrl/static`
+alone, the rate limit the agent sets on a static node: it applies to every
+zone whatever its template. Set other such items on the zones instead.
+Nothing is rebound while the role is blocked, and signing settings are never
+copied into the secondary templates.
 
 Each agent-managed secondary template sets a 64 MiB zone limit and a
 64 MiB journal budget per zone. [Knot measures zone size](https://www.knot-dns.cz/docs/3.4/html/reference.html#zone-max-size)

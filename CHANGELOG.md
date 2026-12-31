@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A static node now refuses to start with a `provisioners.dns` value other than `knot` or empty, or with that key written with capitals. Check `agent.yaml` before upgrading.
 - The DNS cluster primary role accepts the agent's own `mod-rrl/static` global module on `template[default]`.
+- A static node whose `agent.yaml` or environment already has `provisioners.dns: knot`, ignored until now, starts serving DNS after this upgrade. Remove it first if you do not want that.
 
 ## [1.11.0] - 2026-12-27
 

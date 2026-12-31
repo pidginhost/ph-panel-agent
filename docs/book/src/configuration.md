@@ -412,6 +412,11 @@ Knot fails, sites with a zone still get their web and certificate stages and
 the result reports the failed `dns` stage. The agent records in its state which
 zones it was given, and a removal calls Knot only for those.
 
+**Certificates.** The default `http-01` challenge does not change with DNS on.
+With `ssl.acme.challenge: "dns-01"` in the file, sites with a zone get their
+certificates through this node's Knot, and on a node in a DNS cluster issuance
+waits while the cluster is degraded or otherwise not ready.
+
 **Known gap.** Deleting an account that has a zone while Knot is down fails.
 The account stays in removal, and its username stays taken, until the deletion
 is sent again with Knot up. Hosting nodes behave the same.
@@ -429,6 +434,10 @@ on a static node:
 
 The unit limits are sized for a node with 4 GB and 2 CPUs. Knot restarts once
 when they are first set, or when a new agent version changes them.
+
+In the [tested limits](dns-clustering.md#tested-limits) a primary used about
+5 GB of memory during a change across about 2,100 zones. Raise the memory limit
+before the node carries many zones.
 
 To override them:
 
@@ -450,8 +459,12 @@ value there, the agent keeps it and warns that answers are not rate limited.
 Any value other than `mod-rrl/static` alone also keeps the node from the
 [DNS cluster](dns-clustering.md) primary role.
 
-Turning DNS off again leaves Knot, its limits and its zones on the host. The
-agent no longer updates them.
+**Turning DNS off.** Do not remove the setting while the node is a fleet
+nameserver or holds zones. Delete the zones first (a zone goes with its site)
+and turn DNS off for the node in the panel, then remove the setting and run
+`systemctl disable --now knot`. Removing the setting alone leaves Knot running
+and answering with old data, and accounts deleted while DNS is off leave their
+zones behind.
 
 **Sizing a static node.** The repository includes
 `scripts/load-static-node.sh`. With Python 3, preview the desired state
