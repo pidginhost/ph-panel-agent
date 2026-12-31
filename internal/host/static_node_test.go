@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -126,6 +127,13 @@ func recordBootstrap(t *testing.T, cfg *config.Config, defs map[string]*phprunti
 	) ([]byte, bool, error) {
 		record("knot")
 		return nil, false, nil
+	}
+	bootstrapSteps.knotLimits = func(_ context.Context, unitDir string, _ knotCommandRunner,
+		_ func(context.Context, ...string) error,
+	) error {
+		record("knot limits " + unitDir)
+		// A failure here is only a warning: recordBootstrap requires success.
+		return errors.New("knotc failed")
 	}
 	bootstrapSteps.wpCLI = step("wp-cli")
 	bootstrapSteps.nsjail = platStep("nsjail")

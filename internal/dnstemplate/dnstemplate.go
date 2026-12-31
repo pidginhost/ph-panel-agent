@@ -5,6 +5,11 @@
 // or turn semantic checks back on.
 package dnstemplate
 
+// RateLimitModule is the query module host bootstrap makes global on a static
+// node. global-module exists on the default template alone and applies to
+// every zone, so templates neither copy it nor lose anything by that.
+const RateLimitModule = "mod-rrl/static"
+
 // Setting is one template item and the value bootstrap sets when
 // template[default] lacks it.
 type Setting struct {

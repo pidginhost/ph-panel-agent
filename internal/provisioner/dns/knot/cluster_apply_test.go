@@ -404,6 +404,49 @@ func TestApplyClusterRendersPrimary(t *testing.T) {
 	assert.Equal(t, got, owned.cur)
 }
 
+// Host bootstrap puts its rate limit on the default template of a static
+// node. Knot allows global-module there alone and applies it to every zone,
+// so phc-primary loses nothing and the node can publish. The cluster apply,
+// unbind and finalize leave the setting where it is.
+func TestClusterLeavesTheRateLimitOfStaticNodes(t *testing.T) {
+	conf := newFakeConf()
+	conf.state["template"]["default"]["global-module"] = []string{"mod-rrl/static"}
+	conf.addZone("example.com", nil)
+	owned := &memOwnership{}
+	var muts []string
+	step := func(run func(p *knot.Provisioner)) {
+		p, exec := newClusterProvisioner(t, conf, owned)
+		run(p)
+		muts = append(muts, mutations(exec)...)
+	}
+
+	var first, second dnscluster.OwnedObjects
+	step(func(p *knot.Provisioner) {
+		var err error
+		_, first, err = p.ApplyCluster(t.Context(), primarySnapshot(pubID, pub2ID), []string{"example.com"}, dnscluster.OwnedObjects{})
+		require.NoError(t, err)
+	})
+	one := primarySnapshot(pubID)
+	step(func(p *knot.Provisioner) {
+		var err error
+		_, second, err = p.ApplyCluster(t.Context(), one, []string{"example.com"}, first)
+		require.NoError(t, err)
+	})
+	step(func(p *knot.Provisioner) { require.NoError(t, p.FinalizeCluster(t.Context(), one, second)) })
+	step(func(p *knot.Provisioner) {
+		_, _, err := p.ApplyCluster(t.Context(), publisherSnapshot("tenant.example"), nil, owned.cur)
+		require.NoError(t, err)
+	})
+
+	require.NotEmpty(t, muts)
+	for _, m := range muts {
+		assert.NotContains(t, m, "mod-rrl")
+		assert.NotContains(t, m, "global-module")
+		assert.NotContains(t, m, "template[default]")
+	}
+	assert.Equal(t, []string{"mod-rrl/static"}, conf.state["template"]["default"]["global-module"])
+}
+
 // Tenant primaries move from template[default] to phc-primary, which
 // carries only the settings bootstrap puts on the default. Anything else an
 // operator set there, signing above all, would be lost on those zones, so
@@ -413,6 +456,8 @@ func TestApplyClusterRefusesPrimaryOnExtendedDefaultTemplate(t *testing.T) {
 		{"dnssec-signing": {"on"}},
 		{"dnssec-signing": {"on"}, "dnssec-policy": {"ops"}},
 		{"module": {"mod-synthrecord/ops"}},
+		{"global-module": {"mod-rrl/ops"}},
+		{"global-module": {"mod-rrl/static", "mod-cookies/ops"}},
 		{"zonefile-sync": {"-1"}, "zonefile-load": {"difference"}, "journal-max-usage": {"100M"}},
 	} {
 		conf := newFakeConf()

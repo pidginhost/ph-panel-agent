@@ -58,6 +58,7 @@ var bootstrapSteps = struct {
 	nftables             func(context.Context) error
 	waf                  func(ctx context.Context, installer packageInstaller, platformID, modsecDir string) error
 	startKnot            func(ctx context.Context, path string, run knotCommandRunner, chown func(string) error, own knotTLSOwner, start func(ctx context.Context, identityChanged bool) error) ([]byte, bool, error)
+	knotLimits           func(ctx context.Context, unitDir string, run knotCommandRunner, systemctl func(context.Context, ...string) error) error
 	wpCLI                func(context.Context) error
 	nsjail               func(context.Context, platform.Platform) error
 	mailHost             func(context.Context, config.MailProvisionerConfig, platform.Platform) error
@@ -75,6 +76,7 @@ var bootstrapSteps = struct {
 	nftables:             ensureNftablesPhpanelChain,
 	waf:                  ensureWAF,
 	startKnot:            startKnotWithTLSIdentity,
+	knotLimits:           ensureKnotLimits,
 	wpCLI:                ensureWPCli,
 	nsjail:               ensureNsjail,
 	mailHost:             ensureMailHostConfig,
@@ -282,6 +284,13 @@ func Bootstrap(ctx context.Context, plat platform.Platform, cfg *config.Config, 
 		} else if created {
 			slog.Info("host bootstrap: created Knot transfer identity",
 				"pin", base64.StdEncoding.EncodeToString(pin))
+		}
+		// A static node serves sites too: a DNS flood must leave room for them.
+		if cfg.IsStatic() {
+			if err := bootstrapSteps.knotLimits(ctx, "/etc/systemd/system", runKnotc, runSystemctl); err != nil {
+				slog.Warn("host bootstrap: Knot limits not fully applied; a DNS flood can slow the sites",
+					"error", err)
+			}
 		}
 	}
 
