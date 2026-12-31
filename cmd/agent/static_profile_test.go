@@ -26,6 +26,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/provisioner/dns/knot"
 	phpruntime "github.com/pidginhost/ph-panel-agent/internal/provisioner/runtime"
 	"github.com/pidginhost/ph-panel-agent/internal/quota"
 	"github.com/pidginhost/ph-panel-agent/internal/server"
@@ -551,7 +552,7 @@ func TestStaticProfileIsWired(t *testing.T) {
 			cfg := profileConfigs[name]
 			store := openAgentState(t, filepath.Join(t.TempDir(), "agent.state"))
 
-			err := newOrchestrator(provisioner.NewRegistry(), cfg, true).CheckTenant(misfit)
+			err := newOrchestrator(provisioner.NewRegistry(), cfg, store, true).CheckTenant(misfit)
 			assert.Equal(t, want, errors.Is(err, orchestrator.ErrStaticProfile))
 
 			srv := server.NewInsecure(server.Info{}, &server.Services{Database: &agentv1.UnimplementedDatabaseServiceServer{}},
@@ -636,4 +637,29 @@ func TestNodeProfileReaderRechecksFileAndStore(t *testing.T) {
 	active, err := read()
 	require.NoError(t, err)
 	assert.True(t, active)
+}
+
+// A static node records its zones in the agent's state store.
+func TestStaticZoneRecordIsWired(t *testing.T) {
+	cfg := *profileConfigs["static"]
+	cfg.Provisioners.Web, cfg.Provisioners.DNS = "", "knot"
+	store := openAgentState(t, filepath.Join(t.TempDir(), "agent.state"))
+	exec := platform.NewMockExecutor()
+	exec.Register("knotc", platform.CmdResult{}, nil)
+	reg := provisioner.NewRegistry()
+	reg.Register(knot.NewProvisioner(exec))
+
+	_, err := newOrchestrator(reg, &cfg, store, false).Sync(t.Context(), nil, &agentv1.DesiredState{
+		Tenants: []*agentv1.Tenant{{
+			Id: "t1", Username: "alice", Status: "active", Runtime: &agentv1.RuntimeConfig{Runtime: "static"},
+			Domains: []*agentv1.Domain{{
+				Name: "phost.example", StaticSite: &agentv1.StaticSite{Site: "phost.example"},
+				DnsRecords: []*agentv1.DNSRecord{{Name: "@", Type: "NS", Data: "ns1.phost.example.", Ttl: 3600}},
+			}},
+		}},
+	})
+	require.NoError(t, err)
+	record, err := store.Get("static_zones", "phost.example")
+	require.NoError(t, err)
+	assert.NotNil(t, record)
 }

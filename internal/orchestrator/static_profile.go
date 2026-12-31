@@ -11,7 +11,6 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
-	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
 // ErrStaticProfile marks everything a static node refuses. The messages read
@@ -21,18 +20,6 @@ var ErrStaticProfile = errors.New("static node")
 // staticStages are the provisioners a static node can have. dns runs only on
 // a node that has DNS on.
 var staticStages = []string{"system", "web", "dns", "ssl"}
-
-// staticZones returns a copy of t with only the domains that have a zone here:
-// those that came with DNS records, which a zone in the panel always has. The
-// dns provisioner creates a zone for every domain it is given.
-// RemovedDomains stays as it is.
-func staticZones(t *provisioner.TenantInfo) *provisioner.TenantInfo {
-	out := *t
-	out.Domains = slices.DeleteFunc(slices.Clone(t.Domains), func(d provisioner.DomainInfo) bool {
-		return len(d.DNSRecords) == 0
-	})
-	return &out
-}
 
 // WithStaticProfile refuses every account that needs more than static
 // websites. A refused account is left as it is and the others go on. Removing

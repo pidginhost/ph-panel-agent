@@ -3,6 +3,7 @@ package orchestrator_test
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,6 +13,7 @@ import (
 	agentv1 "github.com/pidginhost/ph-panel-agent/gen/proto/agent/v1"
 	"github.com/pidginhost/ph-panel-agent/internal/orchestrator"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 // staticStages are the provisioners a static node with DNS off registers.
@@ -430,9 +432,18 @@ func domainInfoNames(domains []provisioner.DomainInfo) []string {
 	return names
 }
 
+// openZoneStore opens the state store of a static node at path.
+func openZoneStore(t *testing.T, path string) *state.Store {
+	t.Helper()
+	store, err := state.Open(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
 // staticZoneOrchestrator returns the orchestrator of a static node with a dns
 // provisioner registered, serving zones if dnsEnabled.
-func staticZoneOrchestrator(dnsEnabled bool) (*orchestrator.Orchestrator, map[string]*recordingProvisioner, *zoneStage) {
+func staticZoneOrchestrator(t *testing.T, dnsEnabled bool) (*orchestrator.Orchestrator, map[string]*recordingProvisioner, *zoneStage) {
 	reg := provisioner.NewRegistry()
 	stages := map[string]*recordingProvisioner{}
 	for _, name := range staticStages {
@@ -441,7 +452,9 @@ func staticZoneOrchestrator(dnsEnabled bool) (*orchestrator.Orchestrator, map[st
 	}
 	zones := &zoneStage{}
 	reg.Register(zones)
-	return orchestrator.New(reg, "/home", true, true, dnsEnabled).WithStaticProfile(), stages, zones
+	store := openZoneStore(t, filepath.Join(t.TempDir(), "state.db"))
+	o := orchestrator.New(reg, "/home", true, true, dnsEnabled).WithStaticProfile().WithZoneRecord(store)
+	return o, stages, zones
 }
 
 // zoneTenant is a static account with a zone for phost.example and a site,
@@ -474,7 +487,7 @@ func TestStaticProfileProvisionsOnlyZonesWithRecords(t *testing.T) {
 		{"resume", stateOf(suspended), stateOf(zoneTenant()), "resume"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			o, stages, zones := staticZoneOrchestrator(true)
+			o, stages, zones := staticZoneOrchestrator(t, true)
 			result, err := o.Sync(t.Context(), tc.current, tc.desired)
 			require.NoError(t, err)
 			assert.True(t, result.GetSuccess(), "%v", result.GetResults())
@@ -492,21 +505,19 @@ func TestStaticProfileProvisionsOnlyZonesWithRecords(t *testing.T) {
 		})
 	}
 	t.Run("reconcile", func(t *testing.T) {
-		o, _, zones := staticZoneOrchestrator(true)
+		o, _, zones := staticZoneOrchestrator(t, true)
 		result, err := o.Reconcile(t.Context(), stateOf(zoneTenant(), staticTenant("t2", "bob")))
 		require.NoError(t, err)
 		assert.True(t, result.GetSuccess(), "%v", result.GetResults())
-		assert.Equal(t, []zoneCall{
-			{action: "provision", domains: []string{"phost.example"}},
-			{action: "provision"},
-		}, zones.calls)
+		// bob has no zone, so dns is not called for him.
+		assert.Equal(t, []zoneCall{{action: "provision", domains: []string{"phost.example"}}}, zones.calls)
 	})
 }
 
 func TestStaticProfileWithoutDNSRunsNoDNSStage(t *testing.T) {
 	suspended := zoneTenant()
 	suspended.Status = "suspended"
-	o, stages, zones := staticZoneOrchestrator(false)
+	o, stages, zones := staticZoneOrchestrator(t, false)
 	for _, step := range [][2]*agentv1.DesiredState{
 		{nil, stateOf(zoneTenant())},
 		{stateOf(zoneTenant()), stateOf(suspended)},
@@ -534,12 +545,14 @@ func TestStaticProfileDropsZoneOfRemovedDomain(t *testing.T) {
 	}{
 		{"domain", stateOf(kept), zoneCall{action: "provision", removed: []string{"phost.example"}}},
 		{"domain and suspension", stateOf(suspended), zoneCall{action: "suspend", removed: []string{"phost.example"}}},
-		// A deletion names every domain: the last state may lack the
-		// records of a zone this node still has.
-		{"account", stateOf(), zoneCall{action: "deprovision", domains: []string{"phost.example", "other.example"}}},
+		// other.example never had a zone.
+		{"account", stateOf(), zoneCall{action: "deprovision", domains: []string{"phost.example"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			o, _, zones := staticZoneOrchestrator(true)
+			o, _, zones := staticZoneOrchestrator(t, true)
+			_, err := o.Sync(t.Context(), nil, stateOf(zoneTenant()))
+			require.NoError(t, err)
+			zones.calls = nil
 			result, err := o.Sync(t.Context(), stateOf(zoneTenant()), tc.desired)
 			require.NoError(t, err)
 			assert.True(t, result.GetSuccess(), "%v", result.GetResults())
@@ -551,7 +564,7 @@ func TestStaticProfileDropsZoneOfRemovedDomain(t *testing.T) {
 func TestStaticProfileKeepsZoneOnSuspend(t *testing.T) {
 	suspended := zoneTenant()
 	suspended.Status = "suspended"
-	o, _, zones := staticZoneOrchestrator(true)
+	o, _, zones := staticZoneOrchestrator(t, true)
 	result, err := o.Sync(t.Context(), stateOf(zoneTenant()), stateOf(suspended))
 	require.NoError(t, err)
 	assert.True(t, result.GetSuccess(), "%v", result.GetResults())
@@ -563,7 +576,7 @@ func TestStaticProfileKeepsZoneOnSuspend(t *testing.T) {
 }
 
 func TestStaticProfileServesSitesWhenDNSFails(t *testing.T) {
-	o, stages, zones := staticZoneOrchestrator(true)
+	o, stages, zones := staticZoneOrchestrator(t, true)
 	zones.err = errors.New("knot is not running")
 	result, err := o.Sync(t.Context(), nil, stateOf(zoneTenant()))
 	require.NoError(t, err)
