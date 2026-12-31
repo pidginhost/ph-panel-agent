@@ -461,8 +461,8 @@ Any value other than `mod-rrl/static` alone also keeps the node from the
 
 **Turning DNS off.** Do not remove the setting while the node is a fleet
 nameserver or holds zones. Delete the zones first (a zone goes with its site)
-and turn DNS off for the node in the panel, then remove the setting and run
-`systemctl disable --now knot`. Removing the setting alone leaves Knot running
+and turn DNS off for the node in the panel, then remove the setting, restart
+the agent and run `systemctl disable --now knot`. Removing the setting alone leaves Knot running
 and answering with old data, and accounts deleted while DNS is off leave their
 zones behind.
 
