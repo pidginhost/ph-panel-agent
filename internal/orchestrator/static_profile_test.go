@@ -1,6 +1,8 @@
 package orchestrator_test
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -12,7 +14,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
-// staticStages are the provisioners a static node registers.
+// staticStages are the provisioners a static node with DNS off registers.
 var staticStages = []string{"system", "web", "ssl"}
 
 func staticTenant(id, username string) *agentv1.Tenant {
@@ -378,4 +380,201 @@ func TestStaticProfileKeepsNamesOfRefusedAccounts(t *testing.T) {
 		refused.Report(result)
 		assert.Equal(t, []string{`static node: alice: runtime "php"`, taken + "; suspension only, not applied: domains"}, refusals(result))
 	})
+}
+
+// zoneCall is what the dns stage was given in one call.
+type zoneCall struct {
+	action           string
+	domains, removed []string
+}
+
+// zoneStage records the zones the dns stage is asked about and fails with err.
+type zoneStage struct {
+	calls []zoneCall
+	err   error
+}
+
+func (z *zoneStage) Name() string { return "dns" }
+
+func (z *zoneStage) record(action string, t *provisioner.TenantInfo) (*provisioner.Result, error) {
+	z.calls = append(z.calls, zoneCall{action, domainInfoNames(t.Domains), domainInfoNames(t.RemovedDomains)})
+	if z.err != nil {
+		return nil, z.err
+	}
+	return &provisioner.Result{}, nil
+}
+
+func (z *zoneStage) Provision(_ context.Context, t *provisioner.TenantInfo) (*provisioner.Result, error) {
+	return z.record("provision", t)
+}
+
+func (z *zoneStage) Deprovision(_ context.Context, t *provisioner.TenantInfo) (*provisioner.Result, error) {
+	return z.record("deprovision", t)
+}
+
+func (z *zoneStage) Suspend(_ context.Context, t *provisioner.TenantInfo) (*provisioner.Result, error) {
+	return z.record("suspend", t)
+}
+
+func (z *zoneStage) Resume(_ context.Context, t *provisioner.TenantInfo) (*provisioner.Result, error) {
+	return z.record("resume", t)
+}
+
+func (z *zoneStage) Validate(context.Context) error { return nil }
+
+func domainInfoNames(domains []provisioner.DomainInfo) []string {
+	var names []string
+	for _, d := range domains {
+		names = append(names, d.Name)
+	}
+	return names
+}
+
+// staticZoneOrchestrator returns the orchestrator of a static node with a dns
+// provisioner registered, serving zones if dnsEnabled.
+func staticZoneOrchestrator(dnsEnabled bool) (*orchestrator.Orchestrator, map[string]*recordingProvisioner, *zoneStage) {
+	reg := provisioner.NewRegistry()
+	stages := map[string]*recordingProvisioner{}
+	for _, name := range staticStages {
+		stages[name] = &recordingProvisioner{name: name}
+		reg.Register(stages[name])
+	}
+	zones := &zoneStage{}
+	reg.Register(zones)
+	return orchestrator.New(reg, "/home", true, true, dnsEnabled).WithStaticProfile(), stages, zones
+}
+
+// zoneTenant is a static account with a zone for phost.example and a site,
+// other.example, without one.
+func zoneTenant() *agentv1.Tenant {
+	t := staticTenant("t1", "alice")
+	t.Domains = []*agentv1.Domain{
+		{
+			Name: "phost.example", SslEnabled: true,
+			StaticSite: &agentv1.StaticSite{Site: "phost.example"},
+			DnsRecords: []*agentv1.DNSRecord{{Name: "@", Type: "NS", Data: "ns1.phost.example.", Ttl: 3600}},
+		},
+		{Name: "other.example", SslEnabled: true, StaticSite: &agentv1.StaticSite{Site: "other.example"}},
+	}
+	return t
+}
+
+func TestStaticProfileProvisionsOnlyZonesWithRecords(t *testing.T) {
+	suspended := zoneTenant()
+	suspended.Status = "suspended"
+	for _, tc := range []struct {
+		name    string
+		current *agentv1.DesiredState
+		desired *agentv1.DesiredState
+		action  string
+	}{
+		{"create", nil, stateOf(zoneTenant()), "provision"},
+		{"create suspended", nil, stateOf(suspended), "provision"},
+		{"update", stateOf(staticTenant("t1", "alice")), stateOf(zoneTenant()), "provision"},
+		{"resume", stateOf(suspended), stateOf(zoneTenant()), "resume"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, stages, zones := staticZoneOrchestrator(true)
+			result, err := o.Sync(t.Context(), tc.current, tc.desired)
+			require.NoError(t, err)
+			assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+			require.NotEmpty(t, zones.calls)
+			assert.Equal(t, tc.action, zones.calls[0].action)
+			assert.Equal(t, []string{"phost.example"}, zones.calls[0].domains)
+			if tc.name != "create suspended" {
+				// ssl runs after dns and still sees every site.
+				for _, stage := range []string{"web", "ssl"} {
+					require.Len(t, stages[stage].tenants, 1, stage)
+					assert.Equal(t, []string{"phost.example", "other.example"},
+						domainInfoNames(stages[stage].tenants[0].Domains), stage)
+				}
+			}
+		})
+	}
+	t.Run("reconcile", func(t *testing.T) {
+		o, _, zones := staticZoneOrchestrator(true)
+		result, err := o.Reconcile(t.Context(), stateOf(zoneTenant(), staticTenant("t2", "bob")))
+		require.NoError(t, err)
+		assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+		assert.Equal(t, []zoneCall{
+			{action: "provision", domains: []string{"phost.example"}},
+			{action: "provision"},
+		}, zones.calls)
+	})
+}
+
+func TestStaticProfileWithoutDNSRunsNoDNSStage(t *testing.T) {
+	suspended := zoneTenant()
+	suspended.Status = "suspended"
+	o, stages, zones := staticZoneOrchestrator(false)
+	for _, step := range [][2]*agentv1.DesiredState{
+		{nil, stateOf(zoneTenant())},
+		{stateOf(zoneTenant()), stateOf(suspended)},
+		{stateOf(suspended), stateOf(zoneTenant())},
+		{stateOf(zoneTenant()), stateOf()},
+	} {
+		result, err := o.Sync(t.Context(), step[0], step[1])
+		require.NoError(t, err)
+		assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+	}
+	assert.Empty(t, zones.calls)
+	assert.Len(t, stages["web"].actions, 4)
+}
+
+// The zone of a removed domain goes, although the removal carries no records.
+func TestStaticProfileDropsZoneOfRemovedDomain(t *testing.T) {
+	kept := zoneTenant()
+	kept.Domains = kept.Domains[1:]
+	suspended := proto.Clone(kept).(*agentv1.Tenant)
+	suspended.Status = "suspended"
+	for _, tc := range []struct {
+		name    string
+		desired *agentv1.DesiredState
+		want    zoneCall
+	}{
+		{"domain", stateOf(kept), zoneCall{action: "provision", removed: []string{"phost.example"}}},
+		{"domain and suspension", stateOf(suspended), zoneCall{action: "suspend", removed: []string{"phost.example"}}},
+		// A deletion names every domain: the last state may lack the
+		// records of a zone this node still has.
+		{"account", stateOf(), zoneCall{action: "deprovision", domains: []string{"phost.example", "other.example"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, _, zones := staticZoneOrchestrator(true)
+			result, err := o.Sync(t.Context(), stateOf(zoneTenant()), tc.desired)
+			require.NoError(t, err)
+			assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+			assert.Equal(t, []zoneCall{tc.want}, zones.calls)
+		})
+	}
+}
+
+func TestStaticProfileKeepsZoneOnSuspend(t *testing.T) {
+	suspended := zoneTenant()
+	suspended.Status = "suspended"
+	o, _, zones := staticZoneOrchestrator(true)
+	result, err := o.Sync(t.Context(), stateOf(zoneTenant()), stateOf(suspended))
+	require.NoError(t, err)
+	assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+	result, err = o.Reconcile(t.Context(), stateOf(suspended))
+	require.NoError(t, err)
+	assert.True(t, result.GetSuccess(), "%v", result.GetResults())
+	want := zoneCall{action: "suspend", domains: []string{"phost.example"}}
+	assert.Equal(t, []zoneCall{want, want}, zones.calls)
+}
+
+func TestStaticProfileServesSitesWhenDNSFails(t *testing.T) {
+	o, stages, zones := staticZoneOrchestrator(true)
+	zones.err = errors.New("knot is not running")
+	result, err := o.Sync(t.Context(), nil, stateOf(zoneTenant()))
+	require.NoError(t, err)
+	assert.False(t, result.GetSuccess())
+	rows := map[string]bool{}
+	for _, r := range result.GetResults() {
+		rows[r.GetName()] = r.GetSuccess()
+	}
+	assert.Equal(t, map[string]bool{"system": true, "web": true, "dns": false, "ssl": true}, rows)
+	assert.Equal(t, []string{"knot is not running"}, refusals(result))
+	for _, stage := range staticStages {
+		assert.Equal(t, []string{"provision:alice"}, stages[stage].actions, stage)
+	}
 }

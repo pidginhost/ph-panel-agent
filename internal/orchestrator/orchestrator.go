@@ -522,6 +522,11 @@ func (o *Orchestrator) runProvisioners(ctx context.Context, tenant *provisioner.
 		target := tenant
 		if name == "dns" {
 			target = dnsTenant(ctx, tenant, kind)
+			// A deletion keeps every domain: the last state may lack the
+			// records of a zone this node still has.
+			if o.staticOnly && kind != deleteChain {
+				target = staticZones(target)
+			}
 		}
 		result, err := fn(p, ctx, target)
 		pr := &agentv1.ProvisionerResult{
