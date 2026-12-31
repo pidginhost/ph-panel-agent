@@ -42,28 +42,51 @@ func ensureKnotListenConfdb(ctx context.Context, binds []string, run knotCommand
 // operator or earlier bootstrap choices and stay. The agent's cluster
 // templates copy these items, since Knot templates do not inherit.
 func ensureKnotDefaultTemplate(ctx context.Context, run knotCommandRunner) error {
-	var sets [][]string
-	created := false
+	var items []knotConfItem
 	for _, s := range dnstemplate.Common {
-		item := "template[default]." + s.Item
-		out, err := run(ctx, "conf-read", item)
+		items = append(items, knotConfItem{section: "template[default]", item: s.Item, value: s.Value})
+	}
+	_, err := ensureKnotConfItems(ctx, run, "default template", items)
+	return err
+}
+
+// knotConfItem is a confdb value bootstrap sets when it is missing.
+type knotConfItem struct {
+	section, item, value string
+	optional             bool // not every Knot release has the item
+}
+
+// ensureKnotConfItems sets each item confdb lacks, creating its section where
+// needed, in one transaction. It returns what conf-read printed for the items
+// it kept, by "section.item".
+func ensureKnotConfItems(ctx context.Context, run knotCommandRunner, what string, items []knotConfItem) (map[string]string, error) {
+	var sets [][]string
+	kept := map[string]string{}
+	created := map[string]bool{}
+	for _, i := range items {
+		name := i.section + "." + i.item
+		out, err := run(ctx, "conf-read", name)
 		switch {
 		case err == nil && strings.TrimSpace(string(out)) != "":
+			kept[name] = strings.TrimSpace(string(out))
+			continue
+		case err != nil && i.optional && strings.Contains(string(out), "(invalid item)"):
 			continue
 		case err != nil && strings.Contains(string(out), "(invalid identifier)"):
-			if !created {
-				sets = append(sets, []string{"conf-set", "template[default]"})
-				created = true
+			// The section is missing, and conf-set refuses one that exists.
+			if !created[i.section] {
+				sets = append(sets, []string{"conf-set", i.section})
+				created[i.section] = true
 			}
 		case err != nil && !knotConfigItemNotFound(out):
-			return knotCommandError("read "+item, out, err)
+			return nil, knotCommandError("read "+name, out, err)
 		}
-		sets = append(sets, []string{"conf-set", item, s.Value})
+		sets = append(sets, []string{"conf-set", name, i.value})
 	}
 	if len(sets) == 0 {
-		return nil
+		return kept, nil
 	}
-	return knotConfTransaction(ctx, run, "default template", sets)
+	return kept, knotConfTransaction(ctx, run, what, sets)
 }
 
 func knotConfigItemNotFound(out []byte) bool {

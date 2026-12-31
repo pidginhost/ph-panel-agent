@@ -4,17 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/pidginhost/ph-panel-agent/internal/dnstemplate"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 )
 
-// knotUnitDropIn holds Knot to a quarter of a static node's memory and one of
-// its two CPUs. An operator's drop-in that sorts after it takes precedence.
-const knotUnitDropIn = "[Service]\nMemoryMax=1G\nCPUQuota=100%\n"
+// knotUnitDropIn holds Knot to a quarter of the memory and one of the two CPUs
+// of the 4 GB, 2 CPU node it is sized for. The packaged unit restarts only
+// after a crash (on-abort), so reaching MemoryMax would leave DNS down;
+// on-abnormal covers the OOM kill. An operator's drop-in that sorts after
+// this one takes precedence.
+const knotUnitDropIn = "[Service]\nRestart=on-abnormal\nRestartSec=5\nMemoryMax=1G\nCPUQuota=100%\n"
 
 // ensureKnotLimits keeps a flood on a static node's DNS from starving its
 // sites: response rate limiting in Knot and systemd limits on its unit. The
@@ -31,45 +36,26 @@ func ensureKnotLimits(ctx context.Context, unitDir string, run knotCommandRunner
 	return errors.Join(errs...)
 }
 
-// ensureKnotRateLimit sets, in one transaction, each rate limit item confdb
-// lacks. Values already present are operator or earlier choices and stay.
+// ensureKnotRateLimit sets each rate limit item confdb lacks. Values already
+// present are operator or earlier choices and stay.
 //
 // Knot 3.4 also limits TCP and TLS, by the CPU time a client takes, which
 // drops zone transfers and refreshes between publishers; the time limit is
 // turned off. Knot 3.3 limits UDP alone and refuses to even read that item.
 func ensureKnotRateLimit(ctx context.Context, run knotCommandRunner) error {
-	var sets [][]string
-	created := map[string]bool{}
-	for _, s := range []struct {
-		section, item, value string
-		optional             bool // not every release knows the item
-	}{
+	const globalModule = "template[default].global-module"
+	kept, err := ensureKnotConfItems(ctx, run, "rate limit", []knotConfItem{
 		{section: "mod-rrl[static]", item: "rate-limit", value: "200"},
 		{section: "mod-rrl[static]", item: "time-rate-limit", value: "0", optional: true},
 		{section: "template[default]", item: "global-module", value: dnstemplate.RateLimitModule},
-	} {
-		item := s.section + "." + s.item
-		out, err := run(ctx, "conf-read", item)
-		switch {
-		case err == nil && strings.TrimSpace(string(out)) != "":
-			continue
-		case err != nil && s.optional && strings.Contains(string(out), "(invalid item)"):
-			continue
-		case err != nil && strings.Contains(string(out), "(invalid identifier)"):
-			// The section is missing, and conf-set refuses one that exists.
-			if !created[s.section] {
-				sets = append(sets, []string{"conf-set", s.section})
-				created[s.section] = true
-			}
-		case err != nil && !knotConfigItemNotFound(out):
-			return knotCommandError("read "+item, out, err)
-		}
-		sets = append(sets, []string{"conf-set", item, s.value})
+	})
+	// conf-read prints "item = module module".
+	_, modules, found := strings.Cut(kept[globalModule], "=")
+	if found && !slices.Contains(strings.Fields(modules), dnstemplate.RateLimitModule) {
+		slog.Warn("host bootstrap: DNS answers are not rate limited: the operator's global-module lacks "+dnstemplate.RateLimitModule,
+			"global-module", strings.TrimSpace(modules))
 	}
-	if len(sets) == 0 {
-		return nil
-	}
-	return knotConfTransaction(ctx, run, "rate limit", sets)
+	return err
 }
 
 // ensureKnotUnitLimits writes the knot unit's drop-in and restarts a running

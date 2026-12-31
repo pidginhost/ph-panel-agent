@@ -1,8 +1,10 @@
 package host
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"maps"
 	"os"
 	"path/filepath"
@@ -16,7 +18,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/config"
 )
 
-const knotLimitsBody = "[Service]\nMemoryMax=1G\nCPUQuota=100%\n"
+const knotLimitsBody = "[Service]\nRestart=on-abnormal\nRestartSec=5\nMemoryMax=1G\nCPUQuota=100%\n"
 
 // limitsLab is a running knotd's confdb and a unit directory. It answers
 // knotc as 3.4 does, or as 3.3 does with noTimeLimit set, and logs every
@@ -186,6 +188,32 @@ func TestKnotLimitsKeepOperatorValues(t *testing.T) {
 	}, restartEvents...), events)
 }
 
+// An operator's global module is kept. Without ours among them the node
+// answers without our rate limit, which the log must say.
+func TestKnotLimitsWarnsWithoutRateLimitModule(t *testing.T) {
+	for value, warns := range map[string]bool{
+		"mod-cookies/op":                true,
+		"mod-cookies/op mod-stats/op":   true,
+		"mod-rrl/static":                false,
+		"mod-cookies/op mod-rrl/static": false,
+		"":                              false, // ours is about to be set
+	} {
+		t.Run(value, func(t *testing.T) {
+			logs := captureLogs(t)
+			l := newLimitsLab(t)
+			l.items = map[string]string{"template[default]": "", "template[default].global-module": value}
+			_, err := l.ensure(t)
+			require.NoError(t, err)
+			if warns {
+				assert.Contains(t, logs.String(), "not rate limited")
+				assert.Contains(t, logs.String(), value)
+			} else {
+				assert.NotContains(t, logs.String(), "not rate limited")
+			}
+		})
+	}
+}
+
 // A confdb failure must not cost the node its systemd limits.
 func TestKnotLimitsFailedTransaction(t *testing.T) {
 	for _, step := range []string{"conf-set", "conf-commit"} {
@@ -247,6 +275,36 @@ func TestKnotLimitsChangedDropIn(t *testing.T) {
 	got, err := os.ReadFile(override)
 	require.NoError(t, err)
 	assert.Equal(t, "[Service]\nMemoryMax=2G\n", string(got))
+}
+
+func captureLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	return &logs
+}
+
+func TestBootstrapKnotLimitsFailureIsOnlyAWarning(t *testing.T) {
+	logs := captureLogs(t)
+	dir := t.TempDir()
+	cfg := nodeConfig("static")
+	cfg.Provisioners.DNS = "knot"
+	cfg.Tenants.SocketDir = filepath.Join(dir, "run")
+
+	// recordBootstrap requires Bootstrap to succeed.
+	calls := recordBootstrap(t, cfg, nodeRuntimeDefs(t, "static"), func() {
+		bootstrapSteps.knotLimits = func(context.Context, string, knotCommandRunner,
+			func(context.Context, ...string) error,
+		) error {
+			return errors.New("knotc refused")
+		}
+	})
+
+	assert.Contains(t, logs.String(), "level=WARN")
+	assert.Contains(t, logs.String(), "knotc refused")
+	assert.Contains(t, calls, "systemctl start nginx", "the later steps still run")
 }
 
 func TestBootstrapLimitsKnotOnStaticDNSNodes(t *testing.T) {
