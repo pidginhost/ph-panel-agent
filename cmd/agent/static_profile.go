@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/pidginhost/ph-panel-agent/internal/config"
 	"github.com/pidginhost/ph-panel-agent/internal/host"
@@ -18,8 +19,10 @@ import (
 // the code after it can keep deciding from the provisioner settings alone.
 // The loader defaults DNS and mail to on, so an agent.yaml that does not
 // mention them still has them set here. A setting the operator wrote is
-// ignored with a warning; a default is dropped without one. CSM stays, with
-// the Redis it needs, which apps.redis does not control.
+// ignored with a warning; a default is dropped without one. DNS is the
+// exception: a static node runs Knot when the operator names it, and Load
+// refuses any other named server. CSM stays, with the Redis it needs, which
+// apps.redis does not control.
 func applyStaticProfile(cfg *config.Config) {
 	if !cfg.IsStatic() {
 		return
@@ -28,7 +31,11 @@ func applyStaticProfile(cfg *config.Config) {
 	// Load accepts only nginx here. Some checks compare the exact value.
 	cfg.Provisioners.Web = "nginx"
 
-	turnOff(cfg, "provisioners.dns", &cfg.Provisioners.DNS)
+	if cfg.Named("provisioners.dns") && strings.EqualFold(strings.TrimSpace(cfg.Provisioners.DNS), "knot") {
+		cfg.Provisioners.DNS = "knot" // host bootstrap compares the exact value
+	} else {
+		cfg.Provisioners.DNS = ""
+	}
 	if len(cfg.Provisioners.DB) > 0 {
 		warnIgnoredOnStatic(cfg, "provisioners.db")
 	}

@@ -410,6 +410,29 @@ func TestValidateStaticNode(t *testing.T) {
 		assert.Contains(t, check.Detail, "no bus")
 	})
 
+	// A static node that runs DNS needs Knot enabled and active; the other
+	// services stay unchecked.
+	for _, down := range []string{"", "is-active knot", "is-enabled knot"} {
+		t.Run("with DNS, down: "+down, func(t *testing.T) {
+			report := validateStatic(t, append(slices.Clone(staticNodePackages), "knot", "knot-dnsutils"),
+				func(cfg *config.Config, exec *platform.MockExecutor) {
+					cfg.Provisioners.DNS = "knot"
+					exec.RegisterFunc("systemctl", systemctlAnswers(down, "knot.service"))
+				})
+			check := checkNamed(t, report, "dns service")
+			if down == "" {
+				require.True(t, report.OK(), "%v", failedValidationChecks(report))
+				assert.Equal(t, ValidationStatusPass, check.Status, check.Detail)
+				assert.NotContains(t, check.Detail, "static node")
+			} else {
+				assert.Equal(t, ValidationStatusFail, check.Status)
+				assert.Contains(t, check.Detail, down)
+				assert.Len(t, failedValidationChecks(report), 1)
+			}
+			assert.Equal(t, ValidationStatusSkip, checkNamed(t, report, "database service").Status)
+		})
+	}
+
 	t.Run("another distribution family", func(t *testing.T) {
 		exec := platform.NewMockExecutor()
 		exec.Register("nginx", platform.CmdResult{Stderr: "nginx version: nginx/1.26.3\n"}, nil)

@@ -155,6 +155,40 @@ func TestProfileFromEnvironment(t *testing.T) {
 	}
 }
 
+// A static node runs DNS only when its file or environment names it, and Knot
+// is the only server it can name.
+func TestStaticProfileDNSValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, dns, env string
+		ok             bool
+	}{
+		{name: "knot", dns: `"knot"`, ok: true},
+		{name: "knot with a capital and spaces", dns: `" Knot "`, ok: true},
+		{name: "empty", dns: `""`, ok: true},
+		{name: "empty in the environment", env: " ", ok: true},
+		{name: "bind", dns: `"bind"`},
+		{name: "none", dns: `"none"`},
+		{name: "bind in the environment", env: "bind"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := "profile: static\n"
+			if tc.dns != "" {
+				body += "provisioners:\n  dns: " + tc.dns + "\n"
+			}
+			if tc.env != "" {
+				t.Setenv("PHPANEL_PROVISIONERS__DNS", tc.env)
+			}
+			cfg, err := config.Load(writeProfileConfig(t, body))
+			if !tc.ok {
+				require.ErrorContains(t, err, `provisioners.dns must be "knot" or left out`)
+				assert.Nil(t, cfg)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 // Named tells a setting the operator wrote from a default of the loader.
 func TestConfigNamed(t *testing.T) {
 	t.Setenv("PHPANEL_APPS__REDIS__ENABLED", "true")

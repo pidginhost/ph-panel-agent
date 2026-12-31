@@ -276,6 +276,10 @@ func (c *Config) validateProfile() error {
 	case !strings.EqualFold(web, "nginx"):
 		return fmt.Errorf("profile %q needs nginx: provisioners.web must be \"nginx\" or left out, got %q", ProfileStatic, c.Provisioners.Web)
 	}
+	// Only a named value counts: the default of Load leaves DNS off.
+	if dns := strings.TrimSpace(c.Provisioners.DNS); c.Named("provisioners.dns") && dns != "" && !strings.EqualFold(dns, "knot") {
+		return fmt.Errorf("profile %q: provisioners.dns must be \"knot\" or left out, got %q", ProfileStatic, c.Provisioners.DNS)
+	}
 	if c.DBCluster.IsMember() {
 		return fmt.Errorf("profile %q cannot be used with db_cluster.role %q", ProfileStatic, c.DBCluster.Role)
 	}

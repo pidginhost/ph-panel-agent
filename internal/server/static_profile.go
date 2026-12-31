@@ -21,9 +21,9 @@ import (
 
 // staticRefusedServices are the services a static node does not answer, each
 // with what the refusal names. They reach the disk or a database without
-// passing through the orchestrator, so it cannot refuse for them. Mail, DNS
-// and cluster bootstrap are not registered there at all; they are listed so
-// that stays a refusal if that changes.
+// passing through the orchestrator, so it cannot refuse for them. Mail and
+// cluster bootstrap are not registered there at all; they are listed so that
+// stays a refusal if that changes. A node that runs DNS answers DNSService.
 var staticRefusedServices = map[string]string{
 	"agent.v1.AgentDAVService":           "webmail",
 	"agent.v1.AgentWebmailImportService": "webmail",
@@ -38,18 +38,18 @@ var staticRefusedServices = map[string]string{
 }
 
 // WithStaticProfile makes the server refuse, before the handler runs, every
-// call to a service in staticRefusedServices. store gives the user name of
-// the account a call is for.
-func WithStaticProfile(store *state.Store) Option {
+// call to a service in staticRefusedServices, except DNSService when the node
+// servesDNS. store gives the user name of the account a call is for.
+func WithStaticProfile(store *state.Store, servesDNS bool) Option {
 	return func(o *serverOptions) {
 		o.unaryInterceptors = append(o.unaryInterceptors, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-			if what, refused := staticRefusal(info.FullMethod); refused {
+			if what, refused := staticRefusal(info.FullMethod, servesDNS); refused {
 				return nil, staticRefusalError(store, requestTenantID(req), what)
 			}
 			return handler(ctx, req)
 		})
 		o.streamInterceptors = append(o.streamInterceptors, func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
-			what, refused := staticRefusal(info.FullMethod)
+			what, refused := staticRefusal(info.FullMethod, servesDNS)
 			if !refused {
 				return handler(srv, ss)
 			}
@@ -67,8 +67,12 @@ func WithStaticProfile(store *state.Store) Option {
 
 // staticRefusal returns what a static node lacks for fullMethod
 // ("/agent.v1.Service/Method").
-func staticRefusal(fullMethod string) (what string, refused bool) {
-	what, refused = staticRefusedServices[strings.TrimPrefix(path.Dir(fullMethod), "/")]
+func staticRefusal(fullMethod string, servesDNS bool) (what string, refused bool) {
+	service := strings.TrimPrefix(path.Dir(fullMethod), "/")
+	if servesDNS && service == agentv1.DNSService_ServiceDesc.ServiceName {
+		return "", false
+	}
+	what, refused = staticRefusedServices[service]
 	return what, refused
 }
 

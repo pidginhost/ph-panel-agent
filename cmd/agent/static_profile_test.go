@@ -84,10 +84,12 @@ func applyStaticProfileLogged(t *testing.T, body string) (*config.Config, []stri
 	return cfg, warnings
 }
 
-func assertOnlyStaticServices(t *testing.T, cfg *config.Config) {
+// assertOnlyStaticServices checks that nothing a static node does not run is
+// on. dns is "knot" for a node that names it and empty otherwise.
+func assertOnlyStaticServices(t *testing.T, cfg *config.Config, dns string) {
 	t.Helper()
 	assert.Equal(t, "nginx", cfg.Provisioners.Web)
-	assert.Empty(t, cfg.Provisioners.DNS)
+	assert.Equal(t, dns, cfg.Provisioners.DNS)
 	assert.Empty(t, cfg.Provisioners.DB)
 	assert.Empty(t, cfg.Provisioners.Mail.SMTP)
 	assert.Empty(t, cfg.Provisioners.Mail.IMAP)
@@ -114,7 +116,7 @@ func TestStaticProfileTurnsOffTheRest(t *testing.T) {
 		require.Equal(t, "postfix", loaded.Provisioners.Mail.SMTP)
 
 		cfg, warnings := applyStaticProfileLogged(t, staticPanelConfig)
-		assertOnlyStaticServices(t, cfg)
+		assertOnlyStaticServices(t, cfg, "")
 		assert.Empty(t, warnings, "nobody asked for the defaults")
 		assert.True(t, cfg.Control.Enabled)
 	})
@@ -141,9 +143,8 @@ runtimes:
 `
 	t.Run("a file that asks for everything", func(t *testing.T) {
 		cfg, warnings := applyStaticProfileLogged(t, everything)
-		assertOnlyStaticServices(t, cfg)
+		assertOnlyStaticServices(t, cfg, "knot")
 		assert.ElementsMatch(t, []string{
-			"static node: ignoring provisioners.dns",
 			"static node: ignoring provisioners.db",
 			"static node: ignoring provisioners.mail.smtp",
 			"static node: ignoring provisioners.mail.imap",
@@ -157,13 +158,6 @@ runtimes:
 		assert.True(t, cfg.Provisioners.Security.CSMEnabled(), "CSM stays")
 	})
 
-	t.Run("a setting from the environment", func(t *testing.T) {
-		t.Setenv("PHPANEL_PROVISIONERS__DNS", "knot")
-		cfg, warnings := applyStaticProfileLogged(t, staticPanelConfig)
-		assertOnlyStaticServices(t, cfg)
-		assert.Equal(t, []string{"static node: ignoring provisioners.dns"}, warnings)
-	})
-
 	// A file that turns a service off itself asks for nothing.
 	t.Run("settings already off", func(t *testing.T) {
 		cfg, warnings := applyStaticProfileLogged(t, staticPanelConfig+`
@@ -174,7 +168,7 @@ provisioners:
 dav:
   enabled: false
 `)
-		assertOnlyStaticServices(t, cfg)
+		assertOnlyStaticServices(t, cfg, "")
 		assert.Empty(t, warnings)
 	})
 
@@ -186,6 +180,37 @@ dav:
 		assert.Equal(t, before, *cfg)
 		assert.Contains(t, runtimeDefinitions(cfg), "php")
 	})
+}
+
+// DNS is the one service a static node can run besides its sites. The loader
+// turns it on by default, so only a file or environment that names it does.
+func TestStaticProfileKeepsNamedDNS(t *testing.T) {
+	for _, tc := range []struct {
+		name, extra, env, want string
+	}{
+		{name: "not mentioned"},
+		{name: "named in the file", extra: "provisioners:\n  dns: \" Knot \"\n", want: "knot"},
+		{name: "turned off in the file", extra: "provisioners:\n  dns: \"\"\n"},
+		{name: "named in the environment", env: "knot", want: "knot"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv("PHPANEL_PROVISIONERS__DNS", tc.env)
+			}
+			cfg, warnings := applyStaticProfileLogged(t, staticPanelConfig+tc.extra)
+			assert.Equal(t, tc.want, cfg.Provisioners.DNS)
+			assert.Empty(t, warnings)
+
+			caps := hostCapabilities(cfg.Provisioners.Web, cfg.Provisioners.DNS, "debian", cfg.IsStatic(),
+				func() bool { return false }, func() bool { return true })
+			var units []string
+			for _, unit := range configuredServiceHealthUnits(cfg, "debian") {
+				units = append(units, unit.Unit)
+			}
+			assert.Equal(t, tc.want == "knot", slices.Contains(caps, capabilityDNSCluster), "%v", caps)
+			assert.Equal(t, tc.want == "knot", slices.Contains(units, "knot"), "%v", units)
+		})
+	}
 }
 
 // What is absent from the file means "on" to the loader. None of it may
@@ -252,7 +277,7 @@ func TestUnknownProfileStopsEveryCommand(t *testing.T) {
 func TestEveryCommandAppliesStaticProfile(t *testing.T) {
 	// The state path is a directory, so run stops when it opens the store,
 	// long before host bootstrap.
-	path := writeAgentConfig(t, staticPanelConfig+"provisioners:\n  dns: knot\ncerts_dir: \""+t.TempDir()+
+	path := writeAgentConfig(t, staticPanelConfig+"provisioners:\n  dns: knot\n  db: [\"mariadb\"]\ncerts_dir: \""+t.TempDir()+
 		"\"\nstate:\n  path: \""+t.TempDir()+"\"\n")
 
 	t.Run("run", func(t *testing.T) {
@@ -260,12 +285,12 @@ func TestEveryCommandAppliesStaticProfile(t *testing.T) {
 		var err error
 		logged := captureDefaultLog(t, func() { err = run(path) })
 		require.ErrorContains(t, err, "open state store")
-		assert.Contains(t, logged, "static node: ignoring provisioners.dns")
+		assert.Contains(t, logged, "static node: ignoring provisioners.db")
 	})
 	t.Run("validate-bootstrap", func(t *testing.T) {
 		cfg, defs, err := bootstrapValidationInput(path)
 		require.NoError(t, err)
-		assertOnlyStaticServices(t, cfg)
+		assertOnlyStaticServices(t, cfg, "knot")
 		assert.Equal(t, runtimeDefinitions(cfg), defs)
 	})
 }
@@ -541,6 +566,35 @@ func TestStaticProfileIsWired(t *testing.T) {
 			t.Cleanup(func() { _ = conn.Close() })
 			_, err = agentv1.NewDatabaseServiceClient(conn).ListTables(t.Context(), &agentv1.ListTablesRequest{})
 			assert.Equal(t, want, status.Code(err) == codes.FailedPrecondition, "%v", err)
+		})
+	}
+}
+
+// The gRPC server of a static node answers DNS calls only when the node
+// runs DNS.
+func TestStaticDNSIsWired(t *testing.T) {
+	for _, dns := range []string{"", "knot"} {
+		t.Run("dns "+dns, func(t *testing.T) {
+			cfg := &config.Config{Profile: config.ProfileStatic}
+			cfg.Provisioners.DNS = dns
+			store := openAgentState(t, filepath.Join(t.TempDir(), "agent.state"))
+			srv := server.NewInsecure(server.Info{}, &server.Services{DNS: &agentv1.UnimplementedDNSServiceServer{}},
+				grpcServerOptions(t.Context(), cfg, store, "")...)
+			lis := bufconn.Listen(1 << 20)
+			go func() { _ = srv.Serve(lis) }()
+			t.Cleanup(srv.Stop)
+			conn, err := grpc.NewClient("passthrough:///agent.test",
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+
+			_, err = agentv1.NewDNSServiceClient(conn).ListZones(t.Context(), &agentv1.ListZonesRequest{})
+			want := codes.FailedPrecondition
+			if dns == "knot" {
+				want = codes.Unimplemented
+			}
+			assert.Equal(t, want, status.Code(err), "%v", err)
 		})
 	}
 }

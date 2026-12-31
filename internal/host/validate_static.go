@@ -27,7 +27,8 @@ func CheckStaticPlatform(plat platform.Platform) error {
 
 // validateStaticNode takes the place of the checks for the services a static
 // node does not run. Nothing is uninstalled when a hosting node becomes a
-// static one, so the skipped checks name what is still running.
+// static one, so the skipped checks name what is still running. A static node
+// that runs DNS has its Knot service checked.
 func validateStaticNode(ctx context.Context, plat platform.Platform, exec platform.Executor, cfg *config.Config, add addValidationCheck) {
 	err := CheckStaticPlatform(plat)
 	if err == nil {
@@ -73,10 +74,25 @@ func validateStaticNode(ctx context.Context, plat platform.Platform, exec platfo
 	skip("cron service", "accounts have no scheduled jobs", named("cron", "crond"))
 	skip("database service", "no database server", named("mariadb", "mysql", "postgresql"))
 	skip("mail host config", "no mail server", named("postfix", "dovecot", "opendkim", "rspamd"))
-	skip("dns service", "no DNS server", named("knot"))
+	if cfg.Provisioners.DNS == "knot" {
+		validateDNSService(ctx, exec, add)
+	} else {
+		skip("dns service", "no DNS server", named("knot"))
+	}
 	if !redisRequired(cfg) {
 		skip("redis service", "only CSM needs Redis, and it is disabled", named("redis-server", "valkey"))
 	}
+}
+
+func validateDNSService(ctx context.Context, exec platform.Executor, add addValidationCheck) {
+	const unit = "knot"
+	for _, action := range []string{"is-enabled", "is-active"} {
+		if err := systemctlOK(ctx, exec, action, unit); err != nil {
+			add("dns service", ValidationStatusFail, err.Error())
+			return
+		}
+	}
+	add("dns service", ValidationStatusPass, unit+" enabled and active")
 }
 
 // validateLogRotation covers what the cron check covers on other nodes: with

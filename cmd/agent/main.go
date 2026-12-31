@@ -2321,7 +2321,7 @@ func grpcServerOptions(ctx context.Context, cfg *config.Config, store *state.Sto
 		server.WithTenantCgroupBase(commandCgroupBase),
 	}
 	if cfg.IsStatic() {
-		opts = append(opts, server.WithStaticProfile(store))
+		opts = append(opts, server.WithStaticProfile(store, cfg.Provisioners.DNS == "knot"))
 	}
 	return opts
 }
