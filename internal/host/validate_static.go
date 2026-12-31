@@ -75,7 +75,7 @@ func validateStaticNode(ctx context.Context, plat platform.Platform, exec platfo
 	skip("database service", "no database server", named("mariadb", "mysql", "postgresql"))
 	skip("mail host config", "no mail server", named("postfix", "dovecot", "opendkim", "rspamd"))
 	if cfg.Provisioners.DNS == "knot" {
-		validateDNSService(ctx, exec, add)
+		validateEnabledAndActive(ctx, exec, "dns service", "knot", add)
 	} else {
 		skip("dns service", "no DNS server", named("knot"))
 	}
@@ -84,28 +84,22 @@ func validateStaticNode(ctx context.Context, plat platform.Platform, exec platfo
 	}
 }
 
-func validateDNSService(ctx context.Context, exec platform.Executor, add addValidationCheck) {
-	const unit = "knot"
-	for _, action := range []string{"is-enabled", "is-active"} {
-		if err := systemctlOK(ctx, exec, action, unit); err != nil {
-			add("dns service", ValidationStatusFail, err.Error())
-			return
-		}
-	}
-	add("dns service", ValidationStatusPass, unit+" enabled and active")
-}
-
 // validateLogRotation covers what the cron check covers on other nodes: with
 // systemd, logrotate runs from its own timer and its cron job does nothing.
 func validateLogRotation(ctx context.Context, exec platform.Executor, add addValidationCheck) {
-	const timer = "logrotate.timer"
+	validateEnabledAndActive(ctx, exec, "log rotation", "logrotate.timer", add)
+}
+
+// validateEnabledAndActive reports check as passed when systemd has unit both
+// enabled and active.
+func validateEnabledAndActive(ctx context.Context, exec platform.Executor, check, unit string, add addValidationCheck) {
 	for _, action := range []string{"is-enabled", "is-active"} {
-		if err := systemctlOK(ctx, exec, action, timer); err != nil {
-			add("log rotation", ValidationStatusFail, err.Error())
+		if err := systemctlOK(ctx, exec, action, unit); err != nil {
+			add(check, ValidationStatusFail, err.Error())
 			return
 		}
 	}
-	add("log rotation", ValidationStatusPass, timer+" enabled and active")
+	add(check, ValidationStatusPass, unit+" enabled and active")
 }
 
 func activeServices(ctx context.Context, exec platform.Executor) ([]string, error) {

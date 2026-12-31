@@ -19,7 +19,7 @@ import (
 var ErrDNSClusterConfigRemoved = errors.New("dns_cluster is no longer read by the agent; configure DNS clustering in the panel (Settings > Nameservers)")
 
 func Load(path string) (*Config, error) {
-	k, named, err := load(path)
+	k, named, miscasedDNS, err := load(path)
 	if err != nil {
 		return nil, err
 	}
@@ -27,7 +27,7 @@ func Load(path string) (*Config, error) {
 		return nil, ErrDNSClusterConfigRemoved
 	}
 
-	cfg := Config{named: named}
+	cfg := Config{named: named, miscasedDNS: miscasedDNS}
 	if err := k.Unmarshal("", &cfg); err != nil {
 		return nil, err
 	}
@@ -47,7 +47,7 @@ func Load(path string) (*Config, error) {
 // environment, as Load does, without validating anything else. Recovery
 // tooling uses it so a key an older agent accepted cannot hide the state.
 func StatePath(path string) (string, error) {
-	k, _, err := load(path)
+	k, _, _, err := load(path)
 	if err != nil {
 		return "", err
 	}
@@ -56,9 +56,11 @@ func StatePath(path string) (string, error) {
 
 // load merges the defaults, the file at path and the PHPANEL_ environment. It
 // also returns the keys the file or the environment set, lower-cased because
-// Unmarshal matches a key without a default in any case.
-func load(path string) (*koanf.Koanf, map[string]struct{}, error) {
-	k := koanf.New(".")
+// Unmarshal matches a key without a default in any case. miscasedDNS is the
+// file's provisioners.dns key as written when it is not in lower case: the
+// default then wins over its value.
+func load(path string) (k *koanf.Koanf, named map[string]struct{}, miscasedDNS string, err error) {
+	k = koanf.New(".")
 
 	// Defaults
 	defaults := map[string]any{
@@ -123,20 +125,24 @@ func load(path string) (*koanf.Koanf, map[string]struct{}, error) {
 		"apps.redis.acl_admin_password":                  "",
 	}
 	if err := k.Load(confmap.Provider(defaults, "."), nil); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 
 	// File
 	fromFile := koanf.New(".")
 	if err := fromFile.Load(file.Provider(path), yaml.Parser()); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
 	if err := k.Merge(fromFile); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	named := make(map[string]struct{})
+	named = make(map[string]struct{})
 	for _, key := range fromFile.Keys() {
-		named[strings.ToLower(key)] = struct{}{}
+		lower := strings.ToLower(key)
+		named[lower] = struct{}{}
+		if lower == "provisioners.dns" && key != lower {
+			miscasedDNS = key
+		}
 	}
 
 	// Environment variables use "__" (double underscore) as nesting separator.
@@ -161,15 +167,15 @@ func load(path string) (*koanf.Koanf, map[string]struct{}, error) {
 			return key, v
 		},
 	}), nil); err != nil {
-		return nil, nil, err
+		return nil, nil, "", err
 	}
-	return k, named, nil
+	return k, named, miscasedDNS, nil
 }
 
 // ProfileRequested is for update and recovery checks. Even an unknown
 // profile must keep older agents from starting a full hosting node.
 func ProfileRequested(path string) (bool, error) {
-	k, _, err := load(path)
+	k, _, _, err := load(path)
 	if err != nil {
 		return false, err
 	}

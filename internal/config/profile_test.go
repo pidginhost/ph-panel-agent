@@ -189,6 +189,32 @@ func TestStaticProfileDNSValues(t *testing.T) {
 	}
 }
 
+// A key in other letters does not replace the loader's default "knot", yet it
+// counts as named. On a static node that would run Knot against what the
+// operator wrote.
+func TestStaticProfileRefusesMiscasedDNSKey(t *testing.T) {
+	for _, tc := range []struct{ name, yaml, written string }{
+		{"bind", "provisioners:\n  DNS: bind\n", "provisioners.DNS"},
+		{"empty", "provisioners:\n  DNS: \"\"\n", "provisioners.DNS"},
+		{"knot", "provisioners:\n  DNS: knot\n", "provisioners.DNS"},
+		{"section", "Provisioners: {dns: \"\"}\n", "Provisioners.dns"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.Load(writeProfileConfig(t, "profile: static\n"+tc.yaml))
+			require.ErrorContains(t, err, `"`+tc.written+`"`)
+			assert.ErrorContains(t, err, "in lower case")
+			assert.Nil(t, cfg)
+		})
+	}
+
+	t.Run("hosting node", func(t *testing.T) {
+		cfg, err := config.Load(writeProfileConfig(t, "provisioners:\n  DNS: \"\"\n"))
+		require.NoError(t, err)
+		assert.Equal(t, "knot", cfg.Provisioners.DNS)
+		assert.True(t, cfg.Named("provisioners.dns"))
+	})
+}
+
 // Named tells a setting the operator wrote from a default of the loader.
 func TestConfigNamed(t *testing.T) {
 	t.Setenv("PHPANEL_APPS__REDIS__ENABLED", "true")
