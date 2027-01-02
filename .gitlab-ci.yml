@@ -207,7 +207,9 @@ test:
     - go vet ./...
     - test -z "$(gofmt -l cmd/ internal/)" || (echo "Files not formatted:" && gofmt -l cmd/ internal/ && exit 1)
     # tests with race detector (CGO_ENABLED=1 for -race)
-    - CGO_ENABLED=1 go test -v -race -count=1 ./...
+    # internal/sites/sitefs alone takes 8 to 10 minutes here, and go test stops
+    # a package after 10 by default.
+    - CGO_ENABLED=1 go test -v -race -count=1 -timeout 20m ./...
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes: *test_changes

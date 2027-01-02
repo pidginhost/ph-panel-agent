@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2027-01-02
+
+Paired with PH Panel 1.12.0. Upgrade this agent before the panel.
+
+### Added
+
+- A static hosting node can also serve DNS: `provisioners.dns: "knot"` in `agent.yaml`. It serves only the domains that have a zone in the panel, and sites without one do not depend on Knot. Knot gets a rate limit of 200 UDP answers a second for each client address, 1 GB of memory and one CPU, and restarts once when these are first set. Before turning it on, set the CSM TCP ports explicitly, without 853; the configuration guide has the steps.
+
+### Changed
+
+- A static node now refuses to start with a `provisioners.dns` value other than `knot` or empty, or with that key written with capitals. Check `agent.yaml` before upgrading.
+- The DNS cluster primary role accepts the agent's own `mod-rrl/static` global module on `template[default]`.
+- A static node whose `agent.yaml` or environment already has `provisioners.dns: knot`, ignored until now, starts serving DNS after this upgrade. Remove it first if you do not want that.
+
 ## [1.11.0] - 2026-12-27
 
 Paired with PH Panel 1.11.0. Upgrade this agent before the panel, and do not downgrade it once an account has the setting for earlier versions.

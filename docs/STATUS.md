@@ -118,7 +118,9 @@ Orchestrator order: system, cron, runtime, web, dns, ssl, db, mail
 
 **Static profile.** A dedicated Debian or Ubuntu node with `profile: static`
 advertises `node_profile_static_v1`. It accepts static accounts and runs
-system, web and certificate provisioning. Use the
+system, web and certificate provisioning. It runs Knot, with limits, only when
+`provisioners.dns: "knot"` names it, and makes zones only for domains that
+came with DNS records. Use the
 [configuration guide](book/src/configuration.md) before the first start.
 
 **DNS-only profile.** An agent configured with `system: "none"`, Knot DNS and

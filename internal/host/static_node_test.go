@@ -100,7 +100,7 @@ func (q recordingQuota) EnsureReady(context.Context) error {
 
 // recordBootstrap runs Bootstrap for cfg on Debian 13 with every package
 // installed and returns the steps and host commands it takes, in order.
-func recordBootstrap(t *testing.T, cfg *config.Config, defs map[string]*phpruntime.Definition) []string {
+func recordBootstrap(t *testing.T, cfg *config.Config, defs map[string]*phpruntime.Definition, edits ...func()) []string {
 	t.Helper()
 	var calls []string
 	record := func(call string) { calls = append(calls, call) }
@@ -127,6 +127,12 @@ func recordBootstrap(t *testing.T, cfg *config.Config, defs map[string]*phprunti
 		record("knot")
 		return nil, false, nil
 	}
+	bootstrapSteps.knotLimits = func(_ context.Context, unitDir string, _ knotCommandRunner,
+		_ func(context.Context, ...string) error,
+	) error {
+		record("knot limits " + unitDir)
+		return nil
+	}
 	bootstrapSteps.wpCLI = step("wp-cli")
 	bootstrapSteps.nsjail = platStep("nsjail")
 	bootstrapSteps.mailHost = func(context.Context, config.MailProvisionerConfig, platform.Platform) error {
@@ -140,6 +146,9 @@ func recordBootstrap(t *testing.T, cfg *config.Config, defs map[string]*phprunti
 		return nil
 	}
 	bootstrapSteps.packageSources = platStep("agent archive")
+	for _, edit := range edits {
+		edit()
+	}
 
 	t.Cleanup(stubHostCommandOutput(t, func(_ context.Context, name string, args ...string) ([]byte, error) {
 		record(strings.Join(append([]string{name}, args...), " "))
@@ -409,6 +418,29 @@ func TestValidateStaticNode(t *testing.T) {
 		assert.Equal(t, ValidationStatusSkip, check.Status)
 		assert.Contains(t, check.Detail, "no bus")
 	})
+
+	// A static node that runs DNS needs Knot enabled and active; the other
+	// services stay unchecked.
+	for _, down := range []string{"", "is-active knot", "is-enabled knot"} {
+		t.Run("with DNS, down: "+down, func(t *testing.T) {
+			report := validateStatic(t, append(slices.Clone(staticNodePackages), "knot", "knot-dnsutils"),
+				func(cfg *config.Config, exec *platform.MockExecutor) {
+					cfg.Provisioners.DNS = "knot"
+					exec.RegisterFunc("systemctl", systemctlAnswers(down, "knot.service"))
+				})
+			check := checkNamed(t, report, "dns service")
+			if down == "" {
+				require.True(t, report.OK(), "%v", failedValidationChecks(report))
+				assert.Equal(t, ValidationStatusPass, check.Status, check.Detail)
+				assert.NotContains(t, check.Detail, "static node")
+			} else {
+				assert.Equal(t, ValidationStatusFail, check.Status)
+				assert.Contains(t, check.Detail, down)
+				assert.Len(t, failedValidationChecks(report), 1)
+			}
+			assert.Equal(t, ValidationStatusSkip, checkNamed(t, report, "database service").Status)
+		})
+	}
 
 	t.Run("another distribution family", func(t *testing.T) {
 		exec := platform.NewMockExecutor()

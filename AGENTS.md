@@ -133,6 +133,15 @@ Single-binary Go agent (`cmd/agent/main.go`) that runs on hosting servers. Recei
 - **Agent shutdown** (`cmd/agent/shutdown.go`): register agent background loops with `agentWorkers.Go`; a worker must join its own children. `Stop` cancels and joins workers on every return path, then stops the snapshotter before `store.Close`. The snapshotter's context is independent of signal cancellation so worker cleanup writes precede its final snapshot. gRPC and DAV serving must join request handlers, not just close their listeners.
 - **Platform abstraction** (`internal/platform/`): OS detection (Debian/RHEL), command executor interface. Provisioners use `platform.Executor` rather than calling commands directly.
 
+### Static node zones
+
+A static node runs the `dns` stage only for domains that came with records
+(`internal/orchestrator/static_zones.go`). The `static_zones` bucket names the
+zones it was given: a name is recorded before its zone is made and dropped
+after a successful deletion. A removal reaches Knot only for recorded names, so
+accounts without a zone never depend on it. Keep that true of any new path
+that calls the DNS provisioner there.
+
 ### Database admission
 
 Desired-state mutations, periodic reconciliation, shared-app database creation

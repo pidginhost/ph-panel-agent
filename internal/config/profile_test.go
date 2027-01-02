@@ -155,6 +155,66 @@ func TestProfileFromEnvironment(t *testing.T) {
 	}
 }
 
+// A static node runs DNS only when its file or environment names it, and Knot
+// is the only server it can name.
+func TestStaticProfileDNSValues(t *testing.T) {
+	for _, tc := range []struct {
+		name, dns, env string
+		ok             bool
+	}{
+		{name: "knot", dns: `"knot"`, ok: true},
+		{name: "knot with a capital and spaces", dns: `" Knot "`, ok: true},
+		{name: "empty", dns: `""`, ok: true},
+		{name: "empty in the environment", env: " ", ok: true},
+		{name: "bind", dns: `"bind"`},
+		{name: "none", dns: `"none"`},
+		{name: "bind in the environment", env: "bind"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := "profile: static\n"
+			if tc.dns != "" {
+				body += "provisioners:\n  dns: " + tc.dns + "\n"
+			}
+			if tc.env != "" {
+				t.Setenv("PHPANEL_PROVISIONERS__DNS", tc.env)
+			}
+			cfg, err := config.Load(writeProfileConfig(t, body))
+			if !tc.ok {
+				require.ErrorContains(t, err, `provisioners.dns must be "knot" or left out`)
+				assert.Nil(t, cfg)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+// A key in other letters does not replace the loader's default "knot", yet it
+// counts as named. On a static node that would run Knot against what the
+// operator wrote.
+func TestStaticProfileRefusesMiscasedDNSKey(t *testing.T) {
+	for _, tc := range []struct{ name, yaml, written string }{
+		{"bind", "provisioners:\n  DNS: bind\n", "provisioners.DNS"},
+		{"empty", "provisioners:\n  DNS: \"\"\n", "provisioners.DNS"},
+		{"knot", "provisioners:\n  DNS: knot\n", "provisioners.DNS"},
+		{"section", "Provisioners: {dns: \"\"}\n", "Provisioners.dns"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := config.Load(writeProfileConfig(t, "profile: static\n"+tc.yaml))
+			require.ErrorContains(t, err, `"`+tc.written+`"`)
+			assert.ErrorContains(t, err, "in lower case")
+			assert.Nil(t, cfg)
+		})
+	}
+
+	t.Run("hosting node", func(t *testing.T) {
+		cfg, err := config.Load(writeProfileConfig(t, "provisioners:\n  DNS: \"\"\n"))
+		require.NoError(t, err)
+		assert.Equal(t, "knot", cfg.Provisioners.DNS)
+		assert.True(t, cfg.Named("provisioners.dns"))
+	})
+}
+
 // Named tells a setting the operator wrote from a default of the loader.
 func TestConfigNamed(t *testing.T) {
 	t.Setenv("PHPANEL_APPS__REDIS__ENABLED", "true")

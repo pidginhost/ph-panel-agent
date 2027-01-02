@@ -68,7 +68,8 @@ func (c *Config) Validate() error {
 	if c.Server.Listen == "" {
 		return fmt.Errorf("server.listen is required")
 	}
-	// applyStaticProfile turns these services off whatever the file says.
+	// applyStaticProfile turns these services off whatever the file says. DNS
+	// is not one of them: validateProfile checks it for static nodes.
 	static := c.IsStatic()
 	if !static {
 		if err := c.validateDAV(); err != nil {
@@ -276,6 +277,13 @@ func (c *Config) validateProfile() error {
 	case !strings.EqualFold(web, "nginx"):
 		return fmt.Errorf("profile %q needs nginx: provisioners.web must be \"nginx\" or left out, got %q", ProfileStatic, c.Provisioners.Web)
 	}
+	if c.miscasedDNS != "" {
+		return fmt.Errorf("profile %q: write the key %q in lower case, as \"provisioners.dns\"", ProfileStatic, c.miscasedDNS)
+	}
+	// Only a named value counts: the default of Load leaves DNS off.
+	if dns := strings.TrimSpace(c.Provisioners.DNS); c.Named("provisioners.dns") && dns != "" && !strings.EqualFold(dns, "knot") {
+		return fmt.Errorf("profile %q: provisioners.dns must be \"knot\" or left out, got %q", ProfileStatic, c.Provisioners.DNS)
+	}
 	if c.DBCluster.IsMember() {
 		return fmt.Errorf("profile %q cannot be used with db_cluster.role %q", ProfileStatic, c.DBCluster.Role)
 	}
@@ -402,6 +410,9 @@ type Config struct {
 	// named holds the lower-cased keys set by the file or the environment;
 	// see Named.
 	named map[string]struct{}
+	// miscasedDNS is the file's provisioners.dns key when it is not written
+	// in lower case.
+	miscasedDNS string
 }
 
 // ProfileStatic is the profile of a node that serves only static websites.

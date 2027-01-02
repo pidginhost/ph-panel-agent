@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"maps"
 	"net"
@@ -517,7 +518,7 @@ func TestStaticProfileRefusesServices(t *testing.T) {
 		t.Cleanup(func() { _ = conn.Close() })
 		return conn
 	}
-	static, hosting := dial(t, WithStaticProfile(store)), dial(t)
+	static, hosting := dial(t, WithStaticProfile(store, false)), dial(t)
 
 	call := func(t *testing.T, conn *grpc.ClientConn, method protoreflect.MethodDescriptor, tenantID string) error {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -579,7 +580,7 @@ func TestStaticProfileRefusesUnaryCalls(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	require.NoError(t, orchestrator.SaveDesiredState(store, &agentv1.DesiredState{Tenants: []*agentv1.Tenant{staticAccount("t1", "alice")}}))
 	srv := NewInsecure(Info{}, &Services{Database: &agentv1.UnimplementedDatabaseServiceServer{}, Log: &agentv1.UnimplementedLogServiceServer{}},
-		WithStaticProfile(store))
+		WithStaticProfile(store, false))
 	lis := bufconn.Listen(1 << 20)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
@@ -594,6 +595,38 @@ func TestStaticProfileRefusesUnaryCalls(t *testing.T) {
 	assert.Equal(t, "static node: alice: databases", status.Convert(err).Message())
 	_, err = agentv1.NewLogServiceClient(conn).DomainAccessStats(t.Context(), &agentv1.DomainAccessStatsRequest{})
 	assert.Equal(t, codes.Unimplemented, status.Code(err), "a served call reaches its handler")
+}
+
+func TestStaticProfileServesDNSWhenAsked(t *testing.T) {
+	store, err := state.Open(filepath.Join(t.TempDir(), "agent.state"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	for _, servesDNS := range []bool{true, false} {
+		t.Run(fmt.Sprintf("serves DNS %t", servesDNS), func(t *testing.T) {
+			srv := NewInsecure(Info{}, &Services{DNS: &agentv1.UnimplementedDNSServiceServer{}, Mail: &agentv1.UnimplementedMailServiceServer{}},
+				WithStaticProfile(store, servesDNS))
+			lis := bufconn.Listen(1 << 20)
+			go func() { _ = srv.Serve(lis) }()
+			t.Cleanup(srv.Stop)
+			conn, err := grpc.NewClient("passthrough:///static.test",
+				grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+				grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+
+			_, err = agentv1.NewDNSServiceClient(conn).ListZones(t.Context(), &agentv1.ListZonesRequest{})
+			if servesDNS {
+				assert.Equal(t, codes.Unimplemented, status.Code(err), "the call reaches its handler: %v", err)
+			} else {
+				assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+				assert.Equal(t, "static node: DNS zones", status.Convert(err).Message())
+			}
+			_, err = agentv1.NewMailServiceClient(conn).GetMailDNS(t.Context(), &agentv1.GetMailDNSRequest{})
+			assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+			assert.Equal(t, "static node: mail", status.Convert(err).Message())
+		})
+	}
 }
 
 func TestRetryFailedDeleteCannotRemoveRecreatedAccount(t *testing.T) {

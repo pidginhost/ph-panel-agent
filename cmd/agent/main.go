@@ -885,7 +885,7 @@ func run(configPath string) (err error) {
 	}
 
 	// Create orchestrator
-	orch := newOrchestrator(reg, cfg, systemEnabled)
+	orch := newOrchestrator(reg, cfg, store, systemEnabled)
 
 	// File service
 	fileWorker, err := files.NewWorkerClient()
@@ -2291,7 +2291,7 @@ func addHostChecks(rec interface {
 
 // newOrchestrator builds the orchestrator with the limits and the profile cfg
 // asks for.
-func newOrchestrator(reg *provisioner.Registry, cfg *config.Config, systemEnabled bool) *orchestrator.Orchestrator {
+func newOrchestrator(reg *provisioner.Registry, cfg *config.Config, store *state.Store, systemEnabled bool) *orchestrator.Orchestrator {
 	orch := orchestrator.New(reg, cfg.Tenants.HomeBase,
 		systemEnabled,
 		cfg.Provisioners.Web != "",
@@ -2307,7 +2307,7 @@ func newOrchestrator(reg *provisioner.Registry, cfg *config.Config, systemEnable
 		orch = orch.WithDNSOnlyProfile()
 	}
 	if cfg.IsStatic() {
-		orch = orch.WithStaticProfile()
+		orch = orch.WithStaticProfile().WithZoneRecord(store)
 	}
 	return orch
 }
@@ -2321,7 +2321,7 @@ func grpcServerOptions(ctx context.Context, cfg *config.Config, store *state.Sto
 		server.WithTenantCgroupBase(commandCgroupBase),
 	}
 	if cfg.IsStatic() {
-		opts = append(opts, server.WithStaticProfile(store))
+		opts = append(opts, server.WithStaticProfile(store, cfg.Provisioners.DNS == "knot"))
 	}
 	return opts
 }

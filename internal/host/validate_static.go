@@ -27,7 +27,8 @@ func CheckStaticPlatform(plat platform.Platform) error {
 
 // validateStaticNode takes the place of the checks for the services a static
 // node does not run. Nothing is uninstalled when a hosting node becomes a
-// static one, so the skipped checks name what is still running.
+// static one, so the skipped checks name what is still running. A static node
+// that runs DNS has its Knot service checked.
 func validateStaticNode(ctx context.Context, plat platform.Platform, exec platform.Executor, cfg *config.Config, add addValidationCheck) {
 	err := CheckStaticPlatform(plat)
 	if err == nil {
@@ -73,7 +74,11 @@ func validateStaticNode(ctx context.Context, plat platform.Platform, exec platfo
 	skip("cron service", "accounts have no scheduled jobs", named("cron", "crond"))
 	skip("database service", "no database server", named("mariadb", "mysql", "postgresql"))
 	skip("mail host config", "no mail server", named("postfix", "dovecot", "opendkim", "rspamd"))
-	skip("dns service", "no DNS server", named("knot"))
+	if cfg.Provisioners.DNS == "knot" {
+		validateEnabledAndActive(ctx, exec, "dns service", "knot", add)
+	} else {
+		skip("dns service", "no DNS server", named("knot"))
+	}
 	if !redisRequired(cfg) {
 		skip("redis service", "only CSM needs Redis, and it is disabled", named("redis-server", "valkey"))
 	}
@@ -82,14 +87,19 @@ func validateStaticNode(ctx context.Context, plat platform.Platform, exec platfo
 // validateLogRotation covers what the cron check covers on other nodes: with
 // systemd, logrotate runs from its own timer and its cron job does nothing.
 func validateLogRotation(ctx context.Context, exec platform.Executor, add addValidationCheck) {
-	const timer = "logrotate.timer"
+	validateEnabledAndActive(ctx, exec, "log rotation", "logrotate.timer", add)
+}
+
+// validateEnabledAndActive reports check as passed when systemd has unit both
+// enabled and active.
+func validateEnabledAndActive(ctx context.Context, exec platform.Executor, check, unit string, add addValidationCheck) {
 	for _, action := range []string{"is-enabled", "is-active"} {
-		if err := systemctlOK(ctx, exec, action, timer); err != nil {
-			add("log rotation", ValidationStatusFail, err.Error())
+		if err := systemctlOK(ctx, exec, action, unit); err != nil {
+			add(check, ValidationStatusFail, err.Error())
 			return
 		}
 	}
-	add("log rotation", ValidationStatusPass, timer+" enabled and active")
+	add(check, ValidationStatusPass, unit+" enabled and active")
 }
 
 func activeServices(ctx context.Context, exec platform.Executor) ([]string, error) {

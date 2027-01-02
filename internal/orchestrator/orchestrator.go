@@ -15,6 +15,7 @@ import (
 	"github.com/pidginhost/ph-panel-agent/internal/platform"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner"
 	"github.com/pidginhost/ph-panel-agent/internal/provisioner/db"
+	"github.com/pidginhost/ph-panel-agent/internal/state"
 )
 
 var provisionOrder = []string{"system", "cron", "runtime", "web", "dns", "ssl", "db", "mail"}
@@ -78,6 +79,8 @@ type Orchestrator struct {
 	// staticOnly refuses accounts that need more than static websites. Set
 	// on a node with the static profile.
 	staticOnly bool
+	// zoneRecord holds, on a static node, the zones it was given.
+	zoneRecord *state.Store
 }
 
 // errDNSOnlyTenants is returned when tenant state reaches a DNS-only node.
@@ -519,11 +522,14 @@ func (o *Orchestrator) runProvisioners(ctx context.Context, tenant *provisioner.
 		}
 		p, _ := o.registry.Get(name)
 
-		target := tenant
+		target, run := tenant, fn
 		if name == "dns" {
 			target = dnsTenant(ctx, tenant, kind)
+			if o.staticOnly {
+				run = o.staticDNSStage(kind, fn)
+			}
 		}
-		result, err := fn(p, ctx, target)
+		result, err := run(p, ctx, target)
 		pr := &agentv1.ProvisionerResult{
 			Name:    name,
 			Success: err == nil,

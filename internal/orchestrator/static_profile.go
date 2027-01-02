@@ -17,8 +17,9 @@ import (
 // "static node: <account username>: <what does not fit>".
 var ErrStaticProfile = errors.New("static node")
 
-// staticStages are the provisioners a static node has.
-var staticStages = []string{"system", "web", "ssl"}
+// staticStages are the provisioners a static node can have. dns runs only on
+// a node that has DNS on.
+var staticStages = []string{"system", "web", "dns", "ssl"}
 
 // WithStaticProfile refuses every account that needs more than static
 // websites. A refused account is left as it is and the others go on. Removing

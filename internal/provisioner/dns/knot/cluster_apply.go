@@ -414,10 +414,14 @@ func sameOwned(a, b dnscluster.OwnedObjects) bool {
 
 // checkDefaultTemplate refuses a primary role while template[default]
 // carries items phc-primary does not copy: tenant zones rebound to it would
-// silently lose them, DNSSEC signing included.
+// silently lose them, DNSSEC signing included. The agent's own global rate
+// limit reaches every zone whatever its template, so it is not lost.
 func checkDefaultTemplate(cur confState) error {
 	var extra []string
 	for _, item := range slices.Sorted(maps.Keys(cur["template"]["default"])) {
+		if item == "global-module" && slices.Equal(cur.item("template", "default", item), []string{dnstemplate.RateLimitModule}) {
+			continue
+		}
 		if !slices.ContainsFunc(dnstemplate.Common, func(c dnstemplate.Setting) bool { return c.Item == item }) {
 			extra = append(extra, item)
 		}

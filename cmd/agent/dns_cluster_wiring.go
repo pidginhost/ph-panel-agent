@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pidginhost/ph-panel-agent/internal/config"
 	"github.com/pidginhost/ph-panel-agent/internal/dnscluster"
 	"github.com/pidginhost/ph-panel-agent/internal/host"
 	"github.com/pidginhost/ph-panel-agent/internal/knotctl"
@@ -60,16 +61,35 @@ func (r *clusterApplierRef) PublisherAddrs() (uint64, []netip.Addr, bool, error)
 
 // tenantPrimaryZones lists this node's tenant zones from desired state,
 // lower-case without the trailing dot. Suspension keeps a tenant's zones.
+// A static node makes no zone for a domain without DNS records, so there a
+// domain counts only with records or a recorded zone. A record that cannot be
+// read is an error, as an unreadable state is: the cluster must neither take
+// over nor purge a zone that may be a tenant's.
 func tenantPrimaryZones(db *state.Store) func(context.Context) ([]string, error) {
 	return func(context.Context) ([]string, error) {
 		ds, err := orchestrator.LoadDesiredState(db)
 		if err != nil {
 			return nil, err
 		}
+		profile, err := db.NodeProfile()
+		if err != nil {
+			return nil, fmt.Errorf("read node profile: %w", err)
+		}
+		static := profile == config.ProfileStatic
+		var recorded map[string]bool
+		if static {
+			if recorded, err = orchestrator.RecordedZones(db); err != nil {
+				return nil, err
+			}
+		}
 		var zones []string
 		for _, t := range ds.GetTenants() {
 			for _, d := range t.GetDomains() {
-				zones = append(zones, strings.ToLower(strings.TrimSuffix(d.GetName(), ".")))
+				name := strings.ToLower(strings.TrimSuffix(d.GetName(), "."))
+				if static && len(d.GetDnsRecords()) == 0 && !recorded[name] {
+					continue
+				}
+				zones = append(zones, name)
 			}
 		}
 		slices.Sort(zones)
